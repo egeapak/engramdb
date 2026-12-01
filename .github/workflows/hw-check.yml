@@ -1,0 +1,55 @@
+# TEMPORARY: compares engram-burn with ONNX Runtime on runner hardware that
+# the development host cannot test (AVX2-only x86, ARM). Remove before merge.
+name: Hardware check
+on:
+  push:
+    branches: [claude/project-thread-kr6uxm]
+    paths: [.github/workflows/hw-check.yml, experiments/hw-check/**]
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: CPU
+        run: lscpu; nproc
+      - name: Toolchain
+        run: |
+          command -v rustup || { curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
+          "$HOME/.cargo/bin/rustup" toolchain install || rustup toolchain install
+      - name: Stage EngramDB models
+        run: |
+          C=$HOME/.cache/engramdb/models
+          get() { d="$C/models--${1//\//--}"; mkdir -p "$d/refs" "$d/snapshots/main/$(dirname "$2")"; echo main > "$d/refs/main"; curl -sSfL -o "$d/snapshots/main/$2" "https://huggingface.co/$1/resolve/main/$2"; }
+          for f in onnx/model_uint8.onnx tokenizer.json config.json special_tokens_map.json tokenizer_config.json; do get Xenova/all-MiniLM-L12-v2 $f; done
+          for f in onnx/model_quantized.onnx config.json tokenizer.json; do get Xenova/nli-deberta-v3-xsmall $f; done
+          for f in onnx/model_uint8.onnx config.json tokenizer.json tokenizer_config.json special_tokens_map.json; do get jinaai/jina-reranker-v1-turbo-en $f; done
+          for f in onnx/encoder_model_quantized.onnx onnx/decoder_model_quantized.onnx config.json tokenizer.json; do get Xenova/t5-small $f; done
+      - name: Embeddings, Rust harness (ONNX Runtime 1.24.2 vs engram-burn)
+        working-directory: experiments/inference-engines
+        run: |
+          ./stage_models.sh
+          export ORT_DYLIB_PATH=$(ls $PWD/models/onnxruntime-linux-*/lib/libonnxruntime.so)
+          cargo build --release --locked --target-dir target-ort --features ort
+          cargo build --release --locked --target-dir target-engram-burn --features engram-burn
+          cargo build --release --locked --target-dir target-baseline
+          mkdir -p results out
+          target-ort/release/inference-engines bench ort-f32 --out out
+          for r in 1 2; do
+            target-ort/release/inference-engines bench ort-u8 --out out
+            target-engram-burn/release/inference-engines bench engram-burn-u8 --out out
+            target-baseline/release/inference-engines compare --out out
+            cat out/summary.md
+          done
+      - name: Every model, engram-burn examples vs ONNX Runtime (Python)
+        run: |
+          P='pip install --break-system-packages'
+          $P onnxruntime==1.24.2 tokenizers numpy || $P onnxruntime tokenizers numpy
+          ./experiments/hw-check/run.sh
+          ./experiments/hw-check/run.sh
