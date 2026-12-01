@@ -3,7 +3,7 @@
 //! This module defines the command-line interface structure using Clap's derive macros.
 //! It includes the main CLI struct, all subcommands, and output format options.
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 /// Subcommands for `engramdb hook`.
@@ -641,152 +641,10 @@ pub enum Command {
     },
 
     /// Add a new memory
-    Add {
-        /// Type of memory
-        #[arg(long, short = 't', value_name = "TYPE")]
-        type_: Option<String>,
-
-        /// Memory content
-        #[arg(long, short = 'c')]
-        content: Option<String>,
-
-        /// Memory content as a trailing positional (alternative to --content).
-        /// This is the form the Quick Start uses: `engramdb add -t decision -s "..." "content"`.
-        #[arg(value_name = "CONTENT", conflicts_with = "content")]
-        content_pos: Option<String>,
-
-        /// Brief summary (required; prompted for in an interactive terminal)
-        #[arg(long, short = 's')]
-        summary: Option<String>,
-
-        /// Short title (a few words) for human-readable filenames
-        #[arg(long, short = 'T')]
-        title: Option<String>,
-
-        /// Physical scope (file paths or globs, can be repeated)
-        #[arg(long, short = 'p')]
-        physical: Vec<String>,
-
-        /// Logical scope (dot-notation domains, can be repeated)
-        #[arg(long, short = 'l')]
-        logical: Vec<String>,
-
-        /// Tags (comma-separated or repeated)
-        #[arg(long, value_delimiter = ',')]
-        tags: Vec<String>,
-
-        /// Criticality score (0.0 to 1.0)
-        #[arg(long)]
-        criticality: Option<f64>,
-
-        /// Confidence score (0.0 to 1.0)
-        #[arg(long, default_value = "0.8")]
-        confidence: f64,
-
-        /// Extended details
-        #[arg(long)]
-        details: Option<String>,
-
-        /// Visibility (shared or personal)
-        #[arg(long)]
-        visibility: Option<String>,
-
-        /// Audience for a group/global share: project and/or group ids that may
-        /// see this memory (comma-separated). Omit for whole-group visibility.
-        /// Only meaningful with --group or --global.
-        #[arg(long, value_delimiter = ',')]
-        audience: Vec<String>,
-
-        /// IDs of memories this one supersedes (comma-separated; full id or
-        /// unique prefix — an id that matches nothing fails the command)
-        #[arg(long)]
-        supersedes: Option<String>,
-
-        /// Epistemic class: fact, observation, or decision (defaults from type)
-        #[arg(long)]
-        epistemic: Option<String>,
-
-        /// Premise this memory depends on (e.g. "while we pin ort rc.12")
-        #[arg(long)]
-        premise: Option<String>,
-
-        /// Paths/globs whose change invalidates this memory (repeatable)
-        #[arg(long = "invalidated-by")]
-        invalidated_by: Vec<String>,
-
-        /// Task/feature this memory was created for
-        #[arg(long = "origin-task")]
-        origin_task: Option<String>,
-
-        /// Generality: project (default) or task
-        #[arg(long)]
-        generality: Option<String>,
-
-        /// Valid-time start (RFC3339) — backdate when the claim became true
-        #[arg(long = "valid-from")]
-        valid_from: Option<String>,
-
-        /// Decay strategy: none, linear, exponential, or step
-        #[arg(long)]
-        decay_strategy: Option<String>,
-
-        /// Half-life in seconds for decay
-        #[arg(long)]
-        decay_half_life: Option<u64>,
-
-        /// TTL in seconds for decay
-        #[arg(long)]
-        decay_ttl: Option<u64>,
-
-        /// Minimum decay factor (0.0-1.0)
-        #[arg(long)]
-        decay_floor: Option<f64>,
-
-        /// Launch interactive TUI prompts
-        #[arg(long, short = 'i')]
-        interactive: bool,
-
-        /// Open $EDITOR for content entry
-        #[arg(long, short = 'e')]
-        editor: bool,
-
-        /// Read details from file
-        #[arg(long)]
-        details_file: Option<PathBuf>,
-
-        /// Operate on the global (cross-project) memory store instead of the current project
-        #[arg(long)]
-        global: bool,
-
-        /// Write the memory into the named group store instead of the current
-        /// project. Repo-relative physical scope is stripped on group writes
-        /// (see the multi-project-memories design). Mutually exclusive with
-        /// `--global`.
-        #[arg(long, conflicts_with = "global")]
-        group: Option<String>,
-    },
+    Add(AddArgs),
 
     /// Get a memory by ID
-    Get {
-        /// Memory ID (supports prefix matching)
-        id: String,
-
-        /// Show complete details without truncation
-        #[arg(long, short = 'f')]
-        full: bool,
-
-        /// Output the raw markdown file contents
-        #[arg(long)]
-        raw: bool,
-
-        /// Print the memory's file path instead of content
-        #[arg(long)]
-        path: bool,
-
-        /// Operate on the global (cross-project) memory store instead of the current project
-        #[arg(long)]
-        global: bool,
-    },
+    Get(GetArgs),
 
     /// Query memories (unified ranked / filtered retrieval).
     ///
@@ -794,310 +652,16 @@ pub enum Command {
     /// filters, sorted by composite score (use for context-aware browsing).
     /// `--mode filter` requires a positive relevance signal — at least one of
     /// `--query`, `--logical`, `--path`, or `--tags` must be set.
-    Query {
-        /// Retrieval mode. Required.
-        #[arg(long, value_parser = ["rank", "filter"])]
-        mode: String,
-
-        /// Search query text (positional). Alternatively pass `--query`.
-        #[arg(value_name = "QUERY")]
-        query_pos: Option<String>,
-
-        /// Search query text (explicit flag; overrides positional when both set).
-        #[arg(long = "query")]
-        query: Option<String>,
-
-        /// Physical path context (scoring signal).
-        #[arg(long, short = 'p')]
-        path: Option<String>,
-
-        /// Logical scope context — dot-notation; scoring signal, not a filter. Repeatable.
-        #[arg(long, short = 'l')]
-        logical: Vec<String>,
-
-        /// Filter by type (repeatable).
-        #[arg(long, short = 't')]
-        type_: Vec<String>,
-
-        /// Filter by tags (comma-separated or repeated).
-        #[arg(long, value_delimiter = ',')]
-        tags: Vec<String>,
-
-        /// Minimum criticality threshold.
-        #[arg(long)]
-        min_criticality: Option<f64>,
-
-        /// Maximum number of results.
-        #[arg(long, short = 'n', default_value = "10")]
-        max_results: usize,
-
-        /// Detail level: summary, content, full.
-        #[arg(long)]
-        detail_level: Option<String>,
-
-        /// Include expired memories.
-        #[arg(long)]
-        include_expired: bool,
-
-        /// Filter by epistemic class: fact, observation, decision (repeatable).
-        #[arg(long)]
-        epistemic: Vec<String>,
-
-        /// Your situation, to reweight classes: session_start, file_edit, debugging, design_choice.
-        #[arg(long)]
-        situation: Option<String>,
-
-        /// Include invalidated memories (closed validity windows).
-        #[arg(long = "include-invalidated")]
-        include_invalidated: bool,
-
-        /// Show relevance scores alongside results.
-        #[arg(long)]
-        show_scores: bool,
-
-        /// Add up to N one-hop neighbours of the top results, over confirmed
-        /// `supports`, `derived_from` and `related_to` edges (bare flag: 5;
-        /// `--expand-links=N` for another N — the `=` is required, so a query
-        /// after the flag stays the query; 0 = off; max 20). Defaults to
-        /// `[retrieval].expand_links` (0). Added results are marked with the
-        /// hit and edge they came through.
-        #[arg(
-            long,
-            value_name = "N",
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "5"
-        )]
-        expand_links: Option<usize>,
-
-        /// Also merge global (cross-project) memories into the results.
-        ///
-        /// Runs the same query against the global store and folds its hits
-        /// into the project results (deduplicated, re-sorted, truncated).
-        /// Ignored when `--global` is set (already querying the global store).
-        /// Note: groups this project is subscribed to already fan in
-        /// automatically; this flag only adds the everyone/global store.
-        #[arg(long)]
-        include_global: bool,
-
-        /// Query the global (cross-project) memory store instead of the current project
-        #[arg(long)]
-        global: bool,
-
-        /// Query a named group store directly (instead of the current project).
-        /// Subscribed groups already fan into a normal project query; use this
-        /// to inspect one group's memories in isolation.
-        #[arg(long, conflicts_with = "global")]
-        group: Option<String>,
-    },
+    Query(QueryArgs),
 
     /// List all memories
-    List {
-        /// Filter by type (can be repeated)
-        #[arg(long, short = 't')]
-        type_: Vec<String>,
-
-        /// Filter by epistemic class: fact, observation, decision (repeatable)
-        #[arg(long)]
-        epistemic: Vec<String>,
-
-        /// Filter by tags (comma-separated or repeated)
-        #[arg(long, value_delimiter = ',')]
-        tags: Vec<String>,
-
-        /// Filter by status
-        #[arg(long, short = 's')]
-        status: Option<String>,
-
-        /// Filter by scope (matches physical or logical scopes)
-        #[arg(long)]
-        scope: Option<String>,
-
-        /// Sort field: criticality (default), created, updated, type
-        #[arg(long, default_value = "criticality")]
-        sort: String,
-
-        /// Reverse sort order
-        #[arg(long, short = 'r')]
-        reverse: bool,
-
-        /// Maximum number of results to display
-        #[arg(long, short = 'n')]
-        limit: Option<usize>,
-
-        /// Include invalidated memories (closed validity windows)
-        #[arg(long = "include-invalidated")]
-        include_invalidated: bool,
-
-        /// List the global (cross-project) memory store instead of the current project
-        #[arg(long)]
-        global: bool,
-    },
+    List(ListArgs),
 
     /// Update an existing memory
-    Update {
-        /// Memory ID (supports prefix matching)
-        id: String,
-
-        /// New type
-        #[arg(long, short = 't')]
-        type_: Option<String>,
-
-        /// New content
-        #[arg(long, short = 'c')]
-        content: Option<String>,
-
-        /// New summary
-        #[arg(long, short = 's')]
-        summary: Option<String>,
-
-        /// New title (short, a few words, for human-readable filenames)
-        #[arg(long, short = 'T')]
-        title: Option<String>,
-
-        /// New physical scope (replaces existing)
-        #[arg(long, short = 'p')]
-        physical: Vec<String>,
-
-        /// New logical scope (replaces existing)
-        #[arg(long, short = 'l')]
-        logical: Vec<String>,
-
-        /// New tags (comma-separated or repeated, replaces existing)
-        // Replacing is mutually exclusive with incremental add/remove
-        // (combining them is order-dependent and surprising) — finding #23.
-        #[arg(long, value_delimiter = ',', conflicts_with_all = ["tags_add", "tags_remove"])]
-        tags: Vec<String>,
-
-        /// Tags to add (comma-separated)
-        #[arg(long = "tags-add")]
-        tags_add: Option<String>,
-
-        /// Tags to remove (comma-separated)
-        #[arg(long = "tags-remove")]
-        tags_remove: Option<String>,
-
-        /// New criticality
-        #[arg(long)]
-        criticality: Option<f64>,
-
-        /// New confidence
-        #[arg(long)]
-        confidence: Option<f64>,
-
-        /// New details
-        #[arg(long)]
-        details: Option<String>,
-
-        /// Read details from file
-        #[arg(long = "details-file")]
-        details_file: Option<PathBuf>,
-
-        /// New visibility
-        #[arg(long)]
-        visibility: Option<String>,
-
-        /// New status
-        #[arg(long)]
-        status: Option<String>,
-
-        /// IDs of memories this one supersedes (comma-separated; full id or
-        /// unique prefix — an id that matches nothing fails the command)
-        #[arg(long)]
-        supersedes: Option<String>,
-
-        /// Set the per-memory audience (project/group ids) for a group/global
-        /// share (comma-separated). Only meaningful on a group/global memory.
-        #[arg(long, value_delimiter = ',')]
-        audience: Vec<String>,
-
-        /// Clear the audience (whole-group visibility). Wins over --audience.
-        #[arg(long)]
-        clear_audience: bool,
-
-        /// Epistemic class: fact, observation, or decision (defaults from type)
-        #[arg(long)]
-        epistemic: Option<String>,
-
-        /// Premise this memory depends on (e.g. "while we pin ort rc.12")
-        #[arg(long)]
-        premise: Option<String>,
-
-        /// Paths/globs whose change invalidates this memory (repeatable)
-        #[arg(long = "invalidated-by")]
-        invalidated_by: Vec<String>,
-
-        /// Task/feature this memory was created for
-        #[arg(long = "origin-task")]
-        origin_task: Option<String>,
-
-        /// Generality: project (default) or task
-        #[arg(long)]
-        generality: Option<String>,
-
-        /// Valid-time start (RFC3339) — backdate when the claim became true
-        #[arg(long = "valid-from")]
-        valid_from: Option<String>,
-
-        /// Clear the whole validity condition (premise/invalidated-by/origin-task/generality)
-        #[arg(long = "clear-validity")]
-        clear_validity: bool,
-
-        /// Reopen a closed validity window (clears invalidated_at + superseded_by)
-        #[arg(long = "clear-invalidated")]
-        clear_invalidated: bool,
-
-        /// Close the validity window now: the memory WAS true but no longer is.
-        /// Preferred over delete — history stays queryable via --include-invalidated
-        #[arg(long, conflicts_with = "clear_invalidated")]
-        invalidate: bool,
-
-        /// Id of the memory that supersedes this one (only with --invalidate)
-        #[arg(long = "superseded-by", requires = "invalidate")]
-        superseded_by: Option<String>,
-
-        /// Decay strategy: none, linear, exponential, or step
-        #[arg(long)]
-        decay_strategy: Option<String>,
-
-        /// Half-life in seconds for decay
-        #[arg(long)]
-        decay_half_life: Option<u64>,
-
-        /// TTL in seconds for decay
-        #[arg(long)]
-        decay_ttl: Option<u64>,
-
-        /// Minimum decay factor (0.0-1.0)
-        #[arg(long)]
-        decay_floor: Option<f64>,
-
-        /// Open memory file in $EDITOR
-        #[arg(long, short = 'e')]
-        editor: bool,
-
-        /// Operate on the global (cross-project) memory store instead of the current project
-        #[arg(long)]
-        global: bool,
-
-        /// Update a memory in a named group store (instead of the current project)
-        #[arg(long, conflicts_with = "global")]
-        group: Option<String>,
-    },
+    Update(UpdateArgs),
 
     /// Delete a memory
-    Delete {
-        /// Memory ID (supports prefix matching)
-        id: String,
-
-        /// Skip confirmation prompt
-        #[arg(long, short = 'f')]
-        force: bool,
-
-        /// Operate on the global (cross-project) memory store instead of the current project
-        #[arg(long)]
-        global: bool,
-    },
+    Delete(DeleteArgs),
 
     /// Task lifecycle: declare or complete the task this session works on
     Task {
@@ -1123,83 +687,13 @@ pub enum Command {
     /// stored once and shown on both memories. Re-linking the same edge
     /// changes only what you pass (e.g. `--status rejected` keeps its note);
     /// a proposed link never changes an existing one.
-    Link {
-        /// Source memory ID (supports prefix matching)
-        src: String,
-
-        /// Edge kind
-        kind: String,
-
-        /// Target memory ID (prefix matching within the same store; a full
-        /// id for a target in another store)
-        dst: String,
-
-        /// The target's store, when it is not this one: `global`,
-        /// `group:<name>`, or a project id
-        #[arg(long)]
-        store: Option<String>,
-
-        /// How sure the link is, 0.0-1.0 (default 1.0)
-        #[arg(long)]
-        confidence: Option<f64>,
-
-        /// Why the two are linked
-        #[arg(long)]
-        note: Option<String>,
-
-        /// Review status: proposed, confirmed (default) or rejected. Not for
-        /// `supersedes`, which is always confirmed (unlink it to reject it)
-        #[arg(long)]
-        status: Option<String>,
-
-        /// Resolve a `contradicts` edge by direction: this memory (one of the
-        /// two) supersedes the other, whose validity window closes. The edge
-        /// is rewritten as `<winner> supersedes <loser>`
-        #[arg(long, conflicts_with_all = ["status", "confidence", "store"])]
-        winner: Option<String>,
-
-        /// Operate on the global (cross-project) memory store instead of the current project
-        #[arg(long)]
-        global: bool,
-    },
+    Link(LinkArgs),
 
     /// Remove an edge between two memories
-    Unlink {
-        /// Source memory ID (supports prefix matching)
-        src: String,
-
-        /// Edge kind
-        kind: String,
-
-        /// Target memory ID
-        dst: String,
-
-        /// The target's store, when it is not this one
-        #[arg(long)]
-        store: Option<String>,
-
-        /// Operate on the global (cross-project) memory store instead of the current project
-        #[arg(long)]
-        global: bool,
-    },
+    Unlink(UnlinkArgs),
 
     /// List a memory's edges, outbound and inbound
-    Links {
-        /// Memory ID (supports prefix matching)
-        id: String,
-
-        /// Also show dangling, invalidated and rejected edges
-        #[arg(long)]
-        all: bool,
-
-        /// Only these kinds (repeatable)
-        #[arg(long)]
-        kind: Vec<String>,
-
-        /// Operate on the global (cross-project) memory store instead of the current project
-        #[arg(long)]
-        global: bool,
-    },
+    Links(LinksArgs),
 
     /// Show effective config values, thresholds, and the store's top tags
     Config {
@@ -1213,37 +707,7 @@ pub enum Command {
     },
 
     /// Show statistics
-    Stats {
-        /// Include the cross-project telemetry breakdown.
-        #[arg(long)]
-        all_projects: bool,
-
-        /// Show statistics for the global (cross-project) memory store instead of the current project
-        #[arg(long)]
-        global: bool,
-
-        /// Show the shared embedding daemon's metrics instead of memory-store stats
-        #[arg(long)]
-        daemon: bool,
-
-        /// Show one memory's usage (returned / injected / fetched, writes, last 30 days)
-        /// instead of store stats. Accepts a unique id prefix.
-        #[arg(long, value_name = "ID", conflicts_with_all = ["daemon", "top", "all_projects"])]
-        memory: Option<String>,
-
-        /// Append the N most-used memories (N >= 1)
-        #[arg(
-            long,
-            value_name = "N",
-            value_parser = parse_top_n,
-            conflicts_with_all = ["daemon", "all_projects"]
-        )]
-        top: Option<usize>,
-
-        /// Which read signal orders --top; the others break ties (they are never summed)
-        #[arg(long, value_enum, default_value_t = UsageSortArg::Fetched, requires = "top")]
-        by: UsageSortArg,
-    },
+    Stats(StatsArgs),
 
     /// Check environment and store health
     Doctor {
@@ -1301,57 +765,13 @@ pub enum Command {
     },
 
     /// Challenge a memory's validity
-    Challenge {
-        /// Memory ID (supports prefix matching)
-        id: String,
-
-        /// Evidence or reason for the challenge
-        #[arg(long, short = 'e')]
-        evidence: String,
-
-        /// Source file that contradicts this memory
-        #[arg(long)]
-        source_file: Option<String>,
-
-        /// The memory this one contradicts (id or prefix): also propose a
-        /// `contradicts` edge between the two, for review with `engramdb link`
-        #[arg(long)]
-        against: Option<String>,
-
-        /// Operate on the global (cross-project) memory store instead of the current project
-        #[arg(long)]
-        global: bool,
-    },
+    Challenge(ChallengeArgs),
 
     /// Run garbage collection on low-relevance memories
-    Gc {
-        /// Actually delete (default is dry-run)
-        #[arg(long)]
-        confirm: bool,
-
-        /// Score threshold for GC (default from config)
-        #[arg(long)]
-        threshold: Option<f64>,
-
-        /// Operate on the global (cross-project) memory store instead of the current project
-        #[arg(long)]
-        global: bool,
-    },
+    Gc(GcArgs),
 
     /// List compression candidates (actual compression requires MCP mode)
-    Compress {
-        /// Filter by logical scope
-        #[arg(long)]
-        scope: Option<String>,
-
-        /// Criticality threshold for candidates (default 0.4)
-        #[arg(long)]
-        threshold: Option<f64>,
-
-        /// Operate on the global (cross-project) memory store instead of the current project
-        #[arg(long)]
-        global: bool,
-    },
+    Compress(CompressArgs),
 
     /// Start the MCP server
     Serve {
@@ -1370,29 +790,7 @@ pub enum Command {
     /// bare address (no token; `--no-open` prints the sign-in URL instead).
     /// Viewing a memory there does not count as using it. The one write
     /// path is reviewing proposed relations, and only with `--allow-writes`.
-    Dashboard {
-        /// Port to listen on [default: 7341, or a free port when taken; 0: any free port]
-        #[arg(long)]
-        port: Option<u16>,
-
-        /// Address to listen on. Anything but loopback is reachable from the network
-        #[arg(long, default_value = "127.0.0.1")]
-        bind: std::net::IpAddr,
-
-        /// Print the sign-in URL (with its token) instead of opening a browser.
-        /// Without it the terminal shows only the bare address, unless the
-        /// browser cannot be launched
-        #[arg(long)]
-        no_open: bool,
-
-        /// Serve the web files from this directory instead of the built-in copy (frontend development)
-        #[arg(long, value_name = "DIR")]
-        assets_dir: Option<PathBuf>,
-
-        /// Allow the dashboard's one write: confirming or rejecting proposed relations between memories
-        #[arg(long)]
-        allow_writes: bool,
-    },
+    Dashboard(DashboardArgs),
 
     /// Run the shared embedding daemon (normally auto-spawned by MCP)
     Daemon {
@@ -1419,77 +817,10 @@ pub enum Command {
     },
 
     /// Roll back memory files to a previous format version
-    Rollback {
-        /// Target format version (e.g., 1 for legacy YAML format). Defaults to 1.
-        #[arg(long, default_value = "1")]
-        target_version: u32,
-
-        /// Only report what would be rolled back, don't change files
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Roll back the global (cross-project) memory store instead of the current project
-        #[arg(long)]
-        global: bool,
-    },
+    Rollback(RollbackArgs),
 
     /// Rebuild index and re-embed memories
-    Reindex {
-        /// Only re-embed, don't rebuild index
-        #[arg(long, conflicts_with = "index_only")]
-        embeddings_only: bool,
-
-        /// Only rebuild index, don't re-embed
-        #[arg(long)]
-        index_only: bool,
-
-        /// Rebuild the conversation search rows from the stored transcript
-        /// copies instead of touching memories. Mirrors `--embeddings-only`:
-        /// a rebuild of one index, from bytes that were kept verbatim so a
-        /// better reduction is always a re-derivation away.
-        #[arg(long, conflicts_with_all = ["embeddings_only", "index_only", "global"])]
-        archive_only: bool,
-
-        /// Report what a reindex would rebuild, without changing anything
-        ///
-        /// The exact, unbudgeted currency check: every memory file is hashed
-        /// against the digest its index row was built from, and — when an
-        /// embedding provider is available — every memory's would-be
-        /// embedding input is hashed against the digest stored with its
-        /// vectors. This is the only surface that reports stale *vectors*;
-        /// `doctor` has no engine and so can only report content drift.
-        #[arg(long, conflicts_with = "archive_only")]
-        dry_run: bool,
-
-        /// Re-embed every memory, even ones whose vectors are provably current
-        ///
-        /// A plain reindex reuses vectors whose stored digest still matches
-        /// what the current text, model and chunk width would produce. That
-        /// makes it fast but leaves anything that damaged a chunk row without
-        /// disturbing its digest in place. `--force` is the repair: it embeds
-        /// everything unconditionally, which is what this command did before
-        /// skipping existed.
-        #[arg(long, conflicts_with_all = ["archive_only", "dry_run"])]
-        force: bool,
-
-        /// Rebuild only the index rows whose file changed since it was indexed
-        ///
-        /// Measured 56-72% faster than a full rebuild on a store where
-        /// nothing changed. The saving scales down with how many files
-        /// actually changed, and cannot reach 100%: deciding whether a file
-        /// changed means reading and hashing it, so both paths enumerate,
-        /// read and hash every file identically. What is skipped is the
-        /// parse, the keyword-stem derivation and the row write.
-        ///
-        /// Both paths produce the same index. Ignored under `--force`, which
-        /// rebuilds everything by definition.
-        #[arg(long, conflicts_with_all = ["archive_only", "dry_run", "embeddings_only"])]
-        incremental: bool,
-
-        /// Reindex the global (cross-project) memory store instead of the current project
-        #[arg(long)]
-        global: bool,
-    },
+    Reindex(ReindexArgs),
 
     /// Claude Code plugin hook handler
     Hook {
@@ -1501,57 +832,844 @@ pub enum Command {
     },
 
     /// Set up Claude Code integration (hooks, MCP, ENGRAM.md, CLAUDE.md)
-    Setup {
-        /// Skip plugin install in global mode; write hooks to settings.json and the MCP entry to ~/.claude.json
-        #[arg(long)]
-        no_plugin: bool,
-
-        /// Install to ~/.claude/ instead of project-local .claude/
-        #[arg(long)]
-        global: bool,
-
-        /// Show what would be changed without writing
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Override .claude directory path (for testing)
-        #[arg(long, hide = true)]
-        claude_dir: Option<PathBuf>,
-    },
+    Setup(SetupArgs),
 
     /// Interactive review of challenged/stale memories
-    Review {
-        /// Filter by logical scope
-        #[arg(long)]
-        scope: Option<String>,
+    Review(ReviewArgs),
+}
 
-        /// Filter by memory type
-        #[arg(long, short = 't')]
-        type_: Option<String>,
+// Arguments of `engramdb add`. A plain comment, not a doc
+// comment: the `Command::Add` variant's doc is the help text.
+#[derive(Args)]
+pub struct AddArgs {
+    /// Type of memory
+    #[arg(long, short = 't', value_name = "TYPE")]
+    pub type_: Option<String>,
 
-        /// Only show Status::Challenged memories
-        #[arg(long)]
-        challenged_only: bool,
+    /// Memory content
+    #[arg(long, short = 'c')]
+    pub content: Option<String>,
 
-        /// Only show Status::NeedsReview memories
-        #[arg(long)]
-        stale_only: bool,
+    /// Memory content as a trailing positional (alternative to --content).
+    /// This is the form the Quick Start uses: `engramdb add -t decision -s "..." "content"`.
+    #[arg(value_name = "CONTENT", conflicts_with = "content")]
+    pub content_pos: Option<String>,
 
-        /// Recency trigger: also surface active memories not updated in more than
-        /// N days. Bare `--stale-after-days` uses the 90-day default; omit the
-        /// flag entirely to review only flagged memories.
-        #[arg(long, num_args = 0..=1, default_missing_value = "90")]
-        stale_after_days: Option<u64>,
+    /// Brief summary (required; prompted for in an interactive terminal)
+    #[arg(long, short = 's')]
+    pub summary: Option<String>,
 
-        /// Review the global (cross-project) memory store instead of the current project
-        #[arg(long)]
-        global: bool,
-    },
+    /// Short title (a few words) for human-readable filenames
+    #[arg(long, short = 'T')]
+    pub title: Option<String>,
+
+    /// Physical scope (file paths or globs, can be repeated)
+    #[arg(long, short = 'p')]
+    pub physical: Vec<String>,
+
+    /// Logical scope (dot-notation domains, can be repeated)
+    #[arg(long, short = 'l')]
+    pub logical: Vec<String>,
+
+    /// Tags (comma-separated or repeated)
+    #[arg(long, value_delimiter = ',')]
+    pub tags: Vec<String>,
+
+    /// Criticality score (0.0 to 1.0)
+    #[arg(long)]
+    pub criticality: Option<f64>,
+
+    /// Confidence score (0.0 to 1.0)
+    #[arg(long, default_value = "0.8")]
+    pub confidence: f64,
+
+    /// Extended details
+    #[arg(long)]
+    pub details: Option<String>,
+
+    /// Visibility (shared or personal)
+    #[arg(long)]
+    pub visibility: Option<String>,
+
+    /// Audience for a group/global share: project and/or group ids that may
+    /// see this memory (comma-separated). Omit for whole-group visibility.
+    /// Only meaningful with --group or --global.
+    #[arg(long, value_delimiter = ',')]
+    pub audience: Vec<String>,
+
+    /// IDs of memories this one supersedes (comma-separated; full id or
+    /// unique prefix — an id that matches nothing fails the command)
+    #[arg(long)]
+    pub supersedes: Option<String>,
+
+    /// Epistemic class: fact, observation, or decision (defaults from type)
+    #[arg(long)]
+    pub epistemic: Option<String>,
+
+    /// Premise this memory depends on (e.g. "while we pin ort rc.12")
+    #[arg(long)]
+    pub premise: Option<String>,
+
+    /// Paths/globs whose change invalidates this memory (repeatable)
+    #[arg(long = "invalidated-by")]
+    pub invalidated_by: Vec<String>,
+
+    /// Task/feature this memory was created for
+    #[arg(long = "origin-task")]
+    pub origin_task: Option<String>,
+
+    /// Generality: project (default) or task
+    #[arg(long)]
+    pub generality: Option<String>,
+
+    /// Valid-time start (RFC3339) — backdate when the claim became true
+    #[arg(long = "valid-from")]
+    pub valid_from: Option<String>,
+
+    /// Decay strategy: none, linear, exponential, or step
+    #[arg(long)]
+    pub decay_strategy: Option<String>,
+
+    /// Half-life in seconds for decay
+    #[arg(long)]
+    pub decay_half_life: Option<u64>,
+
+    /// TTL in seconds for decay
+    #[arg(long)]
+    pub decay_ttl: Option<u64>,
+
+    /// Minimum decay factor (0.0-1.0)
+    #[arg(long)]
+    pub decay_floor: Option<f64>,
+
+    /// Launch interactive TUI prompts
+    #[arg(long, short = 'i')]
+    pub interactive: bool,
+
+    /// Open $EDITOR for content entry
+    #[arg(long, short = 'e')]
+    pub editor: bool,
+
+    /// Read details from file
+    #[arg(long)]
+    pub details_file: Option<PathBuf>,
+
+    /// Operate on the global (cross-project) memory store instead of the current project
+    #[arg(long)]
+    pub global: bool,
+
+    /// Write the memory into the named group store instead of the current
+    /// project. Repo-relative physical scope is stripped on group writes
+    /// (see the multi-project-memories design). Mutually exclusive with
+    /// `--global`.
+    #[arg(long, conflicts_with = "global")]
+    pub group: Option<String>,
+}
+
+// Arguments of `engramdb get`. A plain comment, not a doc
+// comment: the `Command::Get` variant's doc is the help text.
+#[derive(Args)]
+pub struct GetArgs {
+    /// Memory ID (supports prefix matching)
+    pub id: String,
+
+    /// Show complete details without truncation
+    #[arg(long, short = 'f')]
+    pub full: bool,
+
+    /// Output the raw markdown file contents
+    #[arg(long)]
+    pub raw: bool,
+
+    /// Print the memory's file path instead of content
+    #[arg(long)]
+    pub path: bool,
+
+    /// Operate on the global (cross-project) memory store instead of the current project
+    #[arg(long)]
+    pub global: bool,
+}
+
+// Arguments of `engramdb query`. A plain comment, not a doc
+// comment: the `Command::Query` variant's doc is the help text.
+#[derive(Args)]
+pub struct QueryArgs {
+    /// Retrieval mode. Required.
+    #[arg(long, value_parser = ["rank", "filter"])]
+    pub mode: String,
+
+    /// Search query text (positional). Alternatively pass `--query`.
+    #[arg(value_name = "QUERY")]
+    pub query_pos: Option<String>,
+
+    /// Search query text (explicit flag; overrides positional when both set).
+    #[arg(long = "query")]
+    pub query: Option<String>,
+
+    /// Physical path context (scoring signal).
+    #[arg(long, short = 'p')]
+    pub path: Option<String>,
+
+    /// Logical scope context — dot-notation; scoring signal, not a filter. Repeatable.
+    #[arg(long, short = 'l')]
+    pub logical: Vec<String>,
+
+    /// Filter by type (repeatable).
+    #[arg(long, short = 't')]
+    pub type_: Vec<String>,
+
+    /// Filter by tags (comma-separated or repeated).
+    #[arg(long, value_delimiter = ',')]
+    pub tags: Vec<String>,
+
+    /// Minimum criticality threshold.
+    #[arg(long)]
+    pub min_criticality: Option<f64>,
+
+    /// Maximum number of results.
+    #[arg(long, short = 'n', default_value = "10")]
+    pub max_results: usize,
+
+    /// Detail level: summary, content, full.
+    #[arg(long)]
+    pub detail_level: Option<String>,
+
+    /// Include expired memories.
+    #[arg(long)]
+    pub include_expired: bool,
+
+    /// Filter by epistemic class: fact, observation, decision (repeatable).
+    #[arg(long)]
+    pub epistemic: Vec<String>,
+
+    /// Your situation, to reweight classes: session_start, file_edit, debugging, design_choice.
+    #[arg(long)]
+    pub situation: Option<String>,
+
+    /// Include invalidated memories (closed validity windows).
+    #[arg(long = "include-invalidated")]
+    pub include_invalidated: bool,
+
+    /// Show relevance scores alongside results.
+    #[arg(long)]
+    pub show_scores: bool,
+
+    /// Add up to N one-hop neighbours of the top results, over confirmed
+    /// `supports`, `derived_from` and `related_to` edges (bare flag: 5;
+    /// `--expand-links=N` for another N — the `=` is required, so a query
+    /// after the flag stays the query; 0 = off; max 20). Defaults to
+    /// `[retrieval].expand_links` (0). Added results are marked with the
+    /// hit and edge they came through.
+    #[arg(
+        long,
+        value_name = "N",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "5"
+    )]
+    pub expand_links: Option<usize>,
+
+    /// Also merge global (cross-project) memories into the results.
+    ///
+    /// Runs the same query against the global store and folds its hits
+    /// into the project results (deduplicated, re-sorted, truncated).
+    /// Ignored when `--global` is set (already querying the global store).
+    /// Note: groups this project is subscribed to already fan in
+    /// automatically; this flag only adds the everyone/global store.
+    #[arg(long)]
+    pub include_global: bool,
+
+    /// Query the global (cross-project) memory store instead of the current project
+    #[arg(long)]
+    pub global: bool,
+
+    /// Query a named group store directly (instead of the current project).
+    /// Subscribed groups already fan into a normal project query; use this
+    /// to inspect one group's memories in isolation.
+    #[arg(long, conflicts_with = "global")]
+    pub group: Option<String>,
+}
+
+// Arguments of `engramdb list`. A plain comment, not a doc
+// comment: the `Command::List` variant's doc is the help text.
+#[derive(Args)]
+pub struct ListArgs {
+    /// Filter by type (can be repeated)
+    #[arg(long, short = 't')]
+    pub type_: Vec<String>,
+
+    /// Filter by epistemic class: fact, observation, decision (repeatable)
+    #[arg(long)]
+    pub epistemic: Vec<String>,
+
+    /// Filter by tags (comma-separated or repeated)
+    #[arg(long, value_delimiter = ',')]
+    pub tags: Vec<String>,
+
+    /// Filter by status
+    #[arg(long, short = 's')]
+    pub status: Option<String>,
+
+    /// Filter by scope (matches physical or logical scopes)
+    #[arg(long)]
+    pub scope: Option<String>,
+
+    /// Sort field: criticality (default), created, updated, type
+    #[arg(long, default_value = "criticality")]
+    pub sort: String,
+
+    /// Reverse sort order
+    #[arg(long, short = 'r')]
+    pub reverse: bool,
+
+    /// Maximum number of results to display
+    #[arg(long, short = 'n')]
+    pub limit: Option<usize>,
+
+    /// Include invalidated memories (closed validity windows)
+    #[arg(long = "include-invalidated")]
+    pub include_invalidated: bool,
+
+    /// List the global (cross-project) memory store instead of the current project
+    #[arg(long)]
+    pub global: bool,
+}
+
+// Arguments of `engramdb update`. A plain comment, not a doc
+// comment: the `Command::Update` variant's doc is the help text.
+#[derive(Args)]
+pub struct UpdateArgs {
+    /// Memory ID (supports prefix matching)
+    pub id: String,
+
+    /// New type
+    #[arg(long, short = 't')]
+    pub type_: Option<String>,
+
+    /// New content
+    #[arg(long, short = 'c')]
+    pub content: Option<String>,
+
+    /// New summary
+    #[arg(long, short = 's')]
+    pub summary: Option<String>,
+
+    /// New title (short, a few words, for human-readable filenames)
+    #[arg(long, short = 'T')]
+    pub title: Option<String>,
+
+    /// New physical scope (replaces existing)
+    #[arg(long, short = 'p')]
+    pub physical: Vec<String>,
+
+    /// New logical scope (replaces existing)
+    #[arg(long, short = 'l')]
+    pub logical: Vec<String>,
+
+    /// New tags (comma-separated or repeated, replaces existing)
+    // Replacing is mutually exclusive with incremental add/remove
+    // (combining them is order-dependent and surprising) — finding #23.
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["tags_add", "tags_remove"])]
+    pub tags: Vec<String>,
+
+    /// Tags to add (comma-separated)
+    #[arg(long = "tags-add")]
+    pub tags_add: Option<String>,
+
+    /// Tags to remove (comma-separated)
+    #[arg(long = "tags-remove")]
+    pub tags_remove: Option<String>,
+
+    /// New criticality
+    #[arg(long)]
+    pub criticality: Option<f64>,
+
+    /// New confidence
+    #[arg(long)]
+    pub confidence: Option<f64>,
+
+    /// New details
+    #[arg(long)]
+    pub details: Option<String>,
+
+    /// Read details from file
+    #[arg(long = "details-file")]
+    pub details_file: Option<PathBuf>,
+
+    /// New visibility
+    #[arg(long)]
+    pub visibility: Option<String>,
+
+    /// New status
+    #[arg(long)]
+    pub status: Option<String>,
+
+    /// IDs of memories this one supersedes (comma-separated; full id or
+    /// unique prefix — an id that matches nothing fails the command)
+    #[arg(long)]
+    pub supersedes: Option<String>,
+
+    /// Set the per-memory audience (project/group ids) for a group/global
+    /// share (comma-separated). Only meaningful on a group/global memory.
+    #[arg(long, value_delimiter = ',')]
+    pub audience: Vec<String>,
+
+    /// Clear the audience (whole-group visibility). Wins over --audience.
+    #[arg(long)]
+    pub clear_audience: bool,
+
+    /// Epistemic class: fact, observation, or decision (defaults from type)
+    #[arg(long)]
+    pub epistemic: Option<String>,
+
+    /// Premise this memory depends on (e.g. "while we pin ort rc.12")
+    #[arg(long)]
+    pub premise: Option<String>,
+
+    /// Paths/globs whose change invalidates this memory (repeatable)
+    #[arg(long = "invalidated-by")]
+    pub invalidated_by: Vec<String>,
+
+    /// Task/feature this memory was created for
+    #[arg(long = "origin-task")]
+    pub origin_task: Option<String>,
+
+    /// Generality: project (default) or task
+    #[arg(long)]
+    pub generality: Option<String>,
+
+    /// Valid-time start (RFC3339) — backdate when the claim became true
+    #[arg(long = "valid-from")]
+    pub valid_from: Option<String>,
+
+    /// Clear the whole validity condition (premise/invalidated-by/origin-task/generality)
+    #[arg(long = "clear-validity")]
+    pub clear_validity: bool,
+
+    /// Reopen a closed validity window (clears invalidated_at + superseded_by)
+    #[arg(long = "clear-invalidated")]
+    pub clear_invalidated: bool,
+
+    /// Close the validity window now: the memory WAS true but no longer is.
+    /// Preferred over delete — history stays queryable via --include-invalidated
+    #[arg(long, conflicts_with = "clear_invalidated")]
+    pub invalidate: bool,
+
+    /// Id of the memory that supersedes this one (only with --invalidate)
+    #[arg(long = "superseded-by", requires = "invalidate")]
+    pub superseded_by: Option<String>,
+
+    /// Decay strategy: none, linear, exponential, or step
+    #[arg(long)]
+    pub decay_strategy: Option<String>,
+
+    /// Half-life in seconds for decay
+    #[arg(long)]
+    pub decay_half_life: Option<u64>,
+
+    /// TTL in seconds for decay
+    #[arg(long)]
+    pub decay_ttl: Option<u64>,
+
+    /// Minimum decay factor (0.0-1.0)
+    #[arg(long)]
+    pub decay_floor: Option<f64>,
+
+    /// Open memory file in $EDITOR
+    #[arg(long, short = 'e')]
+    pub editor: bool,
+
+    /// Operate on the global (cross-project) memory store instead of the current project
+    #[arg(long)]
+    pub global: bool,
+
+    /// Update a memory in a named group store (instead of the current project)
+    #[arg(long, conflicts_with = "global")]
+    pub group: Option<String>,
+}
+
+// Arguments of `engramdb delete`. A plain comment, not a doc
+// comment: the `Command::Delete` variant's doc is the help text.
+#[derive(Args)]
+pub struct DeleteArgs {
+    /// Memory ID (supports prefix matching)
+    pub id: String,
+
+    /// Skip confirmation prompt
+    #[arg(long, short = 'f')]
+    pub force: bool,
+
+    /// Operate on the global (cross-project) memory store instead of the current project
+    #[arg(long)]
+    pub global: bool,
+}
+
+// Arguments of `engramdb link`. A plain comment, not a doc
+// comment: the `Command::Link` variant's doc is the help text.
+#[derive(Args)]
+pub struct LinkArgs {
+    /// Source memory ID (supports prefix matching)
+    pub src: String,
+
+    /// Edge kind
+    pub kind: String,
+
+    /// Target memory ID (prefix matching within the same store; a full
+    /// id for a target in another store)
+    pub dst: String,
+
+    /// The target's store, when it is not this one: `global`,
+    /// `group:<name>`, or a project id
+    #[arg(long)]
+    pub store: Option<String>,
+
+    /// How sure the link is, 0.0-1.0 (default 1.0)
+    #[arg(long)]
+    pub confidence: Option<f64>,
+
+    /// Why the two are linked
+    #[arg(long)]
+    pub note: Option<String>,
+
+    /// Review status: proposed, confirmed (default) or rejected. Not for
+    /// `supersedes`, which is always confirmed (unlink it to reject it)
+    #[arg(long)]
+    pub status: Option<String>,
+
+    /// Resolve a `contradicts` edge by direction: this memory (one of the
+    /// two) supersedes the other, whose validity window closes. The edge
+    /// is rewritten as `<winner> supersedes <loser>`
+    #[arg(long, conflicts_with_all = ["status", "confidence", "store"])]
+    pub winner: Option<String>,
+
+    /// Operate on the global (cross-project) memory store instead of the current project
+    #[arg(long)]
+    pub global: bool,
+}
+
+// Arguments of `engramdb unlink`. A plain comment, not a doc
+// comment: the `Command::Unlink` variant's doc is the help text.
+#[derive(Args)]
+pub struct UnlinkArgs {
+    /// Source memory ID (supports prefix matching)
+    pub src: String,
+
+    /// Edge kind
+    pub kind: String,
+
+    /// Target memory ID
+    pub dst: String,
+
+    /// The target's store, when it is not this one
+    #[arg(long)]
+    pub store: Option<String>,
+
+    /// Operate on the global (cross-project) memory store instead of the current project
+    #[arg(long)]
+    pub global: bool,
+}
+
+// Arguments of `engramdb links`. A plain comment, not a doc
+// comment: the `Command::Links` variant's doc is the help text.
+#[derive(Args)]
+pub struct LinksArgs {
+    /// Memory ID (supports prefix matching)
+    pub id: String,
+
+    /// Also show dangling, invalidated and rejected edges
+    #[arg(long)]
+    pub all: bool,
+
+    /// Only these kinds (repeatable)
+    #[arg(long)]
+    pub kind: Vec<String>,
+
+    /// Operate on the global (cross-project) memory store instead of the current project
+    #[arg(long)]
+    pub global: bool,
+}
+
+// Arguments of `engramdb stats`. A plain comment, not a doc
+// comment: the `Command::Stats` variant's doc is the help text.
+#[derive(Args)]
+pub struct StatsArgs {
+    /// Include the cross-project telemetry breakdown.
+    #[arg(long)]
+    pub all_projects: bool,
+
+    /// Show statistics for the global (cross-project) memory store instead of the current project
+    #[arg(long)]
+    pub global: bool,
+
+    /// Show the shared embedding daemon's metrics instead of memory-store stats
+    #[arg(long)]
+    pub daemon: bool,
+
+    /// Show one memory's usage (returned / injected / fetched, writes, last 30 days)
+    /// instead of store stats. Accepts a unique id prefix.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["daemon", "top", "all_projects"])]
+    pub memory: Option<String>,
+
+    /// Append the N most-used memories (N >= 1)
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = parse_top_n,
+        conflicts_with_all = ["daemon", "all_projects"]
+    )]
+    pub top: Option<usize>,
+
+    /// Which read signal orders --top; the others break ties (they are never summed)
+    #[arg(long, value_enum, default_value_t = UsageSortArg::Fetched, requires = "top")]
+    pub by: UsageSortArg,
+}
+
+// Arguments of `engramdb challenge`. A plain comment, not a doc
+// comment: the `Command::Challenge` variant's doc is the help text.
+#[derive(Args)]
+pub struct ChallengeArgs {
+    /// Memory ID (supports prefix matching)
+    pub id: String,
+
+    /// Evidence or reason for the challenge
+    #[arg(long, short = 'e')]
+    pub evidence: String,
+
+    /// Source file that contradicts this memory
+    #[arg(long)]
+    pub source_file: Option<String>,
+
+    /// The memory this one contradicts (id or prefix): also propose a
+    /// `contradicts` edge between the two, for review with `engramdb link`
+    #[arg(long)]
+    pub against: Option<String>,
+
+    /// Operate on the global (cross-project) memory store instead of the current project
+    #[arg(long)]
+    pub global: bool,
+}
+
+// Arguments of `engramdb gc`. A plain comment, not a doc
+// comment: the `Command::Gc` variant's doc is the help text.
+#[derive(Args)]
+pub struct GcArgs {
+    /// Actually delete (default is dry-run)
+    #[arg(long)]
+    pub confirm: bool,
+
+    /// Score threshold for GC (default from config)
+    #[arg(long)]
+    pub threshold: Option<f64>,
+
+    /// Operate on the global (cross-project) memory store instead of the current project
+    #[arg(long)]
+    pub global: bool,
+}
+
+// Arguments of `engramdb compress`. A plain comment, not a doc
+// comment: the `Command::Compress` variant's doc is the help text.
+#[derive(Args)]
+pub struct CompressArgs {
+    /// Filter by logical scope
+    #[arg(long)]
+    pub scope: Option<String>,
+
+    /// Criticality threshold for candidates (default 0.4)
+    #[arg(long)]
+    pub threshold: Option<f64>,
+
+    /// Operate on the global (cross-project) memory store instead of the current project
+    #[arg(long)]
+    pub global: bool,
+}
+
+// Arguments of `engramdb dashboard`. A plain comment, not a doc
+// comment: the `Command::Dashboard` variant's doc is the help text.
+#[derive(Args)]
+pub struct DashboardArgs {
+    /// Port to listen on [default: 7341, or a free port when taken; 0: any free port]
+    #[arg(long)]
+    pub port: Option<u16>,
+
+    /// Address to listen on. Anything but loopback is reachable from the network
+    #[arg(long, default_value = "127.0.0.1")]
+    pub bind: std::net::IpAddr,
+
+    /// Print the sign-in URL (with its token) instead of opening a browser.
+    /// Without it the terminal shows only the bare address, unless the
+    /// browser cannot be launched
+    #[arg(long)]
+    pub no_open: bool,
+
+    /// Serve the web files from this directory instead of the built-in copy (frontend development)
+    #[arg(long, value_name = "DIR")]
+    pub assets_dir: Option<PathBuf>,
+
+    /// Allow the dashboard's one write: confirming or rejecting proposed relations between memories
+    #[arg(long)]
+    pub allow_writes: bool,
+}
+
+// Arguments of `engramdb rollback`. A plain comment, not a doc
+// comment: the `Command::Rollback` variant's doc is the help text.
+#[derive(Args)]
+pub struct RollbackArgs {
+    /// Target format version (e.g., 1 for legacy YAML format). Defaults to 1.
+    #[arg(long, default_value = "1")]
+    pub target_version: u32,
+
+    /// Only report what would be rolled back, don't change files
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Roll back the global (cross-project) memory store instead of the current project
+    #[arg(long)]
+    pub global: bool,
+}
+
+// Arguments of `engramdb reindex`. A plain comment, not a doc
+// comment: the `Command::Reindex` variant's doc is the help text.
+#[derive(Args)]
+pub struct ReindexArgs {
+    /// Only re-embed, don't rebuild index
+    #[arg(long, conflicts_with = "index_only")]
+    pub embeddings_only: bool,
+
+    /// Only rebuild index, don't re-embed
+    #[arg(long)]
+    pub index_only: bool,
+
+    /// Rebuild the conversation search rows from the stored transcript
+    /// copies instead of touching memories. Mirrors `--embeddings-only`:
+    /// a rebuild of one index, from bytes that were kept verbatim so a
+    /// better reduction is always a re-derivation away.
+    #[arg(long, conflicts_with_all = ["embeddings_only", "index_only", "global"])]
+    pub archive_only: bool,
+
+    /// Report what a reindex would rebuild, without changing anything
+    ///
+    /// The exact, unbudgeted currency check: every memory file is hashed
+    /// against the digest its index row was built from, and — when an
+    /// embedding provider is available — every memory's would-be
+    /// embedding input is hashed against the digest stored with its
+    /// vectors. This is the only surface that reports stale *vectors*;
+    /// `doctor` has no engine and so can only report content drift.
+    #[arg(long, conflicts_with = "archive_only")]
+    pub dry_run: bool,
+
+    /// Re-embed every memory, even ones whose vectors are provably current
+    ///
+    /// A plain reindex reuses vectors whose stored digest still matches
+    /// what the current text, model and chunk width would produce. That
+    /// makes it fast but leaves anything that damaged a chunk row without
+    /// disturbing its digest in place. `--force` is the repair: it embeds
+    /// everything unconditionally, which is what this command did before
+    /// skipping existed.
+    #[arg(long, conflicts_with_all = ["archive_only", "dry_run"])]
+    pub force: bool,
+
+    /// Rebuild only the index rows whose file changed since it was indexed
+    ///
+    /// Measured 56-72% faster than a full rebuild on a store where
+    /// nothing changed. The saving scales down with how many files
+    /// actually changed, and cannot reach 100%: deciding whether a file
+    /// changed means reading and hashing it, so both paths enumerate,
+    /// read and hash every file identically. What is skipped is the
+    /// parse, the keyword-stem derivation and the row write.
+    ///
+    /// Both paths produce the same index. Ignored under `--force`, which
+    /// rebuilds everything by definition.
+    #[arg(long, conflicts_with_all = ["archive_only", "dry_run", "embeddings_only"])]
+    pub incremental: bool,
+
+    /// Reindex the global (cross-project) memory store instead of the current project
+    #[arg(long)]
+    pub global: bool,
+}
+
+// Arguments of `engramdb setup`. A plain comment, not a doc
+// comment: the `Command::Setup` variant's doc is the help text.
+#[derive(Args)]
+pub struct SetupArgs {
+    /// Skip plugin install in global mode; write hooks to settings.json and the MCP entry to ~/.claude.json
+    #[arg(long)]
+    pub no_plugin: bool,
+
+    /// Install to ~/.claude/ instead of project-local .claude/
+    #[arg(long)]
+    pub global: bool,
+
+    /// Show what would be changed without writing
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Override .claude directory path (for testing)
+    #[arg(long, hide = true)]
+    pub claude_dir: Option<PathBuf>,
+}
+
+// Arguments of `engramdb review`. A plain comment, not a doc
+// comment: the `Command::Review` variant's doc is the help text.
+#[derive(Args)]
+pub struct ReviewArgs {
+    /// Filter by logical scope
+    #[arg(long)]
+    pub scope: Option<String>,
+
+    /// Filter by memory type
+    #[arg(long, short = 't')]
+    pub type_: Option<String>,
+
+    /// Only show Status::Challenged memories
+    #[arg(long)]
+    pub challenged_only: bool,
+
+    /// Only show Status::NeedsReview memories
+    #[arg(long)]
+    pub stale_only: bool,
+
+    /// Recency trigger: also surface active memories not updated in more than
+    /// N days. Bare `--stale-after-days` uses the 90-day default; omit the
+    /// flag entirely to review only flagged memories.
+    #[arg(long, num_args = 0..=1, default_missing_value = "90")]
+    pub stale_after_days: Option<u64>,
+
+    /// Review the global (cross-project) memory store instead of the current project
+    #[arg(long)]
+    pub global: bool,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// clap's derive builds the arguments of every named-field variant of a
+    /// subcommand enum inline, in one generated function, and in an
+    /// unoptimized build that function's stack frame grows with each
+    /// argument. `Command` used to hold all its variants' 183 arguments
+    /// inline: its frame alone was about 1.5 MiB, and clap_derive 4.6.8 made
+    /// the frames larger still, past the 2 MiB stack of a test thread, so
+    /// every test that built the CLI aborted. The large variants now hold
+    /// their arguments in `*Args` structs, so each struct's arguments are
+    /// built in a frame of their own, one at a time.
+    ///
+    /// The whole tree builds in about 1 MiB today. This keeps a margin below
+    /// the 2 MiB default: when it fails, move more arguments out of the
+    /// largest frame rather than raise the budget.
+    #[test]
+    fn the_command_tree_builds_on_a_small_stack() {
+        use clap::CommandFactory;
+        const STACK_BUDGET: usize = 1536 * 1024;
+        std::thread::Builder::new()
+            .stack_size(STACK_BUDGET)
+            .spawn(|| {
+                let mut cmd = Cli::command();
+                cmd.build();
+            })
+            .expect("spawn the build thread")
+            .join()
+            .expect("the command tree builds");
+    }
 
     /// Every visible subcommand has a `## ` heading in the CLI reference.
     /// A heading may name several (`link` / `unlink` / `links`); every
@@ -1605,7 +1723,7 @@ mod tests {
         ])
         .expect("add epistemic flags must parse");
         match cli.command {
-            Command::Add {
+            Command::Add(AddArgs {
                 epistemic,
                 premise,
                 invalidated_by,
@@ -1613,7 +1731,7 @@ mod tests {
                 generality,
                 valid_from,
                 ..
-            } => {
+            }) => {
                 assert_eq!(epistemic.as_deref(), Some("decision"));
                 assert_eq!(premise.as_deref(), Some("while rc12 is pinned"));
                 assert_eq!(invalidated_by, vec!["Cargo.lock"]);
@@ -1636,13 +1754,13 @@ mod tests {
         ])
         .expect("update invalidate flags must parse");
         match cli.command {
-            Command::Update {
+            Command::Update(UpdateArgs {
                 clear_validity,
                 clear_invalidated,
                 invalidate,
                 superseded_by,
                 ..
-            } => {
+            }) => {
                 assert!(clear_validity);
                 assert!(!clear_invalidated);
                 assert!(invalidate);
@@ -1678,12 +1796,12 @@ mod tests {
         ])
         .expect("query epistemic flags must parse");
         match cli.command {
-            Command::Query {
+            Command::Query(QueryArgs {
                 situation,
                 epistemic,
                 include_invalidated,
                 ..
-            } => {
+            }) => {
                 assert_eq!(situation.as_deref(), Some("debugging"));
                 assert_eq!(epistemic, vec!["observation"]);
                 assert!(include_invalidated);
@@ -1701,7 +1819,9 @@ mod tests {
             argv.extend_from_slice(args);
             let cli = Cli::try_parse_from(argv).expect("--expand-links must parse");
             match cli.command {
-                Command::Query { expand_links, .. } => assert_eq!(expand_links, want, "{args:?}"),
+                Command::Query(QueryArgs { expand_links, .. }) => {
+                    assert_eq!(expand_links, want, "{args:?}")
+                }
                 _ => panic!("expected Query"),
             }
         }
@@ -1718,11 +1838,11 @@ mod tests {
             ])
             .expect("positional query after --expand-links must parse");
             match cli.command {
-                Command::Query {
+                Command::Query(QueryArgs {
                     expand_links,
                     query_pos,
                     ..
-                } => {
+                }) => {
                     assert_eq!(expand_links, Some(5), "{text}");
                     assert_eq!(query_pos.as_deref(), Some(text));
                 }
@@ -1742,11 +1862,11 @@ mod tests {
         ])
         .expect("list epistemic flags must parse");
         match cli.command {
-            Command::List {
+            Command::List(ListArgs {
                 epistemic,
                 include_invalidated,
                 ..
-            } => {
+            }) => {
                 assert_eq!(epistemic, vec!["fact", "decision"]);
                 assert!(include_invalidated);
             }
@@ -1782,12 +1902,12 @@ mod tests {
 
         let cli = result.unwrap();
         match cli.command {
-            Command::Query {
+            Command::Query(QueryArgs {
                 mode,
                 query,
                 query_pos,
                 ..
-            } => {
+            }) => {
                 assert_eq!(mode, "rank");
                 let text = query.or(query_pos);
                 assert_eq!(text, Some("test".to_string()));
@@ -1878,12 +1998,12 @@ mod tests {
         let cli =
             Cli::try_parse_from(["engramdb", "query", "--mode", "filter", "test query"]).unwrap();
         match cli.command {
-            Command::Query {
+            Command::Query(QueryArgs {
                 mode,
                 query,
                 query_pos,
                 ..
-            } => {
+            }) => {
                 assert_eq!(mode, "filter");
                 let text = query.or(query_pos);
                 assert_eq!(text, Some("test query".to_string()));
@@ -1908,13 +2028,13 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Add {
+            Command::Add(AddArgs {
                 type_,
                 content,
                 summary,
                 criticality,
                 ..
-            } => {
+            }) => {
                 assert_eq!(type_, Some("decision".to_string()));
                 assert_eq!(content, Some("content".to_string()));
                 assert_eq!(summary, Some("summary".to_string()));
@@ -1940,11 +2060,11 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Add {
+            Command::Add(AddArgs {
                 content,
                 content_pos,
                 ..
-            } => {
+            }) => {
                 assert_eq!(content, None);
                 assert_eq!(
                     content_pos,
@@ -1965,9 +2085,9 @@ mod tests {
         let cli =
             Cli::try_parse_from(["engramdb", "gc", "--confirm", "--threshold", "0.1"]).unwrap();
         match cli.command {
-            Command::Gc {
+            Command::Gc(GcArgs {
                 confirm, threshold, ..
-            } => {
+            }) => {
                 assert!(confirm);
                 assert_eq!(threshold, Some(0.1));
             }
@@ -2083,12 +2203,12 @@ mod tests {
     fn test_stats_daemon_flag() {
         let cli = Cli::try_parse_from(["engramdb", "stats", "--daemon"]).unwrap();
         match cli.command {
-            Command::Stats {
+            Command::Stats(StatsArgs {
                 daemon,
                 global,
                 all_projects,
                 ..
-            } => {
+            }) => {
                 assert!(daemon);
                 assert!(!global);
                 assert!(!all_projects);
@@ -2097,7 +2217,7 @@ mod tests {
         }
         // Defaults: --daemon off.
         match Cli::try_parse_from(["engramdb", "stats"]).unwrap().command {
-            Command::Stats { daemon, .. } => assert!(!daemon),
+            Command::Stats(StatsArgs { daemon, .. }) => assert!(!daemon),
             _ => panic!("Expected Stats command"),
         }
     }
@@ -2108,9 +2228,9 @@ mod tests {
             .unwrap()
             .command
         {
-            Command::Stats {
+            Command::Stats(StatsArgs {
                 top, by, memory, ..
-            } => {
+            }) => {
                 assert_eq!(top, Some(5));
                 assert_eq!(by, UsageSortArg::Injected);
                 assert_eq!(memory, None);
@@ -2121,7 +2241,7 @@ mod tests {
             .unwrap()
             .command
         {
-            Command::Stats { memory, by, .. } => {
+            Command::Stats(StatsArgs { memory, by, .. }) => {
                 assert_eq!(memory.as_deref(), Some("abc"));
                 assert_eq!(by, UsageSortArg::Fetched, "the default order");
             }
@@ -2148,7 +2268,7 @@ mod tests {
         let cli =
             Cli::try_parse_from(["engramdb", "list", "-t", "decision", "-t", "hazard"]).unwrap();
         match cli.command {
-            Command::List { type_, .. } => {
+            Command::List(ListArgs { type_, .. }) => {
                 assert_eq!(type_, vec!["decision", "hazard"]);
             }
             _ => panic!("Expected List command"),
@@ -2159,7 +2279,7 @@ mod tests {
     fn test_list_tags_comma_delimiter() {
         let cli = Cli::try_parse_from(["engramdb", "list", "--tags", "a,b,c"]).unwrap();
         match cli.command {
-            Command::List { tags, .. } => {
+            Command::List(ListArgs { tags, .. }) => {
                 assert_eq!(tags, vec!["a", "b", "c"]);
             }
             _ => panic!("Expected List command"),
@@ -2170,7 +2290,7 @@ mod tests {
     fn test_list_tags_repeated() {
         let cli = Cli::try_parse_from(["engramdb", "list", "--tags", "a", "--tags", "b"]).unwrap();
         match cli.command {
-            Command::List { tags, .. } => {
+            Command::List(ListArgs { tags, .. }) => {
                 assert_eq!(tags, vec!["a", "b"]);
             }
             _ => panic!("Expected List command"),
@@ -2182,7 +2302,7 @@ mod tests {
         for sort_val in &["criticality", "created", "updated", "type"] {
             let cli = Cli::try_parse_from(["engramdb", "list", "--sort", sort_val]).unwrap();
             match cli.command {
-                Command::List { sort, .. } => {
+                Command::List(ListArgs { sort, .. }) => {
                     assert_eq!(sort, *sort_val);
                 }
                 _ => panic!("Expected List command"),
@@ -2194,7 +2314,7 @@ mod tests {
     fn test_list_limit_parsing() {
         let cli = Cli::try_parse_from(["engramdb", "list", "--limit", "5"]).unwrap();
         match cli.command {
-            Command::List { limit, .. } => {
+            Command::List(ListArgs { limit, .. }) => {
                 assert_eq!(limit, Some(5));
             }
             _ => panic!("Expected List command"),
@@ -2214,12 +2334,12 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::List {
+            Command::List(ListArgs {
                 sort,
                 reverse,
                 limit,
                 ..
-            } => {
+            }) => {
                 assert_eq!(sort, "created");
                 assert!(reverse);
                 assert_eq!(limit, Some(3));
@@ -2236,7 +2356,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Query { type_, .. } => {
+            Command::Query(QueryArgs { type_, .. }) => {
                 assert_eq!(type_, vec!["decision", "hazard"]);
             }
             _ => panic!("Expected Query command"),
@@ -2256,7 +2376,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Query { path, .. } => {
+            Command::Query(QueryArgs { path, .. }) => {
                 assert_eq!(path, Some("src/main.rs".to_string()));
             }
             _ => panic!("Expected Query command"),
@@ -2278,7 +2398,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Query { logical, .. } => {
+            Command::Query(QueryArgs { logical, .. }) => {
                 assert_eq!(logical, vec!["db.schema", "app.core"]);
             }
             _ => panic!("Expected Query command"),
@@ -2298,9 +2418,9 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Query {
+            Command::Query(QueryArgs {
                 min_criticality, ..
-            } => {
+            }) => {
                 assert_eq!(min_criticality, Some(0.5));
             }
             _ => panic!("Expected Query command"),
@@ -2312,7 +2432,7 @@ mod tests {
         let cli = Cli::try_parse_from(["engramdb", "query", "--mode", "filter", "foo", "-n", "5"])
             .unwrap();
         match cli.command {
-            Command::Query { max_results, .. } => {
+            Command::Query(QueryArgs { max_results, .. }) => {
                 assert_eq!(max_results, 5);
             }
             _ => panic!("Expected Query command"),
@@ -2327,7 +2447,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Query { type_, .. } => {
+            Command::Query(QueryArgs { type_, .. }) => {
                 assert_eq!(type_, vec!["decision", "hazard"]);
             }
             _ => panic!("Expected Query command"),
@@ -2341,7 +2461,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Query { tags, .. } => {
+            Command::Query(QueryArgs { tags, .. }) => {
                 assert_eq!(tags, vec!["a", "b"]);
             }
             _ => panic!("Expected Query command"),
@@ -2362,9 +2482,9 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Query {
+            Command::Query(QueryArgs {
                 min_criticality, ..
-            } => {
+            }) => {
                 assert_eq!(min_criticality, Some(0.5));
             }
             _ => panic!("Expected Query command"),
@@ -2384,9 +2504,9 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Query {
+            Command::Query(QueryArgs {
                 include_expired, ..
-            } => {
+            }) => {
                 assert!(include_expired);
             }
             _ => panic!("Expected Query command"),
@@ -2408,7 +2528,7 @@ mod tests {
             ])
             .unwrap();
             match cli.command {
-                Command::Query { detail_level, .. } => {
+                Command::Query(QueryArgs { detail_level, .. }) => {
                     assert_eq!(detail_level, Some(level.to_string()));
                 }
                 _ => panic!("Expected Query command"),
@@ -2422,7 +2542,7 @@ mod tests {
             Cli::try_parse_from(["engramdb", "query", "--mode", "rank", "-l", "a", "-l", "b"])
                 .unwrap();
         match cli.command {
-            Command::Query { logical, .. } => {
+            Command::Query(QueryArgs { logical, .. }) => {
                 assert_eq!(logical, vec!["a", "b"]);
             }
             _ => panic!("Expected Query command"),
@@ -2448,7 +2568,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Add { physical, .. } => {
+            Command::Add(AddArgs { physical, .. }) => {
                 assert_eq!(physical, vec!["src/*.rs", "tests/*.rs"]);
             }
             _ => panic!("Expected Add command"),
@@ -2473,7 +2593,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Add { logical, .. } => {
+            Command::Add(AddArgs { logical, .. }) => {
                 assert_eq!(logical, vec!["app.core", "db.schema"]);
             }
             _ => panic!("Expected Add command"),
@@ -2487,7 +2607,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Add { confidence, .. } => {
+            Command::Add(AddArgs { confidence, .. }) => {
                 assert!((confidence - 0.8).abs() < f64::EPSILON);
             }
             _ => panic!("Expected Add command"),
@@ -2524,7 +2644,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Add {
+            Command::Add(AddArgs {
                 type_,
                 content,
                 summary,
@@ -2537,7 +2657,7 @@ mod tests {
                 visibility,
                 details_file,
                 ..
-            } => {
+            }) => {
                 assert_eq!(type_, Some("decision".to_string()));
                 assert_eq!(content, Some("content".to_string()));
                 assert_eq!(summary, Some("summary".to_string()));
@@ -2589,7 +2709,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Update {
+            Command::Update(UpdateArgs {
                 id,
                 type_,
                 content,
@@ -2603,7 +2723,7 @@ mod tests {
                 visibility,
                 status,
                 ..
-            } => {
+            }) => {
                 assert_eq!(id, "abc123");
                 assert_eq!(type_, Some("convention".to_string()));
                 assert_eq!(content, Some("new content".to_string()));
@@ -2634,11 +2754,11 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Update {
+            Command::Update(UpdateArgs {
                 tags_add,
                 tags_remove,
                 ..
-            } => {
+            }) => {
                 assert_eq!(tags_add, Some("a".to_string()));
                 assert_eq!(tags_remove, Some("b".to_string()));
             }
@@ -2652,7 +2772,7 @@ mod tests {
             Cli::try_parse_from(["engramdb", "update", "abc123", "--details-file", "path.txt"])
                 .unwrap();
         match cli.command {
-            Command::Update { details_file, .. } => {
+            Command::Update(UpdateArgs { details_file, .. }) => {
                 assert_eq!(details_file, Some(std::path::PathBuf::from("path.txt")));
             }
             _ => panic!("Expected Update command"),
@@ -2664,7 +2784,7 @@ mod tests {
         let cli =
             Cli::try_parse_from(["engramdb", "update", "abc123", "--confidence", "0.9"]).unwrap();
         match cli.command {
-            Command::Update { confidence, .. } => {
+            Command::Update(UpdateArgs { confidence, .. }) => {
                 assert_eq!(confidence, Some(0.9));
             }
             _ => panic!("Expected Update command"),
@@ -2715,9 +2835,9 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Compress {
+            Command::Compress(CompressArgs {
                 scope, threshold, ..
-            } => {
+            }) => {
                 assert_eq!(scope, Some("app.core".to_string()));
                 assert_eq!(threshold, Some(0.3));
             }
@@ -2739,13 +2859,13 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Review {
+            Command::Review(ReviewArgs {
                 scope,
                 type_,
                 challenged_only,
                 stale_only,
                 ..
-            } => {
+            }) => {
                 assert_eq!(scope, Some("x".to_string()));
                 assert_eq!(type_, Some("decision".to_string()));
                 assert!(challenged_only);
@@ -2760,27 +2880,27 @@ mod tests {
         // Flag omitted ⇒ None (review only flagged memories).
         let cli = Cli::try_parse_from(["engramdb", "review"]).unwrap();
         match cli.command {
-            Command::Review {
+            Command::Review(ReviewArgs {
                 stale_after_days, ..
-            } => assert_eq!(stale_after_days, None),
+            }) => assert_eq!(stale_after_days, None),
             _ => panic!("Expected Review command"),
         }
 
         // Bare flag ⇒ Some(90) (the default window).
         let cli = Cli::try_parse_from(["engramdb", "review", "--stale-after-days"]).unwrap();
         match cli.command {
-            Command::Review {
+            Command::Review(ReviewArgs {
                 stale_after_days, ..
-            } => assert_eq!(stale_after_days, Some(90)),
+            }) => assert_eq!(stale_after_days, Some(90)),
             _ => panic!("Expected Review command"),
         }
 
         // Explicit value ⇒ Some(N).
         let cli = Cli::try_parse_from(["engramdb", "review", "--stale-after-days", "30"]).unwrap();
         match cli.command {
-            Command::Review {
+            Command::Review(ReviewArgs {
                 stale_after_days, ..
-            } => assert_eq!(stale_after_days, Some(30)),
+            }) => assert_eq!(stale_after_days, Some(30)),
             _ => panic!("Expected Review command"),
         }
     }
@@ -2846,7 +2966,7 @@ mod tests {
     fn test_global_flag_parses_for_single_store_commands() {
         let cli = Cli::try_parse_from(["engramdb", "list", "--global"]).unwrap();
         match cli.command {
-            Command::List { global, .. } => assert!(global),
+            Command::List(ListArgs { global, .. }) => assert!(global),
             _ => panic!("Expected List command"),
         }
 
@@ -2855,13 +2975,13 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Add { global, .. } => assert!(global),
+            Command::Add(AddArgs { global, .. }) => assert!(global),
             _ => panic!("Expected Add command"),
         }
 
         let cli = Cli::try_parse_from(["engramdb", "query", "--mode", "rank", "--global"]).unwrap();
         match cli.command {
-            Command::Query { global, .. } => assert!(global),
+            Command::Query(QueryArgs { global, .. }) => assert!(global),
             _ => panic!("Expected Query command"),
         }
 
@@ -2876,7 +2996,7 @@ mod tests {
     fn test_global_flag_defaults_false() {
         let cli = Cli::try_parse_from(["engramdb", "stats"]).unwrap();
         match cli.command {
-            Command::Stats { global, .. } => assert!(!global),
+            Command::Stats(StatsArgs { global, .. }) => assert!(!global),
             _ => panic!("Expected Stats command"),
         }
     }
@@ -2886,11 +3006,11 @@ mod tests {
         let cli = Cli::try_parse_from(["engramdb", "query", "--mode", "rank", "--include-global"])
             .unwrap();
         match cli.command {
-            Command::Query {
+            Command::Query(QueryArgs {
                 include_global,
                 global,
                 ..
-            } => {
+            }) => {
                 assert!(include_global);
                 assert!(!global, "--include-global must not imply --global");
             }
@@ -2900,7 +3020,7 @@ mod tests {
         // Defaults to false when omitted.
         let cli = Cli::try_parse_from(["engramdb", "query", "--mode", "rank"]).unwrap();
         match cli.command {
-            Command::Query { include_global, .. } => assert!(!include_global),
+            Command::Query(QueryArgs { include_global, .. }) => assert!(!include_global),
             _ => panic!("Expected Query command"),
         }
     }
@@ -2911,7 +3031,7 @@ mod tests {
         // "install to ~/.claude/" — it must keep parsing on its own.
         let cli = Cli::try_parse_from(["engramdb", "setup", "--global"]).unwrap();
         match cli.command {
-            Command::Setup { global, .. } => assert!(global),
+            Command::Setup(SetupArgs { global, .. }) => assert!(global),
             _ => panic!("Expected Setup command"),
         }
     }
@@ -3013,7 +3133,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Add { group, global, .. } => {
+            Command::Add(AddArgs { group, global, .. }) => {
                 assert_eq!(group.as_deref(), Some("Backend Family"));
                 assert!(!global);
             }
@@ -3044,7 +3164,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Add { supersedes, .. } => {
+            Command::Add(AddArgs { supersedes, .. }) => {
                 assert_eq!(supersedes, Some("id1,id2,id3".to_string()));
             }
             _ => panic!("Expected Add command"),
@@ -3069,9 +3189,9 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Add {
+            Command::Add(AddArgs {
                 audience, group, ..
-            } => {
+            }) => {
                 assert_eq!(audience, vec!["projA".to_string(), "__g_x".to_string()]);
                 assert_eq!(group, Some("backend-family".to_string()));
             }
@@ -3086,7 +3206,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Add { audience, .. } => assert!(audience.is_empty()),
+            Command::Add(AddArgs { audience, .. }) => assert!(audience.is_empty()),
             _ => panic!("Expected Add command"),
         }
     }
@@ -3108,7 +3228,7 @@ mod tests {
             ])
             .unwrap();
             match cli.command {
-                Command::Add { decay_strategy, .. } => {
+                Command::Add(AddArgs { decay_strategy, .. }) => {
                     assert_eq!(decay_strategy, Some(strategy.to_string()));
                 }
                 _ => panic!("Expected Add command"),
@@ -3132,9 +3252,9 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Add {
+            Command::Add(AddArgs {
                 decay_half_life, ..
-            } => {
+            }) => {
                 assert_eq!(decay_half_life, Some(3600));
             }
             _ => panic!("Expected Add command"),
@@ -3157,7 +3277,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Add { decay_ttl, .. } => {
+            Command::Add(AddArgs { decay_ttl, .. }) => {
                 assert_eq!(decay_ttl, Some(7200));
             }
             _ => panic!("Expected Add command"),
@@ -3180,7 +3300,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Add { decay_floor, .. } => {
+            Command::Add(AddArgs { decay_floor, .. }) => {
                 assert_eq!(decay_floor, Some(0.1));
             }
             _ => panic!("Expected Add command"),
@@ -3211,14 +3331,14 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Add {
+            Command::Add(AddArgs {
                 supersedes,
                 decay_strategy,
                 decay_half_life,
                 decay_ttl,
                 decay_floor,
                 ..
-            } => {
+            }) => {
                 assert_eq!(supersedes, Some("old-id".to_string()));
                 assert_eq!(decay_strategy, Some("exponential".to_string()));
                 assert_eq!(decay_half_life, Some(3600));
@@ -3236,14 +3356,14 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Add {
+            Command::Add(AddArgs {
                 supersedes,
                 decay_strategy,
                 decay_half_life,
                 decay_ttl,
                 decay_floor,
                 ..
-            } => {
+            }) => {
                 assert_eq!(supersedes, None);
                 assert_eq!(decay_strategy, None);
                 assert_eq!(decay_half_life, None);
@@ -3261,7 +3381,7 @@ mod tests {
             Cli::try_parse_from(["engramdb", "update", "abc123", "--decay-strategy", "linear"])
                 .unwrap();
         match cli.command {
-            Command::Update { decay_strategy, .. } => {
+            Command::Update(UpdateArgs { decay_strategy, .. }) => {
                 assert_eq!(decay_strategy, Some("linear".to_string()));
             }
             _ => panic!("Expected Update command"),
@@ -3274,9 +3394,9 @@ mod tests {
             Cli::try_parse_from(["engramdb", "update", "abc123", "--decay-half-life", "1800"])
                 .unwrap();
         match cli.command {
-            Command::Update {
+            Command::Update(UpdateArgs {
                 decay_half_life, ..
-            } => {
+            }) => {
                 assert_eq!(decay_half_life, Some(1800));
             }
             _ => panic!("Expected Update command"),
@@ -3288,7 +3408,7 @@ mod tests {
         let cli =
             Cli::try_parse_from(["engramdb", "update", "abc123", "--decay-ttl", "3600"]).unwrap();
         match cli.command {
-            Command::Update { decay_ttl, .. } => {
+            Command::Update(UpdateArgs { decay_ttl, .. }) => {
                 assert_eq!(decay_ttl, Some(3600));
             }
             _ => panic!("Expected Update command"),
@@ -3300,7 +3420,7 @@ mod tests {
         let cli =
             Cli::try_parse_from(["engramdb", "update", "abc123", "--decay-floor", "0.2"]).unwrap();
         match cli.command {
-            Command::Update { decay_floor, .. } => {
+            Command::Update(UpdateArgs { decay_floor, .. }) => {
                 assert_eq!(decay_floor, Some(0.2));
             }
             _ => panic!("Expected Update command"),
@@ -3348,13 +3468,13 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Update {
+            Command::Update(UpdateArgs {
                 decay_strategy,
                 decay_half_life,
                 decay_ttl,
                 decay_floor,
                 ..
-            } => {
+            }) => {
                 assert_eq!(decay_strategy, Some("step".to_string()));
                 assert_eq!(decay_half_life, Some(7200));
                 assert_eq!(decay_ttl, Some(14400));

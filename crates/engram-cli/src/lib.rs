@@ -354,9 +354,9 @@ fn is_exempt_command(command: &Command) -> bool {
         Command::Init { .. }
             | Command::Serve { .. }
             | Command::Completions { .. }
-            | Command::Setup { .. }
+            | Command::Setup(app::SetupArgs { .. })
             | Command::Daemon { .. }
-            | Command::Dashboard { .. }
+            | Command::Dashboard(app::DashboardArgs { .. })
     )
 }
 
@@ -562,7 +562,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Command::Add {
+        Command::Add(app::AddArgs {
             type_,
             content,
             content_pos,
@@ -592,7 +592,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             global,
             group,
             audience,
-        } => {
+        }) => {
             commands::add::run_add(
                 &dir,
                 global,
@@ -636,14 +636,14 @@ pub async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Command::Get {
+        Command::Get(app::GetArgs {
             id,
             full,
             raw,
             path,
             global,
-        } => commands::run_get(&dir, global, &id, full, raw, path, &formatter).await,
-        Command::Query {
+        }) => commands::run_get(&dir, global, &id, full, raw, path, &formatter).await,
+        Command::Query(app::QueryArgs {
             mode,
             query_pos,
             query,
@@ -663,7 +663,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             include_global,
             global,
             group,
-        } => {
+        }) => {
             let retrieval_mode = match mode.as_str() {
                 "rank" => engramdb::retrieval::engine::RetrievalMode::Rank,
                 "filter" => engramdb::retrieval::engine::RetrievalMode::Filter,
@@ -707,7 +707,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Command::List {
+        Command::List(app::ListArgs {
             type_,
             epistemic,
             tags,
@@ -718,7 +718,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             limit,
             include_invalidated,
             global,
-        } => {
+        }) => {
             commands::run_list(
                 &dir,
                 global,
@@ -736,7 +736,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Command::Update {
+        Command::Update(app::UpdateArgs {
             id,
             type_,
             content,
@@ -773,7 +773,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             editor,
             global,
             group,
-        } => {
+        }) => {
             commands::update::run_update(
                 &dir,
                 global,
@@ -821,11 +821,11 @@ pub async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Command::Delete { id, force, global } => {
+        Command::Delete(app::DeleteArgs { id, force, global }) => {
             commands::run_delete(&dir, global, &id, force, &formatter).await
         }
         Command::Verify { id, global } => commands::run_verify(&dir, global, &id, &formatter).await,
-        Command::Link {
+        Command::Link(app::LinkArgs {
             src,
             kind,
             dst,
@@ -835,7 +835,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             status,
             winner,
             global,
-        } => {
+        }) => {
             commands::run_link(
                 &dir,
                 global,
@@ -853,19 +853,19 @@ pub async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Command::Unlink {
+        Command::Unlink(app::UnlinkArgs {
             src,
             kind,
             dst,
             store,
             global,
-        } => commands::run_unlink(&dir, global, &src, &kind, &dst, store, &formatter).await,
-        Command::Links {
+        }) => commands::run_unlink(&dir, global, &src, &kind, &dst, store, &formatter).await,
+        Command::Links(app::LinksArgs {
             id,
             all,
             kind,
             global,
-        } => commands::run_links(&dir, global, &id, all, &kind, &formatter).await,
+        }) => commands::run_links(&dir, global, &id, all, &kind, &formatter).await,
         Command::Task { command } => match command {
             TaskCommand::Current {
                 name,
@@ -885,14 +885,14 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Config { top_tags, global } => {
             commands::run_config(&dir, global, top_tags, &formatter).await
         }
-        Command::Stats {
+        Command::Stats(app::StatsArgs {
             all_projects,
             global,
             daemon,
             memory,
             top,
             by,
-        } => {
+        }) => {
             let usage = commands::stats::UsageArgs {
                 memory,
                 top,
@@ -920,13 +920,13 @@ pub async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Command::Challenge {
+        Command::Challenge(app::ChallengeArgs {
             id,
             evidence,
             source_file,
             against,
             global,
-        } => {
+        }) => {
             commands::run_challenge(
                 &dir,
                 global,
@@ -940,27 +940,27 @@ pub async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Command::Gc {
+        Command::Gc(app::GcArgs {
             confirm,
             threshold,
             global,
-        } => commands::run_gc(&dir, global, confirm, threshold, &formatter).await,
-        Command::Compress {
+        }) => commands::run_gc(&dir, global, confirm, threshold, &formatter).await,
+        Command::Compress(app::CompressArgs {
             scope,
             threshold,
             global,
-        } => commands::run_compress(&dir, global, scope, threshold, &formatter).await,
+        }) => commands::run_compress(&dir, global, scope, threshold, &formatter).await,
         Command::Serve { transport, port } => {
             commands::run_serve(&dir, &transport, port, backend, &formatter).await
         }
         Command::Daemon { command } => commands::run_daemon_cmd(command, &formatter).await,
-        Command::Dashboard {
+        Command::Dashboard(app::DashboardArgs {
             port,
             bind,
             no_open,
             assets_dir,
             allow_writes,
-        } => {
+        }) => {
             commands::run_dashboard(
                 &dir,
                 commands::DashboardParams {
@@ -986,11 +986,11 @@ pub async fn run(cli: Cli) -> Result<()> {
             };
             commands::run_migrate(&target_dir, global, dry_run, &formatter).await
         }
-        Command::Rollback {
+        Command::Rollback(app::RollbackArgs {
             target_version,
             dry_run,
             global,
-        } => {
+        }) => {
             // Version 1 is represented as None internally (legacy format without
             // version field); unsupported versions are rejected (finding #22).
             let target = commands::rollback::resolve_rollback_target(target_version)?;
@@ -1001,7 +1001,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             };
             commands::run_rollback(&target_dir, global, target, dry_run, &formatter).await
         }
-        Command::Reindex {
+        Command::Reindex(app::ReindexArgs {
             embeddings_only,
             index_only,
             archive_only,
@@ -1009,7 +1009,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             force,
             incremental,
             global,
-        } => {
+        }) => {
             commands::reindex::run_reindex(
                 &dir,
                 &registry,
@@ -1029,14 +1029,14 @@ pub async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Command::Review {
+        Command::Review(app::ReviewArgs {
             scope,
             type_,
             challenged_only,
             stale_only,
             stale_after_days,
             global,
-        } => {
+        }) => {
             commands::run_review(
                 &dir,
                 global,
@@ -1050,12 +1050,12 @@ pub async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Command::Setup {
+        Command::Setup(app::SetupArgs {
             no_plugin,
             global,
             dry_run,
             claude_dir,
-        } => {
+        }) => {
             commands::run_setup(
                 &dir,
                 no_plugin,
