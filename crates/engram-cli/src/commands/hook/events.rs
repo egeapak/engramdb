@@ -549,7 +549,7 @@ pub enum SituationModel {
 }
 
 /// The embedding model alone, loaded in this process — only when its ONNX
-/// files are already cached ([`engramdb::ops::cached_onnx_embedding_provider`]).
+/// files are already cached ([`engramdb::ops::cached_local_embedding_provider`]).
 /// Never downloads a model and never falls back to Ollama, either of which
 /// could stall the prompt for seconds; `None` sends the hook to the keyword
 /// tables instead.
@@ -557,7 +557,7 @@ async fn in_process_embedder(
     config: &engramdb::types::EngramConfig,
 ) -> Option<std::sync::Arc<dyn engramdb::embeddings::EmbeddingProvider>> {
     let config = config.clone();
-    tokio::task::spawn_blocking(move || engramdb::ops::cached_onnx_embedding_provider(&config))
+    tokio::task::spawn_blocking(move || engramdb::ops::cached_local_embedding_provider(&config))
         .await
         .ok()
         .flatten()

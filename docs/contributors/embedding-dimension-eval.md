@@ -1,5 +1,11 @@
 # Is a 1024-dim embedding worth 8×? Measured on this project's own memories
 
+> **Since 0.11 EngramDB runs no ONNX Runtime.** Every local model runs on
+> `crates/engram-burn` (see [burn-inference.md](./burn-inference.md)), and
+> the providers it does not run were removed. The measurements below were
+> taken on ONNX Runtime and are kept as a record; names such as `fastembed`,
+> `ort` or `onnx.rs` refer to code that no longer exists.
+
 *2026-08-20 · corpus + labels: `tools/eval-corpus/` · harness: `examples/embed_matrix.rs`*
 
 The [turbovec evaluation](./turbovec-evaluation.md) R7 showed that quantization

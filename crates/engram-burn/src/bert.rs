@@ -26,9 +26,8 @@ use serde::Deserialize;
 use crate::kernels::qgemm::Isa;
 #[cfg(feature = "fp32-reference")]
 use crate::kernels::qgemm::{pad_k, qgemm_panels, QuantizedRows};
-use crate::kernels::quant::QParams;
 #[cfg(feature = "fp32-reference")]
-use crate::kernels::quant::{dynamic_params, quantize_rows};
+use crate::kernels::quant::{dynamic_params, quantize_rows, QParams};
 pub(crate) use crate::layers::{right_padded_lens, LayerNorm, Linear, Table};
 use crate::onnx::OnnxGraph;
 use crate::team::Team;

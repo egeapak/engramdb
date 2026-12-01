@@ -114,25 +114,16 @@ pub use verify::{verify_memory, VerifyResult};
 
 use crate::embeddings::EmbeddingProvider;
 #[cfg(feature = "burn")]
-use crate::embeddings::{
-    BurnModelSpec, BurnProvider, BURN_ALL_MINILM_L12_U8, BURN_ALL_MINILM_L6_U8,
-};
+use crate::embeddings::{BurnModelSpec, BurnProvider, BURN_ALL_MINILM_L6_U8, DEFAULT_EMBEDDING};
 #[cfg(feature = "ollama")]
 use crate::embeddings::{
     OllamaModelSpec, OllamaProvider, ALL_MINILM, MXBAI_EMBED_LARGE, NOMIC_EMBED_TEXT,
 };
-#[cfg(feature = "onnxruntime")]
-use crate::embeddings::{
-    OnnxModelSpec, OnnxProvider, DEFAULT_ONNX_EMBEDDING, ONNX_ALL_MINILM_L12,
-    ONNX_ALL_MINILM_L12_Q, ONNX_ALL_MINILM_L12_U8, ONNX_ALL_MINILM_L6_U8, ONNX_ALL_MINILM_Q,
-    ONNX_BGE_LARGE_EN_Q, ONNX_GTE_LARGE_EN_Q, ONNX_MXBAI_EMBED_LARGE, ONNX_MXBAI_EMBED_LARGE_Q,
-    ONNX_NOMIC_EMBED_TEXT,
-};
+#[cfg(feature = "burn")]
+use crate::nli::LocalNliProvider;
 use crate::nli::NliProvider;
-#[cfg(feature = "onnxruntime")]
-use crate::nli::OnnxNliProvider;
 use crate::retrieval::engine::RetrievalEngine;
-#[cfg(feature = "onnxruntime")]
+#[cfg(feature = "burn")]
 use crate::retrieval::reranker::LocalReranker;
 use crate::retrieval::reranker::Reranker;
 use crate::storage::{embedding_status, EmbeddingFingerprint, EmbeddingModelStatus, MemoryStore};
@@ -281,17 +272,16 @@ pub fn resolve_backend(
 /// one place but not the other was a silent-vector-corruption footgun
 /// flagged in branch review.
 struct ProviderSpecs {
-    #[cfg(feature = "onnxruntime")]
-    onnx: OnnxModelSpec,
     #[cfg(feature = "ollama")]
     ollama: OllamaModelSpec,
-    /// The Burn engine's model (`[embeddings].backend = "burn"`), for the
-    /// uint8 MiniLM rows only. `None` ⇒ the provider does not run on Burn
-    /// (embeddings disabled under that backend, never a substitute model).
+    /// The local engine's model. `None` ⇒ the provider runs only on Ollama
+    /// (under `backend = "burn"` embeddings are disabled, never a substitute
+    /// model; `auto` uses Ollama).
     #[cfg(feature = "burn")]
-    burn: Option<BurnModelSpec>,
-    /// Rough download size of the ONNX model, for `init`'s progress line.
-    approx_download: &'static str,
+    local: Option<BurnModelSpec>,
+    /// Rough download size of the local model, for `init`'s progress line;
+    /// `None` when the provider has no local model.
+    approx_download: Option<&'static str>,
 }
 
 /// Every provider string [`provider_specs`] accepts, in documentation order:
@@ -323,12 +313,11 @@ pub struct ProviderInfo {
     /// The name to show: `"all-minilm"` for the `onnx` alias, else the
     /// configured string.
     pub display_name: &'static str,
-    #[cfg(feature = "onnxruntime")]
-    pub onnx: OnnxModelSpec,
     #[cfg(feature = "ollama")]
     pub ollama: OllamaModelSpec,
-    /// Rough download size of the ONNX model (e.g. `"~33MB"`).
-    pub approx_download: &'static str,
+    /// Rough download size of the local model (e.g. `"~33MB"`); `None` when
+    /// the provider runs only on Ollama.
+    pub approx_download: Option<&'static str>,
 }
 
 /// Look up a configured provider string. `None` ⇒ unknown provider.
@@ -341,158 +330,98 @@ pub fn provider_info(provider: &str) -> Option<ProviderInfo> {
         .map(|name| if name == "onnx" { "all-minilm" } else { name })?;
     Some(ProviderInfo {
         display_name,
-        #[cfg(feature = "onnxruntime")]
-        onnx: specs.onnx,
         #[cfg(feature = "ollama")]
         ollama: specs.ollama,
         approx_download: specs.approx_download,
     })
 }
 
-/// Map a configured provider string to its ONNX / Ollama model spec
+/// Map a configured provider string to its local / Ollama model spec
 /// (whichever backends are compiled in). `None` ⇒ unknown provider string
 /// (embeddings disabled). The ONE place the provider→spec table lives.
+///
+/// Removed in 0.11 with ONNX Runtime, so now unknown (embeddings disabled,
+/// reported by `doctor` and the config check): `all-minilm-l12-int8`,
+/// `all-minilm-l6-int8`, `all-minilm-l12-fp32`, `mxbai-embed-large-q`,
+/// `bge-large-en-q`, `gte-large-en-q`.
 fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
     Some(match provider {
         // `all-minilm` tracks whatever the shipped default is (today L12);
         // `all-minilm-l6` / `-l12` pin a specific depth, so a store can stay on
         // the old model — and skip the reindex — across a default change.
-        "onnx" | "all-minilm" => ProviderSpecs {
-            #[cfg(feature = "onnxruntime")]
-            onnx: DEFAULT_ONNX_EMBEDDING,
+        "onnx" | "all-minilm" | "all-minilm-l12" => ProviderSpecs {
             #[cfg(feature = "ollama")]
             ollama: ALL_MINILM,
             #[cfg(feature = "burn")]
-            burn: Some(BURN_ALL_MINILM_L12_U8),
-            approx_download: "~33MB",
+            local: Some(DEFAULT_EMBEDDING),
+            approx_download: Some("~33MB"),
         },
         "all-minilm-l6" => ProviderSpecs {
-            #[cfg(feature = "onnxruntime")]
-            onnx: ONNX_ALL_MINILM_L6_U8,
             #[cfg(feature = "ollama")]
             ollama: ALL_MINILM,
             #[cfg(feature = "burn")]
-            burn: Some(BURN_ALL_MINILM_L6_U8),
-            approx_download: "~22MB",
-        },
-        "all-minilm-l12" => ProviderSpecs {
-            #[cfg(feature = "onnxruntime")]
-            onnx: ONNX_ALL_MINILM_L12_U8,
-            #[cfg(feature = "ollama")]
-            ollama: ALL_MINILM,
-            #[cfg(feature = "burn")]
-            burn: Some(BURN_ALL_MINILM_L12_U8),
-            approx_download: "~33MB",
-        },
-        // The signed-int8 exports. Kept selectable so an existing store can
-        // stay on its current vectors without a reindex, and so the
-        // reproducibility finding stays reproducible — but they are NOT a
-        // default: ONNX Runtime executes them non-reproducibly under CPU load
-        // (onnxruntime#6004). See `docs/contributors/embedding-model-alternatives.md` (R6).
-        "all-minilm-l12-int8" => ProviderSpecs {
-            #[cfg(feature = "onnxruntime")]
-            onnx: ONNX_ALL_MINILM_L12_Q,
-            #[cfg(feature = "ollama")]
-            ollama: ALL_MINILM,
-            #[cfg(feature = "burn")]
-            burn: None,
-            approx_download: "~33MB",
-        },
-        "all-minilm-l6-int8" => ProviderSpecs {
-            #[cfg(feature = "onnxruntime")]
-            onnx: ONNX_ALL_MINILM_Q,
-            #[cfg(feature = "ollama")]
-            ollama: ALL_MINILM,
-            #[cfg(feature = "burn")]
-            burn: None,
-            approx_download: "~22MB",
-        },
-        // fp32: bit-exact like uint8, but 4x the disk and ~1.4x the latency.
-        "all-minilm-l12-fp32" => ProviderSpecs {
-            #[cfg(feature = "onnxruntime")]
-            onnx: ONNX_ALL_MINILM_L12,
-            #[cfg(feature = "ollama")]
-            ollama: ALL_MINILM,
-            #[cfg(feature = "burn")]
-            burn: None,
-            approx_download: "~127MB",
+            local: Some(BURN_ALL_MINILM_L6_U8),
+            approx_download: Some("~22MB"),
         },
         "nomic-embed-text" => ProviderSpecs {
-            #[cfg(feature = "onnxruntime")]
-            onnx: ONNX_NOMIC_EMBED_TEXT,
             #[cfg(feature = "ollama")]
             ollama: NOMIC_EMBED_TEXT,
             #[cfg(feature = "burn")]
-            burn: None,
-            approx_download: "~270MB",
+            local: None,
+            approx_download: None,
         },
         "mxbai-embed-large" => ProviderSpecs {
-            #[cfg(feature = "onnxruntime")]
-            onnx: ONNX_MXBAI_EMBED_LARGE,
             #[cfg(feature = "ollama")]
             ollama: MXBAI_EMBED_LARGE,
             #[cfg(feature = "burn")]
-            burn: None,
-            approx_download: "~650MB",
-        },
-        // The quantized 1024-dim family. Selectable, never a default: each is
-        // 4-13x the shipped model's 34 MB on disk and resident in the daemon,
-        // for a width EngramDB's scoring does not currently need. Measured in
-        // `docs/contributors/query-latency-profile.md`.
-        "mxbai-embed-large-q" => ProviderSpecs {
-            #[cfg(feature = "onnxruntime")]
-            onnx: ONNX_MXBAI_EMBED_LARGE_Q,
-            #[cfg(feature = "ollama")]
-            ollama: MXBAI_EMBED_LARGE,
-            #[cfg(feature = "burn")]
-            burn: None,
-            approx_download: "~337MB",
-        },
-        "bge-large-en-q" => ProviderSpecs {
-            #[cfg(feature = "onnxruntime")]
-            onnx: ONNX_BGE_LARGE_EN_Q,
-            #[cfg(feature = "ollama")]
-            ollama: MXBAI_EMBED_LARGE,
-            #[cfg(feature = "burn")]
-            burn: None,
-            approx_download: "~638MB",
-        },
-        "gte-large-en-q" => ProviderSpecs {
-            #[cfg(feature = "onnxruntime")]
-            onnx: ONNX_GTE_LARGE_EN_Q,
-            #[cfg(feature = "ollama")]
-            ollama: MXBAI_EMBED_LARGE,
-            #[cfg(feature = "burn")]
-            burn: None,
-            approx_download: "~446MB",
+            local: None,
+            approx_download: None,
         },
         _ => return None,
     })
 }
 
-/// The Burn engine's model for a configured `provider` string: the `burn`
+/// The local engine's model for a configured `provider` string: the `local`
 /// column of [`provider_specs`].
 #[cfg(feature = "burn")]
-fn burn_spec(provider: &str) -> Option<BurnModelSpec> {
-    provider_specs(provider)?.burn
+fn local_spec(provider: &str) -> Option<BurnModelSpec> {
+    provider_specs(provider)?.local
 }
 
-/// Loads `provider` on the Burn engine once, downloading its files unless
-/// offline: what `init` warms and `stats` reports for `backend = "burn"`.
-/// Errors when the provider has no Burn model or the engine is not
-/// compiled in.
-pub fn load_burn_embedding(provider: &str) -> anyhow::Result<()> {
+/// Loads `provider` on the local engine once, downloading its files unless
+/// offline: what `init` warms and `stats` reports. Errors when the provider
+/// has no local model or the engine is not compiled in.
+pub fn load_local_embedding(provider: &str) -> anyhow::Result<()> {
     #[cfg(feature = "burn")]
     {
-        let spec = burn_spec(provider).ok_or_else(|| {
-            anyhow::anyhow!("embedding model '{provider}' is not available on the 'burn' backend")
+        let spec = local_spec(provider).ok_or_else(|| {
+            anyhow::anyhow!("embedding model '{provider}' has no local model (it runs on Ollama)")
         })?;
         BurnProvider::with_model(spec, Some(1)).map(|_| ())
     }
     #[cfg(not(feature = "burn"))]
     {
         let _ = provider;
-        anyhow::bail!("embedding backend 'burn' selected but the Burn engine is not compiled in")
+        anyhow::bail!("the local model engine is not compiled into this build")
+    }
+}
+
+/// Whether `backend` would run `provider` on the local engine: `burn` (and
+/// its `onnx` alias) always, `auto` when the provider has a local model and
+/// the engine is compiled in, `ollama` never.
+pub fn uses_local_engine(provider: &str, backend: EmbeddingBackend) -> bool {
+    match backend {
+        EmbeddingBackend::Burn => true,
+        EmbeddingBackend::Ollama => false,
+        EmbeddingBackend::Auto => {
+            #[cfg(feature = "burn")]
+            return local_spec(provider).is_some();
+            #[cfg(not(feature = "burn"))]
+            {
+                let _ = provider;
+                false
+            }
+        }
     }
 }
 
@@ -502,60 +431,43 @@ pub fn load_burn_embedding(provider: &str) -> anyhow::Result<()> {
 /// open-time check (cheap); the enforcement guard uses the live provider's
 /// `model_id()` instead. Returns `None` for an unknown provider string
 /// (embeddings disabled).
-// `return`s are load-bearing across feature combinations (later cfg blocks
-// exist when ONNX Runtime is off) even though one combo makes the last one the
-// tail expression.
-#[allow(clippy::needless_return)]
+///
+/// The local model's id is `onnx/<name>`, the id ONNX Runtime builds
+/// recorded for the same file, so a store embedded by them needs no reindex.
 pub fn expected_embedding_fingerprint(config: &EngramConfig) -> Option<EmbeddingFingerprint> {
     let backend = resolve_backend(config.embeddings.backend, None);
-    let specs = provider_specs(config.embeddings.provider.as_str())?;
+    let provider = config.embeddings.provider.as_str();
+    let specs = provider_specs(provider)?;
     let composition = config.embeddings.composition_id();
-
-    // The Burn engine records the model's id (the ONNX spec's), so a store
-    // can switch engines without a reindex.
-    if backend == EmbeddingBackend::Burn {
+    if uses_local_engine(provider, backend) {
         #[cfg(feature = "burn")]
         {
-            let spec = burn_spec(config.embeddings.provider.as_str())?;
-            return Some(EmbeddingFingerprint {
+            let spec = specs.local?;
+            Some(EmbeddingFingerprint {
                 model: spec.model_id(),
                 dimensions: spec.dimensions,
                 composition,
-            });
+            })
         }
         #[cfg(not(feature = "burn"))]
-        return None;
-    }
-
-    // Explicit Ollama.
-    #[cfg(feature = "ollama")]
-    if backend == EmbeddingBackend::Ollama {
-        return Some(EmbeddingFingerprint {
-            model: format!("ollama/{}", specs.ollama.model_name),
-            dimensions: specs.ollama.dimensions,
-            composition,
-        });
-    }
-
-    // Auto / Onnx: prefer the ONNX identity when ONNX Runtime is compiled in
-    // (Auto records the ONNX identity even if it would fall back to Ollama at
-    // load, matching historical behavior).
-    #[cfg(feature = "onnxruntime")]
-    {
-        let _ = backend;
-        return Some(EmbeddingFingerprint {
-            model: format!("onnx/{}", specs.onnx.name),
-            dimensions: specs.onnx.dimensions,
-            composition,
-        });
-    }
-
-    // No ONNX Runtime compiled in and backend isn't Ollama → embeddings
-    // disabled.
-    #[cfg(not(feature = "onnxruntime"))]
-    {
-        let _ = (backend, &specs, composition);
-        None
+        {
+            let _ = (specs, composition);
+            None
+        }
+    } else {
+        #[cfg(feature = "ollama")]
+        {
+            Some(EmbeddingFingerprint {
+                model: format!("ollama/{}", specs.ollama.model_name),
+                dimensions: specs.ollama.dimensions,
+                composition,
+            })
+        }
+        #[cfg(not(feature = "ollama"))]
+        {
+            let _ = (specs, composition);
+            None
+        }
     }
 }
 
@@ -690,20 +602,17 @@ pub async fn embedding_model_report(
 ///
 /// Goes through [`provider_specs`] — the same table
 /// [`expected_embedding_fingerprint`] uses — so the loaded model's identity
-/// always matches the fingerprint recorded for the store.
-// `return`s are load-bearing across feature combinations (fallback cfg blocks
-// follow when a backend isn't compiled in).
+/// always matches the fingerprint recorded for the store. `auto` runs the
+/// local model when the provider has one and falls back to Ollama when it
+/// does not load (or does not exist); `burn` never falls back.
 ///
-/// `intra_threads` is the ONNX Runtime intra-op thread count for the session
-/// (`None` = ORT's default); see [`embedding_session_intra_threads`].
-#[allow(clippy::needless_return)]
+/// `threads` is the local model's thread count per call (`None` = every
+/// CPU); see [`embedding_session_intra_threads`].
 fn resolve_provider(
     model: &str,
     backend: EmbeddingBackend,
-    intra_threads: Option<usize>,
+    threads: Option<usize>,
 ) -> Option<Arc<dyn EmbeddingProvider>> {
-    #[cfg(not(feature = "onnxruntime"))]
-    let _ = intra_threads;
     let Some(specs) = provider_specs(model) else {
         eprintln!(
             "Warning: unknown embedding model '{}', embeddings disabled",
@@ -711,158 +620,111 @@ fn resolve_provider(
         );
         return None;
     };
-
-    // Explicit Burn backend: no fallback, like explicit ONNX.
-    if backend == EmbeddingBackend::Burn {
+    if uses_local_engine(model, backend) {
         #[cfg(feature = "burn")]
         {
-            let Some(spec) = burn_spec(model) else {
-                eprintln!("Warning: embedding model '{model}' is not available on the 'burn' backend, embeddings disabled");
+            let Some(spec) = specs.local else {
+                eprintln!(
+                    "Warning: embedding model '{model}' has no local model (set \
+                     [embeddings].backend = \"ollama\"), embeddings disabled"
+                );
                 return None;
             };
-            return BurnProvider::try_with_model(spec, intra_threads).map(|p| Arc::new(p) as _);
+            match BurnProvider::with_model(spec, threads) {
+                Ok(p) => return Some(Arc::new(p)),
+                // Debug, not warn: an offline machine with no cached model
+                // takes this path on every command (the documented fallback,
+                // which `doctor` reports). `RUST_LOG=debug` shows why.
+                Err(e) => tracing::debug!("local embedding model unavailable: {e:#}"),
+            }
         }
         #[cfg(not(feature = "burn"))]
         {
-            eprintln!(
-                "Warning: embedding backend 'burn' selected but the Burn engine is not compiled in"
-            );
-            return None;
+            let _ = threads;
+            if backend == EmbeddingBackend::Burn {
+                eprintln!(
+                    "Warning: embedding backend 'burn' selected but the local model engine is \
+                     not compiled in"
+                );
+            }
+        }
+        if backend == EmbeddingBackend::Burn {
+            return None; // explicit local engine: no fallback
         }
     }
-
-    // Explicit Ollama backend.
-    if backend == EmbeddingBackend::Ollama {
-        #[cfg(feature = "ollama")]
-        {
-            return OllamaProvider::try_new(specs.ollama).map(|p| Arc::new(p) as _);
-        }
-        #[cfg(not(feature = "ollama"))]
-        {
-            eprintln!("Warning: embedding backend 'ollama' selected but Ollama support is not compiled in");
-            return None;
-        }
-    }
-
-    // Auto / Onnx: try ONNX Runtime first when it is compiled in.
-    #[cfg(feature = "onnxruntime")]
-    {
-        match OnnxProvider::with_model_on_intra(
-            specs.onnx.clone(),
-            engram_onnx::default_backend(),
-            intra_threads,
-        ) {
-            Ok(p) => return Some(Arc::new(p) as Arc<dyn EmbeddingProvider>),
-            // Debug, not warn: a machine without a runtime takes this path on
-            // every command (the documented fallback, which `doctor` reports),
-            // and the CLI prints WARN on stderr. `RUST_LOG=debug` shows why.
-            Err(e) => tracing::debug!("ONNX embedding model unavailable: {e:#}"),
-        }
-        if backend == EmbeddingBackend::Onnx {
-            return None; // explicit Onnx: no fallback
-        }
-    }
-    #[cfg(not(feature = "onnxruntime"))]
-    if backend == EmbeddingBackend::Onnx {
-        eprintln!("Warning: embedding backend 'onnx' selected but ONNX Runtime is not compiled in");
-        return None;
-    }
-
-    // Auto fallback (ONNX unavailable / not compiled): Ollama.
     #[cfg(feature = "ollama")]
-    if backend != EmbeddingBackend::Onnx {
-        return OllamaProvider::try_new(specs.ollama).map(|p| Arc::new(p) as _);
+    {
+        OllamaProvider::try_new(specs.ollama).map(|p| Arc::new(p) as _)
     }
-
-    let _ = &specs;
-    None
+    #[cfg(not(feature = "ollama"))]
+    {
+        let _ = specs;
+        if backend == EmbeddingBackend::Ollama {
+            eprintln!(
+                "Warning: embedding backend 'ollama' selected but Ollama support is not compiled in"
+            );
+        }
+        None
+    }
 }
 
-/// The configured embedding model as a single in-process ONNX session, **only
-/// when its files are already in the model cache**; otherwise `None`.
+/// The configured embedding model on the local engine, **only when its
+/// files are already in the model cache**; otherwise `None`.
 ///
 /// For latency-bound callers (the UserPromptSubmit hook) that would rather do
 /// without a model than wait: unlike [`resolve_engine_providers`] this never
 /// downloads a model and never falls back to Ollama (whose client waits up to
 /// its request timeout when no server answers). It loads nothing else — no
 /// NLI, reranker or T5. Blocking: run it off the async runtime.
-pub fn cached_onnx_embedding_provider(
+pub fn cached_local_embedding_provider(
     config: &crate::types::EngramConfig,
 ) -> Option<Arc<dyn EmbeddingProvider>> {
-    if resolve_backend(config.embeddings.backend, None) == EmbeddingBackend::Burn {
-        #[cfg(feature = "burn")]
-        {
-            let spec = burn_spec(config.embeddings.provider.as_str()).filter(|s| s.is_cached())?;
-            return BurnProvider::try_with_model(spec, None).map(|p| Arc::new(p) as _);
-        }
-        #[cfg(not(feature = "burn"))]
+    let backend = resolve_backend(config.embeddings.backend, None);
+    if !local_embedding_cached(config, backend) {
         return None;
     }
-    #[cfg(feature = "onnxruntime")]
+    #[cfg(feature = "burn")]
     {
-        let specs = provider_specs(config.embeddings.provider.as_str())?;
-        if !specs.onnx.is_cached() {
-            return None;
-        }
-        OnnxProvider::try_with_model_intra(specs.onnx, None)
-            .map(|p| Arc::new(p) as Arc<dyn EmbeddingProvider>)
+        let spec = local_spec(config.embeddings.provider.as_str())?;
+        BurnProvider::try_with_model(spec, None).map(|p| Arc::new(p) as _)
     }
-    #[cfg(not(feature = "onnxruntime"))]
-    {
-        let _ = config;
-        None
-    }
+    #[cfg(not(feature = "burn"))]
+    None
 }
 
 /// Whether `config`'s embedding model can be loaded locally without a
-/// download or an Ollama fallback: the resolved backend's engine (ONNX Runtime,
-/// or Burn for `backend = "burn"`) is compiled in, the backend is not Ollama,
-/// and the model files are already in the cache.
+/// download or an Ollama fallback: the backend runs it on the local engine,
+/// the engine is compiled in, and the model files are already in the cache.
 ///
 /// The daemon's UserPromptSubmit path uses this to decide whether warming
 /// the model in the background is worth starting.
-pub fn onnx_embedding_cached(
+pub fn local_embedding_cached(
     config: &crate::types::EngramConfig,
     backend: crate::types::EmbeddingBackend,
 ) -> bool {
-    if backend == EmbeddingBackend::Burn {
-        #[cfg(feature = "burn")]
-        return burn_spec(config.embeddings.provider.as_str()).is_some_and(|s| s.is_cached());
-        #[cfg(not(feature = "burn"))]
+    let provider = config.embeddings.provider.as_str();
+    if !uses_local_engine(provider, backend) {
         return false;
     }
-    #[cfg(feature = "onnxruntime")]
-    {
-        if backend == crate::types::EmbeddingBackend::Ollama {
-            return false;
-        }
-        provider_specs(config.embeddings.provider.as_str()).is_some_and(|s| s.onnx.is_cached())
-    }
-    #[cfg(not(feature = "onnxruntime"))]
-    {
-        let _ = (config, backend);
-        false
-    }
+    #[cfg(feature = "burn")]
+    return local_spec(provider).is_some_and(|s| s.is_cached());
+    #[cfg(not(feature = "burn"))]
+    false
 }
 
-/// Intra-op threads for each ONNX session of an embedding pool:
-/// `ENGRAMDB_ONNX_INTRA_THREADS` when set, else
+/// Threads per member of an embedding pool:
 /// [`EmbeddingsConfig::session_intra_threads`](crate::types::config::EmbeddingsConfig::session_intra_threads)
-/// (ORT's default for a single session, `cores / pool` for a pool).
+/// (every CPU for a single member, `cores / pool` for a pool).
 fn embedding_session_intra_threads(pool_size: usize, cores: usize) -> Option<usize> {
-    #[cfg(feature = "onnxruntime")]
-    if let Some(n) = crate::onnx_ep::intra_threads_override() {
-        return Some(n);
-    }
     crate::types::config::EmbeddingsConfig::session_intra_threads(pool_size, cores)
 }
 
 /// The model-backed providers a [`RetrievalEngine`] is wired with.
 ///
-/// Each field is an `Arc` over an in-memory model session (ONNX embedding
+/// Each field is an `Arc` over an in-memory model (embedding
 /// model, NLI classifier, cross-encoder reranker). Building these is the
 /// expensive part of engine construction — loading the embedding model alone
-/// is a ~240ms ONNX session init. The providers carry no per-store state, so
+/// takes a few hundred ms. The providers carry no per-store state, so
 /// each model is safely shared across every project and every tool call:
 /// [`ProviderCache`] keeps one copy of each model per process and assembles a
 /// project's providers from those shared copies.
@@ -874,13 +736,13 @@ pub struct EngineProviders {
     /// Abstractive (T5) title generator, when `title.strategy = "t5"`.
     /// Keyword titling is in-process and cheap so it is never cached here;
     /// caching exists precisely because building T5 is an
-    /// encoder+decoder ONNX init that otherwise ran on *every* `create`.
+    /// encoder+decoder load that otherwise ran on *every* `create`.
     pub title: Option<Arc<dyn crate::title::TitleGenerator>>,
 }
 
 /// Load the model-backed providers selected by `config`.
 ///
-/// This is the heavyweight step: it initializes ONNX Runtime sessions for the
+/// This is the heavyweight step: it loads the local models for the
 /// embedding model (always attempted) and, when enabled, the NLI, reranker and
 /// T5 title models. It performs blocking model loading. One-shot callers (the
 /// CLI) call it once and exit; long-lived ones go through [`ProviderCache`],
@@ -962,7 +824,7 @@ pub(crate) fn build_embedding_pool(
     if provider.dimensions() != configured_dimensions {
         // Deliberately a warning, not a hard error: the Auto backend can
         // legitimately fall back to a provider with different dimensions
-        // (e.g. ONNX unavailable → Ollama mxbai-embed-large) and graceful
+        // (e.g. the local model unavailable → Ollama) and graceful
         // degradation is the contract — operations must keep working.
         // Corruption is impossible regardless: the LanceDB index is sized
         // from the config value, `LanceIndex::upsert_chunks` rejects
@@ -983,7 +845,7 @@ pub(crate) fn build_embedding_pool(
     Some((provider, built))
 }
 
-/// Load the NLI contradiction model. ONNX-Runtime-only. Blocking.
+/// Load the NLI contradiction model on the local engine. Blocking.
 ///
 /// Refuses a repository the model policy does not permit
 /// ([`model_policy::nli_repo_permitted`]) before anything touches the model
@@ -996,9 +858,9 @@ pub(crate) fn build_nli(model: &str) -> Option<Arc<dyn NliProvider>> {
         tracing::warn!("{reason}");
         return None;
     }
-    #[cfg(feature = "onnxruntime")]
+    #[cfg(feature = "burn")]
     {
-        match OnnxNliProvider::try_new(model) {
+        match LocalNliProvider::try_new(model) {
             Some(provider) => Some(Arc::new(provider)),
             None => {
                 eprintln!("Warning: NLI contradiction detection enabled but model unavailable");
@@ -1006,30 +868,30 @@ pub(crate) fn build_nli(model: &str) -> Option<Arc<dyn NliProvider>> {
             }
         }
     }
-    #[cfg(not(feature = "onnxruntime"))]
+    #[cfg(not(feature = "burn"))]
     {
         let _ = model;
         eprintln!(
             "Warning: NLI contradiction detection is enabled but unavailable on a build \
-             without ONNX Runtime; continuing without it"
+             without the local model engine; continuing without it"
         );
         None
     }
 }
 
-/// Load the cross-encoder reranker. ONNX-Runtime-only. Blocking.
+/// Load the cross-encoder reranker on the local engine. Blocking.
 pub(crate) fn build_reranker(model: &str) -> Option<Arc<dyn Reranker>> {
-    #[cfg(feature = "onnxruntime")]
+    #[cfg(feature = "burn")]
     {
         match LocalReranker::load(model) {
             Ok(reranker) => Some(reranker),
             Err(e) => {
-                eprintln!("Warning: reranker init failed, continuing without: {}", e);
+                eprintln!("Warning: reranker init failed, continuing without: {e:#}");
                 None
             }
         }
     }
-    #[cfg(not(feature = "onnxruntime"))]
+    #[cfg(not(feature = "burn"))]
     {
         let _ = model;
         eprintln!("Warning: reranker is enabled but unavailable on this build");
@@ -1037,29 +899,25 @@ pub(crate) fn build_reranker(model: &str) -> Option<Arc<dyn Reranker>> {
     }
 }
 
-/// Build the T5 title generator pool. T5 is a quantized ONNX
-/// encoder+decoder, so this is ONNX-Runtime-only and blocking.
+/// Build the T5 title generator pool on the local engine. Blocking.
 ///
 /// Caching it (rather than building it per `create`) means the long-lived
 /// daemon / MCP server loads it once instead of on every `create`, and under
 /// concurrency, pooling it cuts the dominant create-path tail latency. Each
-/// session's intra_threads is reduced so `pool × intra ≤ cores` (T5 sessions
-/// are direct ORT sessions, unlike fastembed), capped at the Lever A sweet
-/// spot. Returns the pool and how many sessions it really has.
+/// member gets `cores / pool_size` threads so `pool × threads ≤ cores`.
+/// Returns the pool and how many members it really has.
 pub(crate) fn build_t5_pool(
     pool_size: usize,
 ) -> Option<(Arc<dyn crate::title::TitleGenerator>, usize)> {
-    #[cfg(feature = "onnxruntime")]
+    #[cfg(feature = "burn")]
     {
         let cores = crate::types::config::available_cores();
         let pool_size = pool_size.max(1);
-        let intra = (cores / pool_size)
-            .min(crate::onnx_ep::intra_threads())
-            .max(1);
+        let threads = (pool_size > 1).then(|| (cores / pool_size).max(1));
         let mut generators: Vec<Arc<dyn crate::title::TitleGenerator>> =
             Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
-            match crate::title::t5::T5TitleGenerator::try_new_with_intra(intra) {
+            match crate::title::t5::T5TitleGenerator::try_with_threads(threads) {
                 Some(gen) => generators.push(Arc::new(gen)),
                 None => break,
             }
@@ -1071,7 +929,7 @@ pub(crate) fn build_t5_pool(
         }
         pool.map(|pool| (pool, built))
     }
-    #[cfg(not(feature = "onnxruntime"))]
+    #[cfg(not(feature = "burn"))]
     {
         let _ = pool_size;
         None
@@ -1135,7 +993,7 @@ pub async fn build_engine(
 /// no query text (`query: None` → the engine's semantic step is skipped and
 /// scoring is `scope_only`) and which never create memories. Unlike
 /// [`build_engine`], this skips [`resolve_engine_providers`] entirely,
-/// avoiding the ~240ms ONNX embedding session init (plus the T5
+/// avoiding the embedding model load (plus the T5
 /// encoder+decoder init when `title.strategy = "t5"`) on every invocation.
 pub async fn build_engine_without_providers(
     store: MemoryStore,
@@ -1177,32 +1035,21 @@ mod tests {
         assert!(model_policy::permitted_nli_model(&config.nli).is_none());
     }
 
-    /// Pooled embedding sessions split the cores; a single session keeps
-    /// ORT's default; `ENGRAMDB_ONNX_INTRA_THREADS` wins over both.
-    /// (nextest runs each test in its own process, so the env change is
-    /// isolated.)
+    /// Pooled embedding members split the cores; a single member uses
+    /// every CPU (`None`).
     #[test]
-    fn embedding_session_intra_threads_policy_and_override() {
-        std::env::remove_var("ENGRAMDB_ONNX_INTRA_THREADS");
+    fn embedding_session_threads_split_the_cores() {
         assert_eq!(embedding_session_intra_threads(1, 8), None);
         assert_eq!(embedding_session_intra_threads(2, 4), Some(2));
         assert_eq!(embedding_session_intra_threads(4, 8), Some(2));
-
-        #[cfg(feature = "onnxruntime")]
-        {
-            std::env::set_var("ENGRAMDB_ONNX_INTRA_THREADS", "3");
-            assert_eq!(embedding_session_intra_threads(1, 8), Some(3));
-            assert_eq!(embedding_session_intra_threads(4, 8), Some(3));
-            std::env::remove_var("ENGRAMDB_ONNX_INTRA_THREADS");
-        }
     }
 
-    fn onnx_config(provider: &str) -> EngramConfig {
+    fn local_config(provider: &str) -> EngramConfig {
         let mut config = EngramConfig::default();
         provider.clone_into(&mut config.embeddings.provider);
         // Pin the backend so the expected fingerprint is deterministic
         // regardless of the `ollama` feature / backend auto-resolution.
-        config.embeddings.backend = EmbeddingBackend::Onnx;
+        config.embeddings.backend = EmbeddingBackend::Burn;
         config
     }
 
@@ -1213,9 +1060,12 @@ mod tests {
     fn known_providers_all_resolve() {
         for name in KNOWN_PROVIDERS {
             let info = provider_info(name).unwrap_or_else(|| panic!("{name} does not resolve"));
-            assert!(info.approx_download.starts_with('~'), "{name}");
+            if let Some(size) = info.approx_download {
+                assert!(size.starts_with('~'), "{name}");
+            }
             let mut config = EngramConfig::default();
             config.embeddings.provider = (*name).to_string();
+            #[cfg(all(feature = "burn", feature = "ollama"))]
             assert!(
                 expected_embedding_fingerprint(&config).is_some(),
                 "{name} has no fingerprint"
@@ -1234,21 +1084,18 @@ mod tests {
     fn provider_specs_covers_exactly_the_known_providers() {
         for (name, width) in engram_types::EMBEDDING_PROVIDERS {
             let _specs = provider_specs(name).unwrap_or_else(|| panic!("{name} does not resolve"));
-            #[cfg(feature = "onnxruntime")]
-            assert_eq!(_specs.onnx.dimensions, *width, "{name} (onnx)");
             #[cfg(feature = "ollama")]
             assert_eq!(_specs.ollama.dimensions, *width, "{name} (ollama)");
-            // A Burn row runs the ONNX row's own files and records its id,
-            // so the two backends share vectors without a reindex.
-            #[cfg(all(feature = "burn", feature = "onnxruntime"))]
-            if let Some(b) = _specs.burn {
-                let o = _specs.onnx;
-                let file = o.hf_override.expect("a Burn row needs the ONNX row's file");
-                assert_eq!(b.name, o.name, "{name} (burn id)");
-                assert_eq!(b.repo, file.repo, "{name} (burn repo)");
-                assert_eq!(b.model_file, file.model_file, "{name} (burn file)");
-                assert_eq!(b.dimensions, o.dimensions, "{name} (burn width)");
-                assert_eq!(b.max_tokens, o.max_tokens, "{name} (burn max tokens)");
+            #[cfg(feature = "burn")]
+            {
+                if let Some(l) = _specs.local {
+                    assert_eq!(l.dimensions, *width, "{name} (local)");
+                }
+                assert_eq!(
+                    _specs.local.is_some(),
+                    _specs.approx_download.is_some(),
+                    "{name}: a download size exactly when there is a local model"
+                );
             }
             let _ = width;
         }
@@ -1262,82 +1109,76 @@ mod tests {
 
     #[test]
     fn provider_specs_table_resolves_known_and_rejects_unknown() {
-        assert!(provider_specs("onnx").is_some());
-        assert!(provider_specs("all-minilm").is_some());
-        assert!(provider_specs("all-minilm-l6").is_some());
-        assert!(provider_specs("all-minilm-l12").is_some());
-        assert!(provider_specs("all-minilm-l12-fp32").is_some());
-        assert!(provider_specs("all-minilm-l12-int8").is_some());
-        assert!(provider_specs("all-minilm-l6-int8").is_some());
-        assert!(provider_specs("nomic-embed-text").is_some());
-        assert!(provider_specs("mxbai-embed-large").is_some());
+        for known in [
+            "onnx",
+            "all-minilm",
+            "all-minilm-l6",
+            "all-minilm-l12",
+            "nomic-embed-text",
+            "mxbai-embed-large",
+        ] {
+            assert!(provider_specs(known).is_some(), "{known}");
+        }
+        // Removed with ONNX Runtime: now unknown, so embeddings are disabled
+        // and the config check reports it, rather than a substitute model.
+        for removed in [
+            "all-minilm-l12-fp32",
+            "all-minilm-l12-int8",
+            "all-minilm-l6-int8",
+            "mxbai-embed-large-q",
+            "bge-large-en-q",
+            "gte-large-en-q",
+        ] {
+            assert!(provider_specs(removed).is_none(), "{removed}");
+        }
         assert!(provider_specs("definitely-not-a-model").is_none());
     }
 
     /// The depth pins must select genuinely different models, and `all-minilm`
     /// must track the shipped default. Without this, a user pinning
     /// `all-minilm-l6` to avoid the L12 reindex would silently get L12 anyway.
-    #[cfg(feature = "onnxruntime")]
+    /// The ids are the ones ONNX Runtime builds recorded for the same files,
+    /// so their stores need no reindex.
+    #[cfg(feature = "burn")]
     #[test]
     fn minilm_depth_pins_are_distinct_and_default_tracks_l12() {
-        let l6 = expected_embedding_fingerprint(&onnx_config("all-minilm-l6")).unwrap();
-        let l12 = expected_embedding_fingerprint(&onnx_config("all-minilm-l12")).unwrap();
-        let default = expected_embedding_fingerprint(&onnx_config("all-minilm")).unwrap();
+        let l6 = expected_embedding_fingerprint(&local_config("all-minilm-l6")).unwrap();
+        let l12 = expected_embedding_fingerprint(&local_config("all-minilm-l12")).unwrap();
+        let default = expected_embedding_fingerprint(&local_config("all-minilm")).unwrap();
+        let alias = expected_embedding_fingerprint(&local_config("onnx")).unwrap();
         assert_eq!(l6.model, "onnx/all-MiniLM-L6-v2-u8");
         assert_eq!(l12.model, "onnx/all-MiniLM-L12-v2-u8");
         assert_ne!(l6.model, l12.model);
         assert_eq!(default.model, l12.model, "default must be L12");
+        assert_eq!(alias, default);
         // Same dimensionality across the family: swapping depth needs a
         // re-embed, never a schema or config change.
         assert_eq!(l6.dimensions, l12.dimensions);
-
-        // The reproducible fp32 pin is the same model at a different
-        // precision, and must fingerprint distinctly so a switch reindexes.
-        let fp32 = expected_embedding_fingerprint(&onnx_config("all-minilm-l12-fp32")).unwrap();
-        assert_eq!(fp32.model, "onnx/all-MiniLM-L12-v2");
-        assert_ne!(fp32.model, l12.model);
-        assert_eq!(fp32.dimensions, l12.dimensions);
     }
 
-    #[cfg(feature = "onnxruntime")]
+    /// `auto` records the local model when the provider has one and the
+    /// Ollama model when it does not; `burn` never records a stand-in.
+    #[cfg(all(feature = "burn", feature = "ollama"))]
     #[test]
-    fn expected_fingerprint_matches_spec_for_every_provider_string() {
-        for (name, spec) in [
-            ("onnx", DEFAULT_ONNX_EMBEDDING),
-            ("all-minilm", DEFAULT_ONNX_EMBEDDING),
-            ("nomic-embed-text", ONNX_NOMIC_EMBED_TEXT),
-            ("mxbai-embed-large", ONNX_MXBAI_EMBED_LARGE),
-        ] {
-            let fp = expected_embedding_fingerprint(&onnx_config(name))
-                .unwrap_or_else(|| panic!("known provider {name} must resolve"));
-            assert_eq!(fp.model, format!("onnx/{}", spec.name));
-            assert_eq!(fp.dimensions, spec.dimensions);
-        }
-    }
-
-    /// The Burn engine runs the same model files as the ONNX spec and
-    /// records the same id, so switching engines needs no reindex; a
-    /// provider Burn cannot run has no fingerprint rather than a stand-in.
-    #[cfg(all(feature = "burn", feature = "onnxruntime"))]
-    #[test]
-    fn the_burn_backend_records_the_onnx_fingerprint() {
-        for name in ["onnx", "all-minilm", "all-minilm-l12", "all-minilm-l6"] {
-            let mut burn = onnx_config(name);
-            burn.embeddings.backend = EmbeddingBackend::Burn;
-            assert_eq!(
-                expected_embedding_fingerprint(&burn),
-                expected_embedding_fingerprint(&onnx_config(name)),
-                "{name}"
-            );
-        }
-        let mut other = onnx_config("nomic-embed-text");
-        other.embeddings.backend = EmbeddingBackend::Burn;
-        assert!(expected_embedding_fingerprint(&other).is_none());
+    fn auto_records_the_local_model_else_ollama() {
+        let mut auto = local_config("all-minilm");
+        auto.embeddings.backend = EmbeddingBackend::Auto;
+        assert_eq!(
+            expected_embedding_fingerprint(&auto),
+            expected_embedding_fingerprint(&local_config("all-minilm"))
+        );
+        let mut nomic = local_config("nomic-embed-text");
+        assert!(expected_embedding_fingerprint(&nomic).is_none());
+        nomic.embeddings.backend = EmbeddingBackend::Auto;
+        assert_eq!(
+            expected_embedding_fingerprint(&nomic).unwrap().model,
+            "ollama/nomic-embed-text"
+        );
     }
 
     #[test]
     fn expected_fingerprint_is_none_for_unknown_provider() {
-        assert!(expected_embedding_fingerprint(&onnx_config("nope")).is_none());
+        assert!(expected_embedding_fingerprint(&local_config("nope")).is_none());
     }
 
     /// An unstamped store with NO vectors is a fresh project, not a "legacy
@@ -1392,8 +1233,8 @@ mod tests {
     /// The hook handlers' construction path: no embedding/NLI/reranker/title
     /// provider may be wired, regardless of config (the default config has
     /// embeddings enabled and `title.strategy = "t5"`, which `build_engine`
-    /// would resolve). This is what keeps hook invocations free of any ONNX
-    /// session init.
+    /// would resolve). This is what keeps hook invocations free of any
+    /// model load.
     #[tokio::test]
     async fn build_engine_without_providers_wires_no_models() {
         let temp_dir = tempfile::TempDir::new().unwrap();
@@ -1444,37 +1285,22 @@ mod tests {
     }
 
     /// Every spec a config string can select must appear in
-    /// `ALL_ONNX_EMBEDDING_SPECS`.
-    ///
-    /// That list is what maps a cached model directory back to the model that
-    /// created it. A spec reachable from `provider_specs` but missing from the
-    /// list would read as an unattributable directory — which downstream
-    /// tooling is entitled to treat as unused and delete, forcing a re-download
-    /// (or, worse, a re-embed if a store is pinned to it).
-    #[cfg(feature = "onnxruntime")]
+    /// `ALL_BURN_EMBEDDING_SPECS`, the list that maps a cached model
+    /// directory back to the model that created it. A spec missing from it
+    /// would read as an unattributable directory, which tooling may treat as
+    /// unused and delete.
+    #[cfg(feature = "burn")]
     #[test]
     fn every_configurable_embedding_spec_is_enumerable() {
-        use crate::embeddings::ALL_ONNX_EMBEDDING_SPECS;
-        for provider in [
-            "onnx",
-            "all-minilm",
-            "all-minilm-l6",
-            "all-minilm-l12",
-            "all-minilm-l12-int8",
-            "all-minilm-l12-fp32",
-            "nomic-embed-text",
-            "mxbai-embed-large",
-        ] {
-            let Some(specs) = provider_specs(provider) else {
+        use crate::embeddings::ALL_BURN_EMBEDDING_SPECS;
+        for provider in KNOWN_PROVIDERS {
+            let Some(spec) = provider_specs(provider).and_then(|s| s.local) else {
                 continue;
             };
             assert!(
-                ALL_ONNX_EMBEDDING_SPECS
-                    .iter()
-                    .any(|s| s.name == specs.onnx.name),
-                "provider '{provider}' selects spec '{}', which is missing from \
-                 ALL_ONNX_EMBEDDING_SPECS",
-                specs.onnx.name
+                ALL_BURN_EMBEDDING_SPECS.iter().any(|s| s.name == spec.name),
+                "provider '{provider}' selects '{}', missing from ALL_BURN_EMBEDDING_SPECS",
+                spec.name
             );
         }
     }
@@ -1483,13 +1309,17 @@ mod tests {
     /// protects: the cheap, model-load-free `expected_embedding_fingerprint`
     /// must equal what the *live* provider reports via `model_id()`. If they
     /// ever diverge, model-change detection silently passes mismatched
-    /// vectors (the footgun flagged by 3 review agents). Locks the
-    /// fingerprint path and the resolve path to the same table.
-    #[cfg(feature = "onnxruntime")]
+    /// vectors. Locks the fingerprint path and the resolve path to the same
+    /// table.
+    #[cfg(feature = "burn")]
     #[test]
     fn expected_fingerprint_matches_live_default_provider() {
-        let provider = OnnxProvider::try_new().expect("default ONNX model available in test env");
-        let fp = expected_embedding_fingerprint(&onnx_config("onnx")).unwrap();
+        let Some(provider) =
+            engram_test_support::model_or_skip("the default embedding model", BurnProvider::new())
+        else {
+            return;
+        };
+        let fp = expected_embedding_fingerprint(&local_config("onnx")).unwrap();
         assert_eq!(fp.model, provider.model_id());
         assert_eq!(fp.dimensions, provider.dimensions());
     }

@@ -18,16 +18,15 @@
 //! choosing work the agent proposed.
 //!
 //! Run: `cargo run --release --example prompt_turn_eval`
-//! (needs the default ONNX embedding and NLI models in the model cache and an
-//! ONNX Runtime shared library; see CLAUDE.md).
+//! (needs the default embedding and NLI models in the model cache; see
+//! CLAUDE.md).
 
 use std::collections::BTreeMap;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use engramdb::embeddings::OnnxProvider;
-use engramdb::nli::{NliProvider, OnnxNliProvider, DEFAULT_NLI_MODEL};
-use engramdb::onnx_ep::Backend;
+use engramdb::embeddings::BurnProvider;
+use engramdb::nli::{LocalNliProvider, NliProvider, DEFAULT_NLI_MODEL};
 use engramdb::prompt_intent::{PrototypeClassifier, PrototypeParams};
 use serde::Deserialize;
 
@@ -129,8 +128,8 @@ async fn main() -> Result<()> {
     let raw = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
     let items = serde_json::from_str::<EvalFile>(&raw)?.items;
 
-    let embedder = OnnxProvider::new().context("default ONNX embedding model did not load")?;
-    let nli = OnnxNliProvider::with_spec_on(&DEFAULT_NLI_MODEL, Backend::Cpu)
+    let embedder = BurnProvider::new().context("default ONNX embedding model did not load")?;
+    let nli = LocalNliProvider::with_spec(&DEFAULT_NLI_MODEL, None)
         .context("default NLI model did not load")?;
     // Published with 12 seeds per class (the shipped default is 6).
     let params = PrototypeParams {

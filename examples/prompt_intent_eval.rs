@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use engramdb::embeddings::{EmbeddingProvider, OnnxProvider};
+use engramdb::embeddings::{BurnProvider, EmbeddingProvider};
 use engramdb::prompt_intent::{keyword_situation, PrototypeClassifier, PrototypeParams};
 use engramdb::types::Situation;
 use serde::Deserialize;
@@ -218,9 +218,8 @@ async fn main() -> Result<()> {
     let items = serde_json::from_str::<EvalFile>(&raw)?.items;
 
     let load_start = Instant::now();
-    let provider = OnnxProvider::new().context(
-        "the default ONNX embedding model did not load; stage it and set ORT_DYLIB_PATH (CLAUDE.md)",
-    )?;
+    let provider = BurnProvider::new()
+        .context("the default embedding model did not load; stage it (CLAUDE.md)")?;
     let load_ms = load_start.elapsed().as_secs_f64() * 1e3;
     // Warm the session so the first timed call is not the cold one.
     provider.embed("warm up").await?;

@@ -929,10 +929,10 @@ impl RetrievalEngine {
     ///
     /// Embedding N texts through N `embed_text` awaits pays the per-invocation
     /// overhead N times — the provider mutex, the `spawn_blocking` hop, the
-    /// tokenizer setup and the ONNX session entry for the local backend; a
+    /// tokenizer setup and the model entry for the local backend; a
     /// whole HTTP round trip for Ollama; a whole socket round trip for the
-    /// daemon — and gives ONNX Runtime N separate single-row matmuls instead
-    /// of one padded batch. Measured on the default quantized all-MiniLM:
+    /// daemon. Measured on the default quantized all-MiniLM (on ONNX Runtime,
+    /// before 0.11):
     /// 511ms for 64 texts one at a time vs 208ms batched (2.5x); at 8 texts
     /// it is 1.6x (`benches/parallel_simd.rs`, `embed_batching/*`).
     ///

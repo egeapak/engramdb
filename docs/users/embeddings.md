@@ -6,31 +6,31 @@ Every memory is embedded as one **metadata vector** (`"{title}. {summary}. tags:
 
 | Provider string | Backend | Dimensions | Notes |
 |-----------------|---------|------------|-------|
-| `all-minilm` (alias `onnx`) | ONNX | 384 | **Default.** Tracks the shipped default — today all-MiniLM-**L12**-v2 **uint8**, ~32 MB. |
-| `all-minilm-l12` | ONNX | 384 | Pins the 12-layer uint8 model. Same as the default today. |
-| `all-minilm-l6` | ONNX | 384 | Pins the 6-layer uint8 model (~22 MB). ~2× faster to embed, measurably worse ranking. |
-| `all-minilm-l12-int8` / `all-minilm-l6-int8` | ONNX | 384 | The **signed-int8** exports. Kept only so an existing store can avoid a reindex — ONNX Runtime executes these non-reproducibly under CPU load ([onnxruntime#6004](https://github.com/microsoft/onnxruntime/issues/6004)), so the same text can be indexed as an unrelated vector. Don't pick these for new stores. |
-| `all-minilm-l12-fp32` | ONNX | 384 | fp32 build of the default model (~127 MB, 1.3× slower per query, 1.7× per batch). **Reproducible on any runtime** — pick this if you need guaranteed-stable vectors on a stock build. See [embedding-model-alternatives.md](../contributors/embedding-model-alternatives.md) (R6). |
-| `nomic-embed-text` | ONNX or Ollama | 768 | Better quality, longer context support, slower. |
-| `mxbai-embed-large` | ONNX or Ollama | 1024 | Best quality, biggest model, slowest. |
-| `mxbai-embed-large-q` / `bge-large-en-q` / `gte-large-en-q` | ONNX | 1024 | Quantized 1024-dimension models. Selectable, never a default: 4 to 13 times the size of the default model. With the Ollama backend, all three use Ollama's `mxbai-embed-large`. |
+| `all-minilm` (alias `onnx`) | local | 384 | **Default.** Tracks the shipped default — today all-MiniLM-**L12**-v2 **uint8**, ~33 MB. |
+| `all-minilm-l12` | local | 384 | Pins the 12-layer uint8 model. Same as the default today. |
+| `all-minilm-l6` | local | 384 | Pins the 6-layer uint8 model (~22 MB). ~2× faster to embed, measurably worse ranking. |
+| `nomic-embed-text` | Ollama | 768 | Better quality, longer context support, slower. Needs a running Ollama. |
+| `mxbai-embed-large` | Ollama | 1024 | Best quality, biggest model, slowest. Needs a running Ollama. |
+
+0.11 removed the providers the local engine does not run: `all-minilm-l12-int8`, `all-minilm-l6-int8`, `all-minilm-l12-fp32`, `mxbai-embed-large-q`, `bge-large-en-q` and `gte-large-en-q`. A config that names one of them disables embeddings until you pick a provider above and run `engramdb reindex --embeddings-only`.
 
 ### Backends
 
-- **ONNX** (default) — local inference via ONNX Runtime. Models cache to `<cache_dir>/engramdb/models/`; first use downloads from Hugging Face.
-- **Ollama** — calls a local Ollama instance on `http://localhost:11434`.
-- **auto** (default) — tries ONNX first, falls back to Ollama.
-- **Burn** — the `engram-burn` engine: Rust kernels for the uint8 MiniLM models (`all-minilm`, `all-minilm-l12`, `all-minilm-l6`), with no ONNX Runtime needed. It reads the same model files from the same cache and records the same model fingerprint, so you can switch a store between `onnx` and `burn` without a reindex (to make every stored vector come from one engine anyway, run `engramdb reindex --embeddings-only --force`). The vectors are the same model's vectors up to quantization rounding (cosine 0.99 or more against ONNX Runtime, about the same as ONNX Runtime against itself at another batch size). On a 4-core AVX-512 machine it embeds a query 2× faster and a batch of documents 2× faster than ONNX Runtime, and it uses less memory. Other models are not available on it: with `backend = "burn"`, such a provider disables embeddings rather than using a different model. Details and measurements: [burn-inference.md](../contributors/burn-inference.md).
+- **auto** (default) — the local model when the provider has one, else Ollama. If the local model fails to load, it falls back to Ollama too.
+- **burn** — the local engine only (`crates/engram-burn`): EngramDB's own Rust kernels, with nothing to install. Models cache to `<cache_dir>/engramdb/models/`; first use downloads them from Hugging Face. A provider with no local model disables embeddings rather than using a different model. `onnx`, the name of this backend before 0.11, still works.
+- **ollama** — calls a local Ollama instance on `http://localhost:11434`.
 
-Set `[embeddings]` in `config.toml` (see [configuration.md](./configuration.md)) or override per-invocation with `--embedding-backend` / `ENGRAMDB_EMBEDDING_BACKEND` (`auto` | `onnx` | `ollama` | `burn`).
+Before 0.11 the local models ran on ONNX Runtime. The local engine reads the same model files from the same cache and records the same model fingerprint (`onnx/all-MiniLM-L12-v2-u8`), so a store built with 0.10 needs no reindex. The vectors are the same model's vectors up to quantization rounding (cosine 0.99 or more against ONNX Runtime's). To make every stored vector come from the local engine anyway, run `engramdb reindex --embeddings-only --force`. Details and measurements: [burn-inference.md](../contributors/burn-inference.md).
 
-> **Upgrading from the tract backend.** EngramDB used to select a pure-Rust `tract` backend on Intel Mac (fp32 6-layer, `tract/all-MiniLM-L6-v2-fp32`). It was removed once the ONNX Runtime became a separately installed library, which gave Intel Mac a real ONNX path. Because the two record distinct model fingerprints, a store built under tract will detect the change and prompt `engramdb reindex --embeddings-only` once. A `backend = "tract"` line left in `config.toml` still loads and now behaves as `auto`.
+Set `[embeddings]` in `config.toml` (see [configuration.md](./configuration.md)) or override per-invocation with `--embedding-backend` / `ENGRAMDB_EMBEDDING_BACKEND` (`auto` | `burn` | `ollama`).
+
+> **Upgrading from the tract backend.** EngramDB used to select a pure-Rust `tract` backend on Intel Mac (fp32 6-layer, `tract/all-MiniLM-L6-v2-fp32`). Because it recorded a distinct model fingerprint, a store built under tract detects the change and prompts `engramdb reindex --embeddings-only` once. A `backend = "tract"` line left in `config.toml` still loads and behaves as `auto`.
 
 ## Model fingerprinting
 
 Each store records the embedding model it was built with. The fingerprint includes:
 
-- `model_id()` from the provider (e.g. `onnx/all-MiniLM-L12-v2-q`, `onnx/all-MiniLM-L6-v2-q` — note the `-q` suffix for quantized variants, and that the layer count is part of the id),
+- `model_id()` from the provider (e.g. `onnx/all-MiniLM-L12-v2-u8`, `onnx/all-MiniLM-L6-v2-u8` — the suffix names the quantization, and the layer count is part of the id),
 - the dimensionality,
 
 and lives in `<project>/.engramdb/manifest.toml`.
@@ -97,7 +97,7 @@ All ML downloads (embeddings, reranker, NLI) cache to `~/Library/Caches/engramdb
 
 ## Latency
 
-Default ONNX MiniLM: ~5-15 ms per call after warmup; ~240 ms cold-start. The daemon eliminates cold-start beyond the first call.
+Default model on a 4-core x86-64 machine: about 1 ms per query and 11 ms per document after warmup; loading it takes about 90 ms. The daemon keeps it loaded, so only the first call pays the load. Numbers: [burn-inference.md](../contributors/burn-inference.md).
 
 ## Troubleshooting
 

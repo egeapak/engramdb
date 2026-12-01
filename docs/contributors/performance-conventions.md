@@ -374,17 +374,16 @@ Push `&str` and `as_str()` instead. Arrow copies the bytes once anyway.
 
 ## Models, daemon and memory
 
-### 20. Keep the ONNX run caps
+### 20. Keep the token caps of a model run
 
-Why: ONNX Runtime's CPU arena grows to the largest run it served and never
-shrinks. One 64-chunk request left the daemon at about 3.4 GiB per pool
-session.
+Why: a run's working memory grows with the tokens in it. ONNX Runtime
+(before 0.11) kept its arena at the largest run it served, and one 64-chunk
+request left the daemon at about 3.4 GiB per pool session. The local engine
+packs a batch without padding and splits it into runs of at most
+`MAX_TOKENS_PER_RUN` (2048) tokens: `crates/engram-burn/src/embed.rs`,
+`nli.rs` and `rerank.rs`.
 
-- Embeddings: `MAX_TEXTS_PER_RUN` = 8
-  (`crates/engram-models/src/embeddings/onnx.rs`).
-- Reranker: `MAX_DOCS_PER_RUN` = 4 (`crates/engram-models/src/rerank.rs`).
-
-Do not remove a cap. Do not hand fastembed a whole request.
+Do not remove a cap, and do not pad a batch to its longest text.
 
 ### 21. Keep the allocator settings in the daemon
 
@@ -427,8 +426,8 @@ for t in &texts {
 
 ### 24. After touching the daemon's memory, run the footprint bench
 
-When you change `ProviderCache`, the daemon request path or any ONNX
-session setup, run `cargo bench --bench memory_footprint -- --check`. It
+When you change `ProviderCache`, the daemon request path or any model
+loading, run `cargo bench --bench memory_footprint -- --check`. It
 exits 1 when a scenario fails its bound.
 
 ## Dashboard
@@ -524,7 +523,7 @@ again unless the stated condition has changed.
 ### The allocation harness
 
 ```bash
-# ORT and protoc as in .claude/CLAUDE.md, then:
+# protoc and the staged models as in .claude/CLAUDE.md, then:
 cargo build --profile bench -p engram-cli --example alloc_profile
 B=target/release/examples/alloc_profile
 $B /tmp/allocm build                  # the persistent stores, once
@@ -581,8 +580,8 @@ A performance change must pass all of these without regeneration:
    it. Keep it only when the gain is larger than the noise.
 4. Confirm that the output did not change: run the pins under
    [Output pins](#output-pins).
-5. If you touched `ProviderCache`, the daemon request path or ONNX session
-   setup, run `cargo bench --bench memory_footprint -- --check`.
+5. If you touched `ProviderCache`, the daemon request path or model
+   loading, run `cargo bench --bench memory_footprint -- --check`.
 6. If you added a dependency, run `cargo tree -p engram-cli -e normal` and
    confirm what new crate ships.
 7. Record the numbers, kept or rejected, in the matching document.

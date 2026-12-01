@@ -998,7 +998,7 @@ mod tests {
         let config = embed_only(4);
         let started = Instant::now();
         let first = cache
-            .embedding_for_hook(&config, EmbeddingBackend::Onnx, true)
+            .embedding_for_hook(&config, EmbeddingBackend::Burn, true)
             .await;
         assert!(first.is_none());
         assert!(
@@ -1008,14 +1008,14 @@ mod tests {
         eventually(|| embedding_pool(&cache).is_some()).await;
         assert_eq!(loader.loads_of(is_embedding), vec![1]);
         let later = cache
-            .embedding_for_hook(&config, EmbeddingBackend::Onnx, true)
+            .embedding_for_hook(&config, EmbeddingBackend::Burn, true)
             .await;
         assert!(later.is_some());
 
         // `warm = false` (model not loadable locally): no load at all.
         let (loader, cache) = fake_cache(8);
         assert!(cache
-            .embedding_for_hook(&config, EmbeddingBackend::Onnx, false)
+            .embedding_for_hook(&config, EmbeddingBackend::Burn, false)
             .await
             .is_none());
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1045,7 +1045,7 @@ mod tests {
         // Backend override and pool size are folded in.
         assert_ne!(
             k,
-            provider_cache_key(&base, Some(EmbeddingBackend::Onnx), 2)
+            provider_cache_key(&base, Some(EmbeddingBackend::Burn), 2)
         );
         assert_ne!(k, provider_cache_key(&base, None, 4));
 
@@ -1080,7 +1080,7 @@ mod tests {
         let mut enabled = base.clone();
         enabled.nli.enabled = true;
         let mut c = enabled.clone();
-        c.nli.model = crate::nli::NLI_DEBERTA_XSMALL.repo.to_string();
+        c.nli.model = "another-org/nli-model".to_string();
         assert_ne!(c.nli.model, enabled.nli.model);
         assert_ne!(
             provider_cache_key(&enabled, None, 2),
@@ -1122,7 +1122,7 @@ mod tests {
         );
 
         // A built-in repository still does.
-        config.nli.model = crate::nli::DEFAULT_NLI_MODEL.repo.to_string();
+        config.nli.model = crate::types::config::DEFAULT_NLI_MODEL_REPO.to_string();
         cache.get(&config, None).await;
         assert_eq!(
             loader.loads_of(|k| matches!(k, ModelKey::Nli { .. })).len(),

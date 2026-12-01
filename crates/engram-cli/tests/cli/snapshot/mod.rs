@@ -102,11 +102,11 @@ mod query;
 /// `load_config_or_default` swallows that and hands back defaults. The
 /// override silently does nothing.
 ///
-/// And the models have to be *configured* off, not merely absent. Whether
-/// `libonnxruntime` exists differs between a developer box and CI (the `test`
-/// job installs one), and a missing runtime prints a "reranker init failed"
-/// warning on stderr — so snapshots taken without a runtime would not match on
-/// a machine that has one. Disabling rerank/NLI, and pinning the keyword
+/// And the models have to be *configured* off, not merely absent. Whether a
+/// model is cached differs between a developer box and CI (the `test` job
+/// restores the model cache), and a model that fails to load prints a
+/// warning on stderr — so snapshots taken without the models would not match
+/// on a machine that has them. Disabling rerank/NLI, and pinning the keyword
 /// titler over the default T5, makes model availability irrelevant either way.
 fn fixture_config() -> String {
     let mut config = engramdb::types::EngramConfig::default();
@@ -405,7 +405,7 @@ impl Fixture {
     ///
     /// For the commands that auto-create on first use: they still take the
     /// uninitialized-store path, but with model configuration pinned so the
-    /// snapshot does not depend on whether this machine has an ONNX runtime.
+    /// snapshot does not depend on which models this machine has cached.
     /// Delete the registry, leaving an initialized store nothing points at.
     ///
     /// This is what a lost or hand-cleared `registry.json` looks like, and the
@@ -627,8 +627,6 @@ impl Fixture {
             s = s.replace(&path, placeholder);
         }
 
-        s = redact_onnx_runtime_check(&s);
-
         for (re, placeholder) in FILTERS.iter() {
             s = re.replace_all(&s, *placeholder).into_owned();
         }
@@ -673,133 +671,23 @@ fn path_without(names: &[&str]) -> String {
         .into_owned()
 }
 
-/// Collapse `doctor`'s ONNX Runtime check to a single stable marker.
-///
-/// This one check is a *report about the machine* — whether `libonnxruntime`
-/// is installed and where it was loaded from — so it necessarily differs
-/// between a laptop without one and CI's `test` job, which installs one. It is
-/// not just the message that changes: the passing form has no `status` and no
-/// `suggestion`, so a line-level substitution cannot square the two shapes.
-///
-/// Everything else `doctor` reports stays under test; only this row is
-/// replaced. (Model *availability* needs no such treatment — `ENGRAMDB_OFFLINE`
-/// plus an empty cache pins it either way.)
-/// Pretty/plain form: the status line, plus the hint line that only the
-/// failing form emits. (The JSON form is handled in [`render_stdout`], where
-/// the document is still parseable — by the time a transcript is assembled it
-/// is no longer valid JSON.)
-fn redact_onnx_runtime_check(text: &str) -> String {
-    ONNX_CHECK_LINES
-        .replace_all(text, "[ONNX_RUNTIME_CHECK]\n")
-        .into_owned()
-}
-
-/// Replace the `message`/`status`/`suggestion` of any check named
-/// "ONNX Runtime", anywhere in the tree. Returns whether anything changed.
-fn redact_onnx_in_json(value: &mut serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Object(map) => {
-            if map.get("name").and_then(|n| n.as_str()) == Some("ONNX Runtime") {
-                map.insert(
-                    "message".into(),
-                    serde_json::Value::String("[ONNX_RUNTIME_CHECK]".into()),
-                );
-                map.remove("status");
-                map.remove("suggestion");
-                return true;
-            }
-            // `fold`, not `any`: `any` short-circuits, so a document with two
-            // ONNX rows would keep the second one's machine-specific path.
-            map.values_mut()
-                .fold(false, |hit, v| redact_onnx_in_json(v) | hit)
-        }
-        serde_json::Value::Array(items) => items
-            .iter_mut()
-            .fold(false, |hit, v| redact_onnx_in_json(v) | hit),
-        _ => false,
-    }
-}
-
-/// The check row, plus the suggestion line that only the failing form emits.
-///
-/// `print_hint` prefixes that suggestion differently per format — `ℹ` in
-/// pretty, `Hint:` in plain — so both spellings have to be matched or the
-/// plain snapshot alone stays runtime-dependent.
-static ONNX_CHECK_LINES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*[○⚠✓✗] ONNX Runtime: .*\n(^[ \t]*(ℹ|Hint:) Install ONNX Runtime.*\n)?")
-        .unwrap()
-});
-
 /// Prepare stdout for the transcript.
 ///
 /// Re-renders a JSON document so snapshots diff line by line — the CLI is
 /// deliberately inconsistent here, with some handlers emitting compact
 /// `serde_json::json!(…)` and others `to_string_pretty`, and a compact
-/// document would be one enormous snapshot line. While the value is parsed,
-/// the ONNX Runtime check is redacted too; that has to happen here, because
-/// once the transcript is assembled the text is no longer valid JSON.
+/// document would be one enormous snapshot line.
 fn render_stdout(stdout: &str) -> String {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return stdout.to_string();
     }
-    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        redact_onnx_in_json(&mut value);
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
         if let Ok(rendered) = serde_json::to_string_pretty(&value) {
             return format!("{rendered}\n");
         }
     }
-    redact_json_lines(trimmed).unwrap_or_else(|| stdout.to_string())
-}
-
-/// The same redaction for stdout that is *several* JSON documents.
-///
-/// `doctor --fix` prints the report object and then one `{"message":…}` line
-/// per proposed action, so the whole of stdout is not one parseable document
-/// and the single-value branch above skips it — which let the ONNX Runtime
-/// check through with the absolute path of whatever `libonnxruntime` the
-/// machine loaded. That passes on the box the snapshot was accepted on and
-/// fails everywhere else; CI caught it as `/tmp/onnxruntime-…` versus
-/// `/usr/local/lib/…`.
-///
-/// Each document keeps the exact bytes it arrived with unless redaction
-/// actually changed it, and a changed one is re-rendered in the shape it had
-/// (multi-line stays multi-line). Reformatting wholesale would churn every
-/// JSON-lines snapshot in the suite for no gain. Returns `None` if the input
-/// is not a clean sequence of JSON values, leaving the caller's raw text.
-fn redact_json_lines(trimmed: &str) -> Option<String> {
-    let mut stream = serde_json::Deserializer::from_str(trimmed).into_iter::<serde_json::Value>();
-    let mut docs: Vec<(usize, usize, serde_json::Value)> = Vec::new();
-    let mut start = 0;
-    // `while let`, not `for`: `byte_offset` needs the stream back between
-    // items, and a `for` loop holds the mutable borrow for its whole body.
-    while let Some(value) = stream.next() {
-        let value = value.ok()?;
-        let end = stream.byte_offset();
-        docs.push((start, end, value));
-        start = end;
-    }
-    // A trailing fragment means this was never JSON-lines; don't touch it.
-    if docs.len() < 2 || trimmed[start..].trim() != "" {
-        return None;
-    }
-
-    let mut out = String::new();
-    for (from, to, mut value) in docs {
-        let original = trimmed[from..to].trim();
-        let rendered = if redact_onnx_in_json(&mut value) {
-            if original.contains('\n') {
-                serde_json::to_string_pretty(&value).ok()?
-            } else {
-                serde_json::to_string(&value).ok()?
-            }
-        } else {
-            original.to_string()
-        };
-        out.push_str(&rendered);
-        out.push('\n');
-    }
-    Some(out)
+    stdout.to_string()
 }
 
 /// Compiled once per test process rather than per assertion.
@@ -863,15 +751,8 @@ static FILTERS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
             Regex::new(r"(^|[^0-9a-f])[0-9a-f]{13}([^0-9a-f]|$)").unwrap(),
             "${1}[SHORT_PROJECT_ID]${2}",
         ),
-        // Without a runtime installed, `ort`'s loader reports every path it
-        // tried — and the list starts with the *executable's own directory*,
-        // which under nextest is this machine's `target/debug/deps`.
-        (
-            Regex::new(r"Searched: [^\n]*libonnxruntime\.so").unwrap(),
-            "Searched: [ORT_SEARCH_PATHS]",
-        ),
         // Why the embedding provider was unavailable is a report about the
-        // machine, in the same sense as the ONNX Runtime check. The fixture
+        // machine. The fixture
         // pins model *availability* (empty cache + `ENGRAMDB_OFFLINE`) but not
         // which backend `Auto` lands on, and the Ollama arm ends in a socket
         // error whose wording is the OS's: `os error 111` on Linux, `61` on

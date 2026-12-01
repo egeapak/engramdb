@@ -230,7 +230,7 @@ fn rollback_unsupported_version_fails() {
 ///
 /// Pinned as-is because it is current behaviour, not because it is good: a
 /// user whose reindex fails now cannot tell an unreachable Ollama from a
-/// missing ONNX runtime. Restoring the detail means threading the error
+/// local model that did not load. Restoring the detail means threading the error
 /// through `embed_texts`, and this snapshot will flag that when it happens.
 #[test]
 fn reindex_full() {

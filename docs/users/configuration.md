@@ -84,15 +84,15 @@ decision = 1.0
 threshold = 0.2                # minimum keyword-search score in filter mode
 
 [embeddings]
-backend = "auto"               # "auto" | "onnx" | "ollama" | "burn"
-provider = "onnx"              # "all-minilm" (384d, tracks the default) | "all-minilm-l12" | "all-minilm-l6" | "all-minilm-l12-fp32" (reproducible on any runtime) | "all-minilm-{l12,l6}-int8" (legacy) | "nomic-embed-text" (768d) | "mxbai-embed-large" (1024d) | "mxbai-embed-large-q" / "gte-large-en-q" / "bge-large-en-q" (1024d quantized)
+backend = "auto"               # "auto" | "burn" | "ollama" ("onnx" is accepted as "burn")
+provider = "onnx"              # "onnx" / "all-minilm" (384d, tracks the default) | "all-minilm-l12" | "all-minilm-l6" (local, uint8) | "nomic-embed-text" (768d, Ollama) | "mxbai-embed-large" (1024d, Ollama)
 # dimensions = 384             # omit to use the provider's width; a different value is reported
 max_tokens = 256               # truncate inputs longer than this
 reindex_on_model_change = "warn"   # "off" | "warn" | "auto" | "error"
 metadata_vector = true         # embed "{title}. {summary}. tags: ..." as an extra vector per memory
                                # (toggling changes vector composition: run `engramdb reindex --embeddings-only`)
 # pool_size = 2                # independent embedding sessions; omit to auto-size (cores/2) in daemon/MCP, 1 in one-shot CLI.
-#                               # Each pooled session gets cores/pool_size ONNX threads, so the pool never oversubscribes the CPU.
+#                               # Each pooled session gets cores/pool_size threads, so the pool never oversubscribes the CPU.
 #                               # The daemon shares one pool per embedding model between projects, sized to the largest
 #                               # pool_size an open project asks for, rounded up to a power of two (3 -> 4) and capped at cores.
 
@@ -284,15 +284,14 @@ staleness_max_bytes = 8388608       # 8 MiB budget for the "content" tier's hash
 | `ENGRAMDB_REGISTRY_PATH` | Path of the registry file itself. Overrides `<config dir>/registry.json`. Meant for tests. |
 | `ENGRAMDB_MODEL_CACHE_DIR` | Model cache directory (used verbatim). Separate from the data directory. |
 | `ENGRAMDB_OFFLINE` | Truthy: the embedding, NLI and T5 loaders never download a model that is not cached. They fail at once instead. |
-| `ENGRAMDB_EMBEDDING_BACKEND` | Overrides `[embeddings].backend` (`auto` / `onnx` / `ollama` / `burn`). The `--embedding-backend` flag wins. |
+| `ENGRAMDB_EMBEDDING_BACKEND` | Overrides `[embeddings].backend` (`auto` / `burn` / `ollama`; `onnx` means `burn`). The `--embedding-backend` flag wins. |
 | `ENGRAMDB_IN_PROCESS` | Truthy: the CLI loads models in its own process and never uses the daemon. The same as `--in-process`. |
 | `ENGRAMDB_DAEMON_SOCKET` | Daemon socket path. Outranks the global `[daemon].socket_path`; the `--socket` flag wins. The socket's folder (which also holds the daemon's lock and log) must be yours with mode 0700. |
 | `ENGRAMDB_DISABLE_AUTO_MAINTENANCE` | Truthy: skip the automatic maintenance pass. The same as `--no-maintenance`. |
 | `ENGRAMDB_AUTO_MAINTENANCE_INTERVAL_SECS` | Seconds between automatic maintenance passes. Overrides `[maintenance].interval_secs`. `0` makes a pass due on every command. A value that is not a whole number is ignored. |
-| `ENGRAMDB_ONNX_INTRA_THREADS` | Intra-op thread count for every ONNX session (embeddings, reranker, NLI, T5). Unset leaves ONNX Runtime's default for a single embedding session and for the reranker; pooled embedding sessions (daemon / MCP) then get `cores / pool_size` threads each. Lowering it does **not** make int8 embeddings reproducible — see [embedding-model-alternatives.md](../contributors/embedding-model-alternatives.md) (R6). |
+| `ENGRAMDB_BURN_THREADS` | Thread count of a model that runs alone (a single embedding session, the reranker, NLI, T5). Unset uses every CPU. Pooled embedding sessions (daemon / MCP) always get `cores / pool_size` threads each. Does not change any result. |
 | `ENGRAMDB_DASHBOARD_CACHE_DIR` | Where `engramdb dashboard` keeps its layout cache (default `<cache dir>/engramdb/dashboard/layouts/`; must be yours with mode 0700). See [dashboard.md](./dashboard.md#what-it-reads-and-what-it-never-does). |
 | `ENGRAMDB_DASHBOARD_LAYOUT_CACHE` | `0` turns the dashboard's layout cache off (memory and disk). |
-| `ORT_DYLIB_PATH` | Full path of the ONNX Runtime library to load. It is checked before every other location. See [installation.md](./installation.md#onnx-runtime). |
 | `OLLAMA_HOST` | Address of the Ollama server. Default `http://localhost:11434`. |
 | `CLAUDE_CONFIG_DIR` | Claude Code's own config directory (default `~/.claude`). Read, never written. `harvest` uses it to find session transcripts. |
 | `CLAUDE_SESSION_ID`, `MCP_SESSION_ID` | The session id. The first one that is set and not empty wins. The MCP server and `engramdb task` use it, and the CLI attaches it to the usage events of `query` and `get`. Without one, the MCP server makes a new id per process, and CLI usage events have no session. |

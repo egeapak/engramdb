@@ -604,7 +604,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub dir: Option<PathBuf>,
 
-    /// Embedding backend: auto, onnx, ollama, or burn
+    /// Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)
     #[arg(long = "embedding-backend", global = true)]
     pub embedding_backend: Option<engramdb::types::EmbeddingBackend>,
 
@@ -2691,7 +2691,7 @@ mod tests {
 
     #[test]
     fn test_embedding_backend_values() {
-        for backend in &["onnx", "ollama", "auto"] {
+        for backend in &["burn", "onnx", "ollama", "auto"] {
             let result = Cli::try_parse_from(["engramdb", "--embedding-backend", backend, "list"]);
             assert!(
                 result.is_ok(),

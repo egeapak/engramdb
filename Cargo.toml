@@ -24,7 +24,6 @@ futures-util = { version = "0.3", default-features = false }
 hf-hub = { version = "0.5", default-features = false, features = ["rustls-tls", "ureq"] }
 lancedb = { version = "0.41", default-features = false }
 libc = "0.2"
-ort = { version = "2.0.0-rc.15", default-features = false }
 rayon = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rustix = "1"
@@ -57,54 +56,12 @@ name = "engramdb"
 path = "src/lib.rs"
 
 [features]
-default = ["onnxruntime", "load-dynamic", "ollama", "burn"]
-# ONNX Runtime stack (`ort` + `fastembed` + the `engram-onnx` EP wiring). On by
-# default. With it off, embeddings use Ollama and NLI, reranking and T5 titling
-# compile out.
-onnxruntime = ["engram-models/onnxruntime", "dep:engram-onnx"]
+default = ["ollama", "burn"]
 ollama = ["reqwest", "engram-models/ollama"]
-# The `engram-burn` embedding engine (`[embeddings].backend = "burn"`).
+# The local models (embeddings, NLI, reranker, T5 titles) on the
+# `engram-burn` engine: Rust kernels, nothing to install. With it off,
+# embeddings use Ollama and NLI, reranking and T5 titling compile out.
 burn = ["engram-models/burn"]
-# Apple Core ML (GPU / Neural Engine) acceleration for all ONNX models.
-# Enable on macOS only: `cargo build --features coreml`. Off by default so
-# the Linux/CI build and prebuilt-binary download are unchanged. Forwarded to
-# the model crates, which own the `ort` EP wiring.
-coreml = ["onnxruntime", "engram-onnx/coreml", "engram-models/coreml"]
-# XNNPACK portable CPU-kernel EP (per-node MLAS fallback). Off by default;
-# for A/B benchmarking. Under `load-dynamic` it needs a runtime built with the
-# XNNPACK EP. It does NOT combine with `bundled-onnxruntime`: ort 2.0.0-rc.15
-# publishes no prebuilt with XNNPACK (nor did rc.12 or rc.13), and `ort-sys`
-# refuses that feature set, so the build fails at link time.
-xnnpack = ["onnxruntime", "engram-onnx/xnnpack", "engram-models/xnnpack"]
-# --- ONNX Runtime linking strategy ---------------------------------------
-# EngramDB does not vendor an ONNX Runtime. One of the two strategies
-# below decides where `libonnxruntime` comes from; `load-dynamic` is in
-# `default`, so selecting another means `--no-default-features`.
-#
-#   load-dynamic         (default) `ort` `dlopen`s the runtime on first use.
-#                        Nothing is required at build time and one prebuilt
-#                        binary works against any installed runtime >= 1.24, so
-#                        this is what the release archives and the Homebrew /
-#                        Scoop packages use. `engram_onnx::runtime` locates and
-#                        validates the library before `ort` touches it.
-#
-#   bundled-onnxruntime  Download and statically link a prebuilt runtime — the
-#                        historical default, kept as an escape hatch for
-#                        platforms with no packaged ONNX Runtime and for
-#                        hermetic builds. **Not recommended**: the pyke prebuilt
-#                        it fetches executes quantized models incorrectly on
-#                        AVX-512/AMX hosts (the same text embeds to unrelated
-#                        vectors under CPU load), which is why it stopped being
-#                        the default. See
-#                        `docs/contributors/embedding-model-alternatives.md`
-#                        (R6/R9).
-#
-# Examples:
-#     cargo build --release                                   # load-dynamic
-#     cargo build --release --no-default-features \
-#         --features onnxruntime,ollama,bundled-onnxruntime
-load-dynamic = ["engram-models/load-dynamic", "engram-onnx?/load-dynamic"]
-bundled-onnxruntime = ["engram-models/bundled-onnxruntime", "engram-onnx?/bundled-onnxruntime"]
 # Re-exports `engram-storage`'s `test_support` (global-store serialization lock)
 # so downstream crates (engram-mcp, engram-cli) can use it in their test builds.
 test-support = ["engram-storage/test-support"]
@@ -118,9 +75,6 @@ fearless_simd = "1.2.0"
 # Workspace sub-crates (extracted layers; re-exported from lib.rs so the
 # `engramdb::<module>` and `crate::<module>` paths stay stable in the core).
 engram-types = { path = "crates/engram-types" }
-# ONNX Runtime EP wiring, re-exported as `engramdb::onnx_ep`. Optional: gated
-# by `onnxruntime`.
-engram-onnx = { path = "crates/engram-onnx", optional = true }
 engram-storage = { path = "crates/engram-storage" }
 engram-models = { path = "crates/engram-models", default-features = false }
 
@@ -187,18 +141,6 @@ rand = "0.10"
 # Criterion benches live in this core crate (`benches/`); they exercise the
 # re-exported model/ops/scoring APIs.
 criterion.workspace = true
-# The `examples/` are low-level ONNX/model benchmarks that drive `ort` /
-# `tokenizers` / `hf-hub` directly (alongside the re-exported engramdb model
-# APIs, which own the `fastembed` embedding/reranker paths), so they need those
-# crates at dev time.
-# `tls-rustls` pairs with `download-binaries` (the `ort-sys` build script's
-# download path needs a TLS provider on `ureq`); see the note in
-# `crates/engram-onnx/Cargo.toml`.
-ort = { workspace = true, features = ["download-binaries", "ndarray", "std", "tls-rustls"] }
-# Must match `engram-models`' pin (which tracks fastembed's `^0.23.2`) —
-# otherwise the examples pull a second, non-unifying `tokenizers` build.
-tokenizers.workspace = true
-hf-hub.workspace = true
 toml.workspace = true
 
 
@@ -253,7 +195,7 @@ name = "memory_footprint"
 harness = false
 
 # Dev/test disk diet: full debug info across the ~400-crate dependency tree
-# (lance, datafusion, arrow, ort, …) made a single `--all-features` debug
+# (lance, datafusion, arrow, …) made a single `--all-features` debug
 # build ~25 GB — enough to exhaust CI sandboxes and small dev machines.
 # Workspace crates keep line tables so panic backtraces still resolve to
 # file:line; dependencies build with no debug info at all (their internals

@@ -1,13 +1,15 @@
 # Burn inference engine (`engram-burn`)
 
-`crates/engram-burn` runs the uint8 MiniLM embedding models without ONNX
-Runtime. It is selected with `[embeddings] backend = "burn"` (or
-`--embedding-backend burn` / `ENGRAMDB_EMBEDDING_BACKEND=burn`) and is
-compiled in by the `burn` feature, which is on by default.
+`crates/engram-burn` runs every local model of EngramDB: the uint8 MiniLM
+embedding models, the NLI cross-encoder, the reranker and the T5 title
+model. It is compiled in by the `burn` feature, which is on by default.
+Since 0.11 it is the only local engine: ONNX Runtime, `ort` and `fastembed`
+are gone from the build. The embedding backend is `burn` (or `auto`, which
+uses it first); `onnx` is still accepted as an alias.
 
-This is phase 1 of the plan to replace ONNX Runtime: embeddings only. NLI,
-the reranker and the T5 title model still run on ONNX Runtime, and the
-default backend is still `auto` (ONNX Runtime first).
+The engine reads the published ONNX model files (it parses the graph's
+initializers; it does not run the graph). Phase 1 (#181) ported the embedding
+models; phase 2 ported NLI, the reranker and T5 and removed ONNX Runtime.
 
 ## What it runs
 
@@ -15,15 +17,22 @@ default backend is still `auto` (ONNX Runtime first).
 |---|---|---|
 | `all-minilm` / `onnx` / `all-minilm-l12` | `Xenova/all-MiniLM-L12-v2`, `onnx/model_uint8.onnx` | `onnx/all-MiniLM-L12-v2-u8` |
 | `all-minilm-l6` | `Xenova/all-MiniLM-L6-v2`, `onnx/model_uint8.onnx` | `onnx/all-MiniLM-L6-v2-u8` |
+| NLI (`[nli]`) | `Xenova/nli-deberta-v3-xsmall`, `onnx/model_quantized.onnx` | — |
+| Reranker `jina-turbo-q` | `jinaai/jina-reranker-v1-turbo-en`, `onnx/model_uint8.onnx` | — |
+| T5 titles | `Xenova/t5-small`, `onnx/{encoder,decoder}_model_quantized.onnx` | — |
 
-Any other provider string under `backend = "burn"` disables embeddings. It
-never falls back to another model or to ONNX Runtime.
+An embedding provider with no local model (`nomic-embed-text`,
+`mxbai-embed-large`) runs on Ollama; under `backend = "burn"` it disables
+embeddings. An unknown reranker name falls back to `jina-turbo-q` with a
+warning. 0.11 removed the models the engine does not run: the signed-int8
+and fp32 MiniLM exports, the quantized 1024-dimension embedders, the fp32
+NLI model and the other fastembed rerankers.
 
 The engine reads the same files from the same model cache as the ONNX
-Runtime path, verifies them with `integrity::verify`, and records the same
-model id. A store can switch between `onnx` and `burn` without a reindex.
+Runtime path did, verifies them with `integrity::verify`, and records the same
+model id. A store embedded by 0.10 needs no reindex.
 Because the id (and so the embed digest) is the same, a plain `reindex`
-after a switch re-embeds nothing. To make every vector of a store come from
+after the upgrade re-embeds nothing. To make every vector of a store come from
 one engine, run `engramdb reindex --embeddings-only --force`.
 The reason: the id names the model, and the vectors differ from ONNX
 Runtime's only by quantization rounding, by about as much as ONNX Runtime's
@@ -108,8 +117,23 @@ The plan's first gate was cosine ≥ 0.999 against ONNX Runtime. A quantized
 model cannot meet that against an engine whose own vectors move by 0.99
 when only the batch size changes. The gate used instead: agree with ONNX
 Runtime as closely as ONNX Runtime agrees with itself, and keep the same
-retrieval metrics. `embeddings::burn::tests::burn_agrees_with_onnx_runtime`
-checks cosine > 0.985 per text.
+retrieval metrics. Until ONNX Runtime was removed,
+`embeddings::burn::tests::burn_agrees_with_onnx_runtime` checked cosine >
+0.985 per text.
+
+The models ported in phase 2, against ONNX Runtime 1.24.2 on the same files
+(the `*_parity` examples of `engram-burn` write the outputs a comparison
+script reads):
+
+| Model | Burn vs ONNX Runtime | ONNX Runtime vs itself | Speed (4 threads) |
+|---|---|---|---|
+| Reranker, 24 pairs | max score diff 0.022–0.035, Spearman 0.997–0.999, same top 5 | batch of 4 vs alone: max 0.058–0.084 | about 3.7× faster |
+| NLI, 32 pairs (14–512 tokens) | max logit diff 0.56 (mean 0.12); 2 argmax changes, both near ties on 512-token pairs | graph optimizations on vs off: 0.44 (mean 0.10) | 1.56 s vs 3.64 s |
+| T5 titles, 40 texts | 33 of 40 titles identical | 34 of 40 between two ONNX Runtime settings | 76 ms vs about 380 ms per title |
+
+Each pair and each text is computed with its own quantization ranges, so a
+score never depends on the other inputs of the call (Burn batch vs Burn
+alone: identical).
 
 ## Speed and memory
 

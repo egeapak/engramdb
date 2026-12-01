@@ -13,35 +13,11 @@ It runs a full environment check: platform paths, embedding backend, model files
 **`cargo install` fails with `protoc not found`.**
 Install the Protocol Buffers compiler. macOS: `brew install protobuf`. Debian/Ubuntu: `sudo apt-get install -y protobuf-compiler`.
 
-**`ort-sys` download fails with `UnknownIssuer` / certificate error.**
-You're behind a corporate proxy or in a restricted-egress sandbox that the rustls-based downloader doesn't trust. See the `CLAUDE.md` "Building & testing in Claude Code on the web" section for the curl + `ORT_STRATEGY=system` workaround.
-
-**`ONNX Runtime (libonnxruntime.so) not found` / embeddings unavailable.**
-EngramDB loads ONNX Runtime at startup rather than embedding it, so it has to be installed. `engramdb doctor` lists every path it searched:
-
-```bash
-brew install onnxruntime          # macOS / Linuxbrew
-sudo apt-get install -y libonnxruntime   # where packaged
-```
-
-Windows: download the official ONNX Runtime zip from the Microsoft releases page, unpack it, and set `ORT_DYLIB_PATH` to the absolute path of `onnxruntime.dll` (or put its `lib` folder on `PATH`).
-
-Or point at a specific library with `ORT_DYLIB_PATH=/absolute/path/to/libonnxruntime.so` (a relative path is refused). Until one is found EngramDB still runs — search falls back to keyword matching.
-
-**`ONNX Runtime <version> is too old` (needs API 24).**
-The runtime that was found predates 1.24, which provides C API version 24, the version EngramDB's `ort` build requires. Homebrew ships 1.28; distro packages are often older. Upgrade it, or point `ORT_DYLIB_PATH` at a newer one. EngramDB reports the version it found instead of failing inside `ort`.
-
-**Intel Mac (`x86_64-apple-darwin`).**
-Nothing special applies here — no archive ships a runtime — but note that this target could not have had one anyway: Microsoft dropped x86_64 macOS builds after 1.23.x and no official 1.24+ exists. Homebrew's has an Intel bottle and is new enough:
-
-```bash
-brew install onnxruntime
-```
-
-Earlier versions of EngramDB shipped a pure-Rust `tract` backend on this target to work around the same gap. It was removed once the runtime became separately installed; see [installation.md](./installation.md#platform-support). If you have a store built under tract, the model fingerprint changed and `engramdb reindex --embeddings-only` will be suggested once.
+**Embeddings stopped working after the upgrade to 0.11.**
+0.11 runs every model on EngramDB's own engine and removed the embedding providers that engine does not run: `all-minilm-l12-int8`, `all-minilm-l6-int8`, `all-minilm-l12-fp32`, `mxbai-embed-large-q`, `bge-large-en-q` and `gte-large-en-q`. A config that names one of them now disables embeddings, and `engramdb doctor` reports the unknown provider. Set `[embeddings].provider` to `all-minilm` (the default) or `all-minilm-l6`, or to an Ollama provider, then run `engramdb reindex --embeddings-only`. ONNX Runtime is no longer used; you can uninstall it if nothing else needs it.
 
 **Long compile times on first build.**
-LanceDB and `ort` pull in heavy native code. Subsequent builds are cached. Use `cargo build --release` for the production binary; debug builds are slower at runtime but compile faster.
+LanceDB pulls in heavy native code. Subsequent builds are cached. Use `cargo build --release` for the production binary; debug builds are slower at runtime but compile faster.
 
 ## CLI
 

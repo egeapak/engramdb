@@ -130,19 +130,16 @@ fn stats_embeddings_status_unknown_provider() {
 }
 
 #[test]
-fn stats_embeddings_status_onnx_backend_model_missing() {
+fn stats_embeddings_status_local_backend_model_missing() {
     let dir = TempDir::new().unwrap();
     helpers::init_store(dir.path());
-    // Point the model cache at an empty temp dir AND force offline mode so nomic
-    // is *guaranteed* unstaged regardless of what the developer has cached
-    // locally (an empty cache alone isn't enough — fastembed would just download
-    // it). Forcing the ONNX backend disables any Ollama fallback → the "run
-    // 'engramdb init'" branch (backend == Onnx, not available).
+    // Point the model cache at an empty temp dir AND force offline mode so the
+    // model is *guaranteed* unstaged regardless of what the developer has
+    // cached locally (an empty cache alone isn't enough — the loader would
+    // just download it). Forcing the local backend disables any Ollama
+    // fallback, so the load error itself is reported.
     let empty_cache = TempDir::new().unwrap();
-    write_embeddings_config(
-        dir.path(),
-        "[embeddings]\nprovider = \"nomic-embed-text\"\ndimensions = 768\nmax_tokens = 8192\n",
-    );
+    write_embeddings_config(dir.path(), "[embeddings]\nprovider = \"all-minilm-l6\"\n");
 
     helpers::cmd()
         .env("ENGRAMDB_MODEL_CACHE_DIR", empty_cache.path())
@@ -151,7 +148,34 @@ fn stats_embeddings_status_onnx_backend_model_missing() {
             "--dir",
             dir.path().to_str().unwrap(),
             "--embedding-backend",
-            "onnx",
+            "burn",
+            "--format",
+            "plain",
+            "stats",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Embeddings: Not available ("))
+        .stdout(predicate::str::contains("is not cached"));
+}
+
+/// A provider that only Ollama runs is reported as such under the local
+/// backend, never loaded as another model.
+#[test]
+fn stats_embeddings_status_local_backend_ollama_only_provider() {
+    let dir = TempDir::new().unwrap();
+    helpers::init_store(dir.path());
+    write_embeddings_config(
+        dir.path(),
+        "[embeddings]\nprovider = \"nomic-embed-text\"\ndimensions = 768\nmax_tokens = 8192\n",
+    );
+
+    helpers::cmd()
+        .args([
+            "--dir",
+            dir.path().to_str().unwrap(),
+            "--embedding-backend",
+            "burn",
             "--format",
             "plain",
             "stats",
@@ -159,16 +183,16 @@ fn stats_embeddings_status_onnx_backend_model_missing() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "Not available (run 'engramdb init' to download model)",
+            "has no local model (it runs on Ollama)",
         ));
 }
 
 #[test]
-fn stats_embeddings_status_all_minilm_available_via_onnx() {
+fn stats_embeddings_status_all_minilm_available_on_the_local_engine() {
     let dir = TempDir::new().unwrap();
     helpers::init_store(dir.path());
     // The default all-MiniLM model is pre-staged in the test cache, so the
-    // ONNX-available branch ("Available (... via ONNX)") fires.
+    // local-engine branch fires.
     write_embeddings_config(dir.path(), "[embeddings]\nprovider = \"all-minilm\"\n");
 
     helpers::cmd()
@@ -176,14 +200,16 @@ fn stats_embeddings_status_all_minilm_available_via_onnx() {
             "--dir",
             dir.path().to_str().unwrap(),
             "--embedding-backend",
-            "onnx",
+            "burn",
             "--format",
             "plain",
             "stats",
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Available (all-minilm via ONNX)"));
+        .stdout(predicate::str::contains(
+            "Available (all-minilm on the local engine)",
+        ));
 }
 
 // Finding #7: `stats --json` must emit a single valid JSON document on stdout

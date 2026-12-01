@@ -35,9 +35,9 @@ re-exported from it).
 | Crate | Lib name | What lives there |
 |-------|----------|------------------|
 | `engram-types` | `engram_types` | Config + shared domain types. Leaf, no heavy deps — `cargo check -p engram-types` is ~seconds. |
-| `engram-onnx` | `engram_onnx` | `ort` execution-provider selection (CPU/CoreML/XNNPACK). Re-exported as `engramdb::onnx_ep`. |
+| `engram-burn` | `engram_burn` | The local inference engine: reads the ONNX model files and runs the MiniLM embedders, the NLI and reranker cross-encoders and T5 on its own kernels. Leaf; depends on no EngramDB crate. |
 | `engram-storage` | `engram_storage` | `MemoryStore`, LanceDB index, paths/registry, telemetry. Re-exported as `engramdb::storage` / `::telemetry`. |
-| `engram-models` | `engram_models` | `embeddings` / `nli` / `title` providers. Re-exported as `engramdb::embeddings` etc. |
+| `engram-models` | `engram_models` | `embeddings` / `nli` / `rerank` / `title` providers over `engram-burn` and Ollama, model download and integrity. Re-exported as `engramdb::embeddings` etc. |
 | `engram-test-support` | `engram_test_support` | The `#[ctor]` test-isolation arm (dev-only). |
 | `engramdb` (root) | `engramdb` | The core: `daemon`, `ops`, `retrieval`, `scope`, `scoring`, `search`. |
 | `engram-mcp` | `engram_mcp` | The `rmcp` MCP server surface. Depends on the core. |
@@ -85,14 +85,16 @@ re-exported from it).
 ```
 ├── lib.rs
 ├── embeddings/          # EmbeddingProvider trait + EmbeddingError
-│   ├── onnx.rs          # OnnxProvider via fastembed
+│   ├── burn.rs          # BurnProvider (local engine) + the model specs
 │   ├── ollama.rs        # OllamaProvider via reqwest (gated by `ollama` feature)
 │   ├── pool.rs          # provider session pooling
 │   └── chunking.rs      # chunk_text (sentence-boundary splitting with overlap)
 ├── nli/                 # NLI for contradiction detection
-│   ├── onnx.rs          # OnnxNliProvider (tokenizers + ort)
+│   ├── local.rs         # LocalNliProvider (local engine)
 │   └── challenge.rs     # challenge_memory, challenge_for_contradictions
-├── rerank.rs            # Reranker trait, RerankScore, LocalReranker (BGE/Jina) via fastembed
+├── rerank.rs            # Reranker trait, RerankScore, LocalReranker (jina turbo, local engine)
+├── hub.rs               # hub::fetch: offline check, model cache, integrity::verify
+├── integrity.rs         # SHA-256 digests of every built-in model file
 └── title/               # automatic memory title generation
     ├── keyword.rs       # RAKE keyword titles
     ├── t5.rs            # T5-based titles

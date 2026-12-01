@@ -1,47 +1,31 @@
 #!/usr/bin/env bash
-# Run a built `engramdb` binary through the paths that load an ONNX model and
-# fail if any of them kills the process.
+# Run a built `engramdb` binary through every path that loads a local model
+# and fail if any of them fails or kills the process.
 #
-#   smoke-no-runtime.sh <path-to-engramdb> [--require-missing-runtime] [<expected-version>]
+#   smoke-release.sh <path-to-engramdb> [<expected-version>]
 #
-# Why this exists. Under the default `load-dynamic` feature, `ort`'s own
-# loader panics when libonnxruntime is missing, and the release profile is
-# `panic = "abort"`. So a model loader that forgets the pre-flight probe
-# (`engram_models::ensure_onnx_runtime()`) does not degrade to keyword
-# search: it kills the process with SIGABRT. A dev-profile test cannot see
-# that (the panic unwinds, and tokio turns a panic inside `spawn_blocking`
-# into an error the caller handles), which is why this script is run against
-# a binary built with `panic = "abort"`: ci.yml's `missing-runtime` job, and
-# every release binary in release.yml.
+# Why this exists. The release profile is `panic = "abort"` and is built with
+# fat LTO, and the local inference engine (crates/engram-burn) picks its
+# kernels at run time from the CPU it runs on. A dev-profile test on one CI
+# runner sees neither. So release.yml runs this script against every release
+# binary, on its own target's runner.
 #
 # What it checks:
 #   - every command exits with a code from the short list it is allowed
 #     (so a signal, a panic's 101, or Windows' fast-fail code all fail it,
 #     whatever the platform reports them as);
-#   - with a missing runtime the documented fallback really happens: `add`
-#     stores the memory and `query` finds it by keyword;
+#   - the embedding model really loads on the local engine (`stats`), and the
+#     memory `add` stores is found again by `query` in both modes;
 #   - the config this script writes was accepted (a rejected config file is
 #     ignored with a warning, which would silently test the defaults).
 #
-# What it deliberately does NOT do:
-#   - set ENGRAMDB_OFFLINE or redirect the model cache. The loaders check
-#     "is the model cached?" right after the runtime probe, so with an empty
-#     cache and offline set, a loader that skipped the probe would stop at
-#     "not cached" and never reach `ort`. With the real cache, the only
-#     missing thing is the runtime.
-#
-# `--require-missing-runtime`: fail unless `doctor` reports the runtime as not
-# found, and unless the model loaders report it too. Without the flag a found
-# runtime is only a notice (a release runner may carry one), and the commands
-# must still succeed.
+# The models are downloaded into the runner's real model cache on first use.
 set -euo pipefail
 
 bin=""
-require_missing=0
 expected_version=""
 for arg in "$@"; do
   case "$arg" in
-    --require-missing-runtime) require_missing=1 ;;
     -*) echo "unknown option: $arg" >&2; exit 2 ;;
     *)
       if [ -z "$bin" ]; then bin=$arg
@@ -51,7 +35,7 @@ for arg in "$@"; do
   esac
 done
 if [ -z "$bin" ]; then
-  echo "usage: $0 <path-to-engramdb> [--require-missing-runtime] [<expected-version>]" >&2
+  echo "usage: $0 <path-to-engramdb> [<expected-version>]" >&2
   exit 2
 fi
 if [ ! -f "$bin" ]; then
@@ -73,18 +57,12 @@ export ENGRAMDB_CONFIG_DIR="$work/config"
 export ENGRAMDB_REGISTRY_PATH="$work/registry.json"
 export ENGRAMDB_IN_PROCESS=1
 export ENGRAMDB_DAEMON_SOCKET="$work/runtime/d.sock"
-# `auto` falls back to Ollama when ONNX is unavailable; `onnx` keeps every
-# attempt on the loader under test.
-export ENGRAMDB_EMBEDDING_BACKEND=onnx
+# `auto` falls back to Ollama when the local model fails to load; `burn` keeps
+# every attempt on the engine under test.
+export ENGRAMDB_EMBEDDING_BACKEND=burn
 export RUST_BACKTRACE=0
 export NO_COLOR=1
 unset ENGRAMDB_OFFLINE ENGRAMDB_MODEL_CACHE_DIR CLAUDE_SESSION_ID MCP_SESSION_ID
-
-if [ "$require_missing" = 1 ] && [ -n "${ORT_DYLIB_PATH:-}" ]; then
-  echo "::error::ORT_DYLIB_PATH is set ($ORT_DYLIB_PATH); the missing-runtime checks would not test anything." >&2
-  exit 1
-fi
-
 failures=0
 out="$work/stdout"
 err="$work/stderr"
@@ -117,7 +95,7 @@ run() {
     echo "    exit $code"
   else
     # 134 = SIGABRT (128 + 6): what `panic = "abort"` produces on Unix.
-    fail "\`engramdb $label\` exited $code (allowed: $allowed). A code of 134 or another value above 128 means the process was killed by a signal; with a missing ONNX Runtime that is a model loader that did not call ensure_onnx_runtime() first."
+    fail "\`engramdb $label\` exited $code (allowed: $allowed). A code of 134 or another value above 128 means the process was killed by a signal."
     echo "    stdout:"; sed 's/^/      /' "$out"
     echo "    stderr:"; sed 's/^/      /' "$err"
   fi
@@ -131,7 +109,7 @@ run() {
 
 cd "$work/project"
 
-# 1. Starts at all (no load-time dependency on the runtime), right version.
+# 1. Starts at all, and reports the right version.
 run "0" "--version" --version
 # `tr`: a Windows binary ends its lines with CR LF.
 version_line=$(head -n 1 "$out" | tr -d '\r')
@@ -140,27 +118,14 @@ if [ -n "$expected_version" ] && [ "$version_line" != "engramdb $expected_versio
   fail "--version printed '$version_line', expected 'engramdb $expected_version'"
 fi
 
-# 2. doctor reports instead of dying, with and without a store. Exit 1 is
-#    doctor's own "a check failed" (here: no store yet). The runtime row is
-#    only printed once a store exists, so it is read from the second run.
+# 2. doctor runs with and without a store. Exit 1 is doctor's own "a check
+#    failed" (here: no store yet).
 run "0 1" "doctor (before init)" --format plain doctor
 run "0" "init" --format plain init
 run "0 1" "doctor" --format plain doctor
-runtime_missing=0
-if grep -Eq 'ONNX Runtime.*not found' "$out"; then
-  runtime_missing=1
-  echo "    doctor: ONNX Runtime not found (the case under test)"
-else
-  if [ "$require_missing" = 1 ]; then
-    fail "doctor did not report the ONNX Runtime as not found; this run would not test the missing-runtime path."
-    sed 's/^/      /' "$out"
-  else
-    echo "::notice::an ONNX Runtime was found on this machine; the commands below ran with it, so this run did not exercise the missing-runtime fallback."
-  fi
-fi
 
-# 3. A store with every ONNX-backed subsystem switched on. Embeddings (the
-#    `onnx` backend forced above), the reranker and the T5 title model are on
+# 3. A store with every model-backed subsystem switched on. Embeddings (the
+#    `burn` backend forced above), the reranker and the T5 title model are on
 #    by default; NLI is the one that needs a config entry. All five fields are
 #    required by `NliConfig`; `run` fails if the file is rejected.
 cat >> .engramdb/config.toml <<'TOML'
@@ -182,13 +147,8 @@ if [ -z "$id" ]; then
   fail "add did not print 'Created memory <id>'"
   sed 's/^/      /' "$out"
 fi
-if [ "$runtime_missing" = 1 ] && ! grep -Eq 'ONNX Runtime.*not found' "$err"; then
-  fail "add did not report the missing runtime on stderr: no model loader reached the runtime probe, so this run tested nothing."
-  sed 's/^/      /' "$err"
-fi
-
 # 5. The read path: query embedding + reranker, in both modes. The memory
-#    must come back either way (keyword fallback when there are no vectors).
+#    must come back either way.
 for mode in filter rank; do
   run "0" "query --mode $mode" --format plain query --mode "$mode" zebrafish
   if ! grep -q 'zebrafish' "$out"; then
@@ -203,11 +163,15 @@ if [ -n "$id" ]; then
   run "0" "update" --format plain update "$id" -c "Run the zebrafish pipeline twice before every deploy."
 fi
 
-# 7. Rebuild paths. `--embeddings-only` refuses (exit 1) when no embedding
-#    provider is available; that is the documented behaviour, not a crash.
+# 7. Rebuild paths, and proof the embedding model loaded on the local engine
+#    (without it every check above passes on keyword search alone).
 run "0" "reindex" --format plain reindex
-run "0 1" "reindex --embeddings-only" --format plain reindex --embeddings-only
+run "0" "reindex --embeddings-only" --format plain reindex --embeddings-only
 run "0" "stats" --format plain stats
+if ! grep -q 'on the local engine' "$out"; then
+  fail "stats does not report the embedding model as available on the local engine"
+  sed 's/^/      /' "$out"
+fi
 run "0 1" "doctor (after add)" --format plain doctor
 
 # 8. The UserPromptSubmit hook loads the embedding model in the hook process
@@ -223,8 +187,4 @@ if [ "$failures" -gt 0 ]; then
   echo "::error::$failures smoke check(s) failed for $bin"
   exit 1
 fi
-if [ "$runtime_missing" = 1 ]; then
-  echo "OK: $bin starts, reports the missing ONNX Runtime and degrades without aborting."
-else
-  echo "OK: $bin runs every smoke command (with an ONNX Runtime present)."
-fi
+echo "OK: $bin runs every smoke command with its local models."
