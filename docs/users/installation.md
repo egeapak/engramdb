@@ -154,6 +154,7 @@ cargo build --release --no-default-features \
 | `load-dynamic` | **on** | Load ONNX Runtime at run time (`dlopen`). Nothing is required at build time, and the binary works against any installed runtime >= 1.24. |
 | `bundled-onnxruntime` | off | Download and statically link a prebuilt runtime — the historical default. **Not recommended**: that prebuilt mis-executes quantized models on AVX-512/AMX hosts. Kept for platforms with no packaged runtime and for hermetic builds. Needs `--no-default-features`. |
 | `ollama` | on | Adds the Ollama embedding backend (uses `reqwest`). To build without it, name the other default features, because `--no-default-features` alone also turns off ONNX: `cargo install --locked --git https://github.com/egeapak/engramdb engram-cli --no-default-features --features onnxruntime,load-dynamic`. |
+| `burn` | on | Adds the `burn` embedding backend: the uint8 MiniLM models on EngramDB's own Rust kernels (`crates/engram-burn`), no ONNX Runtime needed. See [embeddings.md](./embeddings.md#backends). |
 | `coreml` | off | Apple Core ML execution provider for ONNX models (Neural Engine / GPU). macOS only. |
 | `xnnpack` | off | XNNPACK CPU execution provider for ONNX. Useful for A/B benchmarking. Needs a runtime built with XNNPACK; does not build together with `bundled-onnxruntime`. |
 

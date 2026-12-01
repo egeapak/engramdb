@@ -3,6 +3,8 @@
 //! This module provides a trait-based interface for text embedding generation,
 //! along with an ONNX-based implementation using the fastembed crate.
 
+#[cfg(feature = "burn")]
+mod burn;
 mod chunking;
 #[cfg(feature = "ollama")]
 mod ollama;
@@ -10,6 +12,11 @@ mod ollama;
 mod onnx;
 mod pool;
 
+#[cfg(feature = "burn")]
+pub use burn::{
+    BurnModelSpec, BurnProvider, ALL_BURN_EMBEDDING_SPECS, BURN_ALL_MINILM_L12_U8,
+    BURN_ALL_MINILM_L6_U8,
+};
 pub use chunking::chunk_text;
 #[cfg(feature = "ollama")]
 pub use ollama::{

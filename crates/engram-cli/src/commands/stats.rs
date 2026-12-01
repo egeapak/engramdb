@@ -306,6 +306,19 @@ async fn print_embeddings_status(
     };
     let display_name = info.display_name;
 
+    // The Burn engine: same model files as ONNX, no fallback.
+    if backend == EmbeddingBackend::Burn {
+        match engramdb::ops::load_burn_embedding(model) {
+            Ok(()) => outln!(
+                formatter,
+                "Embeddings: Available ({} via Burn)",
+                display_name
+            ),
+            Err(e) => outln!(formatter, "Embeddings: Not available ({e})"),
+        }
+        return;
+    }
+
     // Check the local ONNX Runtime engine if this build has it and the backend
     // allows it.
     #[cfg(feature = "onnxruntime")]

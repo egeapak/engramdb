@@ -113,6 +113,10 @@ pub use usage::{
 pub use verify::{verify_memory, VerifyResult};
 
 use crate::embeddings::EmbeddingProvider;
+#[cfg(feature = "burn")]
+use crate::embeddings::{
+    BurnModelSpec, BurnProvider, BURN_ALL_MINILM_L12_U8, BURN_ALL_MINILM_L6_U8,
+};
 #[cfg(feature = "ollama")]
 use crate::embeddings::{
     OllamaModelSpec, OllamaProvider, ALL_MINILM, MXBAI_EMBED_LARGE, NOMIC_EMBED_TEXT,
@@ -281,6 +285,11 @@ struct ProviderSpecs {
     onnx: OnnxModelSpec,
     #[cfg(feature = "ollama")]
     ollama: OllamaModelSpec,
+    /// The Burn engine's model (`[embeddings].backend = "burn"`), for the
+    /// uint8 MiniLM rows only. `None` ⇒ the provider does not run on Burn
+    /// (embeddings disabled under that backend, never a substitute model).
+    #[cfg(feature = "burn")]
+    burn: Option<BurnModelSpec>,
     /// Rough download size of the ONNX model, for `init`'s progress line.
     approx_download: &'static str,
 }
@@ -353,6 +362,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: DEFAULT_ONNX_EMBEDDING,
             #[cfg(feature = "ollama")]
             ollama: ALL_MINILM,
+            #[cfg(feature = "burn")]
+            burn: Some(BURN_ALL_MINILM_L12_U8),
             approx_download: "~33MB",
         },
         "all-minilm-l6" => ProviderSpecs {
@@ -360,6 +371,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_ALL_MINILM_L6_U8,
             #[cfg(feature = "ollama")]
             ollama: ALL_MINILM,
+            #[cfg(feature = "burn")]
+            burn: Some(BURN_ALL_MINILM_L6_U8),
             approx_download: "~22MB",
         },
         "all-minilm-l12" => ProviderSpecs {
@@ -367,6 +380,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_ALL_MINILM_L12_U8,
             #[cfg(feature = "ollama")]
             ollama: ALL_MINILM,
+            #[cfg(feature = "burn")]
+            burn: Some(BURN_ALL_MINILM_L12_U8),
             approx_download: "~33MB",
         },
         // The signed-int8 exports. Kept selectable so an existing store can
@@ -379,6 +394,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_ALL_MINILM_L12_Q,
             #[cfg(feature = "ollama")]
             ollama: ALL_MINILM,
+            #[cfg(feature = "burn")]
+            burn: None,
             approx_download: "~33MB",
         },
         "all-minilm-l6-int8" => ProviderSpecs {
@@ -386,6 +403,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_ALL_MINILM_Q,
             #[cfg(feature = "ollama")]
             ollama: ALL_MINILM,
+            #[cfg(feature = "burn")]
+            burn: None,
             approx_download: "~22MB",
         },
         // fp32: bit-exact like uint8, but 4x the disk and ~1.4x the latency.
@@ -394,6 +413,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_ALL_MINILM_L12,
             #[cfg(feature = "ollama")]
             ollama: ALL_MINILM,
+            #[cfg(feature = "burn")]
+            burn: None,
             approx_download: "~127MB",
         },
         "nomic-embed-text" => ProviderSpecs {
@@ -401,6 +422,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_NOMIC_EMBED_TEXT,
             #[cfg(feature = "ollama")]
             ollama: NOMIC_EMBED_TEXT,
+            #[cfg(feature = "burn")]
+            burn: None,
             approx_download: "~270MB",
         },
         "mxbai-embed-large" => ProviderSpecs {
@@ -408,6 +431,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_MXBAI_EMBED_LARGE,
             #[cfg(feature = "ollama")]
             ollama: MXBAI_EMBED_LARGE,
+            #[cfg(feature = "burn")]
+            burn: None,
             approx_download: "~650MB",
         },
         // The quantized 1024-dim family. Selectable, never a default: each is
@@ -419,6 +444,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_MXBAI_EMBED_LARGE_Q,
             #[cfg(feature = "ollama")]
             ollama: MXBAI_EMBED_LARGE,
+            #[cfg(feature = "burn")]
+            burn: None,
             approx_download: "~337MB",
         },
         "bge-large-en-q" => ProviderSpecs {
@@ -426,6 +453,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_BGE_LARGE_EN_Q,
             #[cfg(feature = "ollama")]
             ollama: MXBAI_EMBED_LARGE,
+            #[cfg(feature = "burn")]
+            burn: None,
             approx_download: "~638MB",
         },
         "gte-large-en-q" => ProviderSpecs {
@@ -433,10 +462,38 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_GTE_LARGE_EN_Q,
             #[cfg(feature = "ollama")]
             ollama: MXBAI_EMBED_LARGE,
+            #[cfg(feature = "burn")]
+            burn: None,
             approx_download: "~446MB",
         },
         _ => return None,
     })
+}
+
+/// The Burn engine's model for a configured `provider` string: the `burn`
+/// column of [`provider_specs`].
+#[cfg(feature = "burn")]
+fn burn_spec(provider: &str) -> Option<BurnModelSpec> {
+    provider_specs(provider)?.burn
+}
+
+/// Loads `provider` on the Burn engine once, downloading its files unless
+/// offline: what `init` warms and `stats` reports for `backend = "burn"`.
+/// Errors when the provider has no Burn model or the engine is not
+/// compiled in.
+pub fn load_burn_embedding(provider: &str) -> anyhow::Result<()> {
+    #[cfg(feature = "burn")]
+    {
+        let spec = burn_spec(provider).ok_or_else(|| {
+            anyhow::anyhow!("embedding model '{provider}' is not available on the 'burn' backend")
+        })?;
+        BurnProvider::with_model(spec, Some(1)).map(|_| ())
+    }
+    #[cfg(not(feature = "burn"))]
+    {
+        let _ = provider;
+        anyhow::bail!("embedding backend 'burn' selected but the Burn engine is not compiled in")
+    }
 }
 
 /// The embedding fingerprint `config` *would* produce, computed WITHOUT
@@ -453,6 +510,22 @@ pub fn expected_embedding_fingerprint(config: &EngramConfig) -> Option<Embedding
     let backend = resolve_backend(config.embeddings.backend, None);
     let specs = provider_specs(config.embeddings.provider.as_str())?;
     let composition = config.embeddings.composition_id();
+
+    // The Burn engine records the model's id (the ONNX spec's), so a store
+    // can switch engines without a reindex.
+    if backend == EmbeddingBackend::Burn {
+        #[cfg(feature = "burn")]
+        {
+            let spec = burn_spec(config.embeddings.provider.as_str())?;
+            return Some(EmbeddingFingerprint {
+                model: spec.model_id(),
+                dimensions: spec.dimensions,
+                composition,
+            });
+        }
+        #[cfg(not(feature = "burn"))]
+        return None;
+    }
 
     // Explicit Ollama.
     #[cfg(feature = "ollama")]
@@ -639,6 +712,25 @@ fn resolve_provider(
         return None;
     };
 
+    // Explicit Burn backend: no fallback, like explicit ONNX.
+    if backend == EmbeddingBackend::Burn {
+        #[cfg(feature = "burn")]
+        {
+            let Some(spec) = burn_spec(model) else {
+                eprintln!("Warning: embedding model '{model}' is not available on the 'burn' backend, embeddings disabled");
+                return None;
+            };
+            return BurnProvider::try_with_model(spec, intra_threads).map(|p| Arc::new(p) as _);
+        }
+        #[cfg(not(feature = "burn"))]
+        {
+            eprintln!(
+                "Warning: embedding backend 'burn' selected but the Burn engine is not compiled in"
+            );
+            return None;
+        }
+    }
+
     // Explicit Ollama backend.
     if backend == EmbeddingBackend::Ollama {
         #[cfg(feature = "ollama")]
@@ -697,6 +789,15 @@ fn resolve_provider(
 pub fn cached_onnx_embedding_provider(
     config: &crate::types::EngramConfig,
 ) -> Option<Arc<dyn EmbeddingProvider>> {
+    if resolve_backend(config.embeddings.backend, None) == EmbeddingBackend::Burn {
+        #[cfg(feature = "burn")]
+        {
+            let spec = burn_spec(config.embeddings.provider.as_str()).filter(|s| s.is_cached())?;
+            return BurnProvider::try_with_model(spec, None).map(|p| Arc::new(p) as _);
+        }
+        #[cfg(not(feature = "burn"))]
+        return None;
+    }
     #[cfg(feature = "onnxruntime")]
     {
         let specs = provider_specs(config.embeddings.provider.as_str())?;
@@ -714,8 +815,9 @@ pub fn cached_onnx_embedding_provider(
 }
 
 /// Whether `config`'s embedding model can be loaded locally without a
-/// download or an Ollama fallback: ONNX Runtime is compiled in, the resolved
-/// backend is not Ollama, and the model files are already in the cache.
+/// download or an Ollama fallback: the resolved backend's engine (ONNX Runtime,
+/// or Burn for `backend = "burn"`) is compiled in, the backend is not Ollama,
+/// and the model files are already in the cache.
 ///
 /// The daemon's UserPromptSubmit path uses this to decide whether warming
 /// the model in the background is worth starting.
@@ -723,6 +825,12 @@ pub fn onnx_embedding_cached(
     config: &crate::types::EngramConfig,
     backend: crate::types::EmbeddingBackend,
 ) -> bool {
+    if backend == EmbeddingBackend::Burn {
+        #[cfg(feature = "burn")]
+        return burn_spec(config.embeddings.provider.as_str()).is_some_and(|s| s.is_cached());
+        #[cfg(not(feature = "burn"))]
+        return false;
+    }
     #[cfg(feature = "onnxruntime")]
     {
         if backend == crate::types::EmbeddingBackend::Ollama {
@@ -1130,6 +1238,18 @@ mod tests {
             assert_eq!(_specs.onnx.dimensions, *width, "{name} (onnx)");
             #[cfg(feature = "ollama")]
             assert_eq!(_specs.ollama.dimensions, *width, "{name} (ollama)");
+            // A Burn row runs the ONNX row's own files and records its id,
+            // so the two backends share vectors without a reindex.
+            #[cfg(all(feature = "burn", feature = "onnxruntime"))]
+            if let Some(b) = _specs.burn {
+                let o = _specs.onnx;
+                let file = o.hf_override.expect("a Burn row needs the ONNX row's file");
+                assert_eq!(b.name, o.name, "{name} (burn id)");
+                assert_eq!(b.repo, file.repo, "{name} (burn repo)");
+                assert_eq!(b.model_file, file.model_file, "{name} (burn file)");
+                assert_eq!(b.dimensions, o.dimensions, "{name} (burn width)");
+                assert_eq!(b.max_tokens, o.max_tokens, "{name} (burn max tokens)");
+            }
             let _ = width;
         }
         assert_eq!(
@@ -1193,6 +1313,26 @@ mod tests {
             assert_eq!(fp.model, format!("onnx/{}", spec.name));
             assert_eq!(fp.dimensions, spec.dimensions);
         }
+    }
+
+    /// The Burn engine runs the same model files as the ONNX spec and
+    /// records the same id, so switching engines needs no reindex; a
+    /// provider Burn cannot run has no fingerprint rather than a stand-in.
+    #[cfg(all(feature = "burn", feature = "onnxruntime"))]
+    #[test]
+    fn the_burn_backend_records_the_onnx_fingerprint() {
+        for name in ["onnx", "all-minilm", "all-minilm-l12", "all-minilm-l6"] {
+            let mut burn = onnx_config(name);
+            burn.embeddings.backend = EmbeddingBackend::Burn;
+            assert_eq!(
+                expected_embedding_fingerprint(&burn),
+                expected_embedding_fingerprint(&onnx_config(name)),
+                "{name}"
+            );
+        }
+        let mut other = onnx_config("nomic-embed-text");
+        other.embeddings.backend = EmbeddingBackend::Burn;
+        assert!(expected_embedding_fingerprint(&other).is_none());
     }
 
     #[test]

@@ -57,12 +57,14 @@ name = "engramdb"
 path = "src/lib.rs"
 
 [features]
-default = ["onnxruntime", "load-dynamic", "ollama"]
+default = ["onnxruntime", "load-dynamic", "ollama", "burn"]
 # ONNX Runtime stack (`ort` + `fastembed` + the `engram-onnx` EP wiring). On by
 # default. With it off, embeddings use Ollama and NLI, reranking and T5 titling
 # compile out.
 onnxruntime = ["engram-models/onnxruntime", "dep:engram-onnx"]
 ollama = ["reqwest", "engram-models/ollama"]
+# The `engram-burn` embedding engine (`[embeddings].backend = "burn"`).
+burn = ["engram-models/burn"]
 # Apple Core ML (GPU / Neural Engine) acceleration for all ONNX models.
 # Enable on macOS only: `cargo build --features coreml`. Off by default so
 # the Linux/CI build and prebuilt-binary download are unchanged. Forwarded to

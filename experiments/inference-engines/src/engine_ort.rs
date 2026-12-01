@@ -16,8 +16,14 @@ pub struct OrtEngine {
 
 impl OrtEngine {
     pub fn load(model: &Path, threads: Option<usize>) -> Result<Self> {
+        let level = match std::env::var("ORT_OPT_LEVEL").as_deref() {
+            Ok("0") => GraphOptimizationLevel::Disable,
+            Ok("1") => GraphOptimizationLevel::Level1,
+            Ok("2") => GraphOptimizationLevel::Level2,
+            _ => GraphOptimizationLevel::Level3,
+        };
         let mut builder = Session::builder()?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .with_optimization_level(level)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         if let Some(n) = threads {
             builder = builder
