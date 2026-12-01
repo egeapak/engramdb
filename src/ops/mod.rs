@@ -285,6 +285,11 @@ struct ProviderSpecs {
     onnx: OnnxModelSpec,
     #[cfg(feature = "ollama")]
     ollama: OllamaModelSpec,
+    /// The Burn engine's model (`[embeddings].backend = "burn"`), for the
+    /// uint8 MiniLM rows only. `None` ⇒ the provider does not run on Burn
+    /// (embeddings disabled under that backend, never a substitute model).
+    #[cfg(feature = "burn")]
+    burn: Option<BurnModelSpec>,
     /// Rough download size of the ONNX model, for `init`'s progress line.
     approx_download: &'static str,
 }
@@ -357,6 +362,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: DEFAULT_ONNX_EMBEDDING,
             #[cfg(feature = "ollama")]
             ollama: ALL_MINILM,
+            #[cfg(feature = "burn")]
+            burn: Some(BURN_ALL_MINILM_L12_U8),
             approx_download: "~33MB",
         },
         "all-minilm-l6" => ProviderSpecs {
@@ -364,6 +371,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_ALL_MINILM_L6_U8,
             #[cfg(feature = "ollama")]
             ollama: ALL_MINILM,
+            #[cfg(feature = "burn")]
+            burn: Some(BURN_ALL_MINILM_L6_U8),
             approx_download: "~22MB",
         },
         "all-minilm-l12" => ProviderSpecs {
@@ -371,6 +380,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_ALL_MINILM_L12_U8,
             #[cfg(feature = "ollama")]
             ollama: ALL_MINILM,
+            #[cfg(feature = "burn")]
+            burn: Some(BURN_ALL_MINILM_L12_U8),
             approx_download: "~33MB",
         },
         // The signed-int8 exports. Kept selectable so an existing store can
@@ -383,6 +394,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_ALL_MINILM_L12_Q,
             #[cfg(feature = "ollama")]
             ollama: ALL_MINILM,
+            #[cfg(feature = "burn")]
+            burn: None,
             approx_download: "~33MB",
         },
         "all-minilm-l6-int8" => ProviderSpecs {
@@ -390,6 +403,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_ALL_MINILM_Q,
             #[cfg(feature = "ollama")]
             ollama: ALL_MINILM,
+            #[cfg(feature = "burn")]
+            burn: None,
             approx_download: "~22MB",
         },
         // fp32: bit-exact like uint8, but 4x the disk and ~1.4x the latency.
@@ -398,6 +413,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_ALL_MINILM_L12,
             #[cfg(feature = "ollama")]
             ollama: ALL_MINILM,
+            #[cfg(feature = "burn")]
+            burn: None,
             approx_download: "~127MB",
         },
         "nomic-embed-text" => ProviderSpecs {
@@ -405,6 +422,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_NOMIC_EMBED_TEXT,
             #[cfg(feature = "ollama")]
             ollama: NOMIC_EMBED_TEXT,
+            #[cfg(feature = "burn")]
+            burn: None,
             approx_download: "~270MB",
         },
         "mxbai-embed-large" => ProviderSpecs {
@@ -412,6 +431,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_MXBAI_EMBED_LARGE,
             #[cfg(feature = "ollama")]
             ollama: MXBAI_EMBED_LARGE,
+            #[cfg(feature = "burn")]
+            burn: None,
             approx_download: "~650MB",
         },
         // The quantized 1024-dim family. Selectable, never a default: each is
@@ -423,6 +444,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_MXBAI_EMBED_LARGE_Q,
             #[cfg(feature = "ollama")]
             ollama: MXBAI_EMBED_LARGE,
+            #[cfg(feature = "burn")]
+            burn: None,
             approx_download: "~337MB",
         },
         "bge-large-en-q" => ProviderSpecs {
@@ -430,6 +453,8 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_BGE_LARGE_EN_Q,
             #[cfg(feature = "ollama")]
             ollama: MXBAI_EMBED_LARGE,
+            #[cfg(feature = "burn")]
+            burn: None,
             approx_download: "~638MB",
         },
         "gte-large-en-q" => ProviderSpecs {
@@ -437,24 +462,19 @@ fn provider_specs(provider: &str) -> Option<ProviderSpecs> {
             onnx: ONNX_GTE_LARGE_EN_Q,
             #[cfg(feature = "ollama")]
             ollama: MXBAI_EMBED_LARGE,
+            #[cfg(feature = "burn")]
+            burn: None,
             approx_download: "~446MB",
         },
         _ => return None,
     })
 }
 
-/// The Burn engine's model for a configured `provider` string: the column of
-/// the [`provider_specs`] table for `[embeddings].backend = "burn"`, kept
-/// beside it because only the uint8 MiniLM rows have one. `None` ⇒ the
-/// provider does not run on Burn (embeddings disabled under that backend,
-/// never a substitute model).
+/// The Burn engine's model for a configured `provider` string: the `burn`
+/// column of [`provider_specs`].
 #[cfg(feature = "burn")]
 fn burn_spec(provider: &str) -> Option<BurnModelSpec> {
-    match provider {
-        "onnx" | "all-minilm" | "all-minilm-l12" => Some(BURN_ALL_MINILM_L12_U8),
-        "all-minilm-l6" => Some(BURN_ALL_MINILM_L6_U8),
-        _ => None,
-    }
+    provider_specs(provider)?.burn
 }
 
 /// Loads `provider` on the Burn engine once, downloading its files unless
@@ -1218,6 +1238,18 @@ mod tests {
             assert_eq!(_specs.onnx.dimensions, *width, "{name} (onnx)");
             #[cfg(feature = "ollama")]
             assert_eq!(_specs.ollama.dimensions, *width, "{name} (ollama)");
+            // A Burn row runs the ONNX row's own files and records its id,
+            // so the two backends share vectors without a reindex.
+            #[cfg(all(feature = "burn", feature = "onnxruntime"))]
+            if let Some(b) = _specs.burn {
+                let o = _specs.onnx;
+                let file = o.hf_override.expect("a Burn row needs the ONNX row's file");
+                assert_eq!(b.name, o.name, "{name} (burn id)");
+                assert_eq!(b.repo, file.repo, "{name} (burn repo)");
+                assert_eq!(b.model_file, file.model_file, "{name} (burn file)");
+                assert_eq!(b.dimensions, o.dimensions, "{name} (burn width)");
+                assert_eq!(b.max_tokens, o.max_tokens, "{name} (burn max tokens)");
+            }
             let _ = width;
         }
         assert_eq!(

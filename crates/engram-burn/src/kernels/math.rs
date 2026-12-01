@@ -71,18 +71,24 @@ macro_rules! multiversion {
 }
 pub(crate) use multiversion;
 
-/// 2 = AVX-512, 1 = AVX2 + FMA, 0 = baseline. Read once.
+/// 2 = AVX-512 (+ the AVX2 set), 1 = AVX2 + FMA + BMI2, 0 = baseline. Read
+/// once.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn level() -> u8 {
     use std::sync::OnceLock;
     static LEVEL: OnceLock<u8> = OnceLock::new();
     *LEVEL.get_or_init(|| {
         let forced = std::env::var("ENGRAMDB_BURN_ISA").ok();
-        let v4 = is_x86_feature_detected!("avx512f")
+        // Every feature the copies in `multiversion!` enable is checked: a
+        // VM can hide one (BMI2, say) while showing the rest.
+        let v3 = is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("bmi2");
+        let v4 = v3
+            && is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512dq")
             && is_x86_feature_detected!("avx512vl");
-        let v3 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
         match forced.as_deref() {
             Some("scalar") => 0,
             Some("avx2") => u8::from(v3),

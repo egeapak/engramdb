@@ -119,9 +119,28 @@ impl Bert {
         let kp_max = pad_k(inter_n.max(h));
 
         let mut x2 = vec![0f32; m * h];
-        let (mut q, mut k, mut v) = (vec![0f32; m * h], vec![0f32; m * h], vec![0f32; m * h]);
-        let (mut ctx, mut tmp) = (vec![0f32; m * h], vec![0f32; m * h]);
-        let mut inter = vec![0f32; m * inter_n];
+        // One area holds Q, K, V and the attention context, then the
+        // feed-forward's intermediate activations, then the multiply
+        // outputs that feed each residual LayerNorm (`tmp`). Their lives do
+        // not overlap: the context and the intermediate activations are dead
+        // once quantized into `qa`, and Q, K and V once attention is done.
+        // This halves a run's buffers (10 → 5 `[m, hidden]` f32 tensors for
+        // MiniLM).
+        let mut work = vec![0f32; (4 * m * h).max(m * inter_n)];
+        let w = work.as_mut_ptr();
+        // SAFETY: every range is inside `work`, which outlives the pass; the
+        // steps that write one view and read another are separated by
+        // barriers, as for any other buffer.
+        let (q, k, v, ctx, inter, tmp) = unsafe {
+            (
+                Shared::from_raw(w, m * h),
+                Shared::from_raw(w.add(m * h), m * h),
+                Shared::from_raw(w.add(2 * m * h), m * h),
+                Shared::from_raw(w.add(3 * m * h), m * h),
+                Shared::from_raw(w, m * inter_n),
+                Shared::from_raw(w, m * h),
+            )
+        };
         let mut qa = vec![0u8; m * kp_max];
         let mut row_sums = vec![0i32; m];
         let mut row_q = vec![
@@ -136,12 +155,12 @@ impl Bert {
         let b = Bufs {
             x: Shared::new(x),
             x2: Shared::new(&mut x2),
-            q: Shared::new(&mut q),
-            k: Shared::new(&mut k),
-            v: Shared::new(&mut v),
-            ctx: Shared::new(&mut ctx),
-            tmp: Shared::new(&mut tmp),
-            inter: Shared::new(&mut inter),
+            q,
+            k,
+            v,
+            ctx,
+            tmp,
+            inter,
             qa: Shared::new(&mut qa),
             row_sums: Shared::new(&mut row_sums),
             row_q: Shared::new(&mut row_q),

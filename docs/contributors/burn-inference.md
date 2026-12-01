@@ -22,6 +22,9 @@ never falls back to another model or to ONNX Runtime.
 The engine reads the same files from the same model cache as the ONNX
 Runtime path, verifies them with `integrity::verify`, and records the same
 model id. A store can switch between `onnx` and `burn` without a reindex.
+Because the id (and so the embed digest) is the same, a plain `reindex`
+after a switch re-embeds nothing. To make every vector of a store come from
+one engine, run `engramdb reindex --embeddings-only --force`.
 The reason: the id names the model, and the vectors differ from ONNX
 Runtime's only by quantization rounding, by about as much as ONNX Runtime's
 own vectors differ between batch sizes (see "Agreement" below).
@@ -45,7 +48,19 @@ own vectors differ between batch sizes (see "Agreement" below).
   without padding rows. Each text gets its own quantization range, so a
   text's vector is the same alone and in any batch, and the work grows with
   the total token count, not with batch size × longest text. A run holds at
-  most `MAX_TOKENS_PER_RUN` (2048) tokens, about 20 MiB of buffers.
+  most `MAX_TOKENS_PER_RUN` (2048) tokens, about 18 MiB of buffers. The
+  output stays packed: pooling reads each text's rows, so no
+  `[batch, longest, hidden]` copy is made.
+- **Shared run buffers**: Q, K, V, the attention context, the feed-forward
+  activations and the residual inputs live in one area, because their lives
+  do not overlap (see "Memory" below).
+- **Streaming load** (`onnx.rs`): the file is read through a 64 KiB buffer.
+  A tensor over 64 KiB stays in the file until its loader asks for it, so a
+  load holds the packed weights plus one tensor, not the whole file and a
+  decoded copy of it.
+- **Shape checks**: every weight's shape is checked against `config.json`
+  at load, because the kernels write through raw pointers into buffers
+  sized from the config.
 - **Fused steps**: bias + GELU in the matrix multiply's epilogue,
   residual add + layer norm in one pass, attention per head with the
   softmax inside (`kernels/attention.rs`, register-blocked for head size 32).
@@ -98,8 +113,8 @@ AMX for its uint8 multiplies on this machine too.
 | Document p50 / p95 | 10.9–12.0 / 21.0–23.7 ms | 14.7–14.8 / 20.5–21.0 ms |
 | Batch of 16 documents p50 | 158–169 ms | 345–363 ms |
 | Whole corpus, batches of 16 | 89–103 docs/s | 45–47 docs/s |
-| RSS after load | 69 MiB | 87–88 MiB |
-| Peak RSS | 100 MiB | 503–504 MiB |
+| RSS after load | 48 MiB | 87–88 MiB |
+| Peak RSS | 80 MiB | 503–504 MiB |
 
 So: about 2× faster for a query and for batches, about 1.3× faster for one
 document, a quarter less memory after load, and a fifth of the peak. The
@@ -119,6 +134,45 @@ Not measured: speed on AVX2-only and ARM CPUs. On this machine the forced AVX2
 kernel takes about 2.6–3.1 ms per query, slower than ONNX Runtime with AMX;
 an AVX2 host's ONNX Runtime would also use AVX2, so that comparison has to
 be made on such a host.
+
+## Memory
+
+`examples/mem_profile.rs` prints RSS, its heap part and the peak after each
+stage (`cargo run --release -p engram-burn --example mem_profile`; `DUMP=`
+writes every vector, to check a change leaves them bit-identical). In MiB,
+same 4 vCPU host:
+
+| Stage | Before | After |
+|---|---:|---:|
+| Load: peak | 72 | 41 (encoder) / 46 (with tokenizer) |
+| Embedder loaded (RSS) | 69–74 | 46–48 |
+| Peak over the eval corpus and a 64-text call | 100 | 70–71 |
+| Harness: RSS after load / peak | 69 / 100 | 48 / 80 |
+
+Three changes, each measured alone, vectors bit-identical after each:
+
+1. **One area for the run buffers.** The pass used ten `[tokens, hidden]`
+   f32 tensors; now five. Q, K, V and the context take four slices of one
+   area; the feed-forward activations (`[tokens, 4 × hidden]`) reuse the
+   whole area, because Q, K, V and the context are dead by then and the
+   context is already quantized into `qa`; the multiply output that feeds
+   each residual LayerNorm (`tmp`) reuses the first slice. Peak over the
+   corpus: 100.7 → 86.0. The views come from one raw pointer
+   (`Shared::from_raw`), so no borrow of the area invalidates another.
+2. **Streaming load.** Before, the whole 33 MB file was read, every
+   initializer copied out of it, and each copied again before packing. Now
+   large tensors are read on demand. Load peak: 72 → 41.
+3. **Packed output.** `forward_rows` returns the packed rows and the pooling
+   reads them, instead of a zero-padded `[batch, longest, hidden]` copy. On
+   the eval corpus this changes little; it bounds the case the review found:
+   one long text plus many short ones in one run.
+
+What is left: the packed weights (~21 MiB) and the uint8 word table
+(~11.7 MiB) are the encoder's 40 MiB; the tokenizer adds ~5 MiB. Between
+calls, glibc keeps freed run buffers in the heap once its dynamic mmap
+threshold has risen (RSS settles ~20 MiB above the loaded figure in a
+long-lived process); the daemon fixes the threshold (`fix_mmap_threshold`),
+which returns them.
 
 ## Changes that paid, in order
 

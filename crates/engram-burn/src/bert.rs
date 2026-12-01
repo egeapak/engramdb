@@ -191,6 +191,18 @@ impl Linear {
     fn is_quant(&self) -> bool {
         matches!(self, Self::Quant { .. })
     }
+
+    /// `(inputs, outputs)`.
+    fn shape(&self) -> (usize, usize) {
+        match self {
+            Self::Quant { w, .. } => (w.k, w.n),
+            #[cfg(feature = "fp32-reference")]
+            Self::F32 { w, .. } => {
+                let [k, n] = w.dims();
+                (k, n)
+            }
+        }
+    }
 }
 
 struct LayerNorm {
@@ -224,6 +236,81 @@ impl LayerNorm {
     fn forward(&self, x: Tensor<2>, eps: f64) -> Tensor<2> {
         module::layer_norm(x, self.gamma.clone(), Some(self.beta.clone()), eps)
     }
+}
+
+/// Each sequence's length under a right-padded `[batch, seq]` mask.
+fn right_padded_lens(batch: usize, seq: usize, mask: &[u32]) -> Result<Vec<usize>> {
+    let mut lens = Vec::with_capacity(batch);
+    for row in mask.chunks_exact(seq.max(1)).take(batch) {
+        let len = row.iter().take_while(|&&v| v != 0).count();
+        if row[len..].iter().any(|&v| v != 0) {
+            bail!("attention mask is not right-padded");
+        }
+        lens.push(len);
+    }
+    // `seq == 0`: every sequence is empty.
+    lens.resize(batch, 0);
+    Ok(lens)
+}
+
+/// Checks every weight's shape against `config.json`. The forward pass sizes
+/// its buffers from the config and the kernels write each multiply's output
+/// through a raw pointer, so a model file whose shapes disagree with its
+/// config must fail here, not write past a buffer.
+fn check_shapes(
+    config: &BertConfig,
+    tables: [&Table; 3],
+    emb_norm: &LayerNorm,
+    layers: &[Layer],
+) -> Result<()> {
+    let (h, ff) = (config.hidden_size, config.intermediate_size);
+    if layers.len() != config.num_hidden_layers {
+        bail!(
+            "{} layers in the model, {} in config.json",
+            layers.len(),
+            config.num_hidden_layers
+        );
+    }
+    for t in tables {
+        let dim = match t {
+            Table::Quant { dim, .. } | Table::F32 { dim, .. } => *dim,
+        };
+        if dim != h || t.rows() == 0 {
+            bail!("embedding table of width {dim} for hidden size {h}");
+        }
+    }
+    let norm = |n: &LayerNorm, what: &str| {
+        if n.g.len() != h || n.b.len() != h {
+            bail!(
+                "{what} has {} / {} values for hidden size {h}",
+                n.g.len(),
+                n.b.len()
+            );
+        }
+        Ok(())
+    };
+    norm(emb_norm, "embedding LayerNorm")?;
+    for (i, l) in layers.iter().enumerate() {
+        let linears = [
+            (&l.query, (h, h), "query"),
+            (&l.key, (h, h), "key"),
+            (&l.value, (h, h), "value"),
+            (&l.attn_out, (h, h), "attention output"),
+            (&l.inter, (h, ff), "intermediate"),
+            (&l.out, (ff, h), "output"),
+        ];
+        for (lin, want, what) in linears {
+            if lin.shape() != want {
+                bail!(
+                    "layer {i} {what}: weight {:?}, config.json says {want:?}",
+                    lin.shape()
+                );
+            }
+        }
+        norm(&l.attn_norm, "attention LayerNorm")?;
+        norm(&l.out_norm, "output LayerNorm")?;
+    }
+    Ok(())
 }
 
 struct Layer {
@@ -305,6 +392,7 @@ impl Bert {
                 out_norm: LayerNorm::load(g, &format!("{h}output.LayerNorm"))?,
             });
         }
+        check_shapes(&config, [&word, &position, &token_type], &emb_norm, &layers)?;
         let team = Team::new(Team::default_threads());
         Ok(Self {
             config,
@@ -365,6 +453,47 @@ impl Bert {
         self.forward_reference(batch, seq, input_ids, type_ids, mask)
     }
 
+    /// Like [`Bert::forward`], but returns only each sequence's unmasked
+    /// rows, packed: `(rows, start)` with sequence `b` at rows
+    /// `start[b]..start[b + 1]` of `[Σ lens, hidden]`. The uint8 path
+    /// produces this layout itself, so no `[batch, seq, hidden]` copy is
+    /// made: one long text in a batch of short ones does not multiply the
+    /// output by the batch size. The mask must be right-padded.
+    pub fn forward_rows(
+        &self,
+        batch: usize,
+        seq: usize,
+        input_ids: &[u32],
+        type_ids: &[u32],
+        mask: &[u32],
+    ) -> Result<(Vec<f32>, Vec<usize>)> {
+        if self.all_quant() {
+            let m = batch * seq;
+            if input_ids.len() != m || type_ids.len() != m || mask.len() != m {
+                bail!("input length does not match [{batch}, {seq}]");
+            }
+            if seq > self.position.rows() {
+                bail!(
+                    "sequence of {seq} tokens exceeds {} positions",
+                    self.position.rows()
+                );
+            }
+            let (x, pack) = self.run_packed(batch, seq, input_ids, type_ids, mask)?;
+            return Ok((x, pack.start));
+        }
+        let h = self.config.hidden_size;
+        let padded = self.forward(batch, seq, input_ids, type_ids, mask)?;
+        let lens = right_padded_lens(batch, seq, mask)?;
+        let mut start = Vec::with_capacity(batch + 1);
+        let mut rows = Vec::with_capacity(lens.iter().sum::<usize>() * h);
+        start.push(0);
+        for (b, &len) in lens.iter().enumerate() {
+            rows.extend_from_slice(&padded[b * seq * h..(b * seq + len) * h]);
+            start.push(start[b] + len);
+        }
+        Ok((rows, start))
+    }
+
     /// The fp32 path on Burn's tensor API: the reference the uint8 path and
     /// ONNX Runtime are compared against.
     #[cfg(feature = "fp32-reference")]
@@ -416,24 +545,31 @@ impl Bert {
         mask: &[u32],
     ) -> Result<Vec<f32>> {
         let h = self.config.hidden_size;
-        let mut lens = Vec::with_capacity(batch);
-        for row in mask.chunks_exact(seq.max(1)).take(batch) {
-            let len = row.iter().take_while(|&&v| v != 0).count();
-            if row[len..].iter().any(|&v| v != 0) {
-                bail!("attention mask is not right-padded");
-            }
-            lens.push(len);
+        let (x, pack) = self.run_packed(batch, seq, input_ids, type_ids, mask)?;
+        let mut out = vec![0f32; batch * seq * h];
+        for b in 0..batch {
+            let src = &x[pack.start[b] * h..pack.start[b + 1] * h];
+            out[b * seq * h..b * seq * h + src.len()].copy_from_slice(src);
         }
+        Ok(out)
+    }
+
+    /// The uint8 forward pass on the packed rows: returns them with the
+    /// packing.
+    fn run_packed(
+        &self,
+        batch: usize,
+        seq: usize,
+        input_ids: &[u32],
+        type_ids: &[u32],
+        mask: &[u32],
+    ) -> Result<(Vec<f32>, fast::Packing)> {
+        let lens = right_padded_lens(batch, seq, mask)?;
         let pack = fast::Packing::new(&lens);
         let mut x =
             crate::profile::stage(0, || self.embed_tokens(seq, input_ids, type_ids, &lens))?;
         self.forward_team(&self.team, &mut x, &pack);
-        let mut out = vec![0f32; batch * seq * h];
-        for (b, &len) in lens.iter().enumerate() {
-            let src = &x[pack.start[b] * h..(pack.start[b] + len) * h];
-            out[b * seq * h..(b * seq + len) * h].copy_from_slice(src);
-        }
-        Ok(out)
+        Ok((x, pack))
     }
 
     /// Word + token-type + position embeddings of the first `lens[b]` tokens

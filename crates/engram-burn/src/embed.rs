@@ -118,46 +118,39 @@ impl Embedder {
             types[b * seq..b * seq + n].copy_from_slice(e.get_type_ids());
             mask[b * seq..b * seq + n].copy_from_slice(e.get_attention_mask());
         }
-        let hidden = self.bert.forward(batch, seq, &ids, &types, &mask)?;
-        Ok(pool(
-            &hidden,
-            batch,
-            seq,
-            self.dimensions(),
-            &mask,
-            self.pooling,
-        ))
+        let (rows, start) = self.bert.forward_rows(batch, seq, &ids, &types, &mask)?;
+        Ok(pool(&rows, &start, self.dimensions(), self.pooling))
     }
 }
 
 /// Most tokens embedded in one forward pass. The pass's buffers take about
-/// 10 KiB per token (MiniLM), so a run holds at most ~20 MiB however many
-/// texts a call hands over.
+/// 9 KiB per token (MiniLM: five `[tokens, 384]` f32 tensors, the uint8
+/// activations and the output rows), so a run holds at most ~18 MiB however
+/// many texts a call hands over.
 pub const MAX_TOKENS_PER_RUN: usize = 2048;
 
-pub fn pool(
-    hidden: &[f32],
-    batch: usize,
-    seq: usize,
-    dim: usize,
-    mask: &[u32],
-    pooling: Pooling,
-) -> Vec<Vec<f32>> {
-    (0..batch)
-        .map(|b| {
+/// One vector per text from the packed token rows (`[Σ lens, dim]`, text `b`
+/// at rows `start[b]..start[b + 1]`), L2-normalized.
+pub fn pool(rows: &[f32], start: &[usize], dim: usize, pooling: Pooling) -> Vec<Vec<f32>> {
+    start
+        .windows(2)
+        .map(|w| {
+            let text = &rows[w[0] * dim..w[1] * dim];
             let mut v = vec![0f32; dim];
             match pooling {
-                Pooling::Cls => v.copy_from_slice(&hidden[b * seq * dim..b * seq * dim + dim]),
+                Pooling::Cls => {
+                    if let Some(first) = text.get(..dim) {
+                        v.copy_from_slice(first);
+                    }
+                }
                 Pooling::Mean => {
-                    let mut count = 0f32;
-                    for s in 0..seq {
-                        let m = mask[b * seq + s] as f32;
-                        count += m;
-                        let t = &hidden[(b * seq + s) * dim..(b * seq + s + 1) * dim];
+                    // The masked mean: padding rows contributed nothing.
+                    for t in text.chunks_exact(dim) {
                         for (o, &x) in v.iter_mut().zip(t) {
-                            *o += m * x;
+                            *o += x;
                         }
                     }
+                    let count = (w[1] - w[0]) as f32;
                     let count = if count == 0.0 { 1.0 } else { count };
                     for o in &mut v {
                         *o /= count;

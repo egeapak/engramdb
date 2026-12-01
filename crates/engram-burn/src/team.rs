@@ -192,6 +192,19 @@ impl<T> Shared<T> {
         }
     }
 
+    /// `len` elements from `ptr`, for buffers that share one allocation
+    /// at different times (all derived from one pointer, so no borrow of
+    /// the allocation invalidates another).
+    ///
+    /// # Safety
+    ///
+    /// `ptr..ptr + len` is inside one live allocation for as long as the
+    /// `Shared` is used, and the users keep writes and reads to overlapping
+    /// parts in separate steps, as for [`Shared::part`].
+    pub unsafe fn from_raw(ptr: *mut T, len: usize) -> Self {
+        Self { ptr, len }
+    }
+
     pub fn ptr(&self) -> *mut T {
         self.ptr
     }

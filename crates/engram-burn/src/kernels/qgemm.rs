@@ -254,7 +254,10 @@ pub unsafe fn qgemm_tile(
     epi: Epilogue,
 ) {
     let kp = w.k_padded();
-    debug_assert!(a.data.len() >= a.m * kp && m1 <= a.m);
+    assert!(
+        a.data.len() >= a.m * kp && m1 <= a.m,
+        "qgemm_tile: input and weight shapes disagree"
+    );
     let corr = Correction::new(a, w, bias, epi);
     #[cfg(target_arch = "x86_64")]
     if w.isa == Isa::Amx && kp.is_multiple_of(amx::K_STEP) {
