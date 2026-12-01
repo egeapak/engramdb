@@ -1882,12 +1882,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "engram-burn"
+version = "0.10.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tokenizers",
+]
+
+[[package]]
 name = "engram-models"
 version = "0.10.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "engram-burn",
  "engram-onnx",
  "engram-storage",
  "engram-types",
