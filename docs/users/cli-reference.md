@@ -14,7 +14,7 @@ These apply to every subcommand. They may appear before or after it (`engramdb -
 | `--no-color` | off | Disable ANSI colors. |
 | `-q, --quiet` | off | Suppress non-essential output. |
 | `-v, --verbose` | off | Verbose output. |
-| `--embedding-backend <auto\|onnx\|ollama>` | (from config) | Override the embedding backend for this invocation. |
+| `--embedding-backend <auto\|onnx\|ollama\|burn>` | (from config) | Override the embedding backend for this invocation. |
 | `--in-process` | off | Force in-process model loading — never contact the shared embedding daemon. Equivalent to `ENGRAMDB_IN_PROCESS=1`. |
 | `--spawn-daemon` | off | Spawn the shared embedding daemon if it isn't already running, then route through it (by default the CLI is connect-only). |
 | `--no-maintenance` | off | Skip the automatic main-worktree maintenance pass (orphan-project cleanup + quick store health check). Equivalent to `ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1`. |
