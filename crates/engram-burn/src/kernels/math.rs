@@ -277,6 +277,29 @@ multiversion! {
 }
 
 multiversion! {
+    /// [`dequant_row`] for a weight quantized per column: column `c` has
+    /// zero point `zw[c]` and scale `sa · sw[c]` (one f32 product, as the
+    /// ONNX graph's `Mul` of the two scales forms it).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dequant_row_cols(acc: &[i32], flip_term: i32, row_sum: i32, k_za: i32, za: i32, col_sums: &[i32], zw: &[i32], sa: f32, sw: &[f32], bias: &[f32], gelu: bool, dst: &mut [f32]) {
+        let n = dst.len();
+        let (acc, cs, zw, sw) = (&acc[..n], &col_sums[..n], &zw[..n], &sw[..n]);
+        for c in 0..n {
+            let v = acc[c] + flip_term - zw[c] * row_sum + k_za * zw[c] - za * cs[c];
+            dst[c] = v as f32 * (sa * sw[c]);
+        }
+        if !bias.is_empty() {
+            for (d, &b) in dst.iter_mut().zip(&bias[..n]) {
+                *d += b;
+            }
+        }
+        if gelu {
+            gelu_in_place::<FMA>(dst);
+        }
+    }
+}
+
+multiversion! {
     /// `out[i] = LayerNorm(a[i] + b[i])` over rows of `gamma.len()` values
     /// (the residual add fused into the norm). `out` may alias neither input.
     pub fn add_layer_norm(a: &[f32], b: &[f32], gamma: &[f32], beta: &[f32], eps: f32, out: &mut [f32]) {

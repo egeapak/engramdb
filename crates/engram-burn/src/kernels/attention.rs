@@ -226,6 +226,101 @@ multiversion! {
     }
 }
 
+/// One head of attention in its general form, for the models whose scores
+/// carry an additive bias (ALiBi, T5's relative buckets, DeBERTa's
+/// disentangled terms), whose queries and keys differ (cross-attention,
+/// decoding with a cache), or whose keys are masked causally:
+///
+/// `out_i = Σ_j softmax_j(q_i · k_j / div + bias[i][j]) · v_j` over the keys
+/// `j < keys(i)`, where `keys(i) = nk`, or `min(nk, causal + i + 1)` when
+/// `causal` is set.
+#[derive(Debug, Clone, Copy)]
+pub struct Head<'a> {
+    /// Query rows, `nq` of them, `q_stride` floats apart; the head's values
+    /// start at column `off` of each row.
+    pub q: &'a [f32],
+    pub q_stride: usize,
+    /// Key and value rows, `nk` of them, `kv_stride` floats apart.
+    pub k: &'a [f32],
+    pub v: &'a [f32],
+    pub kv_stride: usize,
+    /// First column of this head in the q, k, v and output rows.
+    pub off: usize,
+    pub d: usize,
+    pub nq: usize,
+    pub nk: usize,
+    /// Divisor of the dot products (`√d`, or 1 for T5).
+    pub div: f32,
+    /// `[nq, nk]` row-major, added after the division.
+    pub bias: Option<&'a [f32]>,
+    /// Query `i` sees keys `0..causal + i + 1`.
+    pub causal: Option<usize>,
+    /// Output rows are `out_stride` floats apart.
+    pub out_stride: usize,
+}
+
+/// Scratch floats [`head_general`] needs.
+pub fn general_scratch_len(d: usize, nk: usize) -> usize {
+    d * nk + nk
+}
+
+multiversion! {
+    /// Computes one [`Head`] into `out` (this head's columns of `nq` rows).
+    ///
+    /// # Safety
+    ///
+    /// `out` points at `nq` rows of `out_stride` writable floats. Calls for
+    /// different heads write disjoint columns and may run at the same time.
+    pub unsafe fn head_general(a: &Head<'_>, scratch: &mut [f32], out: *mut f32) {
+        let (d, nk, off) = (a.d, a.nk, a.off);
+        if nk == 0 {
+            for i in 0..a.nq {
+                std::slice::from_raw_parts_mut(out.add(i * a.out_stride + off), d).fill(0.0);
+            }
+            return;
+        }
+        let (kt, scores) = scratch.split_at_mut(d * nk);
+        for j in 0..nk {
+            let kr = &a.k[j * a.kv_stride + off..j * a.kv_stride + off + d];
+            for c in 0..d {
+                kt[c * nk + j] = kr[c];
+            }
+        }
+        for i in 0..a.nq {
+            let keys = a.causal.map_or(nk, |c| nk.min(c + i + 1));
+            let sc = &mut scores[..keys];
+            let qr = &a.q[i * a.q_stride + off..i * a.q_stride + off + d];
+            sc.fill(0.0);
+            for c in 0..d {
+                let qc = qr[c];
+                let row = &kt[c * nk..c * nk + keys];
+                for (s, &kv) in sc.iter_mut().zip(row) {
+                    *s = fma::<FMA>(qc, kv, *s);
+                }
+            }
+            if a.div != 1.0 {
+                for s in sc.iter_mut() {
+                    *s /= a.div;
+                }
+            }
+            if let Some(bias) = a.bias {
+                for (s, &b) in sc.iter_mut().zip(&bias[i * nk..i * nk + keys]) {
+                    *s += b;
+                }
+            }
+            softmax_row::<FMA>(sc);
+            let o = std::slice::from_raw_parts_mut(out.add(i * a.out_stride + off), d);
+            o.fill(0.0);
+            for (j, &p) in sc.iter().enumerate() {
+                let vr = &a.v[j * a.kv_stride + off..j * a.kv_stride + off + d];
+                for (ov, &vv) in o.iter_mut().zip(vr) {
+                    *ov = fma::<FMA>(p, vv, *ov);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,6 +384,69 @@ mod tests {
                             .sum();
                         let got = out[(b * 5 + i) * hid + h * 4 + c];
                         assert!((f64::from(got) - want).abs() < 1e-5, "{got} vs {want}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn general_head_matches_a_plain_reference() {
+        for &(nq, nk, d, heads) in &[(3usize, 6usize, 4usize, 2usize), (22, 22, 32, 12)] {
+            let hid = d * heads;
+            let f = |n: usize, seed: usize| -> Vec<f32> {
+                (0..n)
+                    .map(|i| (((i * 31 + seed * 17) % 23) as f32 - 11.0) / 7.0)
+                    .collect()
+            };
+            let (q, k, v) = (f(nq * hid, 1), f(nk * hid, 2), f(nk * hid, 3));
+            let bias = f(nq * nk, 4);
+            for causal in [None, Some(2)] {
+                let mut out = vec![0f32; nq * hid];
+                let mut scratch = vec![0f32; general_scratch_len(d, nk)];
+                for h in 0..heads {
+                    let a = Head {
+                        q: &q,
+                        q_stride: hid,
+                        k: &k,
+                        v: &v,
+                        kv_stride: hid,
+                        off: h * d,
+                        d,
+                        nq,
+                        nk,
+                        div: 2.0,
+                        bias: Some(&bias),
+                        causal,
+                        out_stride: hid,
+                    };
+                    unsafe { head_general(&a, &mut scratch, out.as_mut_ptr()) };
+                }
+                for h in 0..heads {
+                    for i in 0..nq {
+                        let keys = causal.map_or(nk, |c| nk.min(c + i + 1));
+                        let mut sc: Vec<f64> = (0..keys)
+                            .map(|j| {
+                                (0..d)
+                                    .map(|c| {
+                                        f64::from(q[i * hid + h * d + c])
+                                            * f64::from(k[j * hid + h * d + c])
+                                    })
+                                    .sum::<f64>()
+                                    / 2.0
+                                    + f64::from(bias[i * nk + j])
+                            })
+                            .collect();
+                        let m = sc.iter().cloned().fold(f64::MIN, f64::max);
+                        sc.iter_mut().for_each(|x| *x = (*x - m).exp());
+                        let z: f64 = sc.iter().sum();
+                        for c in 0..d {
+                            let want: f64 = (0..keys)
+                                .map(|j| sc[j] / z * f64::from(v[j * hid + h * d + c]))
+                                .sum();
+                            let got = out[i * hid + h * d + c];
+                            assert!((f64::from(got) - want).abs() < 1e-5, "{got} vs {want}");
+                        }
                     }
                 }
             }

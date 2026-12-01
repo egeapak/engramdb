@@ -149,6 +149,8 @@ pub struct Node {
     pub op_type: String,
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
+    /// The `value` tensor of a `Constant` node.
+    pub constant: Option<Initializer>,
 }
 
 /// The weights and the operator list of one ONNX file.
@@ -236,6 +238,15 @@ impl OnnxGraph {
             .get(name)
             .with_context(|| format!("weight '{name}' not in the model"))
     }
+
+    /// The value of the `Constant` node whose output is `name`.
+    pub fn constant(&self, name: &str) -> Result<&Initializer> {
+        self.nodes
+            .iter()
+            .find(|n| n.outputs.first().map(String::as_str) == Some(name))
+            .and_then(|n| n.constant.as_ref())
+            .with_context(|| format!("constant '{name}' not in the model"))
+    }
 }
 
 fn parse_node(bytes: &[u8]) -> Result<Node> {
@@ -244,7 +255,9 @@ fn parse_node(bytes: &[u8]) -> Result<Node> {
         op_type: String::new(),
         inputs: Vec::new(),
         outputs: Vec::new(),
+        constant: None,
     };
+    let mut attributes = Vec::new();
     let mut r = Reader::new(bytes);
     while let Some((field, value)) = r.next_field()? {
         let Value::Bytes(b) = value else { continue };
@@ -254,7 +267,25 @@ fn parse_node(bytes: &[u8]) -> Result<Node> {
             2 => node.outputs.push(s()?),
             3 => node.name = s()?,
             4 => node.op_type = s()?,
+            5 => attributes.push(b),
             _ => {}
+        }
+    }
+    if node.op_type == "Constant" {
+        // AttributeProto: name = 1, t (TensorProto) = 5.
+        for a in attributes {
+            let (mut name, mut tensor) = (None, None);
+            let mut r = Reader::new(a);
+            while let Some((field, value)) = r.next_field()? {
+                match (field, value) {
+                    (1, Value::Bytes(b)) => name = Some(b),
+                    (5, Value::Bytes(b)) => tensor = Some(b),
+                    _ => {}
+                }
+            }
+            if let (Some(b"value"), Some(t)) = (name, tensor) {
+                node.constant = Some(parse_tensor(t)?.1);
+            }
         }
     }
     Ok(node)
