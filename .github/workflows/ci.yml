@@ -366,7 +366,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Run cargo-deny
-        uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check bans licenses sources
 
@@ -450,7 +450,7 @@ jobs:
 
       - name: Install nextest
         # Prebuilt binary, same rationale as the `test` job below.
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest
 
@@ -474,8 +474,10 @@ jobs:
         # here), `state_file::` / `registry::` / `harvest_state::` the
         # O_NOFOLLOW opens and the files they guard, `layout::tests::` that
         # the pinned layout digests hold on every target,
-        # `daemon::client::` the spawn command and environment, and
-        # `daemon::tests::` the daemon end to end. The concurrency test is
+        # `daemon::client::` the spawn command and environment,
+        # `daemon::tests::` the daemon end to end, and
+        # `the_command_tree_builds_on_a_small_stack` that the CLI's debug
+        # stack frames fit on every target. The concurrency test is
         # the cross-process write lock. Everything here uses only temp dirs —
         # no models, no network (see the job comment above before adding
         # filters). The two daemon tests that load the real embedding model
@@ -491,7 +493,8 @@ jobs:
           + (test(daemon::tests::)
              - test(=daemon::tests::daemon_loads_the_bundle_named_by_the_request_not_by_dir)
              - test(=daemon::tests::remote_embedding_end_to_end))
-          + test(=concurrency::concurrent_adds_from_separate_processes_all_persist)'
+          + test(=concurrency::concurrent_adds_from_separate_processes_all_persist)
+          + test(=app::tests::the_command_tree_builds_on_a_small_stack)'
 
       - name: Test the CLI snapshots (macOS)
         # Tier 2 spawns the binary; its fixture already forces offline mode
@@ -554,7 +557,7 @@ jobs:
         # which compiles nextest from source (~7 min on a cache miss). This
         # downloads a prebuilt release in seconds, every run, regardless of
         # cache state.
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest
 
@@ -648,7 +651,7 @@ jobs:
         run: rustup toolchain install
 
       - name: Install nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest
 
@@ -739,7 +742,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest
 
@@ -899,7 +902,7 @@ jobs:
       - name: Install nextest and cargo-llvm-cov
         # Prebuilt binaries (same rationale as the test job): avoids a
         # ~7 min from-source compile of each tool on a cache miss.
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest,cargo-llvm-cov
 
