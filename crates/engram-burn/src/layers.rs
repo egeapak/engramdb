@@ -77,12 +77,40 @@ impl Table {
         }
     }
 
+    /// The dot product of row `i` (dequantized value by value, as
+    /// `DequantizeLinear` then `MatMul`) with `y`.
+    pub(crate) fn dot_row(&self, i: usize, y: &[f32]) -> f32 {
+        match self {
+            Self::Quant { data, dim, q } => {
+                let zp = i32::from(q.zero_point);
+                let (s, row) = (q.scale, &data[i * dim..(i + 1) * dim]);
+                lane_dot(row, y, |v: &u8| (i32::from(*v) - zp) as f32 * s)
+            }
+            Self::F32 { data, dim } => lane_dot(&data[i * dim..(i + 1) * dim], y, |v: &f32| *v),
+        }
+    }
+
     /// Writes row `i` into `out`.
     #[inline]
     pub(crate) fn write_row(&self, i: usize, out: &mut [f32]) {
         out.fill(0.0);
         self.add_row(i, out);
     }
+}
+
+/// `Σ value(row[c]) · y[c]` over 16 accumulators, so it vectorizes.
+#[inline]
+fn lane_dot<T>(row: &[T], y: &[f32], value: impl Fn(&T) -> f32) -> f32 {
+    const LANES: usize = 16;
+    let mut acc = [0f32; LANES];
+    let ((rc, rr), (yc, yr)) = (row.as_chunks::<LANES>(), y.as_chunks::<LANES>());
+    for (r, x) in rc.iter().zip(yc) {
+        for ((a, w), &x) in acc.iter_mut().zip(r).zip(x) {
+            *a += value(w) * x;
+        }
+    }
+    let tail: f32 = rr.iter().zip(yr).map(|(w, &x)| value(w) * x).sum();
+    acc.iter().sum::<f32>() + tail
 }
 
 /// A linear layer `y = x · W + b`, `W` stored `[in, out]` as ONNX's `MatMul`
@@ -146,7 +174,9 @@ impl Linear {
             ("MatMul", DataType::F32) => {
                 bail!("fp32 models need engram-burn's `fp32-reference` feature")
             }
-            ("MatMulInteger", DataType::U8) => {
+            // int8 weights are shifted to uint8 (`to_u8_shifted`) with their
+            // zero points, which keeps every `w − zw` and so the result.
+            ("MatMulInteger", DataType::U8 | DataType::I8) => {
                 let base = wname
                     .strip_suffix("_quantized")
                     .with_context(|| format!("unexpected quantized weight name {wname}"))?;
@@ -155,18 +185,27 @@ impl Linear {
                     .get(3)
                     .context("MatMulInteger without zero point")?;
                 let scales = g.get(&format!("{base}_scale"))?.to_f32()?;
-                let zps = g.get(zp_name)?.to_u8()?;
+                let zp = g.get(zp_name)?;
+                if zp.dtype != w.dtype {
+                    bail!("weight {wname}: zero point of type {:?}", zp.dtype);
+                }
+                let zps = zp.to_u8_shifted()?;
                 let w = match (scales.len(), zps.len()) {
                     (1, 1) => {
                         let q = QParams {
                             scale: scales[0],
                             zero_point: zps[0],
                         };
-                        PackedWeights::pack(&w.to_u8()?, k, n, q, isa)
+                        PackedWeights::pack(&w.to_u8_shifted()?, k, n, q, isa)
                     }
-                    (s, z) if s == n && z == n => {
-                        PackedWeights::pack_per_column(&w.to_u8()?, k, n, &scales, &zps, isa)
-                    }
+                    (s, z) if s == n && z == n => PackedWeights::pack_per_column(
+                        &w.to_u8_shifted()?,
+                        k,
+                        n,
+                        &scales,
+                        &zps,
+                        isa,
+                    ),
                     (s, z) => {
                         bail!("weight {wname}: {s} scales and {z} zero points for {n} columns")
                     }

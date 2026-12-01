@@ -124,6 +124,18 @@ impl Initializer {
         Ok(self.bytes()?.into_owned())
     }
 
+    /// An int8 or uint8 tensor as `u8` values shifted to the unsigned
+    /// range: int8 `v` becomes `v + 128`. A matrix multiply with integer
+    /// zero points only uses differences `w − zw`, which the shift keeps,
+    /// so int8 weights and their zero points run on the uint8 kernels.
+    pub fn to_u8_shifted(&self) -> Result<Vec<u8>> {
+        match self.dtype {
+            DataType::U8 => self.to_u8(),
+            DataType::I8 => Ok(self.bytes()?.iter().map(|&b| b ^ 0x80).collect()),
+            other => bail!("expected u8 or i8, got {other:?}"),
+        }
+    }
+
     /// A one-element tensor as `f32`.
     pub fn scalar_f32(&self) -> Result<f32> {
         let v = self.to_f32()?;
