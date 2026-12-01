@@ -487,8 +487,8 @@ jobs:
         # O_NOFOLLOW opens and the files they guard, `layout::tests::` that
         # the pinned layout digests hold on every target, `engram-onnx` the
         # runtime search order (its Windows/macOS cwd test runs nowhere
-        # else), `daemon::client::` the spawn command and environment, and
-        # `daemon::tests::` the daemon end to end,
+        # else), `daemon::client::` the spawn command and environment,
+        # `daemon::tests::` the daemon end to end, and
         # `the_command_tree_builds_on_a_small_stack` that the CLI's debug
         # stack frames fit on every target. The concurrency test is
         # the cross-process write lock. Everything here uses only temp dirs —

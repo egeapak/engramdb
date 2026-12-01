@@ -1660,8 +1660,10 @@ mod tests {
     /// The derive generates a second large function per enum, the one that
     /// turns matches back into a `Command` (`from_arg_matches`), and shell
     /// completion walks the whole built tree, so the test runs both of those
-    /// on the same stack too. CI runs it on Linux, macOS and Windows: their
-    /// debug frames differ, and Windows gives the main thread only 1 MiB.
+    /// on the same stack too. CI runs it on Linux, macOS and Windows, whose
+    /// debug frames differ. The binary itself parses on its main thread,
+    /// which `build.rs` gives 8 MiB on every platform; the 1.5 MiB budget is
+    /// an early warning, and test threads get only the 2 MiB default.
     #[test]
     fn the_command_tree_builds_on_a_small_stack() {
         use clap::{CommandFactory, Parser, ValueEnum};
