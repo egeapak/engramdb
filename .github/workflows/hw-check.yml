@@ -12,7 +12,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        # Four x64 jobs: the pool mixes Intel (AMX) and AMD (AVX2-only) hosts.
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        run: [1, 2, 3, 4]
+        exclude:
+          - os: ubuntu-24.04-arm
+            run: 3
+          - os: ubuntu-24.04-arm
+            run: 4
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -31,11 +38,15 @@ jobs:
           for f in onnx/model_quantized.onnx config.json tokenizer.json; do get Xenova/nli-deberta-v3-xsmall $f; done
           for f in onnx/model_uint8.onnx config.json tokenizer.json tokenizer_config.json special_tokens_map.json; do get jinaai/jina-reranker-v1-turbo-en $f; done
           for f in onnx/encoder_model_quantized.onnx onnx/decoder_model_quantized.onnx config.json tokenizer.json; do get Xenova/t5-small $f; done
+      - name: ONNX Runtime 1.24.2 (Microsoft's build, from the Python wheel)
+        run: |
+          P='pip install --break-system-packages'
+          $P onnxruntime==1.24.2 tokenizers numpy
+          echo "ORT_DYLIB_PATH=$(python3 -c 'import onnxruntime,glob,os;print(glob.glob(os.path.dirname(onnxruntime.__file__)+"/capi/libonnxruntime.so.*")[0])')" >> "$GITHUB_ENV"
       - name: Embeddings, Rust harness (ONNX Runtime 1.24.2 vs engram-burn)
         working-directory: experiments/inference-engines
         run: |
           ./stage_models.sh
-          export ORT_DYLIB_PATH=$(ls $PWD/models/onnxruntime-linux-*/lib/libonnxruntime.so)
           cargo build --release --locked --target-dir target-ort --features ort
           cargo build --release --locked --target-dir target-engram-burn --features engram-burn
           cargo build --release --locked --target-dir target-baseline
@@ -49,7 +60,5 @@ jobs:
           done
       - name: Every model, engram-burn examples vs ONNX Runtime (Python)
         run: |
-          P='pip install --break-system-packages'
-          $P onnxruntime==1.24.2 tokenizers numpy || $P onnxruntime tokenizers numpy
           ./experiments/hw-check/run.sh
           ./experiments/hw-check/run.sh
