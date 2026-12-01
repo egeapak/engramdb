@@ -2078,8 +2078,8 @@ async fn check_active_models(dir: &Path) -> Vec<EnvironmentCheck> {
 /// A model that is enabled in config *or* already downloaded is exercised, so
 /// a model you pulled but haven't switched on yet is still checked. Download
 /// detection uses the HuggingFace cache layout for hub models (embedding, NLI,
-/// T5); the reranker is keyed off `[rerank].enabled` because its cache
-/// layout is not probed here.
+/// T5); the reranker is keyed off `[rerank].enabled` and checked by
+/// loading it.
 pub async fn validate_models(config: &crate::types::EngramConfig) -> Vec<EnvironmentCheck> {
     use std::time::Instant;
 
@@ -2199,7 +2199,7 @@ pub async fn validate_models(config: &crate::types::EngramConfig) -> Vec<Environ
         ));
     }
 
-    // Reranker — keyed off config (cache layout not probed here).
+    // Reranker — keyed off config and checked by loading it.
     if config.rerank.enabled {
         match &providers.reranker {
             Some(p) => {

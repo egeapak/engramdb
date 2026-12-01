@@ -12,6 +12,10 @@ detection, the reranker and the T5 title model. ONNX Runtime, `ort` and
   EngramDB (`brew install onnxruntime`, `scoop install onnxruntime`, a
   `libonnxruntime` package), you can uninstall it. Package maintainers: remove
   the `onnxruntime` dependency.
+- **Offline machines: one more file per model.** The NLI and T5 loaders now
+  also read the repository's `config.json`. A cache staged by hand for 0.10
+  needs it added; under `ENGRAMDB_OFFLINE` a missing file is reported by name
+  instead of downloaded.
 - **No reindex for the default models.** The engine reads the same model files
   from the same cache and records the same model ids
   (`onnx/all-MiniLM-L12-v2-u8`), so stores built with 0.10 keep their vectors.
@@ -30,7 +34,7 @@ The engine runs only the default model family, so these options are gone:
 | Setting | Removed values | What happens now |
 |---|---|---|
 | `[embeddings].provider` | `all-minilm-l12-int8`, `all-minilm-l6-int8`, `all-minilm-l12-fp32`, `mxbai-embed-large-q`, `bge-large-en-q`, `gte-large-en-q` | Unknown provider: embeddings are disabled and `doctor` reports it. Pick `all-minilm` (default) or `all-minilm-l6`, or an Ollama provider, then run `engramdb reindex --embeddings-only`. |
-| `[embeddings].provider` | `nomic-embed-text`, `mxbai-embed-large` | Still available, on Ollama only. |
+| `[embeddings].provider` | `nomic-embed-text`, `mxbai-embed-large` on the local backend | These now run on Ollama only. Under `backend = "auto"` a store embedded locally by 0.10 (fingerprint `onnx/<model>`) reports a model change: start Ollama and run `engramdb reindex --embeddings-only`. Without a running Ollama, embeddings are unavailable. Under `backend = "burn"` (or `"onnx"`) they are disabled. |
 | `[nli].model` | `cross-encoder/nli-deberta-v3-xsmall` (fp32) | Use the default `Xenova/nli-deberta-v3-xsmall`. A custom repository (with `allow_custom_model_repos`) must ship `onnx/model_quantized.onnx` in the same architecture. |
 | `[rerank].model` | every name except `jina-turbo-q` | Falls back to `jina-turbo-q` with a warning. |
 | `[embeddings].backend` | `onnx` | Still accepted, as an alias of the new `burn` backend. |

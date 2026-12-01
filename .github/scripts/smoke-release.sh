@@ -14,7 +14,8 @@
 #   - every command exits with a code from the short list it is allowed
 #     (so a signal, a panic's 101, or Windows' fast-fail code all fail it,
 #     whatever the platform reports them as);
-#   - the embedding model really loads on the local engine (`stats`), and the
+#   - the embedding model really loads on the local engine (`stats`), no
+#     command warns that NLI, the reranker or T5 failed to load, and the
 #     memory `add` stores is found again by `query` in both modes;
 #   - the config this script writes was accepted (a rejected config file is
 #     ignored with a warning, which would silently test the defaults).
@@ -181,6 +182,14 @@ printf '%s\n' '{"session_id":"smoke-session","hook_event_name":"UserPromptSubmit
 stdin_file="$work/hook.json"
 run "0" "hook user-prompt-submit" hook user-prompt-submit
 stdin_file=""
+
+# 9. NLI, the reranker and T5 only warn when they fail to load, and the
+#    commands carry on without them. Any such warning on any command fails
+#    the run, so every model is proven to load on this target.
+if grep -Eq 'unavailable|init failed|embeddings disabled' "$all_err"; then
+  fail "a model failed to load:"
+  grep -E 'unavailable|init failed|embeddings disabled' "$all_err" | sort -u | sed 's/^/      /'
+fi
 
 echo
 if [ "$failures" -gt 0 ]; then

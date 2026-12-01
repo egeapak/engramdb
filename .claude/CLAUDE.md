@@ -97,7 +97,7 @@ CLI output is pinned by `insta` snapshots in two tiers. Full guidance is in `doc
 
 Regenerate with `cargo insta test --accept --test-runner nextest`, review with `cargo insta review`; never hand-edit a `.snap`. Under CI insta refuses to write, so a drifted snapshot fails rather than passing silently. **Always re-run a snapshot suite twice** — non-determinism only shows on the second run.
 
-Two hazards the harness already handles, worth not reintroducing: id-redaction regexes must not use `\b` (ids sit inside filenames, and `_` is a word character), and model-backed subsystems are disabled in `fixture_config()` rather than assumed absent (CI installs an ONNX runtime; a developer box may not).
+Two hazards the harness already handles, worth not reintroducing: id-redaction regexes must not use `\b` (ids sit inside filenames, and `_` is a word character), and model-backed subsystems are disabled in `fixture_config()` rather than assumed absent (CI restores the model cache; a developer box may not have it).
 
 ### Nextest test groups
 

@@ -11,11 +11,21 @@ use anyhow::{Context, Result};
 
 /// The paths of `files` in `repo`, downloading the ones not cached yet.
 ///
-/// In offline mode (`ENGRAMDB_OFFLINE`) an uncached repository fails fast
-/// instead of downloading. `what` names the model in that error.
+/// In offline mode (`ENGRAMDB_OFFLINE`) a missing file fails fast instead of
+/// downloading, checked per file: a cache filled by an older version can
+/// hold the repository without a file this version needs (0.10 never
+/// fetched `config.json` for NLI or T5). `what` names the model in that error.
 pub(crate) fn fetch(what: &str, repo: &str, files: &[&str]) -> Result<Vec<PathBuf>> {
     ensure_cached_when_offline(what, repo)?;
     let cache_dir = engram_storage::paths::model_cache_dir().map_err(|e| anyhow::anyhow!("{e}"))?;
+    if engram_storage::paths::offline_enabled() {
+        let cache = hf_hub::Cache::new(cache_dir.clone()).model(repo.to_string());
+        if let Some(missing) = files.iter().find(|f| cache.get(f).is_none()) {
+            anyhow::bail!(
+                "offline mode (ENGRAMDB_OFFLINE) and {what} ({repo}) is not cached: {missing} is missing"
+            );
+        }
+    }
     let api = hf_hub::api::sync::ApiBuilder::new()
         .with_cache_dir(cache_dir)
         .build()
@@ -65,6 +75,28 @@ mod tests {
             msg.contains("ENGRAMDB_OFFLINE") && msg.contains("not cached"),
             "error should name the offline switch and the cause, got: {msg}"
         );
+    }
+
+    /// A cached repository that lacks one requested file is refused too,
+    /// rather than downloading the file.
+    #[test]
+    fn offline_mode_refuses_a_partly_cached_model() {
+        let cache = tempfile::tempdir().expect("tempdir");
+        let snap = cache.path().join("models--org--model/snapshots/main");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("tokenizer.json"), "{}").unwrap();
+        std::fs::create_dir_all(cache.path().join("models--org--model/refs")).unwrap();
+        std::fs::write(cache.path().join("models--org--model/refs/main"), "main").unwrap();
+        std::env::set_var("ENGRAMDB_MODEL_CACHE_DIR", cache.path());
+        std::env::set_var("ENGRAMDB_OFFLINE", "1");
+        let err = fetch(
+            "test model",
+            "org/model",
+            &["tokenizer.json", "config.json"],
+        )
+        .expect_err("a missing file must fail fast in offline mode");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("config.json is missing"), "got: {msg}");
     }
 
     /// The guard is inert when offline mode is off.
