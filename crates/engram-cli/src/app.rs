@@ -604,7 +604,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub dir: Option<PathBuf>,
 
-    /// Embedding backend: auto, onnx, or ollama
+    /// Embedding backend: auto, onnx, ollama, or burn
     #[arg(long = "embedding-backend", global = true)]
     pub embedding_backend: Option<engramdb::types::EmbeddingBackend>,
 

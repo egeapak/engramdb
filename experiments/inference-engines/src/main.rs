@@ -90,6 +90,11 @@ fn main() -> Result<()> {
             probe(engine, &models, &data)
         }
         Some("compare") => compare(&data, &out),
+        Some("ab") => {
+            let a = args.get(1).context("ab <engine> <engine>")?;
+            let b = args.get(2).context("ab <engine> <engine>")?;
+            ab(a, b, &models, &data)
+        }
         _ => bail!(
             "usage: inference-engines bench <ort-u8|ort-f32|burn-flex|burn-ndarray|burn-cpu|candle> \
              [--models DIR] [--data FILE] [--out DIR]\n       inference-engines pool <engine> [same flags]\n       inference-engines compare [--out DIR]"
@@ -153,6 +158,17 @@ fn load_engine(name: &str, models: &Path) -> Result<(Box<dyn Engine>, PathBuf)> 
                 dir.join("model.safetensors"),
             ))
         }
+        #[cfg(feature = "engram-burn")]
+        "engram-burn-u8" | "engram-burn-f32" => {
+            let file = if name == "engram-burn-u8" {
+                "model_uint8.onnx"
+            } else {
+                "model.onnx"
+            };
+            let path = models.join("xenova/onnx").join(file);
+            let bert = engram_burn::Bert::load(&path, &models.join("xenova/config.json"))?;
+            Ok((Box::new(EngramBurn(bert)), path))
+        }
         #[cfg(feature = "candle")]
         "candle" => {
             let dir = models.join("st");
@@ -163,6 +179,60 @@ fn load_engine(name: &str, models: &Path) -> Result<(Box<dyn Engine>, PathBuf)> 
         }
         other => bail!("engine `{other}` is not compiled into this binary (check --features)"),
     }
+}
+
+#[cfg(feature = "engram-burn")]
+struct EngramBurn(engram_burn::Bert);
+
+#[cfg(feature = "engram-burn")]
+impl Engine for EngramBurn {
+    fn forward(&mut self, b: &common::Batch) -> Result<Vec<f32>> {
+        let u = |v: &[i64]| v.iter().map(|&x| x as u32).collect::<Vec<u32>>();
+        self.0.forward(
+            b.batch,
+            b.seq,
+            &u(&b.input_ids),
+            &u(&b.token_type_ids),
+            &u(&b.attention_mask),
+        )
+    }
+}
+
+/// Two engines in one process, called in turn on the same input, so slow
+/// stretches of a shared host hit both alike. A pause between calls lets
+/// ONNX Runtime's spinning threads go idle before the other engine runs.
+fn ab(a: &str, b: &str, models: &Path, data: &Path) -> Result<()> {
+    let ds = load_dataset(data)?;
+    let tok = load_tokenizer(&models.join("xenova/tokenizer.json"))?;
+    let (mut ea, _) = load_engine(a, models)?;
+    let (mut eb, _) = load_engine(b, models)?;
+    let rounds = env_usize("ITERS", 5);
+    let pause = std::time::Duration::from_millis(env_usize("PAUSE_MS", 20) as u64);
+    let docs: Vec<String> = ds.memories.iter().map(|m| m.doc()).collect();
+    let queries: Vec<String> = ds.queries.iter().map(|q| q.text.clone()).collect();
+    for (label, texts) in [("query", &queries), ("doc", &docs)] {
+        let (mut sa, mut sb) = (Vec::new(), Vec::new());
+        // Warm-up.
+        for t in texts.iter().take(3) {
+            embed(ea.as_mut(), &tok, &[t.as_str()])?;
+            embed(eb.as_mut(), &tok, &[t.as_str()])?;
+        }
+        for r in 0..rounds {
+            for t in texts {
+                // Alternate which engine goes first.
+                for which in [r % 2, 1 - r % 2] {
+                    std::thread::sleep(pause);
+                    let (e, s) = if which == 0 { (ea.as_mut(), &mut sa) } else { (eb.as_mut(), &mut sb) };
+                    let t0 = Instant::now();
+                    embed(e, &tok, &[t.as_str()])?;
+                    s.push(ms(t0));
+                }
+            }
+        }
+        let (la, lb) = (Latency::from_samples(sa), Latency::from_samples(sb));
+        println!("{label}: {a} p50 {:.2} p95 {:.2} | {b} p50 {:.2} p95 {:.2}", la.p50_ms, la.p95_ms, lb.p50_ms, lb.p95_ms);
+    }
+    Ok(())
 }
 
 /// Per-call latency for repeated identical inputs, then for inputs of new
@@ -198,6 +268,10 @@ fn probe(name: &str, models: &Path, data: &Path) -> Result<()> {
                 rss_mib().0
             );
         }
+    }
+    #[cfg(feature = "engram-burn")]
+    for (stage, ms) in engram_burn::profile::take() {
+        eprintln!("[{name}] stage {stage}: {ms:.1} ms");
     }
     Ok(())
 }
@@ -268,7 +342,8 @@ fn bench(name: &str, models: &Path, data: &Path, out: &Path) -> Result<()> {
     // --- Whole corpus in batches of 16: throughput + the vectors we keep ---
     let t = Instant::now();
     let mut doc_vecs = Vec::new();
-    for chunk in doc_refs.chunks(16) {
+    // DOC_BATCH=1 keeps the vectors of each document embedded alone.
+    for chunk in doc_refs.chunks(env_usize("DOC_BATCH", 16)) {
         doc_vecs.extend(embed(engine.as_mut(), &tok, chunk)?);
     }
     let corpus_docs_per_sec = doc_refs.len() as f64 / t.elapsed().as_secs_f64();
@@ -538,7 +613,10 @@ fn read_build_info(out: &Path) -> BTreeMap<String, (f64, u64)> {
     m
 }
 
-const ORDER: [&str; 6] = [
+const ORDER: [&str; 9] = [
+    "engram-burn-u8",
+    "engram-burn-f32",
+    "ort-u8-l1",
     "ort-u8",
     "ort-f32",
     "burn-flex",

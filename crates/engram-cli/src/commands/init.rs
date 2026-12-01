@@ -95,6 +95,7 @@ pub async fn run_init(
             Some(info) => {
                 init_model_with_backend(
                     backend,
+                    config.embeddings.provider.as_str(),
                     info.display_name,
                     info.approx_download,
                     || warm_embedding(&info),
@@ -163,6 +164,7 @@ fn warm_embedding(_info: &engramdb::ops::ProviderInfo) -> anyhow::Result<()> {
 /// Initialize an embedding model respecting the backend preference.
 async fn init_model_with_backend(
     backend: EmbeddingBackend,
+    provider: &str,
     model_name: &str,
     download_size: &str,
     try_onnx: impl FnOnce() -> anyhow::Result<()>,
@@ -184,6 +186,20 @@ async fn init_model_with_backend(
             formatter.print_error(
                 "Embedding backend 'ollama' selected but Ollama support is not compiled in.",
             );
+        }
+        return;
+    }
+
+    // The Burn engine: same model files, no fallback.
+    if backend == EmbeddingBackend::Burn {
+        formatter.print_message(&format!(
+            "Initializing {} model on the Burn engine (first run downloads {})...",
+            model_name, download_size
+        ));
+        match engramdb::ops::load_burn_embedding(provider) {
+            Ok(()) => formatter
+                .print_success(&format!("Embedding model ready ({} via Burn).", model_name)),
+            Err(e) => formatter.print_error(&format!("Burn embedding model unavailable: {e:#}")),
         }
         return;
     }

@@ -1,0 +1,457 @@
+//! Fused element-wise kernels: exp, erf, GELU, softmax, layer norm and
+//! dynamic quantization.
+//!
+//! They are written as plain loops over `f32` slices without branches in the
+//! loop body, so the compiler vectorizes them. Each public function is
+//! compiled three times (AVX-512, AVX2 + FMA, and the target's baseline) and
+//! picks one at run time ([`multiversion!`]), so the shipped binary needs no
+//! `target-cpu` flag.
+//!
+//! Why these exist: profiling the Burn model showed libm's scalar `erff` and
+//! `expf`, a `rintf` call per quantized value, and Burn's generic unary-op
+//! and attention paths taking most of the time of a document embedding
+//! (`docs/contributors/burn-inference.md`, round 1).
+
+/// Generates a public function that dispatches to an AVX-512, AVX2 or
+/// baseline copy of the same inlined body.
+macro_rules! multiversion {
+    ($(#[$m:meta])* pub fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block) => {
+        $(#[$m])*
+        pub fn $name($($arg: $ty),*) $(-> $ret)? {
+            // `FMA` is true in the copies built for CPUs with fused
+            // multiply-add; [`fma`] turns into one instruction there and
+            // into a multiply and an add in the baseline copy.
+            #[inline(always)]
+            #[allow(unused)]
+            fn imp<const FMA: bool>($($arg: $ty),*) $(-> $ret)? $body
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma,bmi2")]
+                unsafe fn v4($($arg: $ty),*) $(-> $ret)? { imp::<true>($($arg),*) }
+                #[target_feature(enable = "avx2,fma,bmi2")]
+                unsafe fn v3($($arg: $ty),*) $(-> $ret)? { imp::<true>($($arg),*) }
+                match $crate::kernels::math::level() {
+                    // SAFETY: the level was read from the CPU's feature flags.
+                    2 => return unsafe { v4($($arg),*) },
+                    1 => return unsafe { v3($($arg),*) },
+                    _ => {}
+                }
+            }
+            imp::<false>($($arg),*)
+        }
+    };
+    ($(#[$m:meta])* pub unsafe fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block) => {
+        $(#[$m])*
+        ///
+        /// # Safety
+        ///
+        /// The pointer arguments must be valid for the reads and writes
+        /// the description above names.
+        pub unsafe fn $name($($arg: $ty),*) $(-> $ret)? {
+            #[inline(always)]
+            #[allow(unused)]
+            unsafe fn imp<const FMA: bool>($($arg: $ty),*) $(-> $ret)? $body
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma,bmi2")]
+                unsafe fn v4($($arg: $ty),*) $(-> $ret)? { imp::<true>($($arg),*) }
+                #[target_feature(enable = "avx2,fma,bmi2")]
+                unsafe fn v3($($arg: $ty),*) $(-> $ret)? { imp::<true>($($arg),*) }
+                match $crate::kernels::math::level() {
+                    // SAFETY: the level was read from the CPU's feature flags;
+                    // the caller upholds the function's own contract.
+                    2 => return v4($($arg),*),
+                    1 => return v3($($arg),*),
+                    _ => {}
+                }
+            }
+            imp::<false>($($arg),*)
+        }
+    };
+}
+pub(crate) use multiversion;
+
+/// 2 = AVX-512, 1 = AVX2 + FMA, 0 = baseline. Read once.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn level() -> u8 {
+    use std::sync::OnceLock;
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let forced = std::env::var("ENGRAMDB_BURN_ISA").ok();
+        let v4 = is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512dq")
+            && is_x86_feature_detected!("avx512vl");
+        let v3 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        match forced.as_deref() {
+            Some("scalar") => 0,
+            Some("avx2") => u8::from(v3),
+            _ if v4 => 2,
+            _ if v3 => 1,
+            _ => 0,
+        }
+    })
+}
+
+/// `a * b + c`, fused (one rounding) when `F` is true.
+#[inline(always)]
+pub(crate) fn fma<const F: bool>(a: f32, b: f32, c: f32) -> f32 {
+    if F {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
+/// `e^x` with about 1 ulp of error for `x` in `[-87, 88]` (88 is the cap); 0 below, so a
+/// masked score (`-inf` or `f32::MIN`) gives exactly 0.
+#[inline(always)]
+pub fn exp<const F: bool>(x: f32) -> f32 {
+    const LOG2E: f32 = std::f32::consts::LOG2_E;
+    const LN2_HI: f32 = 0.693_145_75;
+    const LN2_LO: f32 = 1.428_606_8e-6;
+    const MAGIC: f32 = 12_582_912.0; // 1.5 * 2^23
+    let xc = x.clamp(-87.33654, 88.0);
+    // Round to an integer with the magic-number trick, which also leaves the
+    // integer in the low mantissa bits: no float-to-int conversion (Rust's
+    // `as i32` saturates, which blocked vectorization).
+    let nm = fma::<F>(xc, LOG2E, MAGIC);
+    let n = nm - MAGIC;
+    let r = fma::<F>(-n, LN2_LO, fma::<F>(-n, LN2_HI, xc));
+    // Minimax polynomial for e^r on [-ln2/2, ln2/2] (Cephes `expf`).
+    let mut p = 1.987_569_1e-4f32;
+    p = fma::<F>(p, r, 1.398_199_9e-3);
+    p = fma::<F>(p, r, 8.333_452e-3);
+    p = fma::<F>(p, r, 4.166_579_6e-2);
+    p = fma::<F>(p, r, 1.666_666_5e-1);
+    p = fma::<F>(p, r, 0.5);
+    let e = fma::<F>(p, r * r, r) + 1.0;
+    // 2^n by building the exponent bits.
+    let bits = nm.to_bits().wrapping_sub(MAGIC.to_bits()).wrapping_add(127) << 23;
+    let v = e * f32::from_bits(bits);
+    if x < -87.33654 {
+        0.0
+    } else {
+        v
+    }
+}
+
+/// `erf(x)`, at most 1.5e-7 absolute error (measured against double
+/// precision on 200,001 points in [-5, 5]). Coefficients are least-squares
+/// fits: `erf(x)/x` as a polynomial in `x²` below 1, `ln(erfc(x))` as a
+/// polynomial in `x` on `[1, 4]`.
+#[inline(always)]
+pub fn erf<const F: bool>(x: f32) -> f32 {
+    let a = x.abs();
+    let t = a * a;
+    let mut p = 7.933_494e-5f32;
+    p = fma::<F>(p, t, -8.034_846_4e-4);
+    p = fma::<F>(p, t, 5.191_218_6e-3);
+    p = fma::<F>(p, t, -2.685_54e-2);
+    p = fma::<F>(p, t, 1.128_362_6e-1);
+    p = fma::<F>(p, t, -3.761_263e-1);
+    p = fma::<F>(p, t, std::f32::consts::FRAC_2_SQRT_PI);
+    let small = a * p;
+
+    let mut q = -4.104_853_7e-8f32;
+    q = fma::<F>(q, a, 9.603_848e-7);
+    q = fma::<F>(q, a, -8.218_798e-6);
+    q = fma::<F>(q, a, 1.227_925_1e-5);
+    q = fma::<F>(q, a, 3.765_638_4e-4);
+    q = fma::<F>(q, a, -4.206_083e-3);
+    q = fma::<F>(q, a, 2.548_406_8e-2);
+    q = fma::<F>(q, a, -1.090_252_5e-1);
+    q = fma::<F>(q, a, -6.325_818_3e-1);
+    q = fma::<F>(q, a, -1.129_922);
+    q = fma::<F>(q, a, 2.640_036e-4);
+    let large = 1.0 - exp::<F>(q);
+
+    let r = if a < 1.0 {
+        small
+    } else if a < 4.0 {
+        large
+    } else {
+        1.0
+    };
+    r.copysign(x)
+}
+
+multiversion! {
+    /// GELU with the exact erf form, in place:
+    /// `x · 0.5 · (1 + erf(x · (1/√2)))`. Multiplying by `1/√2` (not
+    /// dividing by `√2`) is what ONNX Runtime's fused `Gelu` kernel does at
+    /// the optimization level EngramDB runs it, and is 2× cheaper.
+    pub fn gelu(x: &mut [f32]) {
+        gelu_in_place::<FMA>(x)
+    }
+}
+
+#[inline(always)]
+fn gelu_in_place<const F: bool>(x: &mut [f32]) {
+    for v in x.iter_mut() {
+        let e = erf::<F>(*v * std::f32::consts::FRAC_1_SQRT_2);
+        *v = (*v * (e + 1.0)) * 0.5;
+    }
+}
+
+multiversion! {
+    /// The float epilogue of one row of a quantized multiply:
+    /// `dst[c] = (acc[c] + row_term - za·col_sums[c]) as f32 · scale + bias[c]`
+    /// (`bias` empty = no bias), then GELU when `gelu` is set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dequant_row(acc: &[i32], row_term: i32, za: i32, col_sums: &[i32], scale: f32, bias: &[f32], gelu: bool, dst: &mut [f32]) {
+        let n = dst.len();
+        let (acc, cs) = (&acc[..n], &col_sums[..n]);
+        if bias.is_empty() {
+            for c in 0..n {
+                dst[c] = (acc[c] + row_term - za * cs[c]) as f32 * scale;
+            }
+        } else {
+            let b = &bias[..n];
+            for c in 0..n {
+                dst[c] = (acc[c] + row_term - za * cs[c]) as f32 * scale + b[c];
+            }
+        }
+        if gelu {
+            gelu_in_place::<FMA>(dst);
+        }
+    }
+}
+
+multiversion! {
+    /// `out[i] = LayerNorm(a[i] + b[i])` over rows of `gamma.len()` values
+    /// (the residual add fused into the norm). `out` may alias neither input.
+    pub fn add_layer_norm(a: &[f32], b: &[f32], gamma: &[f32], beta: &[f32], eps: f32, out: &mut [f32]) {
+        let h = gamma.len();
+        for ((ra, rb), ro) in a.chunks_exact(h).zip(b.chunks_exact(h)).zip(out.chunks_exact_mut(h)) {
+            for ((o, &x), &y) in ro.iter_mut().zip(ra).zip(rb) {
+                *o = x + y;
+            }
+            norm_row(ro, gamma, beta, eps);
+        }
+    }
+}
+
+multiversion! {
+    /// LayerNorm of each row of `x`, in place.
+    pub fn layer_norm(x: &mut [f32], gamma: &[f32], beta: &[f32], eps: f32) {
+        let h = gamma.len();
+        for row in x.chunks_exact_mut(h) {
+            norm_row(row, gamma, beta, eps);
+        }
+    }
+}
+
+#[inline(always)]
+fn norm_row(row: &mut [f32], gamma: &[f32], beta: &[f32], eps: f32) {
+    let n = row.len() as f32;
+    let mean = sum(row) / n;
+    let mut var = 0f32;
+    let mut acc = [0f32; 16];
+    let mut chunks = row.chunks_exact(16);
+    for c in &mut chunks {
+        for (a, &v) in acc.iter_mut().zip(c) {
+            let d = v - mean;
+            *a += d * d;
+        }
+    }
+    for &v in chunks.remainder() {
+        let d = v - mean;
+        var += d * d;
+    }
+    var += acc.iter().sum::<f32>();
+    let inv = 1.0 / (var / n + eps).sqrt();
+    for ((v, &g), &b) in row.iter_mut().zip(gamma).zip(beta) {
+        *v = (*v - mean) * inv * g + b;
+    }
+}
+
+/// Sum with 16 independent accumulators (vectorizable).
+#[inline(always)]
+fn sum(x: &[f32]) -> f32 {
+    let mut acc = [0f32; 16];
+    let mut chunks = x.chunks_exact(16);
+    for c in &mut chunks {
+        for (a, &v) in acc.iter_mut().zip(c) {
+            *a += v;
+        }
+    }
+    acc.iter().sum::<f32>() + chunks.remainder().iter().sum::<f32>()
+}
+
+multiversion! {
+    /// `(min(0, min x), max(0, max x))`.
+    pub fn min_max(x: &[f32]) -> (f32, f32) {
+        min_max_of(x)
+    }
+}
+
+#[inline(always)]
+fn min_max_of(x: &[f32]) -> (f32, f32) {
+    let mut lo = [0f32; 16];
+    let mut hi = [0f32; 16];
+    let mut chunks = x.chunks_exact(16);
+    for c in &mut chunks {
+        for i in 0..16 {
+            lo[i] = if c[i] < lo[i] { c[i] } else { lo[i] };
+            hi[i] = if c[i] > hi[i] { c[i] } else { hi[i] };
+        }
+    }
+    let mut l = 0f32;
+    let mut h = 0f32;
+    for i in 0..16 {
+        l = l.min(lo[i]);
+        h = h.max(hi[i]);
+    }
+    for &v in chunks.remainder() {
+        l = l.min(v);
+        h = h.max(v);
+    }
+    (l, h)
+}
+
+multiversion! {
+    /// Quantizes `[rows, k]` into `[rows, kp]` u8 (padding 0) and returns
+    /// row sums: [`super::quant::quantize_rows`] without a libm call.
+    pub fn quantize_rows_fast(x: &[f32], k: usize, kp: usize, scale: f32, zp: u8, out: &mut [u8], row_sums: &mut [i32]) {
+        let zpf = f32::from(zp);
+        for ((src, dst), s) in x.chunks_exact(k).zip(out.chunks_exact_mut(kp)).zip(row_sums.iter_mut()) {
+            let mut acc = 0i32;
+            // As MLAS does: divide, clamp to the range around the zero
+            // point, round to nearest even, add the zero point. The rounding
+            // and the conversion to an integer share one step: after adding
+            // 1.5·2^23 the integer is in the low mantissa bits.
+            const MAGIC: f32 = 12_582_912.0;
+            let (lo, hi) = (-zpf, 255.0 - zpf);
+            let zpi = i32::from(zp) - MAGIC.to_bits() as i32;
+            for (d, &v) in dst[..k].iter_mut().zip(src) {
+                let r = (v / scale).clamp(lo, hi) + MAGIC;
+                let q = r.to_bits() as i32 + zpi;
+                *d = q as u8;
+                acc += q;
+            }
+            dst[k..].fill(0);
+            *s = acc;
+        }
+    }
+}
+
+multiversion! {
+    /// Softmax of `x` in place, then multiplied by `1 / Σ` (as ONNX Runtime's
+    /// MLAS softmax does).
+    pub fn softmax(x: &mut [f32]) {
+        softmax_row::<FMA>(x)
+    }
+}
+
+/// [`softmax`] body, for kernels that are already multiversioned.
+#[inline(always)]
+pub(crate) fn softmax_row<const F: bool>(x: &mut [f32]) {
+    let mut m = [f32::NEG_INFINITY; 16];
+    let mut chunks = x.chunks_exact(16);
+    for c in &mut chunks {
+        for i in 0..16 {
+            m[i] = if c[i] > m[i] { c[i] } else { m[i] };
+        }
+    }
+    let mut mx = f32::NEG_INFINITY;
+    for &v in m.iter().chain(chunks.remainder()) {
+        mx = mx.max(v);
+    }
+    for v in x.iter_mut() {
+        *v = exp::<F>(*v - mx);
+    }
+    let inv = 1.0 / sum(x);
+    for v in x.iter_mut() {
+        *v *= inv;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exp_is_within_two_ulp_of_libm() {
+        let mut x = -87.0f32;
+        while x < 88.0 {
+            let (a, b) = (exp::<false>(x), x.exp());
+            let c = exp::<true>(x);
+            assert!(
+                (c.to_bits() as i64 - b.to_bits() as i64).abs() <= 2,
+                "fused exp({x}) = {c}, libm {b}"
+            );
+            let ulp = (a.to_bits() as i64 - b.to_bits() as i64).abs();
+            assert!(ulp <= 2, "exp({x}) = {a}, libm {b}");
+            x += 0.0137;
+        }
+        for e in [exp::<false>, exp::<true>] {
+            assert_eq!(e(f32::NEG_INFINITY), 0.0);
+            assert_eq!(e(f32::MIN), 0.0);
+            assert_eq!(e(0.0), 1.0);
+        }
+    }
+
+    #[test]
+    fn erf_is_within_2e7_of_libm() {
+        let mut x = -6.0f64;
+        while x < 6.0 {
+            let want = libm_erf(x);
+            for got in [erf::<false>(x as f32), erf::<true>(x as f32)] {
+                let got = f64::from(got);
+                assert!((got - want).abs() < 2e-7, "erf({x}) = {got}, want {want}");
+            }
+            x += 0.0007;
+        }
+    }
+
+    /// Double-precision erf (Abramowitz–Stegun 7.1.26 is not accurate
+    /// enough as a reference, so use the series / continued fraction).
+    fn libm_erf(x: f64) -> f64 {
+        if x.abs() < 3.0 {
+            // Maclaurin series.
+            let mut sum = x;
+            let mut term = x;
+            let x2 = x * x;
+            for n in 1..200 {
+                term *= -x2 / n as f64;
+                sum += term / (2 * n + 1) as f64;
+            }
+            sum * 2.0 / std::f64::consts::PI.sqrt()
+        } else {
+            // Continued fraction for erfc.
+            let a = x.abs();
+            let mut f = 0.0;
+            for k in (1..200).rev() {
+                f = k as f64 / 2.0 / (a + f);
+            }
+            let erfc = (-a * a).exp() / std::f64::consts::PI.sqrt() / (a + f);
+            (1.0 - erfc).copysign(x)
+        }
+    }
+
+    #[test]
+    fn fast_quantize_matches_the_reference() {
+        use super::super::quant::{dynamic_params, quantize_rows};
+        let x: Vec<f32> = (0..3 * 37)
+            .map(|i| ((i * 7919) % 1000) as f32 / 37.0 - 9.0)
+            .collect();
+        let p = dynamic_params(&x);
+        let (lo, hi) = min_max(&x);
+        assert_eq!(super::super::quant::params_from_range(lo, hi), p);
+        let (mut a, mut b) = (vec![0u8; 3 * 40], vec![0u8; 3 * 40]);
+        let (mut sa, mut sb) = (vec![0; 3], vec![0; 3]);
+        quantize_rows(&x, 3, 37, 40, p, &mut a, &mut sa);
+        quantize_rows_fast(&x, 37, 40, p.scale, p.zero_point, &mut b, &mut sb);
+        assert_eq!(a, b);
+        assert_eq!(sa, sb);
+    }
+
+    #[test]
+    fn softmax_sums_to_one_and_ignores_masked() {
+        let mut x = [1.0, 2.0, f32::MIN, 3.0];
+        softmax(&mut x);
+        assert_eq!(x[2], 0.0);
+        assert!((x.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    }
+}

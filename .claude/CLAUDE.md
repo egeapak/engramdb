@@ -11,6 +11,7 @@ This is a **Cargo workspace** (`[workspace] members = ["crates/*"]`). The per-la
 
 - `engram-types` — config + shared domain types (leaf, no heavy deps; `cargo check -p engram-types` is ~seconds).
 - `engram-onnx` — `ort` execution-provider wiring (re-exported as `engramdb::onnx_ep`).
+- `engram-burn` — pure-Rust inference for the uint8 MiniLM embedding models (`[embeddings] backend = "burn"`): its own AMX / VNNI / AVX2 / NEON integer kernels and a thread team, reading the same ONNX files from the same cache. A leaf: depends on no EngramDB crate. Results, measurements and the rejected ideas: `docs/contributors/burn-inference.md`.
 - `engram-storage` — `MemoryStore`, LanceDB index, paths/registry, telemetry (re-exported as `engramdb::storage` / `::telemetry`).
 - `engram-models` — `embeddings` / `nli` / `title` providers.
 - `engram-test-support` — the `#[ctor]` test-isolation arm (dev-only).
@@ -88,6 +89,7 @@ Feature flags from `Cargo.toml`:
   Two consequences worth internalizing. **(1)** `--all-features` necessarily turns `bundled-onnxruntime` back on, so `cargo clippy/nextest --all-features` links a static ORT — but `load-dynamic` is *also* on (it is in `default`) and takes precedence at run time, so those runs still `dlopen` a **shared** library and still need `ORT_DYLIB_PATH`. Linking static does not exempt you; see the sandbox section. The `test-load-dynamic` CI job is what covers the no-`bundled` build. **(2)** Under `load-dynamic`, `ort`'s own loader **panics** when the dylib is missing, and the release profile is `panic = "abort"`, so it cannot be caught. `engram_onnx::runtime` therefore probes and validates the library with `libloading` *before* any `ort` call, and every model loader in `engram-models` calls `crate::ensure_onnx_runtime()` first. **Any new ONNX-backed loader must do the same**, or a user without the runtime gets a hard abort instead of the documented fallback to keyword search.
 
 - `ollama` (default) — Ollama embedding backend via `reqwest`. Disable for pure offline ONNX.
+- `burn` (default) — the `burn` embedding backend (`crates/engram-burn`). It records the ONNX spec's model id (`onnx/all-MiniLM-L12-v2-u8`), so switching between `onnx` and `burn` needs no reindex; a provider without a Burn model disables embeddings under `backend = "burn"`. Its model tests (`embeddings::burn::tests::`) are in the `ml-models` nextest group. Before changing its kernels or threading, read `docs/contributors/burn-inference.md`: measure in the **release** profile (fat LTO spilled a 2-D accumulator array the `eval` profile kept in registers), keep the team barrier's sleep after spinning (yielding left two threads on one CPU for tens of ms), and never call `Tokenizer::encode_batch` on the embed path (rayon's global pool competes with the team).
 - `coreml` (macOS only) — Apple Neural Engine EP for `ort` (implies `onnxruntime`).
 - `xnnpack` — portable CPU-kernel EP for A/B benchmarking (implies `onnxruntime`).
 

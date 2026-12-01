@@ -11,11 +11,14 @@ name = "engram_models"
 path = "src/lib.rs"
 
 [features]
-default = ["onnxruntime", "load-dynamic", "ollama"]
+default = ["onnxruntime", "load-dynamic", "ollama", "burn"]
 # ONNX Runtime stack (`ort` + `fastembed` + the `engram-onnx` EP wiring). On by
 # default. With it OFF (`--no-default-features`), embeddings fall back to
 # Ollama and NLI / reranking / T5 titling compile out; keyword titling remains.
 onnxruntime = ["dep:fastembed", "dep:ort", "dep:engram-onnx", "dep:tokenizers", "dep:hf-hub", "dep:ndarray"]
+# The `engram-burn` engine for the uint8 MiniLM embedding models
+# (`[embeddings].backend = "burn"`): Rust kernels, no ONNX Runtime.
+burn = ["dep:engram-burn", "dep:hf-hub"]
 # Ollama embedding backend via `reqwest`. Disable for pure offline ONNX.
 ollama = ["reqwest"]
 # ORT execution-provider flags, forwarded to engram-onnx + ort. Imply the
@@ -33,6 +36,9 @@ engram-types = { path = "../engram-types" }
 # drops it entirely. Gated by the `onnxruntime` feature.
 engram-onnx = { path = "../engram-onnx", optional = true }
 engram-storage = { path = "../engram-storage" }
+# Without `fp32-reference`: EngramDB runs only the uint8 models (see that
+# feature in engram-burn).
+engram-burn = { path = "../engram-burn", optional = true, default-features = false }
 
 # ONNX Runtime stack, optional under `onnxruntime` (default). A
 # `--no-default-features` build excludes both.

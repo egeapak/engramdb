@@ -1,0 +1,201 @@
+# Burn inference engine (`engram-burn`)
+
+`crates/engram-burn` runs the uint8 MiniLM embedding models without ONNX
+Runtime. It is selected with `[embeddings] backend = "burn"` (or
+`--embedding-backend burn` / `ENGRAMDB_EMBEDDING_BACKEND=burn`) and is
+compiled in by the `burn` feature, which is on by default.
+
+This is phase 1 of the plan to replace ONNX Runtime: embeddings only. NLI,
+the reranker and the T5 title model still run on ONNX Runtime, and the
+default backend is still `auto` (ONNX Runtime first).
+
+## What it runs
+
+| Provider string | Model file | Model id (fingerprint) |
+|---|---|---|
+| `all-minilm` / `onnx` / `all-minilm-l12` | `Xenova/all-MiniLM-L12-v2`, `onnx/model_uint8.onnx` | `onnx/all-MiniLM-L12-v2-u8` |
+| `all-minilm-l6` | `Xenova/all-MiniLM-L6-v2`, `onnx/model_uint8.onnx` | `onnx/all-MiniLM-L6-v2-u8` |
+
+Any other provider string under `backend = "burn"` disables embeddings. It
+never falls back to another model or to ONNX Runtime.
+
+The engine reads the same files from the same model cache as the ONNX
+Runtime path, verifies them with `integrity::verify`, and records the same
+model id. A store can switch between `onnx` and `burn` without a reindex.
+The reason: the id names the model, and the vectors differ from ONNX
+Runtime's only by quantization rounding, by about as much as ONNX Runtime's
+own vectors differ between batch sizes (see "Agreement" below).
+
+## How it works
+
+- **ONNX reader** (`onnx.rs`): reads the initializers (weights) of the ONNX
+  file. The graph structure is fixed in code (`bert.rs`), in the graph's
+  order of operations.
+- **Integer matrix multiply** (`kernels/qgemm.rs`): the
+  `DynamicQuantizeLinear` + `MatMulInteger` arithmetic of ONNX Runtime.
+  Kernels: AMX (`tdpbusd`, through stable `asm!`), AVX-512 VNNI, AVX2,
+  NEON (aarch64) and scalar. The fastest one the CPU supports is chosen
+  once; `ENGRAMDB_BURN_ISA=scalar|avx2|vnni` forces a lower one. AMX needs
+  Linux's `arch_prctl(ARCH_REQ_XCOMP_PERM)`; without it the engine uses VNNI.
+  Weights are packed once at load.
+- **Thread team** (`team.rs`): a fixed group of threads runs the whole
+  forward pass together. Each thread takes its share of each step and waits
+  for the others at a barrier. One pass runs at a time per team.
+- **Packed batches** (`bert/fast.rs`): the texts of a batch are packed
+  without padding rows. Each text gets its own quantization range, so a
+  text's vector is the same alone and in any batch, and the work grows with
+  the total token count, not with batch size × longest text. A run holds at
+  most `MAX_TOKENS_PER_RUN` (2048) tokens, about 20 MiB of buffers.
+- **Fused steps**: bias + GELU in the matrix multiply's epilogue,
+  residual add + layer norm in one pass, attention per head with the
+  softmax inside (`kernels/attention.rs`, register-blocked for head size 32).
+- **fp32 path**: `model.onnx` runs on Burn's tensor API (Flex backend). It
+  is the reference that checks the architecture against ONNX Runtime
+  (cosine 1.000000). It is behind the crate's `fp32-reference` feature (on
+  by default), and `engram-models` depends on the crate without it: Flex
+  pulls in `gemm-f16`, which does not build for ARM Linux targets without
+  the `fp16` CPU feature, and EngramDB only runs the uint8 models.
+
+## Agreement with ONNX Runtime
+
+Measured on the 31 documents and queries of `examples/data/embed_eval.json`
+with ONNX Runtime 1.24.2 (Microsoft's release build).
+
+| Comparison | Mean cosine | Min cosine |
+|---|---:|---:|
+| Burn vs ONNX Runtime, each text alone | 0.997569 | 0.990885 |
+| ONNX Runtime batched (16) vs ONNX Runtime alone | 0.996117 | 0.989169 |
+| Burn alone vs Burn in a batch | 1.0 (bit-identical) | 1.0 |
+| Burn on 1 thread vs 3 threads | 1.0 (bit-identical) | 1.0 |
+
+Retrieval quality against the fp32 reference (`ort-f32`), from the
+`experiments/inference-engines` harness:
+
+| Engine | Mean cosine to fp32 | P@1 | R@5 | MRR@10 | nDCG@10 |
+|---|---:|---:|---:|---:|---:|
+| Burn uint8 | 0.979585 | 0.896 | 0.858 | 0.910 | 0.902 |
+| ONNX Runtime uint8 | 0.979920 | 0.896 | 0.878 | 0.908 | 0.898 |
+
+The plan's first gate was cosine ≥ 0.999 against ONNX Runtime. A quantized
+model cannot meet that against an engine whose own vectors move by 0.99
+when only the batch size changes. The gate used instead: agree with ONNX
+Runtime as closely as ONNX Runtime agrees with itself, and keep the same
+retrieval metrics. `embeddings::burn::tests::burn_agrees_with_onnx_runtime`
+checks cosine > 0.985 per text.
+
+## Speed and memory
+
+4 vCPU Intel Xeon (Sapphire Rapids class: AVX-512 VNNI and AMX), 4
+threads, release profile (fat LTO), `experiments/inference-engines`
+harness, two rounds (`results-2026-11-30-r4`, `-r4b`). ONNX Runtime uses
+AMX for its uint8 multiplies on this machine too.
+
+| | Burn | ONNX Runtime |
+|---|---:|---:|
+| Load | 87–94 ms | 132–141 ms |
+| First call | 1.8–7.2 ms | 2.8–3.8 ms |
+| Query p50 / p95 | 1.05–1.10 / 1.4–5.5 ms | 2.03–2.19 / 2.9–3.0 ms |
+| Document p50 / p95 | 10.9–12.0 / 21.0–23.7 ms | 14.7–14.8 / 20.5–21.0 ms |
+| Batch of 16 documents p50 | 158–169 ms | 345–363 ms |
+| Whole corpus, batches of 16 | 89–103 docs/s | 45–47 docs/s |
+| RSS after load | 69 MiB | 87–88 MiB |
+| Peak RSS | 100 MiB | 503–504 MiB |
+
+So: about 2× faster for a query and for batches, about 1.3× faster for one
+document, a quarter less memory after load, and a fifth of the peak. The
+document p95 is the same within this host's noise: when both engines run
+in turn in one process after a 200 ms pause, the p95 is 28.1 ms (Burn)
+and 28.7 ms (ONNX Runtime). The first-call column is noisy for both: the
+harness's own tokenizer starts rayon's global pool on its first call.
+
+ARM (aarch64) was checked for correctness, not speed: the crate's tests
+pass under QEMU (the NEON matrix kernel equals the integer reference), and
+its vectors agree with the x86 build at cosine ≥ 0.9946 (mean 0.998 for
+documents, 0.9998 for queries). They are not bit-identical: the integer
+parts are exact on both, but the float steps round differently (no fused
+multiply-add in the baseline copy), and quantization magnifies that.
+
+Not measured: speed on AVX2-only and ARM CPUs. On this machine the forced AVX2
+kernel takes about 2.6–3.1 ms per query, slower than ONNX Runtime with AMX;
+an AVX2 host's ONNX Runtime would also use AVX2, so that comparison has to
+be made on such a host.
+
+## Changes that paid, in order
+
+Starting point: the first working version took about 12 ms per query and
+145 ms per document (ONNX Runtime: 2.2 and 15.8).
+
+1. **Vectorized `exp`** (`kernels/math.rs`). The saturating `as i32` in
+   `exp` kept the compiler from vectorizing it. The magic-number rounding
+   trick (`x + 1.5·2²³`, then the float's bits) made GELU 4× faster
+   (3.9 → 0.9 ns per value).
+2. **Softmax rows padded with `-inf`** to a whole vector width, so no row
+   has a scalar tail. A padded key's weight is exactly 0.
+3. **Attention**: fixed-size arrays (no bounds checks), K transposed per
+   head, multiply by 1/√d (as ONNX Runtime's fused attention does) instead
+   of dividing.
+4. **AMX kernel** for the uint8 multiplies: query 4.4 ms, document
+   30.6 ms at that point.
+5. **Thread team instead of a task per step** (`team.rs`). A 10-token query
+   has 72 matrix multiplies of well under a millisecond; a rayon task per
+   step cost a wake-up per step and was slower than one thread. With a team
+   that meets at a barrier: query 1.1 ms, document 17.4 ms.
+6. **Packed batches without padding**: batch of 16 376 → 194 ms, document
+   11.9 ms.
+7. **Named accumulators in attention**. With a 2-D accumulator array
+   (`[[f32; 32]; 4]`) indexed in a loop, the fat-LTO release build kept the
+   array on the stack; the `eval` profile (thin LTO) did not. Attention took
+   1.5 ms in release and 0.92 ms in eval for 12 heads × 186 tokens. Four
+   named arrays (`a0..a3`) fixed it: 0.94 ms in release. Measure kernels in
+   the release profile, not only in `eval`.
+8. **A barrier that sleeps after spinning**. The first call took 10–45 ms
+   at random. A trace showed two team threads starting on one CPU in every
+   slow run; `sched_yield` barely lets the other thread run. Now a member
+   spins 5,000 times, then sleeps on a condition variable. First call:
+   1.7–3.5 ms. 500 spins made a query 3× slower (members slept in ordinary
+   steps).
+9. **Tokenizing on the calling thread**. `Tokenizer::encode_batch` runs on
+   rayon's global pool; its threads then spin on the cores the team needs.
+   The engine calls `encode` per text (about 0.1 ms per document).
+
+## Tried and rejected
+
+- **8 query rows per attention tile** (instead of 4): 12× slower on
+  AVX-512; the tile no longer fits in registers.
+- **Burn's own tensor ops for the uint8 path** (Flex backend): per-operation
+  overhead and no integer matrix multiply. The earlier
+  `experiments/inference-engines` runs measured Burn 0.21 at 8× slower per
+  query and 11× slower per batch than ONNX Runtime.
+- **Warming AMX on each thread at load** (`ldtilecfg` / `tdpbusd` once per
+  thread): no effect on the first call. The cause was thread placement
+  (item 8).
+- **Flushing denormals to zero** (MXCSR FTZ/DAZ) during the pass: no
+  change beyond noise. Same-length documents that seemed slower were host
+  noise; their stage times all rose together.
+
+## How to measure
+
+```bash
+# Engine alone: load, first call, query, document, batch of 16, per stage.
+ENGRAMDB_BURN_PROFILE=1 cargo run --release -p engram-burn --example burn_bench
+# Time per document by token count (deciles); ALL=1 prints each document.
+ONLY=lengths cargo run --release -p engram-burn --example burn_bench
+# Kernel timings (GELU, attention, softmax).
+cargo run --release -p engram-burn --example kernel_bench
+
+# Against ONNX Runtime (see experiments/inference-engines/README.md):
+cd experiments/inference-engines
+cargo build --release --target-dir target-engram-burn --features engram-burn
+cargo build --release --target-dir target-ort --features ort
+target-engram-burn/release/inference-engines bench engram-burn-u8 --out results-x
+target-ort/release/inference-engines bench ort-u8 --out results-x
+target-ort/release/inference-engines compare --out results-x
+# Both engines in one process, called in turn on each input:
+cargo build --release --target-dir target-ab --features ort,engram-burn
+PAUSE_MS=200 target-ab/release/inference-engines ab engram-burn-u8 ort-u8
+```
+
+The cloud sandbox is a shared host: run each comparison at least twice, and
+prefer the interleaved `ab` mode for tail latencies. With a pause under
+about 100 ms, ONNX Runtime's threads are still spinning when the other
+engine starts, which makes `ab` unfair to whichever engine runs second.

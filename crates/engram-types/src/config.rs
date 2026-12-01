@@ -780,6 +780,9 @@ pub enum EmbeddingBackend {
     Onnx,
     /// Only use an Ollama server.
     Ollama,
+    /// The `engram-burn` engine: the uint8 MiniLM models on Rust kernels,
+    /// no ONNX Runtime needed. Other models are not available on it.
+    Burn,
 }
 
 impl std::fmt::Display for EmbeddingBackend {
@@ -788,6 +791,7 @@ impl std::fmt::Display for EmbeddingBackend {
             Self::Auto => write!(f, "auto"),
             Self::Onnx => write!(f, "onnx"),
             Self::Ollama => write!(f, "ollama"),
+            Self::Burn => write!(f, "burn"),
         }
     }
 }
@@ -799,13 +803,14 @@ impl std::str::FromStr for EmbeddingBackend {
             "auto" => Ok(Self::Auto),
             "onnx" => Ok(Self::Onnx),
             "ollama" => Ok(Self::Ollama),
+            "burn" => Ok(Self::Burn),
             // Back-compat: the pure-Rust tract backend was removed once the
             // ONNX Runtime became a separately installed shared library, which
             // gave every platform (including Intel Mac, via Homebrew) a real
             // ONNX path. An existing config naming it resolves to `auto`.
             "tract" => Ok(Self::Auto),
             other => Err(format!(
-                "unknown embedding backend '{}': expected auto, onnx, or ollama",
+                "unknown embedding backend '{}': expected auto, onnx, ollama, or burn",
                 other
             )),
         }

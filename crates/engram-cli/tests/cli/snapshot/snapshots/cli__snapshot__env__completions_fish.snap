@@ -35,7 +35,7 @@ complete -c engramdb -n "__fish_engramdb_needs_command" -l format -d 'Output for
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_needs_command" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_needs_command" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_needs_command" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_needs_command" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_needs_command" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_needs_command" -s v -l verbose -d 'Verbose output'
@@ -82,7 +82,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand init" -l format -d 'Ou
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand init" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand init" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand init" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand init" -l no-embeddings -d 'Skip embedding model initialization'
 complete -c engramdb -n "__fish_engramdb_using_subcommand init" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand init" -s q -l quiet -d 'Suppress non-essential output'
@@ -121,7 +121,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand add" -l format -d 'Out
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand add" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand add" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand add" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand add" -s i -l interactive -d 'Launch interactive TUI prompts'
 complete -c engramdb -n "__fish_engramdb_using_subcommand add" -s e -l editor -d 'Open $EDITOR for content entry'
 complete -c engramdb -n "__fish_engramdb_using_subcommand add" -l global -d 'Operate on the global (cross-project) memory store instead of the current project'
@@ -137,7 +137,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand get" -l format -d 'Out
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand get" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand get" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand get" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand get" -s f -l full -d 'Show complete details without truncation'
 complete -c engramdb -n "__fish_engramdb_using_subcommand get" -l raw -d 'Output the raw markdown file contents'
 complete -c engramdb -n "__fish_engramdb_using_subcommand get" -l path -d 'Print the memory\'s file path instead of content'
@@ -168,7 +168,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand query" -l format -d 'O
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand query" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand query" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand query" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand query" -l include-expired -d 'Include expired memories'
 complete -c engramdb -n "__fish_engramdb_using_subcommand query" -l include-invalidated -d 'Include invalidated memories (closed validity windows)'
 complete -c engramdb -n "__fish_engramdb_using_subcommand query" -l show-scores -d 'Show relevance scores alongside results'
@@ -193,7 +193,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand list" -l format -d 'Ou
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand list" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand list" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand list" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand list" -s r -l reverse -d 'Reverse sort order'
 complete -c engramdb -n "__fish_engramdb_using_subcommand list" -l include-invalidated -d 'Include invalidated memories (closed validity windows)'
 complete -c engramdb -n "__fish_engramdb_using_subcommand list" -l global -d 'List the global (cross-project) memory store instead of the current project'
@@ -238,7 +238,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand update" -l format -d '
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand update" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand update" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand update" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand update" -l clear-audience -d 'Clear the audience (whole-group visibility). Wins over --audience'
 complete -c engramdb -n "__fish_engramdb_using_subcommand update" -l clear-validity -d 'Clear the whole validity condition (premise/invalidated-by/origin-task/generality)'
 complete -c engramdb -n "__fish_engramdb_using_subcommand update" -l clear-invalidated -d 'Reopen a closed validity window (clears invalidated_at + superseded_by)'
@@ -257,7 +257,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand delete" -l format -d '
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand delete" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand delete" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand delete" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand delete" -s f -l force -d 'Skip confirmation prompt'
 complete -c engramdb -n "__fish_engramdb_using_subcommand delete" -l global -d 'Operate on the global (cross-project) memory store instead of the current project'
 complete -c engramdb -n "__fish_engramdb_using_subcommand delete" -l json -d 'Output as JSON'
@@ -272,7 +272,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand task; and not __fish_s
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand task; and not __fish_seen_subcommand_from current complete help" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand task; and not __fish_seen_subcommand_from current complete help" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand task; and not __fish_seen_subcommand_from current complete help" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand task; and not __fish_seen_subcommand_from current complete help" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand task; and not __fish_seen_subcommand_from current complete help" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand task; and not __fish_seen_subcommand_from current complete help" -s v -l verbose -d 'Verbose output'
@@ -289,7 +289,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand task; and __fish_seen_
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand task; and __fish_seen_subcommand_from current" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand task; and __fish_seen_subcommand_from current" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand task; and __fish_seen_subcommand_from current" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand task; and __fish_seen_subcommand_from current" -l global -d 'Operate on the global (cross-project) memory store instead of the current project'
 complete -c engramdb -n "__fish_engramdb_using_subcommand task; and __fish_seen_subcommand_from current" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand task; and __fish_seen_subcommand_from current" -s q -l quiet -d 'Suppress non-essential output'
@@ -303,7 +303,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand task; and __fish_seen_
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand task; and __fish_seen_subcommand_from complete" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand task; and __fish_seen_subcommand_from complete" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand task; and __fish_seen_subcommand_from complete" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand task; and __fish_seen_subcommand_from complete" -l global -d 'Operate on the global (cross-project) memory store instead of the current project'
 complete -c engramdb -n "__fish_engramdb_using_subcommand task; and __fish_seen_subcommand_from complete" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand task; and __fish_seen_subcommand_from complete" -s q -l quiet -d 'Suppress non-essential output'
@@ -320,7 +320,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand verify" -l format -d '
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand verify" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand verify" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand verify" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand verify" -l global -d 'Operate on the global (cross-project) memory store instead of the current project'
 complete -c engramdb -n "__fish_engramdb_using_subcommand verify" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand verify" -s q -l quiet -d 'Suppress non-essential output'
@@ -339,7 +339,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand link" -l format -d 'Ou
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand link" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand link" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand link" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand link" -l global -d 'Operate on the global (cross-project) memory store instead of the current project'
 complete -c engramdb -n "__fish_engramdb_using_subcommand link" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand link" -s q -l quiet -d 'Suppress non-essential output'
@@ -354,7 +354,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand unlink" -l format -d '
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand unlink" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand unlink" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand unlink" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand unlink" -l global -d 'Operate on the global (cross-project) memory store instead of the current project'
 complete -c engramdb -n "__fish_engramdb_using_subcommand unlink" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand unlink" -s q -l quiet -d 'Suppress non-essential output'
@@ -369,7 +369,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand links" -l format -d 'O
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand links" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand links" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand links" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand links" -l all -d 'Also show dangling, invalidated and rejected edges'
 complete -c engramdb -n "__fish_engramdb_using_subcommand links" -l global -d 'Operate on the global (cross-project) memory store instead of the current project'
 complete -c engramdb -n "__fish_engramdb_using_subcommand links" -l json -d 'Output as JSON'
@@ -385,7 +385,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand config" -l format -d '
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand config" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand config" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand config" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand config" -l global -d 'Show config for the global (cross-project) memory store instead of the current project'
 complete -c engramdb -n "__fish_engramdb_using_subcommand config" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand config" -s q -l quiet -d 'Suppress non-essential output'
@@ -404,7 +404,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand stats" -l format -d 'O
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand stats" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand stats" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand stats" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand stats" -l all-projects -d 'Include the cross-project telemetry breakdown'
 complete -c engramdb -n "__fish_engramdb_using_subcommand stats" -l global -d 'Show statistics for the global (cross-project) memory store instead of the current project'
 complete -c engramdb -n "__fish_engramdb_using_subcommand stats" -l daemon -d 'Show the shared embedding daemon\'s metrics instead of memory-store stats'
@@ -420,7 +420,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and not __fish
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and not __fish_seen_subcommand_from store validate help" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and not __fish_seen_subcommand_from store validate help" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and not __fish_seen_subcommand_from store validate help" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and not __fish_seen_subcommand_from store validate help" -l global -d 'Check the global (cross-project) memory store instead of the current project'
 complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and not __fish_seen_subcommand_from store validate help" -l fix -d 'Offer to fix detected issues (reindex, download model, prune registry, repair a drifted project ID, init). Prompts on a terminal; in non-interactive contexts pair with --yes'
 complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and not __fish_seen_subcommand_from store validate help" -l yes -d 'Apply fixes without prompting (use with --fix; required to fix in non-TTY contexts)'
@@ -439,7 +439,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and __fish_see
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and __fish_seen_subcommand_from store" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and __fish_seen_subcommand_from store" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and __fish_seen_subcommand_from store" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and __fish_seen_subcommand_from store" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and __fish_seen_subcommand_from store" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and __fish_seen_subcommand_from store" -s v -l verbose -d 'Verbose output'
@@ -452,7 +452,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and __fish_see
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and __fish_seen_subcommand_from validate" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and __fish_seen_subcommand_from validate" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and __fish_seen_subcommand_from validate" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and __fish_seen_subcommand_from validate" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and __fish_seen_subcommand_from validate" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand doctor; and __fish_seen_subcommand_from validate" -s v -l verbose -d 'Verbose output'
@@ -468,7 +468,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and not __fi
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and not __fish_seen_subcommand_from info list discover repair delete stats prune link unlink help" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and not __fish_seen_subcommand_from info list discover repair delete stats prune link unlink help" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and not __fish_seen_subcommand_from info list discover repair delete stats prune link unlink help" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and not __fish_seen_subcommand_from info list discover repair delete stats prune link unlink help" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and not __fish_seen_subcommand_from info list discover repair delete stats prune link unlink help" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and not __fish_seen_subcommand_from info list discover repair delete stats prune link unlink help" -s v -l verbose -d 'Verbose output'
@@ -491,7 +491,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_s
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from info" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from info" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from info" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from info" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from info" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from info" -s v -l verbose -d 'Verbose output'
@@ -505,7 +505,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_s
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from list" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from list" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from list" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from list" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from list" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from list" -s v -l verbose -d 'Verbose output'
@@ -519,7 +519,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_s
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from discover" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from discover" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from discover" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from discover" -l hidden -d 'Also descend into hidden (dot-prefixed) directories'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from discover" -l follow-symlinks -d 'Follow directory symlinks while scanning'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from discover" -s y -l yes -d 'Register every discovered project without prompting (in JSON mode, required unless --dry-run)'
@@ -537,7 +537,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_s
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from repair" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from repair" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from repair" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from repair" -s f -l force -d 'Skip confirmation prompt'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from repair" -l no-index -d 'Re-key only — skip the index rebuild and re-embedding'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from repair" -l json -d 'Output as JSON'
@@ -552,7 +552,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_s
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from delete" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from delete" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from delete" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from delete" -s f -l force -d 'Skip confirmation prompt (required in JSON mode)'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from delete" -l cascade -d 'Also delete all descendants (children and their children)'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from delete" -l purge -d 'Also delete personal memories, archived transcripts and curated conversation summaries — none of which have another copy. Without this they are kept: a remote-derived project ID is shared by every clone of that remote, and the registry cannot see the others'
@@ -568,7 +568,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_s
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from stats" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from stats" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from stats" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from stats" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from stats" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from stats" -s v -l verbose -d 'Verbose output'
@@ -581,7 +581,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_s
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from prune" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from prune" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from prune" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from prune" -s f -l force -d 'Skip confirmation prompt'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from prune" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from prune" -s q -l quiet -d 'Suppress non-essential output'
@@ -596,7 +596,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_s
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from link" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from link" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from link" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from link" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from link" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from link" -s v -l verbose -d 'Verbose output'
@@ -609,7 +609,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_s
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from unlink" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from unlink" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from unlink" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from unlink" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from unlink" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand projects; and __fish_seen_subcommand_from unlink" -s v -l verbose -d 'Verbose output'
@@ -632,7 +632,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and not __fis
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and not __fish_seen_subcommand_from list show mark index search summary reset ledger help" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and not __fish_seen_subcommand_from list show mark index search summary reset ledger help" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and not __fish_seen_subcommand_from list show mark index search summary reset ledger help" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and not __fish_seen_subcommand_from list show mark index search summary reset ledger help" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and not __fish_seen_subcommand_from list show mark index search summary reset ledger help" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and not __fish_seen_subcommand_from list show mark index search summary reset ledger help" -s v -l verbose -d 'Verbose output'
@@ -657,7 +657,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_se
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from list" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from list" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from list" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from list" -l include-harvested -d 'Also list sessions already recorded as harvested'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from list" -l include-empty -d 'Include sessions with no human turns'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from list" -l all-projects -d 'Ignore project scoping and list every session on this machine'
@@ -674,7 +674,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_se
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from show" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from show" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from show" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from show" -l include-thinking -d 'Include the assistant\'s reasoning blocks (verbose)'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from show" -l include-sidechains -d 'Include subagent turns (verbose; subagents report back into the main thread, so their raw turns are largely duplicate volume)'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from show" -l no-tools -d 'Omit the tool-call trace, leaving prompts and prose only'
@@ -694,7 +694,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_se
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from mark" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from mark" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from mark" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from mark" -l all-projects -d 'Search every session on this machine, not just this project\'s. Mirrors `show`, so a session you were able to digest is always a session you can mark as reviewed'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from mark" -l defer -d 'Record the session as deliberately postponed rather than settled. Deferred sessions keep appearing in `harvest list`'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from mark" -l json -d 'Output as JSON'
@@ -709,7 +709,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_se
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from index" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from index" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from index" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from index" -l all -d 'Index every session in scope that still has bytes behind it'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from index" -l force -d 'Re-embed even when the digest text is unchanged'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from index" -l json -d 'Output as JSON'
@@ -726,7 +726,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_se
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from search" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from search" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from search" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from search" -l all-projects -d 'Search every project\'s conversations on this machine'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from search" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from search" -s q -l quiet -d 'Suppress non-essential output'
@@ -741,7 +741,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_se
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from summary" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from summary" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from summary" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from summary" -l editor -d 'Compose the summary in $EDITOR'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from summary" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from summary" -s q -l quiet -d 'Suppress non-essential output'
@@ -755,7 +755,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_se
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from reset" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from reset" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from reset" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from reset" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from reset" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from reset" -s v -l verbose -d 'Verbose output'
@@ -768,7 +768,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_se
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from ledger" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from ledger" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from ledger" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from ledger" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from ledger" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand harvest; and __fish_seen_subcommand_from ledger" -s v -l verbose -d 'Verbose output'
@@ -796,7 +796,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and not __fish
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and not __fish_seen_subcommand_from create subscribe unsubscribe list members help" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and not __fish_seen_subcommand_from create subscribe unsubscribe list members help" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and not __fish_seen_subcommand_from create subscribe unsubscribe list members help" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and not __fish_seen_subcommand_from create subscribe unsubscribe list members help" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and not __fish_seen_subcommand_from create subscribe unsubscribe list members help" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and not __fish_seen_subcommand_from create subscribe unsubscribe list members help" -s v -l verbose -d 'Verbose output'
@@ -815,7 +815,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_see
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from create" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from create" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from create" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from create" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from create" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from create" -s v -l verbose -d 'Verbose output'
@@ -828,7 +828,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_see
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from subscribe" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from subscribe" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from subscribe" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from subscribe" -s y -l yes -d 'Skip the blast-radius confirmation prompt (required in JSON mode)'
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from subscribe" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from subscribe" -s q -l quiet -d 'Suppress non-essential output'
@@ -842,7 +842,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_see
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from unsubscribe" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from unsubscribe" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from unsubscribe" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from unsubscribe" -s y -l yes -d 'Skip the blast-radius confirmation prompt (required in JSON mode)'
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from unsubscribe" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from unsubscribe" -s q -l quiet -d 'Suppress non-essential output'
@@ -856,7 +856,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_see
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from list" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from list" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from list" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from list" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from list" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from list" -s v -l verbose -d 'Verbose output'
@@ -869,7 +869,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_see
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from members" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from members" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from members" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from members" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from members" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand groups; and __fish_seen_subcommand_from members" -s v -l verbose -d 'Verbose output'
@@ -891,7 +891,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand challenge" -l format -
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand challenge" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand challenge" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand challenge" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand challenge" -l global -d 'Operate on the global (cross-project) memory store instead of the current project'
 complete -c engramdb -n "__fish_engramdb_using_subcommand challenge" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand challenge" -s q -l quiet -d 'Suppress non-essential output'
@@ -906,7 +906,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand gc" -l format -d 'Outp
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand gc" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand gc" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand gc" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand gc" -l confirm -d 'Actually delete (default is dry-run)'
 complete -c engramdb -n "__fish_engramdb_using_subcommand gc" -l global -d 'Operate on the global (cross-project) memory store instead of the current project'
 complete -c engramdb -n "__fish_engramdb_using_subcommand gc" -l json -d 'Output as JSON'
@@ -923,7 +923,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand compress" -l format -d
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand compress" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand compress" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand compress" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand compress" -l global -d 'Operate on the global (cross-project) memory store instead of the current project'
 complete -c engramdb -n "__fish_engramdb_using_subcommand compress" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand compress" -s q -l quiet -d 'Suppress non-essential output'
@@ -939,7 +939,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l format -d 'O
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -s v -l verbose -d 'Verbose output'
@@ -955,7 +955,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l format -
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l no-open -d 'Print the sign-in URL (with its token) instead of opening a browser. Without it the terminal shows only the bare address, unless the browser cannot be launched'
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l allow-writes -d 'Allow the dashboard\'s one write: confirming or rejecting proposed relations between memories'
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l json -d 'Output as JSON'
@@ -970,7 +970,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and not __fish
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and not __fish_seen_subcommand_from run status stop restart help" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and not __fish_seen_subcommand_from run status stop restart help" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and not __fish_seen_subcommand_from run status stop restart help" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and not __fish_seen_subcommand_from run status stop restart help" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and not __fish_seen_subcommand_from run status stop restart help" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and not __fish_seen_subcommand_from run status stop restart help" -s v -l verbose -d 'Verbose output'
@@ -990,7 +990,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_see
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from run" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from run" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from run" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from run" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from run" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from run" -s v -l verbose -d 'Verbose output'
@@ -1004,7 +1004,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_see
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from status" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from status" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from status" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from status" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from status" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from status" -s v -l verbose -d 'Verbose output'
@@ -1018,7 +1018,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_see
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from stop" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from stop" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from stop" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from stop" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from stop" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from stop" -s v -l verbose -d 'Verbose output'
@@ -1033,7 +1033,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_see
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from restart" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from restart" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from restart" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from restart" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from restart" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand daemon; and __fish_seen_subcommand_from restart" -s v -l verbose -d 'Verbose output'
@@ -1051,7 +1051,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand completions" -l format
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand completions" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand completions" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand completions" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand completions" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand completions" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand completions" -s v -l verbose -d 'Verbose output'
@@ -1064,7 +1064,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand migrate" -l format -d 
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand migrate" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand migrate" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand migrate" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand migrate" -l dry-run -d 'Only report what would be migrated, don\'t change files'
 complete -c engramdb -n "__fish_engramdb_using_subcommand migrate" -l global -d 'Migrate the global (cross-project) memory store instead of the current project'
 complete -c engramdb -n "__fish_engramdb_using_subcommand migrate" -l json -d 'Output as JSON'
@@ -1080,7 +1080,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand rollback" -l format -d
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand rollback" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand rollback" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand rollback" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand rollback" -l dry-run -d 'Only report what would be rolled back, don\'t change files'
 complete -c engramdb -n "__fish_engramdb_using_subcommand rollback" -l global -d 'Roll back the global (cross-project) memory store instead of the current project'
 complete -c engramdb -n "__fish_engramdb_using_subcommand rollback" -l json -d 'Output as JSON'
@@ -1095,7 +1095,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand reindex" -l format -d 
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand reindex" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand reindex" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand reindex" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand reindex" -l embeddings-only -d 'Only re-embed, don\'t rebuild index'
 complete -c engramdb -n "__fish_engramdb_using_subcommand reindex" -l index-only -d 'Only rebuild index, don\'t re-embed'
 complete -c engramdb -n "__fish_engramdb_using_subcommand reindex" -l archive-only -d 'Rebuild the conversation search rows from the stored transcript copies instead of touching memories. Mirrors `--embeddings-only`: a rebuild of one index, from bytes that were kept verbatim so a better reduction is always a re-derivation away'
@@ -1115,7 +1115,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and not __fish_s
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and not __fish_seen_subcommand_from pre-tool-use session-start user-prompt-submit post-tool-use session-end pre-compact help" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and not __fish_seen_subcommand_from pre-tool-use session-start user-prompt-submit post-tool-use session-end pre-compact help" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and not __fish_seen_subcommand_from pre-tool-use session-start user-prompt-submit post-tool-use session-end pre-compact help" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and not __fish_seen_subcommand_from pre-tool-use session-start user-prompt-submit post-tool-use session-end pre-compact help" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and not __fish_seen_subcommand_from pre-tool-use session-start user-prompt-submit post-tool-use session-end pre-compact help" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and not __fish_seen_subcommand_from pre-tool-use session-start user-prompt-submit post-tool-use session-end pre-compact help" -s v -l verbose -d 'Verbose output'
@@ -1135,7 +1135,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from pre-tool-use" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from pre-tool-use" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from pre-tool-use" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from pre-tool-use" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from pre-tool-use" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from pre-tool-use" -s v -l verbose -d 'Verbose output'
@@ -1149,7 +1149,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from session-start" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from session-start" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from session-start" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from session-start" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from session-start" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from session-start" -s v -l verbose -d 'Verbose output'
@@ -1162,7 +1162,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from user-prompt-submit" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from user-prompt-submit" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from user-prompt-submit" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from user-prompt-submit" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from user-prompt-submit" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from user-prompt-submit" -s v -l verbose -d 'Verbose output'
@@ -1175,7 +1175,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from post-tool-use" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from post-tool-use" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from post-tool-use" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from post-tool-use" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from post-tool-use" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from post-tool-use" -s v -l verbose -d 'Verbose output'
@@ -1188,7 +1188,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from session-end" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from session-end" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from session-end" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from session-end" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from session-end" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from session-end" -s v -l verbose -d 'Verbose output'
@@ -1201,7 +1201,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from pre-compact" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from pre-compact" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from pre-compact" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from pre-compact" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from pre-compact" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand hook; and __fish_seen_subcommand_from pre-compact" -s v -l verbose -d 'Verbose output'
@@ -1222,7 +1222,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand setup" -l format -d 'O
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand setup" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand setup" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand setup" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand setup" -l no-plugin -d 'Skip plugin install in global mode; write hooks to settings.json and the MCP entry to ~/.claude.json'
 complete -c engramdb -n "__fish_engramdb_using_subcommand setup" -l global -d 'Install to ~/.claude/ instead of project-local .claude/'
 complete -c engramdb -n "__fish_engramdb_using_subcommand setup" -l dry-run -d 'Show what would be changed without writing'
@@ -1241,7 +1241,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand review" -l format -d '
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand review" -l dir -d 'Working directory (default: current directory)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand review" -l embedding-backend -d 'Embedding backend: auto, onnx, or ollama' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand review" -l embedding-backend -d 'Embedding backend: auto, onnx, ollama, or burn' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand review" -l challenged-only -d 'Only show Status::Challenged memories'
 complete -c engramdb -n "__fish_engramdb_using_subcommand review" -l stale-only -d 'Only show Status::NeedsReview memories'
 complete -c engramdb -n "__fish_engramdb_using_subcommand review" -l global -d 'Review the global (cross-project) memory store instead of the current project'
