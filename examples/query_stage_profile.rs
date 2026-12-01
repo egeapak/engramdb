@@ -9,8 +9,7 @@
 //! Point it at an existing store:
 //!   ENGRAMDB_DATA_DIR=… cargo run --release --example query_stage_profile -- <project-dir>
 //!
-//! `ORT_DYLIB_PATH` must resolve an ONNX Runtime, as for any embedding path.
-//! With `KEYWORD_ONLY=1` (or no runtime/model) the embedding rows are skipped
+//! With `KEYWORD_ONLY=1` (or no cached model) the embedding rows are skipped
 //! and only the keyword engine runs.
 //!
 //! The last section times the engine end to end — text Filter, text Rank and
@@ -18,7 +17,7 @@
 //! the ONNX provider when one loads.
 
 use anyhow::Result;
-use engramdb::embeddings::{EmbeddingProvider, OnnxProvider};
+use engramdb::embeddings::{BurnProvider, EmbeddingProvider};
 
 use engramdb::retrieval::engine::{RetrievalEngine, RetrievalMode, RetrievalQuery};
 use engramdb::storage::MemoryStore;
@@ -53,7 +52,7 @@ async fn main() -> Result<()> {
     let provider = if std::env::var_os("KEYWORD_ONLY").is_some() {
         None
     } else {
-        OnnxProvider::try_new().map(Arc::new)
+        BurnProvider::try_new().map(Arc::new)
     };
     let model_ms = t.elapsed().as_secs_f64() * 1000.0;
 
@@ -253,7 +252,7 @@ async fn main() -> Result<()> {
 async fn engine_rows(
     store: &MemoryStore,
     config: &engramdb::types::EngramConfig,
-    provider: Option<&Arc<OnnxProvider>>,
+    provider: Option<&Arc<BurnProvider>>,
     queries: &[&str],
     reps: usize,
 ) -> Result<()> {

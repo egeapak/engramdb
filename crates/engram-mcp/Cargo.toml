@@ -11,15 +11,10 @@ name = "engram_mcp"
 path = "src/lib.rs"
 
 [features]
-# Forward the model/backend feature flags to the engramdb core. `onnxruntime`
-# is on by default.
-default = ["onnxruntime", "load-dynamic", "ollama", "burn"]
-onnxruntime = ["engramdb/onnxruntime"]
-# ONNX Runtime linking strategy; see the workspace root.
-load-dynamic = ["engramdb/load-dynamic"]
-bundled-onnxruntime = ["engramdb/bundled-onnxruntime"]
+# Forward the model/backend feature flags to the engramdb core.
+default = ["ollama", "burn"]
 ollama = ["engramdb/ollama"]
-# The `engram-burn` embedding engine.
+# The local models on the `engram-burn` engine.
 burn = ["engramdb/burn"]
 
 [dependencies]

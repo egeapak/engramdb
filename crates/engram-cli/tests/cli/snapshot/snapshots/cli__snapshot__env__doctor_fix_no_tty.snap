@@ -102,11 +102,6 @@ exit: 0
           "name": "Embeddings",
           "checks": [
             {
-              "name": "ONNX Runtime",
-              "passed": true,
-              "message": "[ONNX_RUNTIME_CHECK]"
-            },
-            {
               "name": "Embedding backend",
               "passed": true,
               "message": "auto (model: onnx)"
@@ -140,7 +135,7 @@ exit: 0
               "passed": true,
               "message": "onnx/all-MiniLM-L12-v2-u8 (384d)",
               "details": [
-                "Local ONNX bi-encoder; embeds memories and queries into vectors so search can rank by semantic similarity."
+                "Local bi-encoder; embeds memories and queries into vectors so search can rank by semantic similarity."
               ],
               "status": "info"
             },

@@ -3,12 +3,12 @@
 //! Provides two strategies for generating short titles from memory content:
 //! - **Keyword extraction** (default): Uses RAKE algorithm to extract key phrases.
 //!   Lightweight, no model download required.
-//! - **T5-Small ONNX**: Uses a T5-small summarization model for abstractive titles.
-//!   Requires ~60MB model download on first use.
+//! - **T5-small**: Uses a T5-small summarization model for abstractive titles.
+//!   Requires a ~74MB model download on first use.
 
 pub mod keyword;
 mod pool;
-#[cfg(feature = "onnxruntime")]
+#[cfg(feature = "burn")]
 pub mod t5;
 
 pub use pool::PooledTitleGenerator;
@@ -18,7 +18,7 @@ use async_trait::async_trait;
 
 // `TitleStrategy` is a configuration value and lives in the `types` foundation
 // (see `types::title_strategy`) so `types::config` can reference it without
-// depending "upward" on this ONNX-backed module. Re-exported here for ergonomic
+// depending "upward" on this model-backed module. Re-exported here for ergonomic
 // `crate::title::TitleStrategy` access at the call sites that drive generation.
 pub use engram_types::TitleStrategy;
 
@@ -41,15 +41,14 @@ pub trait TitleGenerator: Send + Sync {
 pub fn create_generator(strategy: TitleStrategy) -> Result<Option<Box<dyn TitleGenerator>>> {
     match strategy {
         TitleStrategy::Keyword => Ok(Some(Box::new(keyword::KeywordTitleGenerator::new()))),
-        #[cfg(feature = "onnxruntime")]
+        #[cfg(feature = "burn")]
         TitleStrategy::T5 => {
             let gen = t5::T5TitleGenerator::new()?;
             Ok(Some(Box::new(gen)))
         }
-        // Without ONNX Runtime compiled in, T5 (a quantized
-        // ONNX export) is unavailable — fall back to keyword titling rather
-        // than failing the create path.
-        #[cfg(not(feature = "onnxruntime"))]
+        // Without the local engine compiled in, T5 is unavailable: fall
+        // back to keyword titling rather than failing the create path.
+        #[cfg(not(feature = "burn"))]
         TitleStrategy::T5 => Ok(Some(Box::new(keyword::KeywordTitleGenerator::new()))),
         TitleStrategy::None => Ok(None),
     }
@@ -60,24 +59,24 @@ pub fn create_generator(strategy: TitleStrategy) -> Result<Option<Box<dyn TitleG
 /// Convenience function that creates a generator and invokes it.
 /// Returns `None` if the strategy is disabled or generation fails gracefully.
 ///
-/// The T5 generator is cached process-wide: it is two ONNX sessions
-/// (encoder + decoder) whose construction costs hundreds of ms — this is the
+/// The T5 generator is cached process-wide: loading its encoder and
+/// decoder costs hundreds of ms — this is the
 /// FALLBACK path used when the caller has no pooled engine generator (the
 /// in-process CLI, or a failed bundle load), and rebuilding it per created
 /// memory dwarfed the create itself. Keyword generation is allocation-cheap
 /// and stays per-call. A failed T5 build is NOT cached, so a transient cause
 /// (model download in progress) can recover on a later call.
 pub async fn generate_title(strategy: TitleStrategy, text: &str) -> Option<String> {
-    #[cfg(feature = "onnxruntime")]
+    #[cfg(feature = "burn")]
     use std::sync::OnceLock;
-    #[cfg(feature = "onnxruntime")]
+    #[cfg(feature = "burn")]
     static T5_CACHE: OnceLock<tokio::sync::Mutex<Option<std::sync::Arc<dyn TitleGenerator>>>> =
         OnceLock::new();
 
     let generator: std::sync::Arc<dyn TitleGenerator> = match strategy {
         TitleStrategy::None => return None,
         TitleStrategy::Keyword => std::sync::Arc::new(keyword::KeywordTitleGenerator::new()),
-        #[cfg(feature = "onnxruntime")]
+        #[cfg(feature = "burn")]
         TitleStrategy::T5 => {
             let cell = T5_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
             let mut guard = cell.lock().await;
@@ -96,10 +95,10 @@ pub async fn generate_title(strategy: TitleStrategy, text: &str) -> Option<Strin
                 },
             }
         }
-        // No ONNX Runtime on this build: T5 is unavailable, so
+        // No local engine on this build: T5 is unavailable, so
         // fall back to keyword titling — the same degradation
         // `create_generator` applies above.
-        #[cfg(not(feature = "onnxruntime"))]
+        #[cfg(not(feature = "burn"))]
         TitleStrategy::T5 => std::sync::Arc::new(keyword::KeywordTitleGenerator::new()),
     };
 

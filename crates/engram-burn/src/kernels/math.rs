@@ -3,41 +3,54 @@
 //!
 //! They are written as plain loops over `f32` slices without branches in the
 //! loop body, so the compiler vectorizes them. Each public function is
-//! compiled three times (AVX-512, AVX2 + FMA, and the target's baseline) and
-//! picks one at run time ([`multiversion!`]), so the shipped binary needs no
-//! `target-cpu` flag.
+//! compiled once per x86-64 SIMD tier and picks one at run time
+//! ([`multiversion!`]), so the shipped binary needs no `target-cpu` flag:
+//!
+//! - AVX-512 (F, BW, DQ, VL, with AVX2, FMA and BMI2): a hand-written
+//!   `#[target_feature]` copy. `fearless_simd`'s `Avx512` level needs the
+//!   whole Ice Lake feature set (VBMI, GFNI, SHA, ...), so Skylake-SP,
+//!   Cascade Lake and Cooper Lake (common cloud CPUs) would drop to AVX2.
+//! - AVX2 + FMA: a `fearless_simd::kernel!` copy, entered with the `Avx2`
+//!   token `Level::new()` detected.
+//! - Everything else, aarch64 included: the target's baseline copy, with
+//!   no fused multiply-add. aarch64 has always run this copy; turning on
+//!   FMA there would change every vector it embeds.
+//!
+//! The bodies stay scalar loops rather than `fearless_simd` vector types:
+//! GELU written with `f32x16` measured the same speed (0.90–0.94 against
+//! 0.92–0.93 ns per value) and gave bit-identical output
+//! (`examples/fearless_gelu.rs`), so the rewrite would buy nothing.
 //!
 //! Why these exist: profiling the Burn model showed libm's scalar `erff` and
 //! `expf`, a `rintf` call per quantized value, and Burn's generic unary-op
 //! and attention paths taking most of the time of a document embedding
 //! (`docs/contributors/burn-inference.md`, round 1).
 
-/// Generates a public function that dispatches to an AVX-512, AVX2 or
-/// baseline copy of the same inlined body.
+/// Generates a public function that runs the same inlined body at the tier
+/// [`tier`] picks (see the module docs).
+///
+/// The AVX2 copy is a `fearless_simd::kernel!` function: an inner
+/// `#[target_feature]` function that takes the arguments as parameters.
+/// `dispatch!` runs the body in a closure instead, which reads the
+/// arguments from the closure's captures; that lost the `noalias` facts of
+/// the slice parameters, and the attention tile then ran 11% slower (twice
+/// the instructions, 235 stack accesses instead of 36), measured with
+/// `examples/kernel_bench.rs`.
 macro_rules! multiversion {
     ($(#[$m:meta])* pub fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block) => {
         $(#[$m])*
         pub fn $name($($arg: $ty),*) $(-> $ret)? {
-            // `FMA` is true in the copies built for CPUs with fused
-            // multiply-add; [`fma`] turns into one instruction there and
-            // into a multiply and an add in the baseline copy.
+            // `FMA` is true at the tiers with fused multiply-add; [`fma`]
+            // turns into one instruction there and into a multiply and an
+            // add at the others.
             #[inline(always)]
             #[allow(unused)]
             fn imp<const FMA: bool>($($arg: $ty),*) $(-> $ret)? $body
-            #[cfg(target_arch = "x86_64")]
-            {
-                #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma,bmi2")]
-                unsafe fn v4($($arg: $ty),*) $(-> $ret)? { imp::<true>($($arg),*) }
-                #[target_feature(enable = "avx2,fma,bmi2")]
-                unsafe fn v3($($arg: $ty),*) $(-> $ret)? { imp::<true>($($arg),*) }
-                match $crate::kernels::math::level() {
-                    // SAFETY: the level was read from the CPU's feature flags.
-                    2 => return unsafe { v4($($arg),*) },
-                    1 => return unsafe { v3($($arg),*) },
-                    _ => {}
-                }
+            #[allow(unused_unsafe)]
+            // SAFETY: `imp` is safe; the tier was read from the CPU.
+            unsafe {
+                $crate::kernels::math::multiversion!(@tiers imp, ($($arg: $ty),*), ($($ret)?))
             }
-            imp::<false>($($arg),*)
         }
     };
     ($(#[$m:meta])* pub unsafe fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block) => {
@@ -51,50 +64,89 @@ macro_rules! multiversion {
             #[inline(always)]
             #[allow(unused)]
             unsafe fn imp<const FMA: bool>($($arg: $ty),*) $(-> $ret)? $body
-            #[cfg(target_arch = "x86_64")]
-            {
-                #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma,bmi2")]
-                unsafe fn v4($($arg: $ty),*) $(-> $ret)? { imp::<true>($($arg),*) }
-                #[target_feature(enable = "avx2,fma,bmi2")]
-                unsafe fn v3($($arg: $ty),*) $(-> $ret)? { imp::<true>($($arg),*) }
-                match $crate::kernels::math::level() {
-                    // SAFETY: the level was read from the CPU's feature flags;
-                    // the caller upholds the function's own contract.
-                    2 => return v4($($arg),*),
-                    1 => return v3($($arg),*),
-                    _ => {}
-                }
+            // SAFETY: the caller upholds the function's own contract; the
+            // per-tier functions are local to this one.
+            #[allow(unused_unsafe)]
+            unsafe {
+                $crate::kernels::math::multiversion!(@tiers imp, ($($arg: $ty),*), ($($ret)?))
             }
-            imp::<false>($($arg),*)
         }
     };
+    (@tiers $imp:ident, ($($arg:ident: $ty:ty),*), ($($ret:ty)?)) => {{
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma,bmi2")]
+            #[allow(clippy::too_many_arguments, unused_unsafe)]
+            unsafe fn avx512($($arg: $ty),*) $(-> $ret)? {
+                unsafe { $imp::<true>($($arg),*) }
+            }
+            #[allow(unused_imports)]
+            use ::fearless_simd::Avx2;
+            ::fearless_simd::kernel!(
+                #[allow(clippy::too_many_arguments, unused_unsafe)]
+                fn avx2(_t: Avx2, $($arg: $ty),*) $(-> $ret)? {
+                    unsafe { $imp::<true>($($arg),*) }
+                }
+            );
+            match $crate::kernels::math::tier() {
+                // SAFETY: `tier` returns `Avx512` only after detecting
+                // every feature the copy enables.
+                $crate::kernels::math::Tier::Avx512 => avx512($($arg),*),
+                $crate::kernels::math::Tier::Avx2(t) => avx2(t, $($arg),*),
+                $crate::kernels::math::Tier::Base => $imp::<false>($($arg),*),
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            $imp::<false>($($arg),*)
+        }
+    }};
 }
 pub(crate) use multiversion;
 
-/// 2 = AVX-512 (+ the AVX2 set), 1 = AVX2 + FMA + BMI2, 0 = baseline. Read
-/// once.
+/// The tier the float kernels run at (module docs).
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn level() -> u8 {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Tier {
+    /// AVX-512 F/BW/DQ/VL with AVX2, FMA and BMI2, all detected.
+    Avx512,
+    /// `fearless_simd`'s AVX2 level (AVX2, FMA, BMI1/2, F16C, LZCNT, MOVBE).
+    Avx2(fearless_simd::Avx2),
+    /// The target's baseline, without fused multiply-add.
+    Base,
+}
+
+/// The CPU's best tier, or a lower one forced with
+/// `ENGRAMDB_BURN_ISA=scalar` (the baseline, no FMA) or `avx2`, or by
+/// `fearless_simd`'s `--cfg disable_dispatch_avx512` /
+/// `disable_dispatch_avx2` (each turns off its own tier only). Read once.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn tier() -> Tier {
     use std::sync::OnceLock;
-    static LEVEL: OnceLock<u8> = OnceLock::new();
-    *LEVEL.get_or_init(|| {
-        let forced = std::env::var("ENGRAMDB_BURN_ISA").ok();
-        // Every feature the copies in `multiversion!` enable is checked: a
-        // VM can hide one (BMI2, say) while showing the rest.
-        let v3 = is_x86_feature_detected!("avx2")
+    static TIER: OnceLock<Tier> = OnceLock::new();
+    *TIER.get_or_init(|| {
+        let avx2 = fearless_simd::Level::new().as_avx2();
+        #[cfg(disable_dispatch_avx2)]
+        let avx2: Option<fearless_simd::Avx2> = {
+            let _ = avx2;
+            None
+        };
+        // Every feature the AVX-512 copy enables is checked: a VM can hide
+        // one (BMI2, say) while showing the rest.
+        let avx512 = !cfg!(disable_dispatch_avx512)
+            && is_x86_feature_detected!("avx2")
             && is_x86_feature_detected!("fma")
-            && is_x86_feature_detected!("bmi2");
-        let v4 = v3
+            && is_x86_feature_detected!("bmi2")
             && is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512dq")
             && is_x86_feature_detected!("avx512vl");
-        match forced.as_deref() {
-            Some("scalar") => 0,
-            Some("avx2") => u8::from(v3),
-            _ if v4 => 2,
-            _ if v3 => 1,
-            _ => 0,
+        let avx2_tier = avx2.map_or(Tier::Base, Tier::Avx2);
+        match std::env::var("ENGRAMDB_BURN_ISA").ok().as_deref() {
+            Some("scalar") => Tier::Base,
+            Some("avx2") => avx2_tier,
+            _ if avx512 => Tier::Avx512,
+            _ => avx2_tier,
         }
     })
 }
@@ -220,6 +272,43 @@ multiversion! {
         }
         if gelu {
             gelu_in_place::<FMA>(dst);
+        }
+    }
+}
+
+multiversion! {
+    /// [`dequant_row`] for a weight quantized per column: column `c` has
+    /// zero point `zw[c]` and scale `sa · sw[c]` (one f32 product, as the
+    /// ONNX graph's `Mul` of the two scales forms it).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dequant_row_cols(acc: &[i32], flip_term: i32, row_sum: i32, k_za: i32, za: i32, col_sums: &[i32], zw: &[i32], sa: f32, sw: &[f32], bias: &[f32], gelu: bool, dst: &mut [f32]) {
+        let n = dst.len();
+        let (acc, cs, zw, sw) = (&acc[..n], &col_sums[..n], &zw[..n], &sw[..n]);
+        for c in 0..n {
+            let v = acc[c] + flip_term - zw[c] * row_sum + k_za * zw[c] - za * cs[c];
+            dst[c] = v as f32 * (sa * sw[c]);
+        }
+        if !bias.is_empty() {
+            for (d, &b) in dst.iter_mut().zip(&bias[..n]) {
+                *d += b;
+            }
+        }
+        if gelu {
+            gelu_in_place::<FMA>(dst);
+        }
+    }
+}
+
+multiversion! {
+    /// `out[r] += x[r] · w` for each row `r` of `x` (`[rows, k]`, `w`
+    /// `[k, n]`, `out` `[rows, n]`), the sum over `k` in order.
+    pub fn matmul_acc(x: &[f32], k: usize, w: &[f32], n: usize, out: &mut [f32]) {
+        for (xr, or) in x.chunks_exact(k).zip(out.chunks_exact_mut(n)) {
+            for (&a, wr) in xr.iter().zip(w.chunks_exact(n)) {
+                for (o, &wv) in or.iter_mut().zip(wr) {
+                    *o = fma::<FMA>(a, wv, *o);
+                }
+            }
         }
     }
 }

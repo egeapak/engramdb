@@ -3,7 +3,7 @@
 EngramDB requires `cargo-nextest`. Two reasons:
 
 1. **Process-per-test isolation.** The `engram-test-support` crate provides a `#[ctor::ctor]` arm that points `ENGRAMDB_DATA_DIR` / `ENGRAMDB_CONFIG_DIR` at per-process temp dirs (the core's `src/lib.rs` links it under `#[cfg(test)]`; downstream crates pull it in as a dev-dependency). With `cargo test`, the ctor fires once for the whole process and isolation breaks.
-2. **Per-group thread caps.** `.config/nextest.toml`'s `ml-models` group runs ONNX-model tests serially (`max-threads = 1`) so they don't thrash RAM.
+2. **Per-group thread caps.** `.config/nextest.toml`'s `ml-models` group runs real-model tests serially (`max-threads = 1`) so they don't thrash RAM.
 
 ## Running tests
 
@@ -35,9 +35,9 @@ See nextest's docs for the full filter-expression grammar.
 
 ## CI jobs
 
-The `test`, `test-load-dynamic`, `coverage` and release `test` jobs set `ENGRAMDB_TEST_REQUIRE_MODELS=1`. Each first runs `--run-ignored only -E 'test(=staging::stage_default_models)'` to stage the models, so a missing model fails instead of skipping.
+The `test`, `coverage` and release `test` jobs set `ENGRAMDB_TEST_REQUIRE_MODELS=1`. Each first runs `--run-ignored only -E 'test(=staging::stage_default_models)'` to stage the models, so a missing model fails instead of skipping.
 
-`check-cross` (macOS and Windows) runs a filter that needs no model: `transport`, `paths`, `write_lock`, `volume`, `state_file`, `registry`, `harvest_state`, `layout::tests`, `engram-onnx`, `daemon::client`, `daemon::tests` without its two model tests, and the cross-process add test. On macOS it also runs `binary(cli) & test(snapshot::)`.
+`check-cross` (macOS and Windows) runs a filter that needs no model: `transport`, `paths`, `write_lock`, `volume`, `state_file`, `registry`, `harvest_state`, `layout::tests`, `daemon::client`, `daemon::tests` without its two model tests, and the cross-process add test. On macOS it also runs `binary(cli) & test(snapshot::)`.
 
 ## ML-model tests
 
@@ -48,7 +48,7 @@ The `test`, `test-load-dynamic`, `coverage` and release `test` jobs set `ENGRAMD
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = "test(nli::onnx::tests::) | test(embeddings::onnx::tests::) | test(retrieval::engine::tests::test_rerank) | test(retrieval::engine::tests::test_search_with_real)"
+filter = "test(nli::local::tests::) | test(embeddings::burn::tests::) | test(rerank::tests::) | test(title::t5::tests::) | test(retrieval::engine::tests::test_rerank) | test(retrieval::engine::tests::test_search_with_real)"
 test-group = "ml-models"
 ```
 
@@ -56,7 +56,7 @@ This excerpt is shortened. The filter in `.config/nextest.toml` is the full list
 
 These tests:
 
-- load real ONNX models (NLI, embeddings, reranker),
+- load real models (embeddings, NLI, reranker, T5),
 - need disk space for the cached models,
 - need network on first run unless the cache is pre-populated.
 
@@ -222,9 +222,9 @@ about it are easy to get wrong:
   uncanonicalised. They are equal on Linux; on macOS `/tmp` → `/private/tmp`
   and the real path lands in the snapshot. Replace longest-first — the raw path
   is a prefix of the canonical one.
-- **Pin model configuration, do not rely on absence.** Whether
-  `libonnxruntime` is installed differs between a laptop and CI, and a missing
-  one prints a warning. `fixture_config()` disables rerank/NLI and selects the
+- **Pin model configuration, do not rely on absence.** Which models are
+  cached differs between a laptop and CI, and a model that fails to load
+  prints a warning. `fixture_config()` disables rerank/NLI and selects the
   keyword titler so availability is irrelevant. It is built from
   `EngramConfig::default()` and serialized whole — a hand-written *partial*
   table fails to deserialize (several fields have no serde default) and
@@ -250,46 +250,17 @@ about it are easy to get wrong:
 - **`[SIZE]` is narrow.** Tier 2 redacts a size only on the `index:`,
   `projects:` and `disk usage:` lines and in the disk-usage JSON message.
   Every other size is asserted.
-- **Structural redaction has to survive JSON-lines.** What config cannot pin,
-  `render_stdout` redacts by parsing — `doctor`'s ONNX Runtime row reports
-  *where* `libonnxruntime` was loaded from, and the passing and failing forms
-  differ in shape (`status`/`suggestion` exist only on the failure), so no
-  line-level rule can square them. The trap is that several commands print more
-  than one JSON document: `doctor --fix` emits the report and then a
-  `{"message":…}` line per action, so a single `from_str` over the whole of
-  stdout fails and the redaction is skipped entirely. That shipped once — the
-  snapshot held the accepting machine's `/tmp/onnxruntime-…` path and CI failed
-  on `/usr/local/lib/…`. `redact_json_lines` handles the multi-document case,
-  leaving each document's bytes alone unless redaction changed it. When you
-  snapshot a command that prints JSON, check whether it prints *one*.
-
-`smoke_is_deterministic_across_fixtures` asserts two independent fixtures
-produce identical transcripts. If you add a new source of variance, that is
-usually what catches it first.
-
-**Working with snapshots:**
-
-```bash
-# Review and accept changes interactively
-cargo insta review
-
-# Regenerate everything (after an intentional output change)
-cargo insta test --accept --test-runner nextest
-
-# Re-run twice; the second run must also pass. Non-determinism shows up here,
-# not in the first run.
-cargo nextest run -p engram-cli --test cli -E 'test(snapshot::)'
-```
-
-Never hand-edit a `.snap`. Under CI, insta's default `Auto` behaviour becomes
-`NoUpdate`, so a drifted or missing snapshot **fails the run** rather than
-writing a `.snap.new` — there is no way for a stale snapshot to pass silently.
+- **Check how many JSON documents a command prints.** `render_stdout`
+  pretty-prints stdout when it is *one* JSON document. Several commands print
+  more than one: `doctor --fix` emits the report and then a `{"message":…}`
+  line per action, so a single `from_str` over the whole of stdout fails and
+  the raw text is kept. A redaction that parses JSON has to handle that case.
 
 ## Adding tests for ML-backed code
 
 When a test needs to load a real model:
 
-1. Add it to a `tests` module in the relevant source file (e.g. `crates/engram-models/src/embeddings/onnx.rs::tests`).
+1. Add it to a `tests` module in the relevant source file (e.g. `crates/engram-models/src/embeddings/burn.rs::tests`).
 2. Make sure it's matched by the `ml-models` filter in `nextest.toml` — either by being in one of the already-matched modules, or by extending the filter expression.
 3. Get the model with `engram_test_support::require_model!("what", loader())`. It returns the model. When the model is missing it prints `SKIPPED (model unavailable): …` and returns from the test. Under `ENGRAMDB_TEST_REQUIRE_MODELS=1` it panics instead, so CI cannot pass a model test by skipping it.
 

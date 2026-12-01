@@ -1372,11 +1372,9 @@ pub fn l2_normalized(v: &[f32]) -> Vec<f32> {
 /// speed (50 -> 37), and it would have bought it for the intrinsics too. What
 /// `fearless_simd` adds is that it matches them *and* deletes the `unsafe`.
 ///
-/// Why not `fastembed::similarity::cosine_similarity`, which is already in the
-/// tree? It cannot be reached from here — `fastembed` is an optional
-/// dependency of `engram-models` gated behind `onnxruntime`, and this crate
-/// must keep working under `--no-default-features --features ollama` — and it
-/// is also the shape this replaced: three `dot` calls per comparison
+/// Why not the plain loop `fastembed::similarity::cosine_similarity` used (the
+/// shape this replaced, when `fastembed` was still a dependency)? It made
+/// three `dot` calls per comparison
 /// (recomputing both norms every time) over a single non-vectorizing
 /// accumulator chain. Measured at `-Oz`, 384-dim, identical results: 1358 ns
 /// against 51 ns here.

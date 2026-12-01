@@ -187,7 +187,7 @@ pub fn offline_enabled() -> bool {
 /// Whether a HuggingFace Hub repo is already present in [`model_cache_dir`].
 ///
 /// Checks the hf-hub cache layout (`<cache>/models--<org>--<repo>/snapshots/`),
-/// which is the same layout both `fastembed` and raw `hf-hub` write. Used by the
+/// which is the layout `hf-hub` writes. Used by the
 /// model loaders to decide, in [`offline_enabled`] mode, whether a load can be
 /// served from cache or would require a (forbidden) download.
 pub fn hf_repo_cached(repo_id: &str) -> bool {

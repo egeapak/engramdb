@@ -1,8 +1,8 @@
 //! SHA-256 check of the built-in model files EngramDB fetches itself.
 //!
-//! Every loader that fetches files through `hf-hub` directly (the embedding
-//! `hf_override` specs, NLI, T5, the user-defined rerankers) calls [`verify`]
-//! on each file after `repo.get(file)` and before reading it. A file whose
+//! Every local model loader (embeddings, NLI, T5, the reranker) fetches its
+//! files through `hub::fetch`, which calls [`verify`] on each file after
+//! `repo.get(file)` and before it is read. A file whose
 //! digest is listed in [`DIGESTS`] and does not match is refused: the loader
 //! fails, and the model's caller falls back as for a missing model (keyword
 //! search, keyword titles, no NLI). Repositories track `main` with no
@@ -11,11 +11,10 @@
 //! that were reviewed.
 //!
 //! What is **not** covered, declared:
-//! - Files with no digest here load unchecked: models `fastembed` downloads
-//!   itself (its registry), and the built-in specs whose files were not
-//!   available when the table was written (`Xenova/all-MiniLM-L6-v2`,
-//!   `optimum/t5-small`). Add their digests from the published files; never
-//!   copy one from anywhere else.
+//! - Files with no digest here load unchecked: the built-in specs whose
+//!   files were not available when the table was written
+//!   (`Xenova/all-MiniLM-L6-v2`). Add their digests from the published
+//!   files; never copy one from anywhere else.
 //! - A custom `[nli].model` repository (opt-in only) has no digest.
 //!
 //! Hashing a model file costs ~1 s per 300 MB, so a verified result is
@@ -77,7 +76,14 @@ pub const DIGESTS: &[(&str, &str, &str)] = &[
         "tokenizer.json",
         "5f0ed8ab5b8cfa9812bb73752f1d80c292e52bcf5a87a144dc9ab2d251056cbb",
     ),
-    // NLI (the default, quantized) and the fp32 original.
+    // Added 2026-12-01 (the local engine reads it); git blob checked
+    // against the Hub's `x-linked-etag`.
+    (
+        "Xenova/t5-small",
+        "config.json",
+        "8965dc57868800ffb28ecec5b67c1f751384995cecc800f7616987ecf7b69f71",
+    ),
+    // NLI (the default), quantized.
     (
         "Xenova/nli-deberta-v3-xsmall",
         "onnx/model_quantized.onnx",
@@ -88,15 +94,11 @@ pub const DIGESTS: &[(&str, &str, &str)] = &[
         "tokenizer.json",
         "a86f883318afa11c8c10466f1bf4efaeb6ded28a52cbe57217a8fa0d0a2a87df",
     ),
+    // Added 2026-12-01, as the T5 config above.
     (
-        "cross-encoder/nli-deberta-v3-xsmall",
-        "onnx/model.onnx",
-        "7105da41f625c42eca24e9465ec99150d02a80e644659d7a1daa93a6357155d4",
-    ),
-    (
-        "cross-encoder/nli-deberta-v3-xsmall",
-        "tokenizer.json",
-        "5124ef2ead1a10a717703bc436de7f353da76d6340e4587719b42b1693707964",
+        "Xenova/nli-deberta-v3-xsmall",
+        "config.json",
+        "ec0bd14cc28640326474399cd61d38ccd52b64900228799d0f81debda8c4bc53",
     ),
     // Reranker `jina-turbo-q` (the default), uint8.
     (
@@ -319,21 +321,21 @@ mod tests {
     }
 
     /// The shipped defaults are all covered.
-    #[cfg(feature = "onnxruntime")]
+    #[cfg(feature = "burn")]
     #[test]
     fn every_default_model_file_has_a_digest() {
         let nli = crate::nli::DEFAULT_NLI_MODEL;
         let t5 = crate::title::t5::DEFAULT_T5_MODEL;
         let rerank = crate::rerank::DEFAULT_RERANK_SPEC;
-        let emb = crate::embeddings::DEFAULT_ONNX_EMBEDDING
-            .hf_override
-            .expect("the default embedding is fetched through hf-hub");
+        let emb = crate::embeddings::DEFAULT_EMBEDDING;
         let mut files = vec![
             (nli.repo, nli.model_file),
             (nli.repo, nli.tokenizer_file),
+            (nli.repo, "config.json"),
             (t5.repo, t5.encoder_file),
             (t5.repo, t5.decoder_file),
             (t5.repo, t5.tokenizer_file),
+            (t5.repo, "config.json"),
             (rerank.repo, rerank.model_file),
             (emb.repo, emb.model_file),
         ];

@@ -1,8 +1,8 @@
-//! Cross-encoder reranking abstraction and its `fastembed` loader.
+//! Cross-encoder reranking abstraction and its local loader.
 //!
 //! The retrieval engine refines its initial bi-encoder ranking with an optional
-//! cross-encoder. Hiding the concrete `fastembed::TextRerank` behind a trait
-//! lets the model live either in-process ([`LocalReranker`]) or in the shared
+//! cross-encoder. Hiding the model behind a trait lets it live either
+//! in-process ([`LocalReranker`], on the `engram-burn` engine) or in the shared
 //! embedding daemon (the core's `daemon::remote::RemoteReranker`), so an MCP
 //! process that delegates to the daemon never loads the reranker model itself.
 //!
@@ -10,25 +10,14 @@
 //! core re-exports it as `engramdb::retrieval::reranker` so callers keep their
 //! historical import path.
 
-#[cfg(feature = "onnxruntime")]
-use anyhow::Context;
 use anyhow::Result;
 use async_trait::async_trait;
-#[cfg(feature = "onnxruntime")]
+#[cfg(feature = "burn")]
 use engram_types::DEFAULT_RERANK_MODEL;
-#[cfg(feature = "onnxruntime")]
-use fastembed::{RerankInitOptions, RerankerModel, TextRerank};
-#[cfg(feature = "onnxruntime")]
-use std::sync::{Arc, Mutex};
+#[cfg(feature = "burn")]
+use std::sync::Arc;
 
-/// A cross-encoder loaded from an explicit HuggingFace file rather than
-/// fastembed's built-in registry.
-///
-/// fastembed hardcodes `onnx/model.onnx` for every [`RerankerModel`], so its
-/// registry can only ever reach the fp32 export — the reranker never got the
-/// int8 treatment the embedding path has had since Lever B. The upstream repos
-/// *do* publish quantized ONNX files; this names one directly.
-#[cfg(feature = "onnxruntime")]
+/// A cross-encoder on the HuggingFace Hub.
 #[derive(Debug, Clone, Copy)]
 pub struct RerankModelSpec {
     /// Config name users select with `[rerank].model`.
@@ -43,17 +32,19 @@ pub struct RerankModelSpec {
 ///
 /// Same quantization scheme as the shipped uint8 embedding model. Selectable as
 /// `[rerank].model = "jina-turbo-q"`.
-#[cfg(feature = "onnxruntime")]
 pub const RERANK_JINA_TURBO_Q: RerankModelSpec = RerankModelSpec {
     name: "jina-turbo-q",
     repo: "jinaai/jina-reranker-v1-turbo-en",
     model_file: "onnx/model_uint8.onnx",
 };
 
-/// Every reranker reachable through an explicit HF file. Consulted before
-/// fastembed's registry so a quantized name wins over a same-named built-in.
-#[cfg(feature = "onnxruntime")]
-pub const USER_DEFINED_RERANKERS: &[RerankModelSpec] = &[RERANK_JINA_TURBO_Q];
+/// Every reranker the local engine runs.
+///
+/// The fp32 registry models (`jina-reranker-v1-turbo-en`,
+/// `jina-reranker-v2-base-multilingual`, `bge-reranker-base`,
+/// `bge-reranker-v2-m3`) were selectable until 0.11; a config naming one now
+/// loads the default, with a warning.
+pub const RERANKERS: &[RerankModelSpec] = &[RERANK_JINA_TURBO_Q];
 
 /// The shipped reranker, as a spec.
 ///
@@ -61,23 +52,9 @@ pub const USER_DEFINED_RERANKERS: &[RerankModelSpec] = &[RERANK_JINA_TURBO_Q];
 /// the default is anchored to a **spec**, not a bare string, so the name, repo
 /// and ONNX file can never disagree. `engram_types::DEFAULT_RERANK_MODEL` is
 /// the same value flattened to a `&str` for `RerankConfig` (which lives in the
-/// `types` foundation and cannot see this crate); a test in `mod.rs` pins the
-/// two together, exactly as NLI does.
-#[cfg(feature = "onnxruntime")]
+/// `types` foundation and cannot see this crate); a test pins the two
+/// together, exactly as NLI does.
 pub const DEFAULT_RERANK_SPEC: RerankModelSpec = RERANK_JINA_TURBO_Q;
-
-/// Reranker names fastembed's built-in registry can serve (fp32 only).
-///
-/// [`LocalReranker::load`] checks this before calling
-/// [`resolve_reranker_model`], so that function only ever sees a name it
-/// recognizes — an unknown name degrades to [`DEFAULT_RERANK_SPEC`] instead.
-#[cfg(feature = "onnxruntime")]
-pub const FASTEMBED_RERANKERS: &[&str] = &[
-    "jina-reranker-v1-turbo-en",
-    "jina-reranker-v2-base-multilingual",
-    "bge-reranker-base",
-    "bge-reranker-v2-m3",
-];
 
 /// A cross-encoder score for one input document.
 #[derive(Debug, Clone, Copy)]
@@ -97,157 +74,92 @@ pub trait Reranker: Send + Sync {
     async fn rerank(&self, query: &str, documents: &[String]) -> Result<Vec<RerankScore>>;
 }
 
-/// In-process reranker backed by a `fastembed` cross-encoder.
-///
-/// `TextRerank::rerank` needs `&mut self` and is CPU-bound, so it is wrapped in
-/// an `Arc<Mutex<_>>` and driven on a blocking thread.
-#[cfg(feature = "onnxruntime")]
+/// In-process reranker on the `engram-burn` engine.
+#[cfg(feature = "burn")]
 pub struct LocalReranker {
-    inner: Arc<Mutex<TextRerank>>,
+    model: Arc<engram_burn::rerank::CrossEncoder>,
 }
 
-#[cfg(feature = "onnxruntime")]
+#[cfg(feature = "burn")]
 impl LocalReranker {
-    /// Wrap an already-loaded cross-encoder as a shared trait object.
-    pub fn shared(inner: Arc<Mutex<TextRerank>>) -> Arc<dyn Reranker> {
-        Arc::new(Self { inner })
-    }
-
     /// Load the cross-encoder named by `model_name` and return it as a shared
-    /// trait object. Mirrors the embedding loader's cache-dir + execution-
-    /// provider wiring: models cache under [`engram_storage::paths::model_cache_dir`]
-    /// and run on the ambient [`engram_onnx::execution_providers`]. A failed
-    /// cache-dir lookup is an error, exactly like the embedding/NLI/T5
-    /// loaders — falling back to a cwd-relative path would re-download the
-    /// ~1 GB model into whatever project the process runs in, violating the
-    /// unified-model-cache invariant.
+    /// trait object. An unknown name loads [`DEFAULT_RERANK_SPEC`], with a
+    /// warning: an invalid config lands on the same model a fresh config
+    /// would, not on a third behaviour nobody chose. Files cache under
+    /// [`engram_storage::paths::model_cache_dir`].
     pub fn load(model_name: &str) -> Result<Arc<dyn Reranker>> {
-        crate::ensure_onnx_runtime()?;
-        let cache_dir =
-            engram_storage::paths::model_cache_dir().map_err(|e| anyhow::anyhow!("{}", e))?;
-
-        // An explicit-file spec (e.g. the quantized export) wins over
-        // fastembed's registry, which can only reach `onnx/model.onnx`.
-        if let Some(spec) = USER_DEFINED_RERANKERS.iter().find(|s| s.name == model_name) {
-            ensure_cached_when_offline(spec.name, spec.repo)?;
-            let reranker = Self::load_user_defined(spec, cache_dir)?;
-            return Ok(Self::shared(Arc::new(Mutex::new(reranker))));
-        }
-
-        // Unrecognized name: degrade to the shipped default rather than to a
-        // separate fp32 constant. An invalid config should land on the same
-        // model a fresh config would, not on a third behaviour nobody chose.
-        if !FASTEMBED_RERANKERS.contains(&model_name) {
-            tracing::warn!(
-                "unknown rerank.model '{}'; falling back to the default '{}' \
-                 (known: {}, {})",
-                model_name,
-                DEFAULT_RERANK_MODEL,
-                DEFAULT_RERANK_SPEC.name,
-                FASTEMBED_RERANKERS.join(", ")
-            );
-            ensure_cached_when_offline(DEFAULT_RERANK_SPEC.name, DEFAULT_RERANK_SPEC.repo)?;
-            let reranker = Self::load_user_defined(&DEFAULT_RERANK_SPEC, cache_dir)?;
-            return Ok(Self::shared(Arc::new(Mutex::new(reranker))));
-        }
-
-        let model = resolve_reranker_model(model_name);
-        // fastembed keeps the repo id in the registry rather than in a spec of
-        // ours, so resolve it there (same shape as the embedding loader).
-        ensure_cached_when_offline(model_name, &TextRerank::get_model_info(&model).model_code)?;
-        let mut options = RerankInitOptions::new(model)
-            .with_cache_dir(cache_dir)
-            .with_show_download_progress(false)
-            .with_environment(engram_onnx::environment()?);
-        let eps = engram_onnx::execution_providers();
-        if !eps.is_empty() {
-            options = options.with_execution_providers(eps);
-        }
-
-        let reranker = TextRerank::try_new(options).map_err(|e| anyhow::anyhow!("{}", e))?;
-        Ok(Self::shared(Arc::new(Mutex::new(reranker))))
+        let spec = resolve_spec(model_name);
+        Ok(Arc::new(Self::with_spec(&spec, None)?))
     }
 
-    /// Load a cross-encoder from an explicit HuggingFace file.
-    ///
-    /// Mirrors `OnnxProvider::load_user_defined`: `hf_hub` fetches (or serves
-    /// from cache) the named ONNX file plus the tokenizer set, and fastembed's
-    /// user-defined seam builds the session. Files land in the same unified
-    /// model cache as every other model.
-    fn load_user_defined(
-        spec: &RerankModelSpec,
-        cache_dir: std::path::PathBuf,
-    ) -> Result<TextRerank> {
-        use fastembed::{
-            OnnxSource, RerankInitOptionsUserDefined, TokenizerFiles, UserDefinedRerankingModel,
-        };
-
-        let api = hf_hub::api::sync::ApiBuilder::new()
-            .with_cache_dir(cache_dir)
-            .build()
-            .context("init HuggingFace API")?;
-        let repo = api.model(spec.repo.to_string());
-        let read = |file: &str| -> Result<Vec<u8>> {
-            let path = repo
-                .get(file)
-                .with_context(|| format!("fetch {}/{file}", spec.repo))?;
-            crate::integrity::verify(spec.repo, file, &path)?;
-            std::fs::read(&path).with_context(|| format!("read {}", path.display()))
-        };
-
-        let onnx_file = read(spec.model_file)?;
-        let tokenizer_files = TokenizerFiles {
-            tokenizer_file: read("tokenizer.json")?,
-            config_file: read("config.json")?,
-            special_tokens_map_file: read("special_tokens_map.json")?,
-            tokenizer_config_file: read("tokenizer_config.json")?,
-        };
-
-        let model = UserDefinedRerankingModel::new(OnnxSource::Memory(onnx_file), tokenizer_files);
-        let mut options =
-            RerankInitOptionsUserDefined::default().with_environment(engram_onnx::environment()?);
-        let eps = engram_onnx::execution_providers();
-        if !eps.is_empty() {
-            options = options.with_execution_providers(eps);
+    /// Load an explicit spec, with `threads` threads per call (`None` =
+    /// every CPU).
+    pub fn with_spec(spec: &RerankModelSpec, threads: Option<usize>) -> Result<Self> {
+        use anyhow::Context;
+        let paths = crate::hub::fetch(
+            &format!("reranker model '{}'", spec.name),
+            spec.repo,
+            &[
+                spec.model_file,
+                "config.json",
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "special_tokens_map.json",
+            ],
+        )?;
+        let mut model = engram_burn::rerank::CrossEncoder::load(&engram_burn::embed::ModelFiles {
+            onnx: &paths[0],
+            config: &paths[1],
+            tokenizer: &paths[2],
+            tokenizer_config: &paths[3],
+            special_tokens_map: &paths[4],
+        })
+        .with_context(|| format!("Failed to initialize reranker '{}'", spec.name))?;
+        if let Some(n) = threads {
+            model.set_threads(n.max(1));
         }
-        TextRerank::try_new_from_user_defined(model, options)
-            .map_err(|e| anyhow::anyhow!("{}", e))
-            .with_context(|| format!("Failed to initialize reranker '{}'", spec.name))
+        Ok(Self {
+            model: Arc::new(model),
+        })
     }
 }
 
-/// Most documents scored in one ONNX Runtime run.
-///
-/// The same arena rule as `MAX_TEXTS_PER_RUN` in the embedding provider:
-/// ORT keeps a session's arena at the largest run it served. fastembed's
-/// default reranker batch is 256, so every query-document pair of a request
-/// went into one run — `top_n` (10 by default, unbounded) pairs of up to 512
-/// tokens each, and the whole merged candidate set of a cross-store query.
-/// Four 512-token pairs cost about what eight 256-token embedding texts do.
-#[cfg(feature = "onnxruntime")]
-const MAX_DOCS_PER_RUN: usize = 4;
+/// The spec `[rerank].model = name` loads: its own, or the default.
+#[cfg(feature = "burn")]
+fn resolve_spec(name: &str) -> RerankModelSpec {
+    match RERANKERS.iter().find(|s| s.name == name) {
+        Some(spec) => *spec,
+        None => {
+            let known: Vec<&str> = RERANKERS.iter().map(|s| s.name).collect();
+            tracing::warn!(
+                "unknown rerank.model '{name}'; using the default '{DEFAULT_RERANK_MODEL}' \
+                 (known: {})",
+                known.join(", ")
+            );
+            DEFAULT_RERANK_SPEC
+        }
+    }
+}
 
-#[cfg(feature = "onnxruntime")]
+#[cfg(feature = "burn")]
 #[async_trait]
 impl Reranker for LocalReranker {
     async fn rerank(&self, query: &str, documents: &[String]) -> Result<Vec<RerankScore>> {
-        let inner = Arc::clone(&self.inner);
+        if documents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let model = Arc::clone(&self.model);
         let query = query.to_string();
         let documents = documents.to_vec();
         tokio::task::spawn_blocking(move || {
-            let mut guard = inner
-                .lock()
-                .map_err(|e| anyhow::anyhow!("Failed to acquire reranker lock: {}", e))?;
-            let doc_refs: Vec<&String> = documents.iter().collect();
-            let results = guard
-                .rerank(&query, doc_refs, false, Some(MAX_DOCS_PER_RUN))
-                .map_err(|e| anyhow::anyhow!("Reranking failed: {}", e))?;
-            Ok(results
+            let docs: Vec<&str> = documents.iter().map(String::as_str).collect();
+            let scores = model
+                .score(&query, &docs)
+                .map_err(|e| anyhow::anyhow!("Reranking failed: {e:#}"))?;
+            Ok(scores
                 .into_iter()
-                .map(|r| RerankScore {
-                    index: r.index,
-                    score: r.score,
-                })
+                .enumerate()
+                .map(|(index, score)| RerankScore { index, score })
                 .collect())
         })
         .await
@@ -255,98 +167,14 @@ impl Reranker for LocalReranker {
     }
 }
 
-/// Refuse to download an uncached cross-encoder in offline mode.
-///
-/// The embedding, NLI and T5 loaders all gate on
-/// [`engram_storage::paths::offline_enabled`]; the reranker did not, so the
-/// documented "empty `ENGRAMDB_MODEL_CACHE_DIR` + `ENGRAMDB_OFFLINE`" recipe
-/// for simulating a missing model silently did nothing here. A developer with
-/// the cross-encoder already in the shared cache loaded it anyway, while a
-/// cold CI runner tried to download it — so tests asserting model
-/// *unavailability* disagreed between machines.
-#[cfg(feature = "onnxruntime")]
-fn ensure_cached_when_offline(model_name: &str, repo: &str) -> Result<()> {
-    if engram_storage::paths::offline_enabled() && !engram_storage::paths::hf_repo_cached(repo) {
-        anyhow::bail!(
-            "offline mode (ENGRAMDB_OFFLINE) and reranker model '{model_name}' ({repo}) is not cached"
-        );
-    }
-    Ok(())
-}
-
-/// Map a reranker model name string to a fastembed `RerankerModel` variant.
-///
-/// [`LocalReranker::load`] gates this behind [`FASTEMBED_RERANKERS`], so every
-/// name reaching here is known. The catch-all arm is defensive only (keeping
-/// the two lists in sync is enforced by a test) and mirrors the gate's
-/// behaviour by warning rather than silently substituting.
-#[cfg(feature = "onnxruntime")]
-fn resolve_reranker_model(name: &str) -> RerankerModel {
-    match name {
-        "bge-reranker-v2-m3" => RerankerModel::BGERerankerV2M3,
-        "jina-reranker-v1-turbo-en" => RerankerModel::JINARerankerV1TurboEn,
-        "jina-reranker-v2-base-multilingual" => RerankerModel::JINARerankerV2BaseMultilingual,
-        "bge-reranker-base" => RerankerModel::BGERerankerBase,
-        // Unreachable via `load` (gated by `FASTEMBED_RERANKERS`); defensive
-        // only, and pinned by `fastembed_registry_list_matches_match_arms`.
-        other => {
-            tracing::warn!("unrecognized fastembed reranker '{other}'; using the fp32 jina turbo");
-            RerankerModel::JINARerankerV1TurboEn
-        }
-    }
-}
-
-#[cfg(all(test, feature = "onnxruntime"))]
+#[cfg(all(test, feature = "burn"))]
 mod tests {
     use super::*;
 
-    /// Offline mode must refuse an uncached cross-encoder instead of
-    /// downloading it, matching the embedding/NLI/T5 loaders. Without this the
-    /// documented "empty cache dir + `ENGRAMDB_OFFLINE`" recipe for simulating
-    /// a missing model did nothing for the reranker, so tests asserting model
-    /// unavailability passed or failed depending on what the machine had
-    /// cached. Nextest runs each test in its own process, so setting the env
-    /// vars here cannot leak into another test.
-    #[test]
-    fn offline_mode_refuses_an_uncached_reranker() {
-        let empty_cache = tempfile::tempdir().expect("tempdir");
-        std::env::set_var("ENGRAMDB_MODEL_CACHE_DIR", empty_cache.path());
-        std::env::set_var("ENGRAMDB_OFFLINE", "1");
-
-        let err = ensure_cached_when_offline("jina-turbo-q", "jinaai/jina-reranker-v1-turbo-en")
-            .expect_err("an uncached model must fail fast in offline mode");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("ENGRAMDB_OFFLINE") && msg.contains("not cached"),
-            "error should name the offline switch and the cause, got: {msg}"
-        );
-    }
-
-    /// The guard is inert when offline mode is off — an uncached model is
-    /// still allowed to download, which is the normal path.
-    #[test]
-    fn online_mode_allows_an_uncached_reranker() {
-        let empty_cache = tempfile::tempdir().expect("tempdir");
-        std::env::set_var("ENGRAMDB_MODEL_CACHE_DIR", empty_cache.path());
-        std::env::remove_var("ENGRAMDB_OFFLINE");
-
-        ensure_cached_when_offline("jina-turbo-q", "jinaai/jina-reranker-v1-turbo-en")
-            .expect("online mode must not block an uncached model");
-    }
-
     /// The quantized spec must be reachable by its config name.
-    ///
-    /// This is the guard against a silent downgrade: `resolve_reranker_model`
-    /// maps every *unknown* name to the fp32 default with only a warning, so if
-    /// `load` ever consulted it before the spec table, `jina-turbo-q` would
-    /// quietly load the 144 MB fp32 model instead of the 36 MB uint8 one — the
-    /// exact thing this spec exists to avoid, and invisible at runtime.
     #[test]
     fn quantized_spec_is_reachable_by_name() {
-        let spec = USER_DEFINED_RERANKERS
-            .iter()
-            .find(|s| s.name == "jina-turbo-q")
-            .expect("jina-turbo-q must resolve to an explicit-file spec");
+        let spec = resolve_spec("jina-turbo-q");
         assert_eq!(spec.repo, "jinaai/jina-reranker-v1-turbo-en");
         assert!(
             spec.model_file.contains("uint8"),
@@ -363,53 +191,35 @@ mod tests {
             DEFAULT_RERANK_SPEC.name, DEFAULT_RERANK_MODEL,
             "the flattened `types` string must match the spec it stands for"
         );
-        assert!(
-            USER_DEFINED_RERANKERS
-                .iter()
-                .any(|s| s.name == DEFAULT_RERANK_SPEC.name),
-            "the default spec must be reachable through the spec table"
+        assert_eq!(
+            resolve_spec("bge-reranker-v2-m3").name,
+            DEFAULT_RERANK_MODEL
         );
-        assert!(
-            !FASTEMBED_RERANKERS.contains(&DEFAULT_RERANK_MODEL),
-            "the default is a user-defined spec, so `load` must not route it \
-             through fastembed's registry"
+        assert_eq!(
+            resolve_spec("definitely-not-a-model").name,
+            DEFAULT_RERANK_MODEL
         );
     }
 
-    /// `FASTEMBED_RERANKERS` gates `resolve_reranker_model`, so any name in the
-    /// list must have a real match arm — otherwise `load` would admit a name
-    /// that then silently hits the defensive catch-all.
-    #[test]
-    fn fastembed_registry_list_matches_match_arms() {
-        for name in FASTEMBED_RERANKERS {
-            let resolved = resolve_reranker_model(name);
-            let fallback = resolve_reranker_model("definitely-not-a-model");
-            if *name != "jina-reranker-v1-turbo-en" {
-                assert_ne!(
-                    format!("{resolved:?}"),
-                    format!("{fallback:?}"),
-                    "'{name}' is listed as a fastembed reranker but has no match arm"
-                );
-            }
-        }
-    }
-
-    /// Every user-defined name must be distinct from fastembed's registry
-    /// names, or `load`'s table-first lookup would shadow a built-in model.
-    #[test]
-    fn user_defined_names_do_not_shadow_builtins() {
-        const BUILTIN: &[&str] = &[
-            "jina-reranker-v1-turbo-en",
-            "jina-reranker-v2-base-multilingual",
-            "bge-reranker-base",
-            "bge-reranker-v2-m3",
+    /// Scores come back one per document, in document order, and rank a
+    /// relevant document above an unrelated one.
+    #[tokio::test]
+    async fn scores_rank_the_relevant_document_first() {
+        let Some(r) = engram_test_support::model_or_skip(
+            "default reranker",
+            LocalReranker::with_spec(&DEFAULT_RERANK_SPEC, None),
+        ) else {
+            return;
+        };
+        let docs = vec![
+            "The dashboard draws the memory graph on a canvas".to_string(),
+            "Run the test suite with cargo nextest run --workspace".to_string(),
         ];
-        for spec in USER_DEFINED_RERANKERS {
-            assert!(
-                !BUILTIN.contains(&spec.name),
-                "'{}' shadows a fastembed built-in",
-                spec.name
-            );
-        }
+        let scores = r.rerank("how do I run the tests", &docs).await.unwrap();
+        assert_eq!(scores.len(), 2);
+        assert_eq!(scores[0].index, 0);
+        assert_eq!(scores[1].index, 1);
+        assert!(scores[1].score > scores[0].score, "{scores:?}");
+        assert!(r.rerank("q", &[]).await.unwrap().is_empty());
     }
 }

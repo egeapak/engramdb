@@ -22,8 +22,13 @@
 pub mod bert;
 pub mod embed;
 pub mod kernels;
+pub(crate) mod layers;
+pub mod nli;
 pub mod onnx;
 pub mod profile;
+pub mod rerank;
+pub(crate) mod steps;
+pub mod t5;
 pub mod team;
 #[cfg(feature = "fp32-reference")]
 pub mod tensor;

@@ -16,7 +16,7 @@ async fn setup() -> (TempDir, EngramDbServer) {
     let registry: Arc<dyn RegistryBackend> = Arc::new(InMemoryRegistry::new());
     let server = EngramDbServer::new_with_registry(
         temp_dir.path().to_path_buf(),
-        Some(EmbeddingBackend::Onnx),
+        Some(EmbeddingBackend::Burn),
         registry,
     );
     (temp_dir, server)
@@ -1824,14 +1824,14 @@ async fn reindex_re_embeds_in_error_mode_despite_mismatch() {
                 // not keep: load the default model directly to report it (and
                 // to fail under ENGRAMDB_TEST_REQUIRE_MODELS, where the
                 // second half below must run).
-                #[cfg(feature = "onnxruntime")]
-                let cause = engramdb::embeddings::OnnxProvider::new().map(|_| {
+                #[cfg(feature = "burn")]
+                let cause = engramdb::embeddings::BurnProvider::new().map(|_| {
                     "it loads directly, but the engine resolved no embedding \
                      provider (the model-load race)"
                         .to_string()
                 });
-                #[cfg(not(feature = "onnxruntime"))]
-                let cause: Result<String, String> = Ok("built without onnxruntime".into());
+                #[cfg(not(feature = "burn"))]
+                let cause: Result<String, String> = Ok("built without burn".into());
                 let cause = match cause {
                     Ok(why) => why,
                     Err(e) => format!("{e:#}"),
@@ -1931,7 +1931,7 @@ async fn setup_cross_project() -> (TempDir, TempDir, EngramDbServer) {
     let registry: Arc<dyn RegistryBackend> = Arc::new(registry);
     let server = EngramDbServer::new_with_registry(
         dir_a.path().to_path_buf(),
-        Some(EmbeddingBackend::Onnx),
+        Some(EmbeddingBackend::Burn),
         registry,
     );
 
@@ -2409,7 +2409,7 @@ async fn cross_project_write_gate_allows_own_project_by_id_when_disabled() {
 
     let server = EngramDbServer::new_with_registry(
         dir_a.path().to_path_buf(),
-        Some(EmbeddingBackend::Onnx),
+        Some(EmbeddingBackend::Burn),
         registry,
     );
     write_security_config(dir_a.path(), false).await;
@@ -2469,7 +2469,7 @@ async fn cross_project_uninitialized_store_errors() {
     let registry: Arc<dyn RegistryBackend> = Arc::new(registry);
     let server = EngramDbServer::new_with_registry(
         dir_a.path().to_path_buf(),
-        Some(EmbeddingBackend::Onnx),
+        Some(EmbeddingBackend::Burn),
         registry,
     );
 
@@ -2777,7 +2777,7 @@ async fn cross_project_create_on_uninitialized_errors() {
     let registry: Arc<dyn RegistryBackend> = Arc::new(registry);
     let server = EngramDbServer::new_with_registry(
         dir_a.path().to_path_buf(),
-        Some(EmbeddingBackend::Onnx),
+        Some(EmbeddingBackend::Burn),
         registry,
     );
 
@@ -3997,7 +3997,7 @@ fn make_fake_worktree_mcp(root: &std::path::Path) -> (PathBuf, PathBuf) {
 }
 
 fn new_server_at(dir: &std::path::Path, registry: Arc<dyn RegistryBackend>) -> EngramDbServer {
-    EngramDbServer::new_with_registry(dir.to_path_buf(), Some(EmbeddingBackend::Onnx), registry)
+    EngramDbServer::new_with_registry(dir.to_path_buf(), Some(EmbeddingBackend::Burn), registry)
 }
 
 #[tokio::test]
@@ -4205,7 +4205,7 @@ async fn setup_two_registered_projects() -> (TempDir, TempDir, EngramDbServer, S
 
     let server = EngramDbServer::new_with_registry(
         parent_tmp.path().to_path_buf(),
-        Some(EmbeddingBackend::Onnx),
+        Some(EmbeddingBackend::Burn),
         Arc::clone(&registry),
     );
     (parent_tmp, child_tmp, server, parent_id, child_id)
@@ -4884,7 +4884,7 @@ async fn http_transport_refuses_browser_origins() {
             let registry: Arc<dyn RegistryBackend> = Arc::new(InMemoryRegistry::new());
             Ok(EngramDbServer::new_with_registry(
                 root.clone(),
-                Some(EmbeddingBackend::Onnx),
+                Some(EmbeddingBackend::Burn),
                 registry,
             ))
         },
@@ -6415,7 +6415,7 @@ async fn setup_linked_child() -> (ScopedClaudeHome, TempDir, TempDir, EngramDbSe
     let registry: Arc<dyn RegistryBackend> = Arc::new(reg);
     let server = EngramDbServer::new_with_registry(
         child.path().to_path_buf(),
-        Some(EmbeddingBackend::Onnx),
+        Some(EmbeddingBackend::Burn),
         registry,
     );
     (home, parent, child, server)
@@ -6755,7 +6755,7 @@ async fn naming_your_own_project_explicitly_is_allowed() {
     // A server whose own dir is spelled non-canonically, as `--dir .` does.
     let server = EngramDbServer::new_with_registry(
         canonical.join("."),
-        Some(EmbeddingBackend::Onnx),
+        Some(EmbeddingBackend::Burn),
         registry,
     );
 
