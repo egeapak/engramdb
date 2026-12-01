@@ -84,7 +84,7 @@ decision = 1.0
 threshold = 0.2                # minimum keyword-search score in filter mode
 
 [embeddings]
-backend = "auto"               # "auto" | "onnx" | "ollama"
+backend = "auto"               # "auto" | "onnx" | "ollama" | "burn"
 provider = "onnx"              # "all-minilm" (384d, tracks the default) | "all-minilm-l12" | "all-minilm-l6" | "all-minilm-l12-fp32" (reproducible on any runtime) | "all-minilm-{l12,l6}-int8" (legacy) | "nomic-embed-text" (768d) | "mxbai-embed-large" (1024d) | "mxbai-embed-large-q" / "gte-large-en-q" / "bge-large-en-q" (1024d quantized)
 # dimensions = 384             # omit to use the provider's width; a different value is reported
 max_tokens = 256               # truncate inputs longer than this
@@ -284,7 +284,7 @@ staleness_max_bytes = 8388608       # 8 MiB budget for the "content" tier's hash
 | `ENGRAMDB_REGISTRY_PATH` | Path of the registry file itself. Overrides `<config dir>/registry.json`. Meant for tests. |
 | `ENGRAMDB_MODEL_CACHE_DIR` | Model cache directory (used verbatim). Separate from the data directory. |
 | `ENGRAMDB_OFFLINE` | Truthy: the embedding, NLI and T5 loaders never download a model that is not cached. They fail at once instead. |
-| `ENGRAMDB_EMBEDDING_BACKEND` | Overrides `[embeddings].backend` (`auto` / `onnx` / `ollama`). The `--embedding-backend` flag wins. |
+| `ENGRAMDB_EMBEDDING_BACKEND` | Overrides `[embeddings].backend` (`auto` / `onnx` / `ollama` / `burn`). The `--embedding-backend` flag wins. |
 | `ENGRAMDB_IN_PROCESS` | Truthy: the CLI loads models in its own process and never uses the daemon. The same as `--in-process`. |
 | `ENGRAMDB_DAEMON_SOCKET` | Daemon socket path. Outranks the global `[daemon].socket_path`; the `--socket` flag wins. The socket's folder (which also holds the daemon's lock and log) must be yours with mode 0700. |
 | `ENGRAMDB_DISABLE_AUTO_MAINTENANCE` | Truthy: skip the automatic maintenance pass. The same as `--no-maintenance`. |

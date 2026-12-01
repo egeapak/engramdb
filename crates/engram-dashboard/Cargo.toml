@@ -14,11 +14,13 @@ path = "src/lib.rs"
 # Forward the model/backend feature flags to the engramdb core, like
 # engram-mcp does. Nothing here loads a model yet; the forwarding keeps
 # `--no-default-features` builds of the binary consistent.
-default = ["onnxruntime", "load-dynamic", "ollama"]
+default = ["onnxruntime", "load-dynamic", "ollama", "burn"]
 onnxruntime = ["engramdb/onnxruntime"]
 load-dynamic = ["engramdb/load-dynamic"]
 bundled-onnxruntime = ["engramdb/bundled-onnxruntime"]
 ollama = ["engramdb/ollama"]
+# The `engram-burn` embedding engine.
+burn = ["engramdb/burn"]
 
 [dependencies]
 engramdb = { path = "../..", default-features = false }

@@ -1,0 +1,882 @@
+//! uint8 × uint8 matrix multiply with exact `i32` sums, then the float
+//! epilogue of ONNX Runtime's `MatMulInteger` → `Cast` → `Mul` → `Add`
+//! sequence:
+//!
+//! ```text
+//! acc[m][n] = Σ_k (a[m][k] - za) · (w[k][n] - zw)          (exact i32)
+//! out[m][n] = (acc[m][n] as f32) · (sa · sw) + bias[n]
+//! ```
+//!
+//! The kernels compute `S = Σ a·w` on unsigned bytes and the epilogue
+//! subtracts the zero-point terms:
+//!
+//! ```text
+//! acc = S - zw·Σ_k a[m][k] - za·Σ_k w[k][n] + K·za·zw
+//! ```
+//!
+//! Integer arithmetic is exact, so every kernel (AVX-512 VNNI, AVX2, NEON,
+//! scalar) returns the same integers, and the same integers as ONNX Runtime.
+//!
+//! Weights are packed once at load ([`PackedWeights`]). The activations are
+//! a plain row-major `u8` matrix with `k` padded to a multiple of 4 with
+//! zeros ([`super::quant::quantize_rows`]).
+
+use super::quant::QParams;
+
+/// Columns per packed panel. One AVX-512 register holds 16 `i32` columns, and
+/// a panel is four registers wide.
+pub const PANEL: usize = 64;
+
+/// `k` is padded to a multiple of this (one VNNI dot-product group).
+pub const K_GROUP: usize = 4;
+
+pub fn pad_k(k: usize) -> usize {
+    k.div_ceil(K_GROUP) * K_GROUP
+}
+
+/// Which kernel runs. Chosen once per process from the CPU's features.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Isa {
+    Scalar,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    #[cfg(target_arch = "x86_64")]
+    Avx512Vnni,
+    /// Intel AMX tile multiplies (`tdpbusd`). Same weight layout as
+    /// `Avx512Vnni`, which it falls back to when `k` is not a multiple of 64.
+    #[cfg(target_arch = "x86_64")]
+    Amx,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
+}
+
+impl Isa {
+    /// The fastest kernel this CPU supports. `ENGRAMDB_BURN_ISA=scalar|avx2|...`
+    /// forces a lower one, for tests and benchmarks.
+    pub fn detect() -> Self {
+        let forced = std::env::var("ENGRAMDB_BURN_ISA").ok();
+        let best = Self::best();
+        match forced.as_deref() {
+            Some("scalar") => Self::Scalar,
+            #[cfg(target_arch = "x86_64")]
+            Some("avx2") if Self::available().contains(&Self::Avx2) => Self::Avx2,
+            #[cfg(target_arch = "x86_64")]
+            Some("vnni") if Self::available().contains(&Self::Avx512Vnni) => Self::Avx512Vnni,
+            _ => best,
+        }
+    }
+
+    fn best() -> Self {
+        *Self::available().last().unwrap_or(&Self::Scalar)
+    }
+
+    /// Every kernel this CPU can run, slowest first.
+    pub fn available() -> Vec<Self> {
+        #[allow(unused_mut)]
+        let mut v = vec![Self::Scalar];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                v.push(Self::Avx2);
+            }
+            if is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512bw")
+                && is_x86_feature_detected!("avx512vnni")
+            {
+                v.push(Self::Avx512Vnni);
+                if amx::available() {
+                    v.push(Self::Amx);
+                }
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                v.push(Self::Neon);
+            }
+        }
+        v
+    }
+}
+
+/// A `[k, n]` uint8 weight matrix, packed for one [`Isa`].
+#[derive(Debug, Clone)]
+pub struct PackedWeights {
+    pub k: usize,
+    pub n: usize,
+    pub q: QParams,
+    pub isa: Isa,
+    /// Σ_k w[k][n] per column, for the zero-point correction.
+    pub col_sums: Vec<i32>,
+    /// The bytes, in the kernel's layout. Columns are padded to a whole panel.
+    data: Vec<u8>,
+}
+
+impl PackedWeights {
+    /// Packs a row-major `[k, n]` matrix (`w[k * n + n]`).
+    pub fn pack(w: &[u8], k: usize, n: usize, q: QParams, isa: Isa) -> Self {
+        assert_eq!(w.len(), k * n, "weight shape");
+        let mut col_sums = vec![0i32; n];
+        for row in w.chunks_exact(n) {
+            for (s, &v) in col_sums.iter_mut().zip(row) {
+                *s += i32::from(v);
+            }
+        }
+        let kp = pad_k(k);
+        let panels = n.div_ceil(PANEL);
+        // Layout, for every ISA: [panel][k / 4][PANEL columns][4 k values].
+        // VNNI reads one 64-byte register per (k group, 16 columns); the other
+        // kernels read the same bytes with their own widening loads.
+        // VNNI multiplies unsigned by signed bytes, so its copy stores
+        // `w ^ 0x80` (= w - 128 as i8) and the epilogue adds back 128·Σa.
+        let mut data = vec![0u8; panels * kp * PANEL];
+        for p in 0..panels {
+            for kg in 0..kp / K_GROUP {
+                for c in 0..PANEL {
+                    let col = p * PANEL + c;
+                    for kk in 0..K_GROUP {
+                        let row = kg * K_GROUP + kk;
+                        let v = if col < n && row < k {
+                            w[row * n + col]
+                        } else {
+                            0
+                        };
+                        let dst = ((p * (kp / K_GROUP) + kg) * PANEL + c) * K_GROUP + kk;
+                        data[dst] = if isa_flips_sign(isa) { v ^ 0x80 } else { v };
+                    }
+                }
+            }
+        }
+        Self {
+            k,
+            n,
+            q,
+            isa,
+            col_sums,
+            data,
+        }
+    }
+
+    pub fn k_padded(&self) -> usize {
+        pad_k(self.k)
+    }
+
+    pub fn panels(&self) -> usize {
+        self.n.div_ceil(PANEL)
+    }
+
+    fn panel(&self, p: usize) -> &[u8] {
+        let len = self.k_padded() * PANEL;
+        &self.data[p * len..(p + 1) * len]
+    }
+
+    /// Resident bytes of the packed weights.
+    pub fn bytes(&self) -> usize {
+        self.data.len() + self.col_sums.len() * 4
+    }
+}
+
+fn isa_flips_sign(isa: Isa) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        matches!(isa, Isa::Avx512Vnni | Isa::Amx)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = isa;
+        false
+    }
+}
+
+/// The quantized activations of one matrix multiply.
+pub struct QuantizedRows<'a> {
+    /// `[m, k_padded]`, row-major.
+    pub data: &'a [u8],
+    pub row_sums: &'a [i32],
+    pub m: usize,
+    /// Scale and zero point of each row (`m` entries). Rows of one tensor
+    /// share them; rows of different sequences in one batch need not.
+    pub row_q: &'a [QParams],
+}
+
+/// What the float epilogue does after the dequantization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Epilogue {
+    /// `dequant(a × w) + bias`.
+    Plain,
+    /// GELU of that.
+    Gelu,
+}
+
+/// Computes columns `[panel_start * PANEL, panel_end * PANEL)` of
+/// `out = dequant(a × w) + bias` into `out` (`[m, n]`, row-major, full width).
+///
+/// Separate panel ranges write disjoint columns, which is how the caller
+/// splits one multiply across threads.
+///
+/// # Safety
+///
+/// `out` must point at `m * w.n` writable `f32`s. Concurrent callers must use
+/// disjoint panel ranges.
+pub unsafe fn qgemm_panels(
+    a: &QuantizedRows<'_>,
+    w: &PackedWeights,
+    bias: Option<&[f32]>,
+    out: *mut f32,
+    panel_start: usize,
+    panel_end: usize,
+) {
+    for p in panel_start..panel_end {
+        qgemm_tile(a, w, bias, out, p, 0, a.m, Epilogue::Plain);
+    }
+    release_tiles();
+}
+
+/// Computes panel `p` of rows `[m0, m1)` of the multiply into `out`
+/// (`[m, n]`, row-major, full width), with epilogue `epi`.
+///
+/// A thread that ran this with AMX keeps its tile configuration loaded for
+/// the next call; it calls [`release_tiles`] when it is done.
+///
+/// # Safety
+///
+/// `out` must point at `m * w.n` writable `f32`s, and concurrent callers
+/// must write disjoint (panel, row) blocks.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn qgemm_tile(
+    a: &QuantizedRows<'_>,
+    w: &PackedWeights,
+    bias: Option<&[f32]>,
+    out: *mut f32,
+    p: usize,
+    m0: usize,
+    m1: usize,
+    epi: Epilogue,
+) {
+    let kp = w.k_padded();
+    assert!(
+        a.data.len() >= a.m * kp && m1 <= a.m,
+        "qgemm_tile: input and weight shapes disagree"
+    );
+    let corr = Correction::new(a, w, bias, epi);
+    #[cfg(target_arch = "x86_64")]
+    if w.isa == Isa::Amx && kp.is_multiple_of(amx::K_STEP) {
+        return amx::tile(a, w, &corr, out, p, m0, m1);
+    }
+    let panel = w.panel(p);
+    let col0 = p * PANEL;
+    let mut m = m0;
+    while m < m1 {
+        let mr = MR.min(m1 - m);
+        let mut tile = [[0i32; PANEL]; MR];
+        let rows = &a.data[m * kp..(m + mr) * kp];
+        match w.isa {
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx512Vnni | Isa::Amx => x86::tile_vnni(rows, kp, mr, panel, &mut tile),
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => x86::tile_avx2(rows, kp, mr, panel, &mut tile),
+            #[cfg(target_arch = "aarch64")]
+            Isa::Neon => neon::tile(rows, kp, mr, panel, &mut tile),
+            Isa::Scalar => tile_scalar(rows, kp, mr, panel, &mut tile),
+        }
+        for (r, acc_row) in tile.iter().enumerate().take(mr) {
+            corr.apply(m + r, col0, acc_row, out);
+        }
+        m += mr;
+    }
+}
+
+/// Releases this thread's AMX tile state, if [`qgemm_tile`] loaded it.
+pub fn release_tiles() {
+    #[cfg(target_arch = "x86_64")]
+    amx::release();
+}
+
+/// Rows per register tile.
+pub const MR: usize = 4;
+
+/// The zero-point terms and the scale, folded so the per-element epilogue is
+/// one integer add, one convert, one multiply and one add.
+struct Correction<'a> {
+    row_sums: &'a [i32],
+    /// Per row: `row_mul·Σa + k_term` (`-zw·Σa + K·za·zw`, plus `128·Σa` for
+    /// the sign-flipped kernels).
+    row_mul: i32,
+    zw: i32,
+    k: i32,
+    row_q: &'a [QParams],
+    w_scale: f32,
+    col_sums: &'a [i32],
+    bias: &'a [f32],
+    gelu: bool,
+    n: usize,
+}
+
+impl<'a> Correction<'a> {
+    fn new(
+        a: &QuantizedRows<'a>,
+        w: &'a PackedWeights,
+        bias: Option<&'a [f32]>,
+        epi: Epilogue,
+    ) -> Self {
+        let zw = i32::from(w.q.zero_point);
+        let flip = if isa_flips_sign(w.isa) { 128 } else { 0 };
+        Self {
+            row_sums: a.row_sums,
+            row_mul: flip - zw,
+            zw,
+            k: w.k as i32,
+            row_q: a.row_q,
+            w_scale: w.q.scale,
+            col_sums: &w.col_sums,
+            bias: bias.unwrap_or(&[]),
+            gelu: epi == Epilogue::Gelu,
+            n: w.n,
+        }
+    }
+
+    /// Writes row `m`, columns `col0..` (up to one panel) from `acc`.
+    #[inline(always)]
+    unsafe fn apply(&self, m: usize, col0: usize, acc: &[i32], out: *mut f32) {
+        let cols = PANEL.min(self.n - col0);
+        let q = self.row_q[m];
+        let za = i32::from(q.zero_point);
+        let rt = self.row_mul * self.row_sums[m] + self.k * za * self.zw;
+        // Same single f32 product ONNX Runtime forms (`Mul` of the two
+        // scales), so the rounding of the product matches.
+        let scale = q.scale * self.w_scale;
+        let dst = std::slice::from_raw_parts_mut(out.add(m * self.n + col0), cols);
+        let bias = if self.bias.is_empty() {
+            self.bias
+        } else {
+            &self.bias[col0..col0 + cols]
+        };
+        super::math::dequant_row(
+            &acc[..cols],
+            rt,
+            za,
+            &self.col_sums[col0..col0 + cols],
+            scale,
+            bias,
+            self.gelu,
+            dst,
+        );
+    }
+}
+
+/// Portable kernel: `tile[r][c] = Σ_k a[r][k] · panel[k][c]` on unsigned bytes.
+fn tile_scalar(rows: &[u8], kp: usize, mr: usize, panel: &[u8], tile: &mut [[i32; PANEL]; MR]) {
+    for kg in 0..kp / K_GROUP {
+        let wg = &panel[kg * PANEL * K_GROUP..(kg + 1) * PANEL * K_GROUP];
+        for r in 0..mr {
+            let a = &rows[r * kp + kg * K_GROUP..r * kp + (kg + 1) * K_GROUP];
+            let (a0, a1, a2, a3) = (
+                i32::from(a[0]),
+                i32::from(a[1]),
+                i32::from(a[2]),
+                i32::from(a[3]),
+            );
+            let t = &mut tile[r];
+            for c in 0..PANEL {
+                let w = &wg[c * K_GROUP..(c + 1) * K_GROUP];
+                t[c] += a0 * i32::from(w[0])
+                    + a1 * i32::from(w[1])
+                    + a2 * i32::from(w[2])
+                    + a3 * i32::from(w[3]);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::{K_GROUP, MR, PANEL};
+    use std::arch::x86_64::*;
+
+    /// AVX-512 VNNI: `vpdpbusd` multiplies 4 unsigned bytes of `a` by 4 signed
+    /// bytes of the (sign-flipped) weights and adds them into one `i32` lane.
+    pub fn tile_vnni(
+        rows: &[u8],
+        kp: usize,
+        mr: usize,
+        panel: &[u8],
+        tile: &mut [[i32; PANEL]; MR],
+    ) {
+        // SAFETY: only selected when the CPU reports avx512f/bw/vnni.
+        unsafe {
+            match mr {
+                4 => vnni::<4>(rows, kp, panel, tile),
+                3 => vnni::<3>(rows, kp, panel, tile),
+                2 => vnni::<2>(rows, kp, panel, tile),
+                _ => vnni::<1>(rows, kp, panel, tile),
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+    unsafe fn vnni<const R: usize>(
+        rows: &[u8],
+        kp: usize,
+        panel: &[u8],
+        tile: &mut [[i32; PANEL]; MR],
+    ) {
+        let mut acc = [[_mm512_setzero_si512(); 4]; R];
+        let wp = panel.as_ptr();
+        let ap = rows.as_ptr();
+        for kg in 0..kp / K_GROUP {
+            let w = wp.add(kg * PANEL * K_GROUP);
+            let w0 = _mm512_loadu_si512(w as *const _);
+            let w1 = _mm512_loadu_si512(w.add(64) as *const _);
+            let w2 = _mm512_loadu_si512(w.add(128) as *const _);
+            let w3 = _mm512_loadu_si512(w.add(192) as *const _);
+            for r in 0..R {
+                let a = _mm512_set1_epi32(
+                    (ap.add(r * kp + kg * K_GROUP) as *const i32).read_unaligned(),
+                );
+                acc[r][0] = _mm512_dpbusd_epi32(acc[r][0], a, w0);
+                acc[r][1] = _mm512_dpbusd_epi32(acc[r][1], a, w1);
+                acc[r][2] = _mm512_dpbusd_epi32(acc[r][2], a, w2);
+                acc[r][3] = _mm512_dpbusd_epi32(acc[r][3], a, w3);
+            }
+        }
+        for r in 0..R {
+            for j in 0..4 {
+                _mm512_storeu_si512(tile[r].as_mut_ptr().add(j * 16) as *mut _, acc[r][j]);
+            }
+        }
+    }
+
+    /// AVX2: widen to 16 bits and use `vpmaddwd`, which is exact (unlike
+    /// `vpmaddubsw`, whose 16-bit pair sums saturate for these ranges).
+    pub fn tile_avx2(
+        rows: &[u8],
+        kp: usize,
+        mr: usize,
+        panel: &[u8],
+        tile: &mut [[i32; PANEL]; MR],
+    ) {
+        // SAFETY: only selected when the CPU reports avx2.
+        unsafe {
+            match mr {
+                4 => avx2::<4>(rows, kp, panel, tile),
+                3 => avx2::<3>(rows, kp, panel, tile),
+                2 => avx2::<2>(rows, kp, panel, tile),
+                _ => avx2::<1>(rows, kp, panel, tile),
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn avx2<const R: usize>(
+        rows: &[u8],
+        kp: usize,
+        panel: &[u8],
+        tile: &mut [[i32; PANEL]; MR],
+    ) {
+        // The packed group holds, per column, 4 consecutive k bytes. One
+        // 128-bit load = 4 columns × 4 k. Widened to 16 bits that is two
+        // 256-bit registers of (column, k pair) i16 pairs:
+        //   lo: c0(k0,k1) c0(k2,k3) c1(k0,k1) c1(k2,k3) ... (columns 0..3)
+        // `vpmaddwd` with a = (a_k0,a_k1, a_k2,a_k3) repeated gives, per
+        // column, two partial sums in adjacent lanes; they are added at the
+        // end by a horizontal pair add.
+        let wp = panel.as_ptr();
+        let ap = rows.as_ptr();
+        // acc[r][j]: 16 column groups of 4 columns → 8 lanes = 4 columns × 2 halves.
+        let mut acc = [[_mm256_setzero_si256(); 16]; R];
+        for kg in 0..kp / K_GROUP {
+            let w = wp.add(kg * PANEL * K_GROUP);
+            let mut a16 = [_mm256_setzero_si256(); R];
+            for r in 0..R {
+                let a4 = (ap.add(r * kp + kg * K_GROUP) as *const i32).read_unaligned();
+                let a = _mm_set1_epi32(a4);
+                a16[r] = _mm256_cvtepu8_epi16(a);
+            }
+            for j in 0..16 {
+                let wu = _mm_loadu_si128(w.add(j * 16) as *const _);
+                let w16 = _mm256_cvtepu8_epi16(wu);
+                for r in 0..R {
+                    acc[r][j] = _mm256_add_epi32(acc[r][j], _mm256_madd_epi16(a16[r], w16));
+                }
+            }
+        }
+        for r in 0..R {
+            for j in 0..16 {
+                // lanes: c0a c0b c1a c1b | c2a c2b c3a c3b → c0 c1 c2 c3
+                let v = acc[r][j];
+                let s = _mm256_hadd_epi32(v, v);
+                let lo = _mm256_castsi256_si128(s);
+                let hi = _mm256_extracti128_si256(s, 1);
+                let out = _mm_unpacklo_epi64(lo, hi);
+                _mm_storeu_si128(tile[r].as_mut_ptr().add(j * 4) as *mut _, out);
+            }
+        }
+    }
+}
+
+/// Intel AMX: 2 × 2 tiles of 16 rows × 16 columns per step, written with
+/// inline assembly (the AMX intrinsics are not available on stable Rust).
+///
+/// `tdpbusd` multiplies unsigned bytes of A by signed bytes of B, like
+/// `vpdpbusd`, and reads B as `[k / 4][columns][4 k]`, which is the packed
+/// weight layout: a B tile is 16 k groups of 16 columns with a row stride of
+/// one panel row (`PANEL * 4` bytes).
+#[cfg(target_arch = "x86_64")]
+mod amx {
+    use super::{Correction, PackedWeights, QuantizedRows, K_GROUP, PANEL};
+    use std::arch::asm;
+    use std::arch::x86_64::__cpuid_count;
+    use std::cell::Cell;
+
+    /// `k` bytes per A tile row.
+    pub const K_STEP: usize = 64;
+    /// Rows per block (two A tiles).
+    const BLOCK_ROWS: usize = 32;
+    /// Bytes from one k group of a panel to the next.
+    const B_STRIDE: usize = PANEL * K_GROUP;
+
+    /// True when the CPU has AMX-TILE and AMX-INT8 and the kernel lets this
+    /// process use the tile registers (Linux asks for that permission once).
+    pub fn available() -> bool {
+        use std::sync::OnceLock;
+        static OK: OnceLock<bool> = OnceLock::new();
+        *OK.get_or_init(|| {
+            let l7 = __cpuid_count(7, 0);
+            let tile = l7.edx & (1 << 24) != 0;
+            let int8 = l7.edx & (1 << 25) != 0;
+            tile && int8 && request_permission()
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn request_permission() -> bool {
+        const ARCH_REQ_XCOMP_PERM: libc::c_long = 0x1023;
+        const XFEATURE_XTILEDATA: libc::c_long = 18;
+        // SAFETY: arch_prctl with these arguments only changes this
+        // process's permission to use the AMX state.
+        unsafe {
+            libc::syscall(
+                libc::SYS_arch_prctl,
+                ARCH_REQ_XCOMP_PERM,
+                XFEATURE_XTILEDATA,
+            ) == 0
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn request_permission() -> bool {
+        // Other systems either grant AMX without a request or do not
+        // support it; without a way to ask, stay on VNNI.
+        false
+    }
+
+    /// The 64-byte tile configuration `ldtilecfg` reads.
+    #[repr(C, align(64))]
+    struct TileConfig {
+        palette: u8,
+        start_row: u8,
+        reserved: [u8; 14],
+        colsb: [u16; 16],
+        rows: [u8; 16],
+    }
+
+    impl TileConfig {
+        /// tmm0..3: C (r0, r0, r1, r1 rows of 16 i32), tmm4/5: A (r0/r1 rows
+        /// of 64 bytes), tmm6/7: B (16 rows of 64 bytes).
+        fn new(r0: u8, r1: u8) -> Self {
+            let mut c = Self {
+                palette: 1,
+                start_row: 0,
+                reserved: [0; 14],
+                colsb: [0; 16],
+                rows: [0; 16],
+            };
+            let mut set = |t: usize, rows: u8| {
+                if rows > 0 {
+                    c.rows[t] = rows;
+                    c.colsb[t] = 64;
+                }
+            };
+            set(0, r0);
+            set(1, r0);
+            set(2, r1);
+            set(3, r1);
+            set(4, r0);
+            set(5, r1);
+            set(6, 16);
+            set(7, 16);
+            c
+        }
+    }
+
+    thread_local! {
+        /// The (r0, r1) row counts of the configuration this thread loaded.
+        static LOADED: Cell<(u8, u8)> = const { Cell::new((0, 0)) };
+    }
+
+    pub fn release() {
+        LOADED.with(|l| {
+            if l.get() != (0, 0) {
+                // SAFETY: a configuration is loaded on this thread.
+                unsafe { asm!("tilerelease", options(nostack, nomem)) };
+                l.set((0, 0));
+            }
+        });
+    }
+
+    /// [`super::qgemm_tile`] with AMX. `kp` is a multiple of [`K_STEP`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn tile(
+        a: &QuantizedRows<'_>,
+        w: &PackedWeights,
+        corr: &Correction<'_>,
+        out: *mut f32,
+        p: usize,
+        m0: usize,
+        m1: usize,
+    ) {
+        let kp = w.k_padded();
+        let steps = kp / K_STEP;
+        // 32 rows × 64 columns of i32 sums.
+        let mut c = [[0i32; PANEL]; BLOCK_ROWS];
+        let panel = w.panel(p).as_ptr();
+        let col0 = p * PANEL;
+        let mut m = m0;
+        while m < m1 {
+            let rows = BLOCK_ROWS.min(m1 - m);
+            let r0 = rows.min(16) as u8;
+            let r1 = (rows - r0 as usize) as u8;
+            LOADED.with(|l| {
+                if l.get() != (r0, r1) {
+                    let cfg = TileConfig::new(r0, r1);
+                    asm!("ldtilecfg [{}]", in(reg) &cfg, options(nostack, readonly));
+                    l.set((r0, r1));
+                }
+            });
+            let a0 = a.data.as_ptr().add(m * kp);
+            let cp = c.as_mut_ptr() as *mut u8;
+            for half in 0..2 {
+                let b = panel.add(half * 32 * K_GROUP);
+                let cdst = cp.add(half * 32 * 4);
+                if r1 > 0 {
+                    block_2x2(a0, a0.add(16 * kp), kp, b, steps, cdst);
+                } else {
+                    block_1x2(a0, kp, b, steps, cdst);
+                }
+            }
+            for (r, acc) in c.iter().enumerate().take(rows) {
+                corr.apply(m + r, col0, acc, out);
+            }
+            m += rows;
+        }
+    }
+
+    /// C (32 × 32 i32, row stride 256 bytes) = A0/A1 (16 rows each) × B (two
+    /// 16-column tiles), over `steps` blocks of 64 k.
+    #[inline(always)]
+    unsafe fn block_2x2(
+        a0: *const u8,
+        a1: *const u8,
+        a_stride: usize,
+        b: *const u8,
+        steps: usize,
+        c: *mut u8,
+    ) {
+        asm!(
+            "tilezero tmm0",
+            "tilezero tmm1",
+            "tilezero tmm2",
+            "tilezero tmm3",
+            "2:",
+            "tileloadd tmm4, [{a0} + {ast}*1]",
+            "tileloadd tmm5, [{a1} + {ast}*1]",
+            "tileloadd tmm6, [{b} + {bs}*1]",
+            "tileloadd tmm7, [{b} + {bs}*1 + 64]",
+            "tdpbusd tmm0, tmm4, tmm6",
+            "tdpbusd tmm1, tmm4, tmm7",
+            "tdpbusd tmm2, tmm5, tmm6",
+            "tdpbusd tmm3, tmm5, tmm7",
+            "add {a0}, 64",
+            "add {a1}, 64",
+            "add {b}, {bstep}",
+            "dec {n}",
+            "jnz 2b",
+            "tilestored [{c} + {cs}*1], tmm0",
+            "tilestored [{c} + {cs}*1 + 64], tmm1",
+            "add {c}, {chalf}",
+            "tilestored [{c} + {cs}*1], tmm2",
+            "tilestored [{c} + {cs}*1 + 64], tmm3",
+            a0 = inout(reg) a0 => _,
+            a1 = inout(reg) a1 => _,
+            b = inout(reg) b => _,
+            n = inout(reg) steps => _,
+            c = inout(reg) c => _,
+            ast = in(reg) a_stride,
+            bs = in(reg) B_STRIDE,
+            bstep = in(reg) 16 * B_STRIDE,
+            cs = in(reg) PANEL * 4,
+            chalf = in(reg) 16 * PANEL * 4,
+            options(nostack),
+        );
+    }
+
+    /// [`block_2x2`] for a block of at most 16 rows.
+    #[inline(always)]
+    unsafe fn block_1x2(a0: *const u8, a_stride: usize, b: *const u8, steps: usize, c: *mut u8) {
+        asm!(
+            "tilezero tmm0",
+            "tilezero tmm1",
+            "2:",
+            "tileloadd tmm4, [{a0} + {ast}*1]",
+            "tileloadd tmm6, [{b} + {bs}*1]",
+            "tileloadd tmm7, [{b} + {bs}*1 + 64]",
+            "tdpbusd tmm0, tmm4, tmm6",
+            "tdpbusd tmm1, tmm4, tmm7",
+            "add {a0}, 64",
+            "add {b}, {bstep}",
+            "dec {n}",
+            "jnz 2b",
+            "tilestored [{c} + {cs}*1], tmm0",
+            "tilestored [{c} + {cs}*1 + 64], tmm1",
+            a0 = inout(reg) a0 => _,
+            b = inout(reg) b => _,
+            n = inout(reg) steps => _,
+            c = in(reg) c,
+            ast = in(reg) a_stride,
+            bs = in(reg) B_STRIDE,
+            bstep = in(reg) 16 * B_STRIDE,
+            cs = in(reg) PANEL * 4,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::{K_GROUP, MR, PANEL};
+    use std::arch::aarch64::*;
+
+    /// NEON: widening `u8 × u8 → u16` multiplies, pairwise-added into `u32`.
+    pub fn tile(rows: &[u8], kp: usize, mr: usize, panel: &[u8], tile: &mut [[i32; PANEL]; MR]) {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe {
+            for r in 0..mr {
+                let mut acc = [vdupq_n_u32(0); 16];
+                for kg in 0..kp / K_GROUP {
+                    let w = panel.as_ptr().add(kg * PANEL * K_GROUP);
+                    let a4 =
+                        (rows.as_ptr().add(r * kp + kg * K_GROUP) as *const u32).read_unaligned();
+                    let a = vreinterpretq_u8_u32(vdupq_n_u32(a4));
+                    for j in 0..PANEL * K_GROUP / 16 {
+                        let wv = vld1q_u8(w.add(j * 16));
+                        let lo = vmull_u8(vget_low_u8(a), vget_low_u8(wv));
+                        let hi = vmull_high_u8(a, wv);
+                        // lo: c0(k0..k3) c1(k0..k3) as u16 → pairwise to u32:
+                        // c0(k0+k1) c0(k2+k3) c1(..) c1(..)
+                        let s = vpaddq_u32(vpaddlq_u16(lo), vpaddlq_u16(hi));
+                        acc[j] = vaddq_u32(acc[j], s);
+                    }
+                }
+                for (j, v) in acc.iter().enumerate() {
+                    vst1q_s32(tile[r].as_mut_ptr().add(j * 4), vreinterpretq_s32_u32(*v));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::quant::quantize_rows;
+    use super::*;
+
+    /// A small deterministic generator, so the test needs no `rand`.
+    fn lcg(seed: &mut u64) -> u32 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*seed >> 33) as u32
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reference(
+        a: &[u8],
+        m: usize,
+        kp: usize,
+        za: u8,
+        sa: f32,
+        w: &[u8],
+        k: usize,
+        n: usize,
+        zw: u8,
+        sw: f32,
+        bias: &[f32],
+    ) -> Vec<f32> {
+        let mut out = vec![0f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc = 0i64;
+                for kk in 0..k {
+                    acc += (i64::from(a[i * kp + kk]) - i64::from(za))
+                        * (i64::from(w[kk * n + j]) - i64::from(zw));
+                }
+                out[i * n + j] = acc as i32 as f32 * (sa * sw) + bias[j];
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_kernel_equals_the_integer_reference() {
+        let mut seed = 7u64;
+        for &(m, k, n) in &[
+            (1, 4, 64),
+            (3, 7, 70),
+            (10, 384, 384),
+            (5, 33, 129),
+            (9, 1536, 64),
+            (40, 384, 128),
+            (17, 64, 70),
+            (33, 128, 64),
+        ] {
+            for &(za, zw) in &[(0u8, 0u8), (128, 127), (255, 3), (17, 255)] {
+                let kp = pad_k(k);
+                let w: Vec<u8> = (0..k * n).map(|_| lcg(&mut seed) as u8).collect();
+                let x: Vec<f32> = (0..m * k)
+                    .map(|_| (lcg(&mut seed) % 1000) as f32 / 100.0 - 5.0)
+                    .collect();
+                let bias: Vec<f32> = (0..n).map(|i| i as f32 * 0.01).collect();
+                let qa = QParams {
+                    scale: 0.05,
+                    zero_point: za,
+                };
+                let mut a = vec![0u8; m * kp];
+                let mut sums = vec![0i32; m];
+                quantize_rows(&x, m, k, kp, qa, &mut a, &mut sums);
+                // Force edge values into a few cells.
+                a[0] = 255;
+                sums[0] = a[..k].iter().map(|&v| i32::from(v)).sum();
+                let qw = QParams {
+                    scale: 0.02,
+                    zero_point: zw,
+                };
+                let want = reference(&a, m, kp, za, qa.scale, &w, k, n, zw, qw.scale, &bias);
+                for isa in Isa::available() {
+                    let pw = PackedWeights::pack(&w, k, n, qw, isa);
+                    let row_q = vec![qa; m];
+                    let rows = QuantizedRows {
+                        data: &a,
+                        row_sums: &sums,
+                        m,
+                        row_q: &row_q,
+                    };
+                    let mut out = vec![f32::NAN; m * n];
+                    unsafe {
+                        qgemm_panels(&rows, &pw, Some(&bias), out.as_mut_ptr(), 0, pw.panels())
+                    };
+                    assert_eq!(out, want, "isa {isa:?} m={m} k={k} n={n} za={za} zw={zw}");
+                }
+            }
+        }
+    }
+}
