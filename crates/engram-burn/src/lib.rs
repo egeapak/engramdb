@@ -23,6 +23,7 @@ pub mod bert;
 pub mod embed;
 pub mod kernels;
 pub(crate) mod layers;
+pub mod nli;
 pub mod onnx;
 pub mod profile;
 pub mod rerank;

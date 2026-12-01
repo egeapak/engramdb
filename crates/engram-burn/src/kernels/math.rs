@@ -300,6 +300,20 @@ multiversion! {
 }
 
 multiversion! {
+    /// `out[r] += x[r] · w` for each row `r` of `x` (`[rows, k]`, `w`
+    /// `[k, n]`, `out` `[rows, n]`), the sum over `k` in order.
+    pub fn matmul_acc(x: &[f32], k: usize, w: &[f32], n: usize, out: &mut [f32]) {
+        for (xr, or) in x.chunks_exact(k).zip(out.chunks_exact_mut(n)) {
+            for (&a, wr) in xr.iter().zip(w.chunks_exact(n)) {
+                for (o, &wv) in or.iter_mut().zip(wr) {
+                    *o = fma::<FMA>(a, wv, *o);
+                }
+            }
+        }
+    }
+}
+
+multiversion! {
     /// `out[i] = LayerNorm(a[i] + b[i])` over rows of `gamma.len()` values
     /// (the residual add fused into the norm). `out` may alias neither input.
     pub fn add_layer_norm(a: &[f32], b: &[f32], gamma: &[f32], beta: &[f32], eps: f32, out: &mut [f32]) {

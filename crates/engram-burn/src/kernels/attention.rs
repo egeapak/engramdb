@@ -261,7 +261,34 @@ pub struct Head<'a> {
 
 /// Scratch floats [`head_general`] needs.
 pub fn general_scratch_len(d: usize, nk: usize) -> usize {
-    d * nk + nk
+    let np = nk.div_ceil(KEYS) * KEYS;
+    d * np + ROWS * np
+}
+
+/// `out[r][l] = Σ_c rows[r][c] · m[c · stride + j0 + l]` for 4 rows and 32
+/// columns, the sum over `c` in order (each output one chain of `fma`s, as
+/// a plain loop would compute it), with the tile in registers.
+#[inline(always)]
+fn tile4<const F: bool>(
+    rows: [&[f32]; ROWS],
+    m: &[f32],
+    stride: usize,
+    j0: usize,
+    d: usize,
+) -> [[f32; KEYS]; ROWS] {
+    let (mut a0, mut a1, mut a2, mut a3) = ([0f32; KEYS], [0f32; KEYS], [0f32; KEYS], [0f32; KEYS]);
+    let [r0, r1, r2, r3] = rows;
+    let (r0, r1, r2, r3) = (&r0[..d], &r1[..d], &r2[..d], &r3[..d]);
+    for c in 0..d {
+        let kv: &[f32; KEYS] = m[c * stride + j0..c * stride + j0 + KEYS]
+            .try_into()
+            .unwrap();
+        axpy::<F, KEYS>(&mut a0, r0[c], kv);
+        axpy::<F, KEYS>(&mut a1, r1[c], kv);
+        axpy::<F, KEYS>(&mut a2, r2[c], kv);
+        axpy::<F, KEYS>(&mut a3, r3[c], kv);
+    }
+    [a0, a1, a2, a3]
 }
 
 multiversion! {
@@ -272,32 +299,53 @@ multiversion! {
     /// `out` points at `nq` rows of `out_stride` writable floats. Calls for
     /// different heads write disjoint columns and may run at the same time.
     pub unsafe fn head_general(a: &Head<'_>, scratch: &mut [f32], out: *mut f32) {
-        let (d, nk, off) = (a.d, a.nk, a.off);
-        if nk == 0 {
-            for i in 0..a.nq {
-                std::slice::from_raw_parts_mut(out.add(i * a.out_stride + off), d).fill(0.0);
-            }
-            return;
+        if a.d.is_multiple_of(KEYS) && a.nk > 0 {
+            head_general_tiled::<FMA>(a, scratch, out)
+        } else {
+            head_general_plain::<FMA>(a, scratch, out)
         }
-        let (kt, scores) = scratch.split_at_mut(d * nk);
-        for j in 0..nk {
-            let kr = &a.k[j * a.kv_stride + off..j * a.kv_stride + off + d];
-            for c in 0..d {
-                kt[c * nk + j] = kr[c];
+    }
+}
+
+/// [`head_general`] register-blocked (head size a multiple of 32): tiles of
+/// 4 query rows × 32 keys for the scores and 4 rows × 32 outputs for the
+/// weighted sum of values. Every output is the same chain of operations as
+/// in [`head_general_plain`], so the results are identical.
+#[inline(always)]
+unsafe fn head_general_tiled<const F: bool>(a: &Head<'_>, scratch: &mut [f32], out: *mut f32) {
+    let (d, nk, off) = (a.d, a.nk, a.off);
+    let np = nk.div_ceil(KEYS) * KEYS;
+    let (kt, scores) = scratch.split_at_mut(d * np);
+    let scores = &mut scores[..ROWS * np];
+    for c in 0..d {
+        kt[c * np + nk..(c + 1) * np].fill(0.0);
+    }
+    for j in 0..nk {
+        let kr = &a.k[j * a.kv_stride + off..j * a.kv_stride + off + d];
+        for c in 0..d {
+            kt[c * np + j] = kr[c];
+        }
+    }
+    let keys_of = |i: usize| a.causal.map_or(nk, |c| nk.min(c + i + 1));
+    let mut i0 = 0;
+    while i0 < a.nq {
+        let rows = ROWS.min(a.nq - i0);
+        let row = |r: usize| {
+            let i = i0 + r.min(rows - 1);
+            &a.q[i * a.q_stride + off..i * a.q_stride + off + d]
+        };
+        let qr = [row(0), row(1), row(2), row(3)];
+        let max_keys = keys_of(i0 + rows - 1);
+        for j0 in (0..max_keys).step_by(KEYS) {
+            let t = tile4::<F>(qr, kt, np, j0, d);
+            for (r, acc) in t.iter().enumerate() {
+                scores[r * np + j0..r * np + j0 + KEYS].copy_from_slice(acc);
             }
         }
-        for i in 0..a.nq {
-            let keys = a.causal.map_or(nk, |c| nk.min(c + i + 1));
-            let sc = &mut scores[..keys];
-            let qr = &a.q[i * a.q_stride + off..i * a.q_stride + off + d];
-            sc.fill(0.0);
-            for c in 0..d {
-                let qc = qr[c];
-                let row = &kt[c * nk..c * nk + keys];
-                for (s, &kv) in sc.iter_mut().zip(row) {
-                    *s = fma::<FMA>(qc, kv, *s);
-                }
-            }
+        for r in 0..rows {
+            let i = i0 + r;
+            let keys = keys_of(i);
+            let sc = &mut scores[r * np..r * np + keys];
             if a.div != 1.0 {
                 for s in sc.iter_mut() {
                     *s /= a.div;
@@ -308,14 +356,75 @@ multiversion! {
                     *s += b;
                 }
             }
-            softmax_row::<FMA>(sc);
-            let o = std::slice::from_raw_parts_mut(out.add(i * a.out_stride + off), d);
-            o.fill(0.0);
-            for (j, &p) in sc.iter().enumerate() {
-                let vr = &a.v[j * a.kv_stride + off..j * a.kv_stride + off + d];
-                for (ov, &vv) in o.iter_mut().zip(vr) {
-                    *ov = fma::<FMA>(p, vv, *ov);
-                }
+            softmax_row::<F>(sc);
+            // Keys this row does not see weigh exactly 0 in the shared loop.
+            scores[r * np + keys..r * np + max_keys].fill(0.0);
+        }
+        for c0 in (0..d).step_by(KEYS) {
+            let (mut a0, mut a1, mut a2, mut a3) =
+                ([0f32; KEYS], [0f32; KEYS], [0f32; KEYS], [0f32; KEYS]);
+            for j in 0..max_keys {
+                let at = j * a.kv_stride + off + c0;
+                let vr: &[f32; KEYS] = a.v[at..at + KEYS].try_into().unwrap();
+                axpy::<F, KEYS>(&mut a0, scores[j], vr);
+                axpy::<F, KEYS>(&mut a1, scores[np + j], vr);
+                axpy::<F, KEYS>(&mut a2, scores[2 * np + j], vr);
+                axpy::<F, KEYS>(&mut a3, scores[3 * np + j], vr);
+            }
+            for (r, acc) in [a0, a1, a2, a3].iter().enumerate().take(rows) {
+                let at = (i0 + r) * a.out_stride + off + c0;
+                std::slice::from_raw_parts_mut(out.add(at), KEYS).copy_from_slice(acc);
+            }
+        }
+        i0 += rows;
+    }
+}
+
+#[inline(always)]
+unsafe fn head_general_plain<const F: bool>(a: &Head<'_>, scratch: &mut [f32], out: *mut f32) {
+    let (d, nk, off) = (a.d, a.nk, a.off);
+    if nk == 0 {
+        for i in 0..a.nq {
+            std::slice::from_raw_parts_mut(out.add(i * a.out_stride + off), d).fill(0.0);
+        }
+        return;
+    }
+    let (kt, scores) = scratch.split_at_mut(d * nk);
+    for j in 0..nk {
+        let kr = &a.k[j * a.kv_stride + off..j * a.kv_stride + off + d];
+        for c in 0..d {
+            kt[c * nk + j] = kr[c];
+        }
+    }
+    for i in 0..a.nq {
+        let keys = a.causal.map_or(nk, |c| nk.min(c + i + 1));
+        let sc = &mut scores[..keys];
+        let qr = &a.q[i * a.q_stride + off..i * a.q_stride + off + d];
+        sc.fill(0.0);
+        for c in 0..d {
+            let qc = qr[c];
+            let row = &kt[c * nk..c * nk + keys];
+            for (s, &kv) in sc.iter_mut().zip(row) {
+                *s = fma::<F>(qc, kv, *s);
+            }
+        }
+        if a.div != 1.0 {
+            for s in sc.iter_mut() {
+                *s /= a.div;
+            }
+        }
+        if let Some(bias) = a.bias {
+            for (s, &b) in sc.iter_mut().zip(&bias[i * nk..i * nk + keys]) {
+                *s += b;
+            }
+        }
+        softmax_row::<F>(sc);
+        let o = std::slice::from_raw_parts_mut(out.add(i * a.out_stride + off), d);
+        o.fill(0.0);
+        for (j, &p) in sc.iter().enumerate() {
+            let vr = &a.v[j * a.kv_stride + off..j * a.kv_stride + off + d];
+            for (ov, &vv) in o.iter_mut().zip(vr) {
+                *ov = fma::<F>(p, vv, *ov);
             }
         }
     }
@@ -391,6 +500,63 @@ mod tests {
     }
 
     #[test]
+    fn rel_bias_matches_a_plain_reference() {
+        let (n, d, heads, rows) = (37usize, 32usize, 2usize, 90usize);
+        let stride = rows + 32;
+        let hid = d * heads;
+        let f = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i * 31 + seed * 17) % 23) as f32 - 11.0) / 7.0)
+                .collect()
+        };
+        let (q, k) = (f(n * hid, 1), f(n * hid, 2));
+        let (mut pk, mut pq) = (f(d * stride, 3), f(d * stride, 4));
+        for c in 0..d {
+            pk[c * stride + rows..(c + 1) * stride].fill(0.0);
+            pq[c * stride + rows..(c + 1) * stride].fill(0.0);
+        }
+        // A nondecreasing index with a flat start (clipped buckets).
+        let index: Vec<u16> = (0..2 * n - 1).map(|t| (t.max(5) + 3) as u16).collect();
+        let scale = 3.5f32;
+        let w = usize::from(index[2 * n - 2]) - usize::from(index[0]) + 1;
+        let mut scratch = vec![0f32; rel_bias_scratch_len(n, w)];
+        for h in 0..heads {
+            let mut bias = vec![0f32; n * n];
+            rel_bias(
+                &RelBias {
+                    q: &q,
+                    k: &k,
+                    stride: hid,
+                    off: h * d,
+                    d,
+                    n,
+                    pos_k_t: &pk,
+                    pos_q_t: &pq,
+                    rows: stride,
+                    index: &index,
+                    scale,
+                },
+                &mut scratch,
+                &mut bias,
+            );
+            for i in 0..n {
+                for j in 0..n {
+                    let r = usize::from(index[i + n - 1 - j]);
+                    let dot = |x: &[f32], p: &[f32]| -> f64 {
+                        (0..d)
+                            .map(|c| f64::from(x[c]) * f64::from(p[c * stride + r]))
+                            .sum()
+                    };
+                    let want = dot(&q[i * hid + h * d..], &pk) / f64::from(scale)
+                        + dot(&k[j * hid + h * d..], &pq) / f64::from(scale);
+                    let got = f64::from(bias[i * n + j]);
+                    assert!((got - want).abs() < 1e-3, "({i}, {j}): {got} vs {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn general_head_matches_a_plain_reference() {
         for &(nq, nk, d, heads) in &[(3usize, 6usize, 4usize, 2usize), (22, 22, 32, 12)] {
             let hid = d * heads;
@@ -450,6 +616,99 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+}
+
+/// One (sequence, head) of DeBERTa's disentangled attention bias:
+/// `bias[i][j] = (c2p / s + 0) + p2c / s` with `c2p = q_i · pos_k[r]`,
+/// `p2c = k_j · pos_q[r]` and `r = index[i − j + n − 1]`.
+pub struct RelBias<'a> {
+    /// Query and key rows (`n` each, `stride` floats apart, the head at
+    /// column `off`, `d` wide).
+    pub q: &'a [f32],
+    pub k: &'a [f32],
+    pub stride: usize,
+    pub off: usize,
+    pub d: usize,
+    pub n: usize,
+    /// This head's projected relative embeddings, transposed: `[d][rows]`,
+    /// each row padded with at least 32 zeros after the last embedding.
+    pub pos_k_t: &'a [f32],
+    pub pos_q_t: &'a [f32],
+    pub rows: usize,
+    /// The relative embedding row of each `i − j`, `2n − 1` of them,
+    /// nondecreasing.
+    pub index: &'a [u16],
+    /// `s`.
+    pub scale: f32,
+}
+
+/// Scratch floats [`rel_bias`] needs for `n` tokens whose rows span
+/// `width` relative embedding rows.
+pub fn rel_bias_scratch_len(n: usize, width: usize) -> usize {
+    let np = width.div_ceil(KEYS) * KEYS;
+    n * np + ROWS * np
+}
+
+multiversion! {
+    /// Writes [`RelBias`] into `bias` (`[n][n]`). The products are row
+    /// times matrix, as the graph's `MatMul` then `GatherElements`, over
+    /// only the relative embedding rows the sequence uses, in tiles of
+    /// 4 rows × 32 embedding rows.
+    pub fn rel_bias(a: &RelBias<'_>, scratch: &mut [f32], bias: &mut [f32]) {
+        let (n, d) = (a.n, a.d);
+        let rmin = usize::from(a.index[0]);
+        let width = usize::from(a.index[2 * n - 2]) - rmin + 1;
+        let np = width.div_ceil(KEYS) * KEYS;
+        let (p2c, c2p) = scratch.split_at_mut(n * np);
+        let c2p = &mut c2p[..ROWS * np];
+        let (stride, off) = (a.stride, a.off);
+        fn row(m: &[f32], i: usize, stride: usize, off: usize, d: usize) -> &[f32] {
+            &m[i * stride + off..i * stride + off + d]
+        }
+        // p2c of every key row, divided by the scale.
+        let mut j0 = 0;
+        while j0 < n {
+            let rows = ROWS.min(n - j0);
+            let kr = [0, 1, 2, 3].map(|r| row(a.k, j0 + r.min(rows - 1), stride, off, d));
+            for w0 in (0..np).step_by(KEYS) {
+                let t = tile4::<FMA>(kr, a.pos_q_t, a.rows, rmin + w0, d);
+                for (r, acc) in t.iter().enumerate().take(rows) {
+                    let dst = &mut p2c[(j0 + r) * np + w0..(j0 + r) * np + w0 + KEYS];
+                    for (o, &v) in dst.iter_mut().zip(acc) {
+                        *o = v / a.scale;
+                    }
+                }
+            }
+            j0 += rows;
+        }
+        // c2p, 4 query rows at a time, then the gather.
+        let mut i0 = 0;
+        while i0 < n {
+            let rows = ROWS.min(n - i0);
+            let qr = [0, 1, 2, 3].map(|r| row(a.q, i0 + r.min(rows - 1), stride, off, d));
+            for w0 in (0..np).step_by(KEYS) {
+                let t = tile4::<FMA>(qr, a.pos_k_t, a.rows, rmin + w0, d);
+                for (r, acc) in t.iter().enumerate() {
+                    let dst = &mut c2p[r * np + w0..r * np + w0 + KEYS];
+                    for (o, &v) in dst.iter_mut().zip(acc) {
+                        *o = v / a.scale;
+                    }
+                }
+            }
+            for r in 0..rows {
+                let i = i0 + r;
+                let c2p = &c2p[r * np..(r + 1) * np];
+                let out = &mut bias[i * n..(i + 1) * n];
+                // `i − j + n − 1` runs from `i + n − 1` down to `i`.
+                let idx = &a.index[i..i + n];
+                for (j, o) in out.iter_mut().enumerate() {
+                    let w = usize::from(idx[n - 1 - j]) - rmin;
+                    *o = (c2p[w] + 0.0) + p2c[j * np + w];
+                }
+            }
+            i0 += rows;
         }
     }
 }

@@ -100,7 +100,7 @@ impl Table {
 
 /// `Σ value(row[c]) · y[c]` over 16 accumulators, so it vectorizes.
 #[inline]
-fn lane_dot<T>(row: &[T], y: &[f32], value: impl Fn(&T) -> f32) -> f32 {
+pub(crate) fn lane_dot<T>(row: &[T], y: &[f32], value: impl Fn(&T) -> f32) -> f32 {
     const LANES: usize = 16;
     let mut acc = [0f32; LANES];
     let ((rc, rr), (yc, yr)) = (row.as_chunks::<LANES>(), y.as_chunks::<LANES>());
