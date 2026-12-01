@@ -1,5 +1,11 @@
 # Where a query actually spends its time
 
+> **Since 0.11 EngramDB runs no ONNX Runtime.** Every local model runs on
+> `crates/engram-burn` (see [burn-inference.md](./burn-inference.md)), and
+> the providers it does not run were removed. The measurements below were
+> taken on ONNX Runtime and are kept as a record; names such as `fastembed`,
+> `ort` or `onnx.rs` refer to code that no longer exists.
+
 *2026-08-19 · benchmark assets: `examples/query_stage_profile.rs`, `examples/embed_model_bench.rs`*
 
 Measured to price a proposed daemon-side memory cache. The headline result is

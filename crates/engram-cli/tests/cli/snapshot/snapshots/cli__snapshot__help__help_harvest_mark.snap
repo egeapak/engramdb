@@ -53,7 +53,7 @@ Options:
           Working directory (default: current directory)
 
       --embedding-backend <EMBEDDING_BACKEND>
-          Embedding backend: auto, onnx, ollama, or burn
+          Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)
 
       --in-process
           Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1

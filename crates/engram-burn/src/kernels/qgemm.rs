@@ -110,6 +110,17 @@ pub struct PackedWeights {
     pub col_sums: Vec<i32>,
     /// The bytes, in the kernel's layout. Columns are padded to a whole panel.
     data: Vec<u8>,
+    /// A scale and zero point per output column, when the weight was
+    /// quantized per channel (`q` is then unused).
+    pub per_col: Option<PerColumn>,
+}
+
+/// Per-column weight quantization (`MatMulInteger` with a `[n]` zero point,
+/// and a `[n]` scale in the multiply that follows).
+#[derive(Debug, Clone)]
+pub struct PerColumn {
+    pub scales: Vec<f32>,
+    pub zero_points: Vec<i32>,
 }
 
 impl PackedWeights {
@@ -154,7 +165,45 @@ impl PackedWeights {
             isa,
             col_sums,
             data,
+            per_col: None,
         }
+    }
+
+    /// Packs a weight quantized per output column. One shared scale and
+    /// zero point packs as [`PackedWeights::pack`].
+    pub fn pack_per_column(
+        w: &[u8],
+        k: usize,
+        n: usize,
+        scales: &[f32],
+        zero_points: &[u8],
+        isa: Isa,
+    ) -> Self {
+        assert!(
+            scales.len() == n && zero_points.len() == n,
+            "per-column quantization of {n} columns with {} scales and {} zero points",
+            scales.len(),
+            zero_points.len()
+        );
+        let uniform = scales.iter().all(|&s| s.to_bits() == scales[0].to_bits())
+            && zero_points.iter().all(|&z| z == zero_points[0]);
+        if uniform && n > 0 {
+            let q = QParams {
+                scale: scales[0],
+                zero_point: zero_points[0],
+            };
+            return Self::pack(w, k, n, q, isa);
+        }
+        let q = QParams {
+            scale: 1.0,
+            zero_point: 0,
+        };
+        let mut p = Self::pack(w, k, n, q, isa);
+        p.per_col = Some(PerColumn {
+            scales: scales.to_vec(),
+            zero_points: zero_points.iter().map(|&z| i32::from(z)).collect(),
+        });
+        p
     }
 
     pub fn k_padded(&self) -> usize {
@@ -172,7 +221,9 @@ impl PackedWeights {
 
     /// Resident bytes of the packed weights.
     pub fn bytes(&self) -> usize {
-        self.data.len() + self.col_sums.len() * 4
+        self.data.len()
+            + self.col_sums.len() * 4
+            + self.per_col.as_ref().map_or(0, |p| p.scales.len() * 8)
     }
 }
 
@@ -310,6 +361,9 @@ struct Correction<'a> {
     bias: &'a [f32],
     gelu: bool,
     n: usize,
+    /// `128` for the sign-flipped kernels, else 0.
+    flip: i32,
+    per_col: Option<&'a PerColumn>,
 }
 
 impl<'a> Correction<'a> {
@@ -332,6 +386,8 @@ impl<'a> Correction<'a> {
             bias: bias.unwrap_or(&[]),
             gelu: epi == Epilogue::Gelu,
             n: w.n,
+            flip,
+            per_col: w.per_col.as_ref(),
         }
     }
 
@@ -341,6 +397,30 @@ impl<'a> Correction<'a> {
         let cols = PANEL.min(self.n - col0);
         let q = self.row_q[m];
         let za = i32::from(q.zero_point);
+        if let Some(pc) = self.per_col {
+            let dst = std::slice::from_raw_parts_mut(out.add(m * self.n + col0), cols);
+            let bias = if self.bias.is_empty() {
+                self.bias
+            } else {
+                &self.bias[col0..col0 + cols]
+            };
+            let cs = col0..col0 + cols;
+            super::math::dequant_row_cols(
+                &acc[..cols],
+                self.flip * self.row_sums[m],
+                self.row_sums[m],
+                self.k * za,
+                za,
+                &self.col_sums[cs.clone()],
+                &pc.zero_points[cs.clone()],
+                q.scale,
+                &pc.scales[cs],
+                bias,
+                self.gelu,
+                dst,
+            );
+            return;
+        }
         let rt = self.row_mul * self.row_sums[m] + self.k * za * self.zw;
         // Same single f32 product ONNX Runtime forms (`Mul` of the two
         // scales), so the rounding of the product matches.
@@ -876,6 +956,53 @@ mod tests {
                     };
                     assert_eq!(out, want, "isa {isa:?} m={m} k={k} n={n} za={za} zw={zw}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn per_column_weights_equal_the_integer_reference() {
+        let mut seed = 11u64;
+        for &(m, k, n) in &[(1, 4, 64), (5, 33, 129), (10, 384, 384), (9, 1536, 70)] {
+            let kp = pad_k(k);
+            let w: Vec<u8> = (0..k * n).map(|_| lcg(&mut seed) as u8).collect();
+            let zw: Vec<u8> = (0..n).map(|_| lcg(&mut seed) as u8).collect();
+            let sw: Vec<f32> = (0..n).map(|c| 0.001 + c as f32 * 1e-4).collect();
+            let x: Vec<f32> = (0..m * k)
+                .map(|_| (lcg(&mut seed) % 1000) as f32 / 100.0 - 5.0)
+                .collect();
+            let bias: Vec<f32> = (0..n).map(|i| i as f32 * 0.01).collect();
+            let qa = QParams {
+                scale: 0.05,
+                zero_point: 131,
+            };
+            let mut a = vec![0u8; m * kp];
+            let mut sums = vec![0i32; m];
+            quantize_rows(&x, m, k, kp, qa, &mut a, &mut sums);
+            let mut want = vec![0f32; m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    let mut acc = 0i64;
+                    for kk in 0..k {
+                        acc += (i64::from(a[i * kp + kk]) - i64::from(qa.zero_point))
+                            * (i64::from(w[kk * n + j]) - i64::from(zw[j]));
+                    }
+                    want[i * n + j] = acc as i32 as f32 * (qa.scale * sw[j]) + bias[j];
+                }
+            }
+            for isa in Isa::available() {
+                let pw = PackedWeights::pack_per_column(&w, k, n, &sw, &zw, isa);
+                assert!(pw.per_col.is_some());
+                let row_q = vec![qa; m];
+                let rows = QuantizedRows {
+                    data: &a,
+                    row_sums: &sums,
+                    m,
+                    row_q: &row_q,
+                };
+                let mut out = vec![f32::NAN; m * n];
+                unsafe { qgemm_panels(&rows, &pw, Some(&bias), out.as_mut_ptr(), 0, pw.panels()) };
+                assert_eq!(out, want, "isa {isa:?} m={m} k={k} n={n}");
             }
         }
     }

@@ -163,7 +163,7 @@ node bench/browser/checks.mjs --stores "$STORES" --bin "$BIN" \
   --views s60:full,s1k:all,s1k:open
 ```
 
-- The binary is the debug build of the `test-load-dynamic-build` job, and the
+- The binary is the debug build of the `test-build` job, and the
   stores (`s60`, `s1k`) are generated in the job by the `dashboard_bench_store`
   example built there. `s1k` is above the overview threshold (150), so the
   opened-scope checks run without the 10k store.

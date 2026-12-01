@@ -331,15 +331,14 @@ fn embedding_texts_long_content_still_chunks() {
     assert!(texts[1].starts_with("word0"));
 }
 
-/// Shared reranker across all tests in this module to avoid loading the
-/// ONNX model once per test (which causes OOM when parallel). Built through
-/// the `engram-models` loader at the shipped default so the core crate needs
-/// no direct `fastembed` dependency, even in tests.
+/// Shared reranker across all tests in this module, so the model loads once
+/// per test process. Built through the `engram-models` loader at the
+/// shipped default.
 ///
-/// The `fastembed` loader (`LocalReranker`) only exists with `onnxruntime`;
-/// on a build without ONNX Runtime there is no in-process reranker, so `try_reranker`
-/// returns `None` and the reranker tests skip (they `return` early on `None`).
-#[cfg(feature = "onnxruntime")]
+/// The local loader (`LocalReranker`) only exists with `burn`; on a build
+/// without it there is no in-process reranker, so `try_reranker` returns
+/// `None` and the reranker tests skip (they `return` early on `None`).
+#[cfg(feature = "burn")]
 fn try_reranker() -> Option<Arc<dyn Reranker>> {
     use crate::retrieval::reranker::LocalReranker;
     use std::sync::LazyLock;
@@ -352,11 +351,11 @@ fn try_reranker() -> Option<Arc<dyn Reranker>> {
     engram_test_support::model_or_skip("default reranker", SHARED_RERANKER.clone())
 }
 
-#[cfg(not(feature = "onnxruntime"))]
+#[cfg(not(feature = "burn"))]
 fn try_reranker() -> Option<Arc<dyn Reranker>> {
     engram_test_support::model_or_skip(
         "default reranker",
-        Err::<Arc<dyn Reranker>, _>("built without the onnxruntime feature"),
+        Err::<Arc<dyn Reranker>, _>("built without the burn feature"),
     )
 }
 
@@ -2036,26 +2035,26 @@ async fn test_detect_contradictions_disabled_by_config() {
 }
 
 /// End-to-end exercise of `detect_contradictions_with` (engine.rs:842):
-/// real ONNX embedding provider + real NLI provider + a contradicting
+/// real embedding provider + real NLI provider + a contradicting
 /// memory in the store. Skips cleanly if either model is unavailable.
 /// Before this test the entire `detect_contradictions_with` body
 /// (vector_search + classify_batch + threshold filter) was at 0%
 /// coverage despite CRAP 110.
-// Loads the real ONNX embedding + NLI models, so it only exists on an
-// `onnxruntime` build.
-#[cfg(feature = "onnxruntime")]
+// Loads the real embedding + NLI models, so it only exists on a `burn`
+// build.
+#[cfg(feature = "burn")]
 #[tokio::test]
 async fn test_detect_contradictions_end_to_end_finds_real_contradiction() {
-    use crate::embeddings::OnnxProvider;
-    use crate::nli::OnnxNliProvider;
+    use crate::embeddings::BurnProvider;
+    use crate::nli::LocalNliProvider;
     use crate::types::{EngramConfig, Memory, MemoryType, Provenance, Visibility};
     use tempfile::TempDir;
 
     let embedding =
-        engram_test_support::require_model!("default ONNX embedding model", OnnxProvider::new());
+        engram_test_support::require_model!("the default embedding model", BurnProvider::new());
     let nli = engram_test_support::require_model!(
-        "NLI model cross-encoder/nli-deberta-v3-xsmall",
-        OnnxNliProvider::new("cross-encoder/nli-deberta-v3-xsmall")
+        "the default NLI model",
+        LocalNliProvider::new(crate::nli::DEFAULT_NLI_MODEL.repo)
     );
 
     let temp_dir = TempDir::new().unwrap();
@@ -2110,7 +2109,7 @@ async fn test_detect_contradictions_end_to_end_finds_real_contradiction() {
     let result = engine.detect_contradictions(&probe).await.unwrap();
     // The cross-encoder reliably flags "open" vs "closed" as a
     // contradiction at >0.5 — this is the antonym pair already
-    // covered by nli::onnx::tests::test_antonym_contradiction.
+    // covered by nli::local::tests::test_antonym_contradiction.
     assert!(
         !result.is_empty(),
         "expected at least one contradiction for open vs closed"
@@ -2127,18 +2126,17 @@ async fn test_detect_contradictions_end_to_end_finds_real_contradiction() {
 /// Drive the early-return at detect_contradictions_with where no
 /// candidates pass the similarity_threshold. Locks the threshold
 /// filter so it can't regress into returning all vector neighbours.
-// Loads the real ONNX embedding model, so it only exists on an
-// `onnxruntime` build.
-#[cfg(feature = "onnxruntime")]
+// Loads the real embedding model, so it only exists on a `burn` build.
+#[cfg(feature = "burn")]
 #[tokio::test]
 async fn test_detect_contradictions_returns_empty_when_no_similar_candidates() {
-    use crate::embeddings::OnnxProvider;
+    use crate::embeddings::BurnProvider;
     use crate::nli::{NliProvider, NliResult};
     use crate::types::{EngramConfig, Memory, MemoryType, Provenance, Visibility};
     use tempfile::TempDir;
 
     let embedding =
-        engram_test_support::require_model!("default ONNX embedding model", OnnxProvider::new());
+        engram_test_support::require_model!("the default embedding model", BurnProvider::new());
 
     // NLI shouldn't be called — we route through the similarity
     // threshold gate first. Use a dummy provider that panics if hit.
@@ -2803,10 +2801,10 @@ async fn test_filter_mode_logical_matches_ancestors_not_siblings() {
     assert_eq!(result.memories.len(), 2);
 }
 
-// ─── Semantic-evidence regime tests (stub provider, no ONNX) ────────────
+// ─── Semantic-evidence regime tests (stub provider, no model) ────────────
 
 /// Deterministic embedding stub: marker substrings map to fixed vectors so
-/// vector-search distances are fully controlled without loading any ONNX
+/// vector-search distances are fully controlled without loading any
 /// model. Distances from the query marker's vector (e0), whether LanceDB
 /// reports plain or squared L2 — the ordering is identical:
 ///   "queryvec" → v[0]=1.0, "closevec" → v[0]=0.4 (near),

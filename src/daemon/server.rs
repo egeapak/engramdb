@@ -77,7 +77,7 @@ fn release_free_memory() {
 /// glibc serves a large allocation with `mmap` (returned to the OS on free)
 /// only above a threshold, and raises that threshold — up to 32 MiB — each
 /// time such a block is freed. Unloading a model frees exactly those
-/// blocks (weights, ONNX Runtime arenas), so after the first unload the
+/// blocks (weights, activation buffers), so after the first unload the
 /// next model's large blocks came from the heap instead, where they
 /// fragmented and `malloc_trim` could not return them: the open/close bench
 /// measured the heap after a close climbing from 19 to ~52 MiB over eight

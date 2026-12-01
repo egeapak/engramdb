@@ -24,7 +24,7 @@
 use std::time::Instant;
 
 use anyhow::{ensure, Context, Result};
-use engramdb::embeddings::{EmbeddingProvider, OnnxProvider};
+use engramdb::embeddings::{BurnProvider, EmbeddingProvider};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -298,7 +298,7 @@ fn joint_text(item: &Item) -> String {
 type Embedded = (Vec<f32>, Vec<f32>, Vec<f32>);
 
 /// (prompt, previous-message tail, joint text) embeddings per item.
-async fn embed_all(provider: &OnnxProvider, items: &[Item]) -> Result<Vec<Embedded>> {
+async fn embed_all(provider: &BurnProvider, items: &[Item]) -> Result<Vec<Embedded>> {
     let prompts: Vec<&str> = items.iter().map(|i| i.prompt.as_str()).collect();
     let lasts: Vec<&str> = items
         .iter()
@@ -348,7 +348,7 @@ async fn main() -> Result<()> {
         })
         .count();
 
-    let provider = OnnxProvider::new().context("default ONNX embedding model did not load")?;
+    let provider = BurnProvider::new().context("default ONNX embedding model did not load")?;
     let t = Instant::now();
     let train_emb = embed_all(&provider, &train).await?;
     let eval_emb = embed_all(&provider, &eval).await?;

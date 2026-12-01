@@ -1,17 +1,15 @@
-//! Embedding provider on the `engram-burn` engine: the uint8 MiniLM models
-//! run on Rust kernels instead of ONNX Runtime.
+//! The local embedding provider: the uint8 MiniLM models on the
+//! `engram-burn` engine (Rust kernels, no native runtime).
 //!
-//! It reads the same files from the same model cache as the ONNX Runtime
-//! path ([`super::onnx::ONNX_ALL_MINILM_L12_U8`] and its L6 sibling), with
-//! the same tokenizer settings and pooling, so the vectors are the same
-//! model's vectors. They are not bit-identical to ONNX Runtime's: a
-//! quantized model's rounding depends on the engine (ONNX Runtime's own
-//! optimization levels and batch sizes differ from each other by as much).
-//! Measured agreement and speed: `docs/contributors/burn-inference.md`.
+//! It reads the ONNX export's weights from the model cache, with the
+//! model's own tokenizer settings and mean pooling. Measured agreement with
+//! ONNX Runtime (which EngramDB used before 0.11) and speed:
+//! `docs/contributors/burn-inference.md`.
 //!
-//! The model id is the ONNX spec's (`onnx/all-MiniLM-L12-v2-u8`): the id
-//! names the model, and switching the engine does not change what a stored
-//! vector means, so it does not call for a reindex.
+//! The model id is `onnx/<name>` (`onnx/all-MiniLM-L12-v2-u8`): the id names
+//! the model file, which did not change when the engine did, so stores
+//! embedded by the ONNX Runtime builds keep their fingerprint and need no
+//! reindex.
 
 use super::{EmbeddingError, EmbeddingProvider};
 use anyhow::{Context, Result};
@@ -44,7 +42,8 @@ impl BurnModelSpec {
     }
 }
 
-/// all-MiniLM-L12-v2 uint8: the files of `ONNX_ALL_MINILM_L12_U8`.
+/// all-MiniLM-L12-v2 uint8 (`Xenova/all-MiniLM-L12-v2`,
+/// `onnx/model_uint8.onnx`, ~33 MB). **The default** ([`DEFAULT_EMBEDDING`]).
 pub const BURN_ALL_MINILM_L12_U8: BurnModelSpec = BurnModelSpec {
     repo: "Xenova/all-MiniLM-L12-v2",
     model_file: "onnx/model_uint8.onnx",
@@ -53,7 +52,9 @@ pub const BURN_ALL_MINILM_L12_U8: BurnModelSpec = BurnModelSpec {
     name: "all-MiniLM-L12-v2-u8",
 };
 
-/// all-MiniLM-L6-v2 uint8: the files of `ONNX_ALL_MINILM_L6_U8`.
+/// all-MiniLM-L6-v2 uint8 (`Xenova/all-MiniLM-L6-v2`,
+/// `onnx/model_uint8.onnx`, ~22 MB): the 6-layer sibling, for
+/// `provider = "all-minilm-l6"`.
 pub const BURN_ALL_MINILM_L6_U8: BurnModelSpec = BurnModelSpec {
     repo: "Xenova/all-MiniLM-L6-v2",
     model_file: "onnx/model_uint8.onnx",
@@ -62,7 +63,13 @@ pub const BURN_ALL_MINILM_L6_U8: BurnModelSpec = BurnModelSpec {
     name: "all-MiniLM-L6-v2-u8",
 };
 
-/// Every model the Burn engine runs.
+/// The default embedding model (single source of truth, like
+/// `DEFAULT_NLI_MODEL` and `DEFAULT_T5_MODEL`). Why L12 uint8:
+/// `docs/contributors/embedding-model-alternatives.md` (R1, R6).
+pub const DEFAULT_EMBEDDING: BurnModelSpec = BURN_ALL_MINILM_L12_U8;
+
+/// Every local embedding model, for attributing a cached model directory
+/// back to a spec.
 pub const ALL_BURN_EMBEDDING_SPECS: &[BurnModelSpec] =
     &[BURN_ALL_MINILM_L12_U8, BURN_ALL_MINILM_L6_U8];
 
@@ -77,41 +84,29 @@ impl BurnProvider {
     /// `threads` is how many threads one embedding call uses (`None` = the
     /// number of CPUs, or `ENGRAMDB_BURN_THREADS`).
     pub fn with_model(spec: BurnModelSpec, threads: Option<usize>) -> Result<Self> {
-        let cache_dir =
-            engram_storage::paths::model_cache_dir().map_err(|e| anyhow::anyhow!("{e}"))?;
-        if engram_storage::paths::offline_enabled() && !spec.is_cached() {
-            anyhow::bail!(
-                "offline mode (ENGRAMDB_OFFLINE) and model '{}' ({}) is not cached",
-                spec.name,
-                spec.repo
-            );
-        }
-        let api = hf_hub::api::sync::ApiBuilder::new()
-            .with_cache_dir(cache_dir)
-            .build()
-            .context("init HuggingFace API")?;
-        let repo = api.model(spec.repo.to_string());
-        let fetch = |file: &str| -> Result<std::path::PathBuf> {
-            let path = repo
-                .get(file)
-                .with_context(|| format!("fetch {}/{file}", spec.repo))?;
-            crate::integrity::verify(spec.repo, file, &path)?;
-            Ok(path)
+        let paths = crate::hub::fetch(
+            &format!("embedding model '{}'", spec.name),
+            spec.repo,
+            &[
+                spec.model_file,
+                "config.json",
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "special_tokens_map.json",
+            ],
+        )?;
+        let [onnx, config, tokenizer, tokenizer_config, special_tokens_map] = &paths[..] else {
+            unreachable!("five files requested");
         };
-        let onnx = fetch(spec.model_file)?;
-        let config = fetch("config.json")?;
-        let tokenizer = fetch("tokenizer.json")?;
-        let tokenizer_config = fetch("tokenizer_config.json")?;
-        let special_tokens_map = fetch("special_tokens_map.json")?;
         let files = ModelFiles {
-            onnx: &onnx,
-            config: &config,
-            tokenizer: &tokenizer,
-            tokenizer_config: &tokenizer_config,
-            special_tokens_map: &special_tokens_map,
+            onnx,
+            config,
+            tokenizer,
+            tokenizer_config,
+            special_tokens_map,
         };
         let mut model = Embedder::load(&files, spec.max_tokens, Pooling::Mean)
-            .with_context(|| format!("load embedding model '{}' on the Burn engine", spec.name))?;
+            .with_context(|| format!("load embedding model '{}'", spec.name))?;
         if let Some(n) = threads {
             model.set_threads(n.max(1));
         }
@@ -129,12 +124,22 @@ impl BurnProvider {
         })
     }
 
+    /// The default model ([`DEFAULT_EMBEDDING`]) on every CPU.
+    pub fn new() -> Result<Self> {
+        Self::with_model(DEFAULT_EMBEDDING, None)
+    }
+
+    /// [`Self::new`], `None` when the model cannot load.
+    pub fn try_new() -> Option<Self> {
+        Self::try_with_model(DEFAULT_EMBEDDING, None)
+    }
+
     /// [`Self::with_model`], `None` when the model cannot load.
     pub fn try_with_model(spec: BurnModelSpec, threads: Option<usize>) -> Option<Self> {
         match Self::with_model(spec, threads) {
             Ok(p) => Some(p),
             Err(e) => {
-                tracing::debug!("Burn embedding model unavailable: {e:#}");
+                tracing::debug!("embedding model unavailable: {e:#}");
                 None
             }
         }
@@ -159,7 +164,7 @@ impl EmbeddingProvider for BurnProvider {
         // text at its own length with its own quantization ranges, so a
         // text's vector does not depend on the batch it is in, and its
         // memory grows with the batch's total tokens, not batch × longest
-        // (the reason the ONNX Runtime path caps a run at 8 texts).
+        // (ONNX Runtime's padded batches had to be capped at 8 texts).
         tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
             model.embed(&refs).context("Failed to generate embeddings")
@@ -216,31 +221,6 @@ mod tests {
             "Burn embedding model all-MiniLM-L12-v2 (uint8)",
             BurnProvider::with_model(BURN_ALL_MINILM_L12_U8, threads),
         )
-    }
-
-    /// The engine's vectors are the ONNX Runtime model's vectors up to
-    /// quantization rounding: as close as ONNX Runtime's own vectors are to
-    /// each other across batch sizes (measured min 0.989 there, 0.991 here).
-    #[cfg(feature = "onnxruntime")]
-    #[tokio::test]
-    async fn burn_agrees_with_onnx_runtime() {
-        let Some(burn) = load(None) else { return };
-        let onnx = engram_test_support::require_model!(
-            "ONNX model all-MiniLM-L12-v2 (uint8)",
-            super::super::OnnxProvider::with_model(super::super::ONNX_ALL_MINILM_L12_U8)
-        );
-        assert_eq!(
-            burn.model_id(),
-            onnx.model_id(),
-            "one model, one id: no reindex on an engine switch"
-        );
-        assert_eq!(burn.dimensions(), onnx.dimensions());
-        for t in texts() {
-            let a = burn.embed(&t).await.unwrap();
-            let b = onnx.embed(&t).await.unwrap();
-            let c = cosine(&a, &b);
-            assert!(c > 0.985, "cosine {c} for {:?}", &t[..t.len().min(40)]);
-        }
     }
 
     /// A text's vector does not depend on the batch it is embedded in.

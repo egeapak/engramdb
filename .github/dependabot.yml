@@ -25,25 +25,11 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
     ignore:
-      # Pinned to `=2.0.0-rc.15` by fastembed 7.5. The C API level (24, so
-      # ONNX Runtime >= 1.24) comes from the `api-24` feature, not the ort
-      # version. A bump here that fastembed hasn't made would fail to resolve;
-      # one it *has* made arrives via fastembed anyway.
-      - dependency-name: "ort"
       # The arrow major must match what lancedb requires (`^58` as of 0.37,
       # and still in 0.39).
       # Moving it independently forks the arrow types at the lancedb boundary
       # and does not compile — see docs/contributors/architecture.md.
       - dependency-name: "arrow*"
-        update-types: ["version-update:semver-major"]
-      # Tracks fastembed's `^0.23.2`; a major bump here silently doubles the
-      # tokenizers + onig build instead of unifying. See the note in
-      # crates/engram-models/Cargo.toml.
-      - dependency-name: "tokenizers"
-        update-types: ["version-update:semver-major"]
-      # Same story: fastembed requires `^0.5`, so hf-hub 1.x would resolve
-      # alongside it rather than replacing it.
-      - dependency-name: "hf-hub"
         update-types: ["version-update:semver-major"]
 
   # `fuzz/` declares its own `[workspace]` (the cargo-fuzz layout, so libfuzzer
@@ -74,12 +60,7 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
     ignore:
-      - dependency-name: "ort"
       - dependency-name: "arrow*"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: "tokenizers"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: "hf-hub"
         update-types: ["version-update:semver-major"]
 
   # The one npm dependency in the repository: `playwright-core`, the driver of
@@ -108,7 +89,6 @@ updates:
   - package-ecosystem: github-actions
     directories:
       - "/"
-      - "/.github/actions/install-onnxruntime"
     schedule:
       interval: monthly
     commit-message:

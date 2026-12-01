@@ -98,7 +98,6 @@ pub async fn run_init(
                     config.embeddings.provider.as_str(),
                     info.display_name,
                     info.approx_download,
-                    || warm_embedding(&info),
                     #[cfg(feature = "ollama")]
                     info.ollama,
                     formatter,
@@ -148,89 +147,55 @@ pub async fn run_init(
     Ok(())
 }
 
-/// Warm the on-disk model cache for the configured embedding model by
-/// constructing it once (the first construction downloads the model).
-#[cfg(feature = "onnxruntime")]
-fn warm_embedding(info: &engramdb::ops::ProviderInfo) -> anyhow::Result<()> {
-    engramdb::embeddings::OnnxProvider::with_model(info.onnx.clone()).map(|_| ())
-}
-
-/// A build without ONNX Runtime has no local engine to warm.
-#[cfg(not(feature = "onnxruntime"))]
-fn warm_embedding(_info: &engramdb::ops::ProviderInfo) -> anyhow::Result<()> {
-    Ok(())
-}
-
-/// Initialize an embedding model respecting the backend preference.
+/// Initialize an embedding model respecting the backend preference: the
+/// local model (downloaded on first load) for `burn`, and for `auto` when
+/// the provider has one; Ollama for `ollama`, and as `auto`'s fallback.
 async fn init_model_with_backend(
     backend: EmbeddingBackend,
     provider: &str,
     model_name: &str,
-    download_size: &str,
-    try_onnx: impl FnOnce() -> anyhow::Result<()>,
+    download_size: Option<&str>,
     #[cfg(feature = "ollama")] ollama_spec: engramdb::embeddings::OllamaModelSpec,
     formatter: &OutputFormatter,
 ) {
-    // Handle explicit Ollama backend
-    if backend == EmbeddingBackend::Ollama {
-        #[cfg(feature = "ollama")]
-        {
-            formatter.print_message(&format!(
-                "Backend set to 'ollama', initializing {} via Ollama...",
-                model_name
-            ));
-            init_ollama_model(ollama_spec, formatter).await;
-        }
-        #[cfg(not(feature = "ollama"))]
-        {
-            formatter.print_error(
-                "Embedding backend 'ollama' selected but Ollama support is not compiled in.",
-            );
-        }
-        return;
-    }
-
-    // The Burn engine: same model files, no fallback.
-    if backend == EmbeddingBackend::Burn {
+    if engramdb::ops::uses_local_engine(provider, backend) {
         formatter.print_message(&format!(
-            "Initializing {} model on the Burn engine (first run downloads {})...",
-            model_name, download_size
+            "Initializing {} model (first run downloads {})...",
+            model_name,
+            download_size.unwrap_or("the model")
         ));
-        match engramdb::ops::load_burn_embedding(provider) {
-            Ok(()) => formatter
-                .print_success(&format!("Embedding model ready ({} via Burn).", model_name)),
-            Err(e) => formatter.print_error(&format!("Burn embedding model unavailable: {e:#}")),
-        }
-        return;
-    }
-
-    // Try ONNX (for Auto and Onnx backends)
-    formatter.print_message(&format!(
-        "Initializing {} model (first run downloads {})...",
-        model_name, download_size
-    ));
-    match try_onnx() {
-        Ok(()) => {
-            formatter.print_success(&format!("Embedding model ready ({} via ONNX).", model_name));
-        }
-        Err(_) => {
-            if backend == EmbeddingBackend::Onnx {
-                formatter
-                    .print_error("ONNX model unavailable (backend set to 'onnx', no fallback).");
+        match engramdb::ops::load_local_embedding(provider) {
+            Ok(()) => {
+                formatter.print_success(&format!("Embedding model ready ({}).", model_name));
                 return;
             }
-            // Auto mode: fall back to Ollama
-            #[cfg(feature = "ollama")]
-            {
-                formatter.print_message("ONNX model unavailable, trying Ollama fallback...");
-                init_ollama_model(ollama_spec, formatter).await;
+            Err(e) if backend == EmbeddingBackend::Burn => {
+                formatter.print_error(&format!(
+                    "Embedding model unavailable (backend set to 'burn', no fallback): {e:#}"
+                ));
+                return;
             }
-            #[cfg(not(feature = "ollama"))]
-            {
-                formatter.print_error("ONNX model unavailable and Ollama support is not enabled.");
+            Err(e) => {
+                formatter.print_message(&format!(
+                    "Local embedding model unavailable ({e:#}), trying Ollama fallback..."
+                ));
             }
         }
+    } else if backend != EmbeddingBackend::Ollama {
+        formatter.print_message(&format!(
+            "{} has no local model, initializing it via Ollama...",
+            model_name
+        ));
+    } else {
+        formatter.print_message(&format!(
+            "Backend set to 'ollama', initializing {} via Ollama...",
+            model_name
+        ));
     }
+    #[cfg(feature = "ollama")]
+    init_ollama_model(ollama_spec, formatter).await;
+    #[cfg(not(feature = "ollama"))]
+    formatter.print_error("Ollama support is not compiled into this build.");
 }
 
 #[cfg(feature = "ollama")]

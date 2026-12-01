@@ -46,7 +46,6 @@ Global settings & models
       socket: [RUNTIME]/d.sock
       config: [CONFIG]/config.toml (enabled=false, idle_timeout_secs=900)
   Embeddings
-[ONNX_RUNTIME_CHECK]
     ✓ Embedding backend: auto (model: onnx)
     ⚠ Embedding model identity: untracked (legacy store); current model onnx/all-MiniLM-L12-v2-u8
   Hint: run `engramdb reindex --embeddings-only` to re-embed and stamp the store
@@ -55,7 +54,7 @@ Global settings & models
     ✓ Ollama connectivity: unreachable (not configured as backend)
   Models
     ○ Embedding model: onnx/all-MiniLM-L12-v2-u8 (384d)
-        Local ONNX bi-encoder; embeds memories and queries into vectors so search can rank by semantic similarity.
+        Local bi-encoder; embeds memories and queries into vectors so search can rank by semantic similarity.
     ○ Title generation: keyword (RAKE)
         In-process RAKE keyword extraction; no model is loaded.
 
