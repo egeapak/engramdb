@@ -39,7 +39,7 @@ own vectors differ between batch sizes (see "Agreement" below).
   Kernels: AMX (`tdpbusd`, through stable `asm!`), AVX-512 VNNI, AVX2,
   NEON (aarch64) and scalar. The fastest one the CPU supports is chosen
   once; `ENGRAMDB_BURN_ISA=scalar|avx2|vnni` forces a lower one (`scalar`
-  and `avx2` apply to the float kernels too). AMX needs
+  and `avx2` apply to the float kernels on x86-64 too). AMX needs
   Linux's `arch_prctl(ARCH_REQ_XCOMP_PERM)`; without it the engine uses VNNI.
   Weights are packed once at load.
 - **Thread team** (`team.rs`): a fixed group of threads runs the whole
@@ -63,10 +63,15 @@ own vectors differ between batch sizes (see "Agreement" below).
   at load, because the kernels write through raw pointers into buffers
   sized from the config.
 - **Float kernels** (`kernels/math.rs`, `kernels/attention.rs`): plain
-  loops the compiler vectorizes, compiled once per SIMD level. The levels,
-  the CPU detection and the `#[target_feature]` copies are `fearless_simd`'s
-  (`kernel!` per level, chosen by `kernels::math::level`), as in
-  `ops::compress`. The int8 multiply keeps its own intrinsics: fearless_simd
+  loops the compiler vectorizes, compiled once per x86-64 tier and chosen
+  by `kernels::math::tier`. The AVX2 + FMA copy is a `fearless_simd`
+  `kernel!`. The AVX-512 copy is a hand-written `#[target_feature]`
+  function, because fearless_simd's `Avx512` level needs the whole Ice
+  Lake feature set (VBMI, GFNI, SHA, ...) and Skylake-SP, Cascade Lake and
+  Cooper Lake would drop to AVX2. Every other CPU, aarch64 included, runs
+  the baseline copy without fused multiply-add, as it always has: FMA on
+  aarch64 would change every vector it embeds, so it needs its own
+  measurement and a reindex note. The int8 multiply keeps its own intrinsics: fearless_simd
   has no 4-way u8 dot product to i32 (VNNI `vpdpbusd`, NEON `udot`) and no
   AMX, and its u8 dot product returns u16, which 255 × 255 × 2 overflows.
 - **Fused steps**: bias + GELU in the matrix multiply's epilogue,
@@ -225,8 +230,11 @@ Starting point: the first working version took about 12 ms per query and
 - **Writing the float kernels in `fearless_simd` vector types** (`f32x16`
   and friends) instead of plain loops: GELU measured the same (0.90–0.94
   against 0.92–0.93 ns per value) with bit-identical output
-  (`examples/fearless_gelu.rs`). The dispatch moved to fearless_simd; the
-  bodies stayed loops.
+  (`examples/fearless_gelu.rs`). The AVX2 dispatch moved to fearless_simd;
+  the bodies stayed loops.
+- **fearless_simd's `Avx512` level for the float kernels**: it is detected
+  only on CPUs with the whole Ice Lake feature set, so pre-Ice Lake
+  AVX-512 servers lost their AVX-512 copy. That copy stays hand-written.
 - **fearless_simd's `dispatch!` for the float kernels**: it runs the body in
   a closure that reads the arguments from its captures, which lost the
   slice parameters' `noalias` facts. The attention tile then ran 11% slower

@@ -24,7 +24,7 @@ serde = { workspace = true }
 serde_json.workspace = true
 tokenizers.workspace = true
 rayon.workspace = true
-# SIMD level detection and dispatch for the float kernels (`kernels::math`).
+# AVX2 detection and the AVX2 `kernel!` copy of the float kernels (`kernels::math`).
 # Same version as the root crate's (`ops::compress`).
 fearless_simd = "1.2.0"
 # Burn's tensor API on its Flex CPU backend, for the fp32 reference path
@@ -42,5 +42,5 @@ libc.workspace = true
 
 [lints.rust]
 # `fearless_simd`'s `--cfg disable_dispatch_avx512` / `disable_dispatch_avx2`,
-# which `kernels::math::level` honours (the `simd-levels` CI job).
+# which `kernels::math::tier` honours (the `simd-levels` CI job).
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(disable_dispatch_avx512)", "cfg(disable_dispatch_avx2)"] }

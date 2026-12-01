@@ -11,7 +11,7 @@ This is a **Cargo workspace** (`[workspace] members = ["crates/*"]`). The per-la
 
 - `engram-types` — config + shared domain types (leaf, no heavy deps; `cargo check -p engram-types` is ~seconds).
 - `engram-onnx` — `ort` execution-provider wiring (re-exported as `engramdb::onnx_ep`).
-- `engram-burn` — pure-Rust inference for the uint8 MiniLM embedding models (`[embeddings] backend = "burn"`): its own AMX / VNNI / AVX2 / NEON integer kernels, float kernels dispatched per SIMD level through `fearless_simd::kernel!` (not `dispatch!`, whose closure cost attention 11%), and a thread team, reading the same ONNX files from the same cache. A leaf: depends on no EngramDB crate. Results, measurements and the rejected ideas: `docs/contributors/burn-inference.md`.
+- `engram-burn` — pure-Rust inference for the uint8 MiniLM embedding models (`[embeddings] backend = "burn"`): its own AMX / VNNI / AVX2 / NEON integer kernels, float kernels with a `fearless_simd::kernel!` AVX2 copy (not `dispatch!`, whose closure cost attention 11%), a hand-written AVX-512 copy (fearless_simd's `Avx512` needs Ice Lake) and no FMA on aarch64 (it would change vectors), and a thread team, reading the same ONNX files from the same cache. A leaf: depends on no EngramDB crate. Results, measurements and the rejected ideas: `docs/contributors/burn-inference.md`.
 - `engram-storage` — `MemoryStore`, LanceDB index, paths/registry, telemetry (re-exported as `engramdb::storage` / `::telemetry`).
 - `engram-models` — `embeddings` / `nli` / `title` providers.
 - `engram-test-support` — the `#[ctor]` test-isolation arm (dev-only).
