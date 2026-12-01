@@ -494,8 +494,8 @@ impl DaemonHandle {
 
         // This child is detached and outlives us, so nobody is watching its
         // stderr — it used to go to `/dev/null`, which meant every reason a
-        // daemon could fail to start (bind error, missing ONNX runtime, panic
-        // on first model load) was discarded. Callers still fall back to
+        // daemon could fail to start (bind error, a model that fails to load,
+        // a panic on first model load) was discarded. Callers still fall back to
         // in-process models, but now the reason is recoverable. If the log
         // can't be opened, fall back to discarding rather than inheriting:
         // inheriting would interleave daemon output into an MCP server's
@@ -622,8 +622,6 @@ fn absolute_or_same(path: &Path) -> std::path::PathBuf {
 
 /// Kept variables whose value is a path. A spawned daemon does not start in
 /// the spawner's directory, so a relative value is made absolute for it.
-/// `ORT_DYLIB_PATH` is not here: a relative one is resolved against the
-/// executable, never the current directory.
 const DAEMON_ENV_PATHS: &[&str] = &[
     "ENGRAMDB_DATA_DIR",
     "ENGRAMDB_CONFIG_DIR",
@@ -650,8 +648,7 @@ const DAEMON_ENV_KEEP: &[&str] = &[
     "TMPDIR",
     "TMP",
     "TEMP",
-    // Where the ONNX runtime is found.
-    "ORT_DYLIB_PATH",
+    // Dynamic loader paths, for the programs hooks run (`git`).
     "LD_LIBRARY_PATH",
     "DYLD_LIBRARY_PATH",
     "DYLD_FALLBACK_LIBRARY_PATH",
@@ -808,7 +805,7 @@ mod spawn_tests {
                 ("ENGRAMDB_DATA_DIR", "rel/data"),
                 ("ENGRAMDB_CONFIG_DIR", abs_config.as_str()),
                 ("ENGRAMDB_OFFLINE", "1"),
-                ("ORT_DYLIB_PATH", "lib/ort.so"),
+                ("LD_LIBRARY_PATH", "lib"),
             ]
             .iter()
             .map(|(k, v)| (k.into(), v.into())),
@@ -825,7 +822,8 @@ mod spawn_tests {
         );
         assert_eq!(get("ENGRAMDB_CONFIG_DIR"), abs_config);
         assert_eq!(get("ENGRAMDB_OFFLINE"), "1");
-        assert_eq!(get("ORT_DYLIB_PATH"), "lib/ort.so");
+        // Not a path variable of ours: passed through as it is.
+        assert_eq!(get("LD_LIBRARY_PATH"), "lib");
     }
 
     fn names(vars: &[(&str, &str)]) -> Vec<String> {
@@ -836,7 +834,7 @@ mod spawn_tests {
     }
 
     /// The spawning session's own variables never reach the daemon; the
-    /// user's settings, paths and runtime location do.
+    /// user's settings and paths do.
     #[test]
     fn spawned_daemon_keeps_only_the_allowlist() {
         let kept = names(&[
@@ -847,6 +845,7 @@ mod spawn_tests {
             ("XDG_RUNTIME_DIR", "/run/user/1"),
             ("LC_ALL", "C"),
             ("ORT_DYLIB_PATH", "/lib/ort.so"),
+            ("LD_LIBRARY_PATH", "/opt/lib"),
             ("CLAUDE_CONFIG_DIR", "/c"),
             ("https_proxy", "http://p"),
             ("GIT_DIR", "/elsewhere/.git"),
@@ -862,7 +861,7 @@ mod spawn_tests {
                 "ENGRAMDB_DATA_DIR",
                 "XDG_RUNTIME_DIR",
                 "LC_ALL",
-                "ORT_DYLIB_PATH",
+                "LD_LIBRARY_PATH",
                 "CLAUDE_CONFIG_DIR",
                 "https_proxy"
             ]

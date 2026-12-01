@@ -4,8 +4,6 @@ use crate::output::{outln, OutputFormatter, Stats};
 use anyhow::Result;
 #[cfg(feature = "ollama")]
 use engramdb::embeddings::OllamaProvider;
-#[cfg(feature = "onnxruntime")]
-use engramdb::embeddings::OnnxProvider;
 use engramdb::ops::compute_stats;
 use engramdb::storage::MemoryStore;
 use engramdb::telemetry::StatsCollector;
@@ -306,44 +304,28 @@ async fn print_embeddings_status(
     };
     let display_name = info.display_name;
 
-    // The Burn engine: same model files as ONNX, no fallback.
-    if backend == EmbeddingBackend::Burn {
-        match engramdb::ops::load_burn_embedding(model) {
-            Ok(()) => outln!(
-                formatter,
-                "Embeddings: Available ({} via Burn)",
-                display_name
-            ),
-            Err(e) => outln!(formatter, "Embeddings: Not available ({e})"),
-        }
-        return;
-    }
-
-    // Check the local ONNX Runtime engine if this build has it and the backend
-    // allows it.
-    #[cfg(feature = "onnxruntime")]
-    if backend != EmbeddingBackend::Ollama {
-        let available = OnnxProvider::try_with_model(info.onnx.clone()).is_some();
-        if available {
-            outln!(
-                formatter,
-                "Embeddings: Available ({} via ONNX)",
-                display_name
-            );
-            return;
-        }
-        if backend == EmbeddingBackend::Onnx {
-            outln!(
-                formatter,
-                "Embeddings: Not available (run 'engramdb init' to download model)"
-            );
-            return;
+    // The local engine, when the backend runs this provider on it.
+    if engramdb::ops::uses_local_engine(model, backend) {
+        match engramdb::ops::load_local_embedding(model) {
+            Ok(()) => {
+                outln!(
+                    formatter,
+                    "Embeddings: Available ({} on the local engine)",
+                    display_name
+                );
+                return;
+            }
+            Err(e) if backend == EmbeddingBackend::Burn => {
+                outln!(formatter, "Embeddings: Not available ({e:#})");
+                return;
+            }
+            Err(_) => {}
         }
     }
 
     // Check Ollama if backend allows it
     #[cfg(feature = "ollama")]
-    if backend != EmbeddingBackend::Onnx {
+    {
         if let Some(provider) = OllamaProvider::try_new(info.ollama) {
             match provider.check_model_available().await {
                 Ok(true) => {

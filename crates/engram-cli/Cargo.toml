@@ -17,19 +17,11 @@ name = "engramdb"
 path = "src/main.rs"
 
 [features]
-default = ["onnxruntime", "load-dynamic", "ollama", "burn"]
+default = ["ollama", "burn"]
 # Forward the model/backend feature flags down to the engramdb core crate.
-# `onnxruntime` (ONNX Runtime stack) is on by default.
-onnxruntime = ["engramdb/onnxruntime", "engram-mcp/onnxruntime", "engram-dashboard/onnxruntime"]
 ollama = ["engramdb/ollama", "engram-mcp/ollama", "engram-dashboard/ollama"]
-# The `engram-burn` embedding engine.
+# The local models on the `engram-burn` engine.
 burn = ["engramdb/burn", "engram-mcp/burn", "engram-dashboard/burn"]
-coreml = ["engramdb/coreml"]
-xnnpack = ["engramdb/xnnpack"]
-# ONNX Runtime linking strategy; see the workspace root. `load-dynamic` is in
-# `default`, so another strategy needs `--no-default-features`.
-load-dynamic = ["engramdb/load-dynamic", "engram-mcp/load-dynamic", "engram-dashboard/load-dynamic"]
-bundled-onnxruntime = ["engramdb/bundled-onnxruntime", "engram-mcp/bundled-onnxruntime", "engram-dashboard/bundled-onnxruntime"]
 
 [dependencies]
 engramdb = { path = "../..", default-features = false }

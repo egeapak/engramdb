@@ -302,7 +302,7 @@ async fn daemon_situation(
         return SituationModel::KeywordOnly;
     }
     let backend = engramdb::ops::resolve_backend(config.embeddings.backend, None);
-    let warm = engramdb::ops::onnx_embedding_cached(config, backend);
+    let warm = engramdb::ops::local_embedding_cached(config, backend);
     match models.embedding_for_hook(config, backend, warm).await {
         Some(p) => seeds.model_for(p).await,
         None => SituationModel::KeywordOnly,

@@ -23,26 +23,20 @@ pub const CONTENT_SOFT_TOKEN_TARGET: usize = 500;
 
 /// Default HuggingFace repo for the NLI contradiction-detection model.
 ///
-/// Single source of truth for the `[nli].model` default. The ONNX NLI loader's
+/// Single source of truth for the `[nli].model` default. The NLI loader's
 /// `DEFAULT_NLI_MODEL.repo` (in `crate::nli`) must equal this value; a unit test
 /// in that module asserts the two never drift. It lives here, in the `types`
 /// foundation, so `NliConfig::default` can reference it without depending
-/// "upward" on the ONNX-backed `nli` module (int8-quantized mirror: ~2× faster,
-/// ~3.7× less RAM, identical id2label).
+/// "upward" on the model-backed `nli` module (the quantized mirror: ~2× faster,
+/// ~3.7× less RAM than the fp32 original, identical id2label).
 pub const DEFAULT_NLI_MODEL_REPO: &str = "Xenova/nli-deberta-v3-xsmall";
 
 /// Single source of truth for the `[rerank].model` default.
 ///
-/// Unlike [`DEFAULT_NLI_MODEL_REPO`], this name is resolved through
-/// `crate::rerank`'s `USER_DEFINED_RERANKERS` spec table *first* — not through
-/// `resolve_reranker_model`, which only ever sees unrecognized names and maps
-/// them to the fp32 `jina-reranker-v1-turbo-en` fallback. `"jina-turbo-q"` is a
-/// user-defined (explicit HuggingFace file) spec, so the default path never
-/// reaches `resolve_reranker_model` at all; `rerank::quantized_spec_is_reachable_by_name`
-/// is the drift guard now (it asserts the name resolves via the spec table to
-/// a quantized ONNX export), not a `resolve_reranker_model` equality test.
-/// Lives here, in the `types` foundation, for the same reason as
-/// [`DEFAULT_NLI_MODEL_REPO`].
+/// Resolved through `crate::rerank`'s `RERANKERS` spec table; an unknown
+/// name loads this default. `rerank::default_is_spec_anchored_and_is_the_invalid_config_fallback`
+/// is the drift guard. Lives here, in the `types` foundation, for the same
+/// reason as [`DEFAULT_NLI_MODEL_REPO`].
 ///
 /// `jina-turbo-q` (uint8-quantized `jinaai/jina-reranker-v1-turbo-en`) over the
 /// fp32 export of the same model: 1.55× faster at equal quality (nDCG 0.945 vs
@@ -764,24 +758,28 @@ impl Default for RetrievalConfig {
 
 /// Embedding transport backend preference.
 ///
-/// Controls whether the local ONNX runtime (fastembed) or an Ollama server is
-/// used to run the embedding model.
+/// Controls whether the local model engine (`engram-burn`) or an Ollama server
+/// runs the embedding model.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EmbeddingBackend {
-    /// Try ONNX first, fall back to Ollama (default).
+    /// The local model when the provider has one, else (or when it does not
+    /// load) Ollama (default).
     ///
     /// `"tract"` is accepted as an alias so a config written for the removed
     /// pure-Rust backend keeps loading; it now resolves like any other `auto`.
     #[default]
     #[serde(alias = "tract")]
     Auto,
-    /// Only use local ONNX runtime via fastembed.
-    Onnx,
     /// Only use an Ollama server.
     Ollama,
-    /// The `engram-burn` engine: the uint8 MiniLM models on Rust kernels,
-    /// no ONNX Runtime needed. Other models are not available on it.
+    /// Only use the local engine (`engram-burn`: the uint8 MiniLM models on
+    /// Rust kernels), no fallback. A provider with no local model disables
+    /// embeddings.
+    ///
+    /// `"onnx"` is accepted as an alias: it named the same local-only choice
+    /// when the local engine was ONNX Runtime (before 0.11).
+    #[serde(alias = "onnx")]
     Burn,
 }
 
@@ -789,7 +787,6 @@ impl std::fmt::Display for EmbeddingBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Auto => write!(f, "auto"),
-            Self::Onnx => write!(f, "onnx"),
             Self::Ollama => write!(f, "ollama"),
             Self::Burn => write!(f, "burn"),
         }
@@ -801,16 +798,15 @@ impl std::str::FromStr for EmbeddingBackend {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
-            "onnx" => Ok(Self::Onnx),
             "ollama" => Ok(Self::Ollama),
-            "burn" => Ok(Self::Burn),
-            // Back-compat: the pure-Rust tract backend was removed once the
-            // ONNX Runtime became a separately installed shared library, which
-            // gave every platform (including Intel Mac, via Homebrew) a real
-            // ONNX path. An existing config naming it resolves to `auto`.
+            // `onnx` named the local-only backend when the local engine was
+            // ONNX Runtime (before 0.11).
+            "burn" | "onnx" => Ok(Self::Burn),
+            // Back-compat: the old pure-Rust tract backend (removed in 0.9).
+            // An existing config naming it resolves to `auto`.
             "tract" => Ok(Self::Auto),
             other => Err(format!(
-                "unknown embedding backend '{}': expected auto, onnx, ollama, or burn",
+                "unknown embedding backend '{}': expected auto, ollama, or burn",
                 other
             )),
         }
@@ -848,14 +844,9 @@ pub const EMBEDDING_PROVIDERS: &[(&str, usize)] = &[
     ("all-minilm", 384),
     ("all-minilm-l6", 384),
     ("all-minilm-l12", 384),
-    ("all-minilm-l12-int8", 384),
-    ("all-minilm-l6-int8", 384),
-    ("all-minilm-l12-fp32", 384),
+    // Ollama only.
     ("nomic-embed-text", 768),
     ("mxbai-embed-large", 1024),
-    ("mxbai-embed-large-q", 1024),
-    ("bge-large-en-q", 1024),
-    ("gte-large-en-q", 1024),
 ];
 
 /// The provider name that turns embeddings off on purpose (documented in
@@ -883,7 +874,8 @@ pub fn embedding_provider_dimensions(provider: &str) -> Option<usize> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(from = "RawEmbeddingsConfig")]
 pub struct EmbeddingsConfig {
-    /// Transport backend: "auto" (default), "onnx", or "ollama".
+    /// Transport backend: "auto" (default), "burn" (local only; "onnx" is its
+    /// alias), or "ollama".
     pub backend: EmbeddingBackend,
     /// Embedding model name, one of [`EMBEDDING_PROVIDERS`] (default
     /// `"onnx"`, the alias of `"all-minilm"`). Any other name disables
@@ -1034,8 +1026,8 @@ impl EmbeddingsConfig {
     /// else auto `cores/2` (also ≥ 1).
     ///
     /// The upper clamp matches the title pool's policy: each pooled
-    /// `TextEmbedding` is a full ONNX session with its own threadpool, so a
-    /// typo like `pool_size = 512` would otherwise load 512 sessions —
+    /// member is a full model instance with its own threads, so a
+    /// typo like `pool_size = 512` would otherwise load 512 copies —
     /// memory blow-up and thread oversubscription with no error. The floor
     /// of 1 means a configured value can never disable embeddings.
     ///
@@ -1050,25 +1042,20 @@ impl EmbeddingsConfig {
             .clamp(1, cores.max(1))
     }
 
-    /// Intra-op thread count for each session of an embedding pool of
-    /// `pool_size` on a machine with `cores` logical CPUs. `None` means
-    /// "leave ONNX Runtime's default".
+    /// Thread count for each member of an embedding pool of `pool_size` on
+    /// a machine with `cores` logical CPUs. `None` means "every CPU".
     ///
-    /// - A single session (`pool_size <= 1`, the CLI) keeps ORT's default,
-    ///   which uses every core and is the fastest single-session setup.
-    /// - A pool gets `cores / pool_size` threads per session (at least 1),
-    ///   so the sessions never compete for the same cores.
+    /// - A single member (`pool_size <= 1`, the CLI) uses every core, the
+    ///   fastest single-caller setup.
+    /// - A pool gets `cores / pool_size` threads per member (at least 1),
+    ///   so the members never compete for the same cores.
     ///
-    /// Leaving ORT's default on every pooled session was measured as the
-    /// worst configuration (4-vCPU Xeon, MiniLM-L12 uint8): with the default
-    /// pool of 2, one caller got 27 doc/s against 56 for a single session,
-    /// because each session's full-size, spin-waiting threadpool competes
-    /// with the other's. With 2 threads per session the same pool does
-    /// 42 doc/s for one caller and 81–83 doc/s at 4–8 callers (vs 20–28).
-    /// See `experiments/inference-engines/README.md`.
-    ///
-    /// `ENGRAMDB_ONNX_INTRA_THREADS`, when set, overrides this; the caller
-    /// applies it (this crate does not read the environment).
+    /// Members that each used every core were measured as the worst
+    /// configuration (4-vCPU Xeon, MiniLM-L12 uint8, on ONNX Runtime): with
+    /// the default pool of 2, one caller got 27 doc/s against 56 for a single
+    /// session; with 2 threads per session the same pool did 42 doc/s for
+    /// one caller and 81–83 doc/s at 4–8 callers (vs 20–28). See
+    /// `experiments/inference-engines/README.md`.
     pub fn session_intra_threads(pool_size: usize, cores: usize) -> Option<usize> {
         (pool_size > 1).then(|| (cores / pool_size).max(1))
     }
@@ -1189,8 +1176,7 @@ impl Default for NliConfig {
             // (asserted equal to `nli::DEFAULT_NLI_MODEL.repo` by a test in the
             // nli module) rather than a hand-copied literal, so the default can
             // never drift from the model the NLI loader actually selects
-            // (int8-quantized mirror: ~2× faster, ~3.7× less RAM, identical
-            // id2label). Custom repos keep the fp32 defaults.
+            // (the quantized mirror, identical id2label).
             model: DEFAULT_NLI_MODEL_REPO.to_string(),
             contradiction_threshold: 0.7,
             max_comparisons: 10,
@@ -1222,9 +1208,8 @@ pub struct RerankConfig {
     pub enabled: bool,
 
     /// Reranker model name (default: [`DEFAULT_RERANK_MODEL`], the uint8
-    /// `jina-turbo-q`). Supported: "jina-turbo-q", "jina-reranker-v1-turbo-en",
-    /// "bge-reranker-base", "bge-reranker-v2-m3",
-    /// "jina-reranker-v2-base-multilingual".
+    /// `jina-turbo-q`), the one reranker the local engine runs; any other
+    /// name loads it, with a warning.
     pub model: String,
 
     /// Number of top candidates to rerank (default: 10).
@@ -1280,7 +1265,7 @@ impl Default for RerankConfig {
 ///   `Default`, which the one-shot CLI uses.
 /// - `t5` (config default, see [`default_title_strategy`]): abstractive
 ///   T5-small summarization. The model session is
-///   expensive (encoder + decoder ONNX init), so when this is configured
+///   expensive (encoder + decoder load), so when this is configured
 ///   the daemon / MCP server loads it **once** into the provider bundle
 ///   (and pools it) instead of rebuilding it on every `create`.
 /// - `none`: no automatic title.
@@ -1304,13 +1289,12 @@ pub struct TitleConfig {
     #[serde(default = "default_title_strategy")]
     pub strategy: TitleStrategy,
 
-    /// Number of independent T5 sessions to pool when `strategy = "t5"`.
+    /// Number of independent T5 instances to pool when `strategy = "t5"`.
     /// `None` (default) auto-sizes to 2 — the bench-optimal for the heavy
     /// encoder+decoder pair — clamped to the core count, and only in
     /// long-lived multi-tenant contexts (the one-shot CLI always uses 1).
-    /// Unlike embedding, T5 sessions are direct ORT sessions with an
-    /// explicit `intra_threads`, so the builder reduces each member's
-    /// `intra_threads` to keep `pool_size × intra_threads ≤ cores`.
+    /// The builder gives each member `cores / pool_size` threads to keep
+    /// `pool_size × threads ≤ cores`.
     #[serde(default)]
     pub pool_size: Option<usize>,
 }
@@ -2928,8 +2912,8 @@ mod tests {
         use std::str::FromStr;
         for (variant, name) in [
             (EmbeddingBackend::Auto, "auto"),
-            (EmbeddingBackend::Onnx, "onnx"),
             (EmbeddingBackend::Ollama, "ollama"),
+            (EmbeddingBackend::Burn, "burn"),
         ] {
             assert_eq!(variant.to_string(), name);
             assert_eq!(EmbeddingBackend::from_str(name).unwrap(), variant);
@@ -4115,7 +4099,7 @@ weight = 0.7
 
     #[test]
     fn embeddings_session_intra_threads_partition_cores() {
-        // A single session keeps ONNX Runtime's own default.
+        // A single member uses every core.
         assert_eq!(EmbeddingsConfig::session_intra_threads(1, 8), None);
         assert_eq!(EmbeddingsConfig::session_intra_threads(0, 8), None);
         // A pool splits the cores so sessions never compete for them.
@@ -4127,7 +4111,7 @@ weight = 0.7
         assert_eq!(EmbeddingsConfig::session_intra_threads(4, 2), Some(1));
         assert_eq!(EmbeddingsConfig::session_intra_threads(2, 0), Some(1));
         // The auto-sized pool (cores/2) never oversubscribes: a pool of one
-        // (cores < 4) keeps ORT's default, anything larger gets 2 threads
+        // (cores < 4) uses every core, anything larger gets 2 threads
         // per session.
         for cores in [1usize, 2, 3, 4, 8, 16, 32] {
             let pool = EmbeddingsConfig::default().resolved_pool_size(cores);

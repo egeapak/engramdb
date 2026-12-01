@@ -478,7 +478,7 @@ fn ledger_prune_older_than_zero() {
 
 /// The fixture has no embedding model and cannot fetch one, so both of these
 /// take the unavailable route. That is the branch worth pinning at this tier:
-/// it is what a fresh install without an ONNX runtime hits, and the contract
+/// it is what a fresh install that cannot download its model hits, and the contract
 /// is that it explains itself rather than panicking or exiting silently.
 #[test]
 fn index_without_a_model() {

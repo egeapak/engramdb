@@ -705,8 +705,6 @@ pub async fn doctor_environment(
     ];
 
     let mut embeddings_checks = Vec::new();
-    #[cfg(feature = "onnxruntime")]
-    embeddings_checks.push(check_onnx_runtime());
     embeddings_checks.push(check_embedding_backend(dir).await);
     embeddings_checks.push(check_embedding_model_identity(dir).await);
     let cache_dir = crate::storage::paths::model_cache_dir()
@@ -1394,45 +1392,6 @@ async fn check_config_file(dir: &Path) -> EnvironmentCheck {
     }
 }
 
-/// Report where the ONNX Runtime came from, or why it is unavailable.
-///
-/// Under the default `load-dynamic` strategy the runtime is a separate shared
-/// library discovered at run time, so "is it installed, and is it new enough"
-/// becomes a real user-facing question — and the answer decides whether
-/// embeddings work at all. Surfacing it here makes the difference between a
-/// mystery ("why is search keyword-only?") and a one-line fix.
-#[cfg(feature = "onnxruntime")]
-fn check_onnx_runtime() -> EnvironmentCheck {
-    match crate::onnx_ep::runtime_status() {
-        Ok(description) => EnvironmentCheck {
-            name: "ONNX Runtime".to_string(),
-            passed: true,
-            message: description,
-            suggestion: None,
-            details: vec![],
-            status: None,
-        },
-        // `passed: true` with a Warn status, not a failure. EngramDB's contract
-        // is that a missing runtime degrades to keyword search rather than
-        // breaking, so this must not fail the overall report the way a corrupt
-        // store would — same treatment as an unconfigured hook. The Warn is what
-        // surfaces it.
-        Err(reason) => EnvironmentCheck {
-            name: "ONNX Runtime".to_string(),
-            passed: true,
-            message: reason,
-            suggestion: Some(
-                "Install ONNX Runtime (`brew install onnxruntime`, \
-                 `scoop install onnxruntime`, or your distro\'s package), or set \
-                 ORT_DYLIB_PATH. Without it EngramDB falls back to keyword search."
-                    .to_string(),
-            ),
-            details: vec![],
-            status: Some(CheckStatus::Warn),
-        },
-    }
-}
-
 /// One `engramdb hook <subcommand>` wiring found in a Claude Code config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConfiguredHook {
@@ -1691,7 +1650,7 @@ async fn check_embedding_model_identity(dir: &Path) -> EnvironmentCheck {
         return EnvironmentCheck {
             name,
             passed: true,
-            message: "no ONNX/Ollama embedding model resolved from config".to_string(),
+            message: "no local or Ollama embedding model resolved from config".to_string(),
             suggestion: None,
             details: vec![],
             status: None,
@@ -2060,7 +2019,7 @@ async fn check_active_models(dir: &Path) -> Vec<EnvironmentCheck> {
     checks.push(info(
         "Embedding model",
         format!("{embed_model} ({}d)", config.embeddings.dimensions),
-        "Local ONNX bi-encoder; embeds memories and queries into vectors so \
+        "Local bi-encoder; embeds memories and queries into vectors so \
          search can rank by semantic similarity.",
     ));
 
@@ -2119,17 +2078,17 @@ async fn check_active_models(dir: &Path) -> Vec<EnvironmentCheck> {
 /// A model that is enabled in config *or* already downloaded is exercised, so
 /// a model you pulled but haven't switched on yet is still checked. Download
 /// detection uses the HuggingFace cache layout for hub models (embedding, NLI,
-/// T5); the fastembed reranker is keyed off `[rerank].enabled` because its
-/// cache layout is not probed here.
+/// T5); the reranker is keyed off `[rerank].enabled` and checked by
+/// loading it.
 pub async fn validate_models(config: &crate::types::EngramConfig) -> Vec<EnvironmentCheck> {
     use std::time::Instant;
 
     let mut vcfg = config.clone();
     vcfg.nli.enabled =
         config.nli.enabled || crate::storage::paths::hf_repo_cached(&config.nli.model);
-    // T5 titling is ONNX-Runtime-only; without it the `t5` module
-    // is compiled out, so only probe for it when ORT is present.
-    #[cfg(feature = "onnxruntime")]
+    // T5 titling needs the local engine; without it the `t5` module is
+    // compiled out.
+    #[cfg(feature = "burn")]
     if config.title.strategy != crate::title::TitleStrategy::T5
         && crate::storage::paths::hf_repo_cached(crate::title::t5::DEFAULT_T5_MODEL.repo)
     {
@@ -2240,7 +2199,7 @@ pub async fn validate_models(config: &crate::types::EngramConfig) -> Vec<Environ
         ));
     }
 
-    // Reranker — keyed off config (cache layout not probed here).
+    // Reranker — keyed off config and checked by loading it.
     if config.rerank.enabled {
         match &providers.reranker {
             Some(p) => {
@@ -4553,7 +4512,7 @@ mod tests {
         // succeeds on any machine running it (CI has none) — the "unavailable"
         // premise silently evaporates. Pin the backend so there is no fallback.
         let mut config = crate::types::EngramConfig::default();
-        config.embeddings.backend = crate::types::EmbeddingBackend::Onnx;
+        config.embeddings.backend = crate::types::EmbeddingBackend::Burn;
         let checks = validate_models(&config).await;
 
         let names: Vec<&str> = checks.iter().map(|c| c.name.as_str()).collect();

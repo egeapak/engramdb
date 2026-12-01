@@ -50,8 +50,8 @@
 
    ┌────────────────────┐ ┌──────────────────┐ ┌───────────────────────────┐
    │ engram-models/src/ │ │ engram-models/   │ │ src/retrieval/reranker.rs │
-   │ embeddings/        │ │ src/nli/onnx.rs  │ │ - BGE / Jina cross-encoder│
-   │ - ONNX (default)   │ │ - NLI for        │ └───────────────────────────┘
+   │ embeddings/        │ │ src/nli/local.rs │ │ - Jina cross-encoder      │
+   │ - local (default)  │ │ - NLI for        │ └───────────────────────────┘
    │ - Ollama (opt.)    │ │   challenges     │
    └────────┬───────────┘ └────────┬─────────┘
             │                    │
@@ -71,7 +71,7 @@ The layers are real Cargo workspace crates: `engram-cli`, `engram-mcp` and
 `engram-dashboard` (the local web dashboard, a third front end that the
 diagram does not show) are front-ends over the `engramdb` core lib (the root crate, `src/`), and the core
 re-exports the extracted leaf crates (`engram-storage`, `engram-models`,
-`engram-types`, `engram-onnx`) under their historical module paths
+`engram-types`) under their historical module paths
 (`engramdb::storage`, `::embeddings`, `::types`, …). See
 [code-organization.md](./code-organization.md) for the full crate map.
 
@@ -238,7 +238,7 @@ Downstream effects, each in its own layer:
 
 | Invariant | Where it lives | Why |
 |-----------|---------------|-----|
-| One map for `provider_str → (onnx_spec, ollama_spec)` | `src/ops/mod.rs::provider_specs` | Fingerprint and resolver can't disagree about which model a config selects. |
+| One map for `provider_str → (local spec, ollama spec)` | `src/ops/mod.rs::provider_specs` | Fingerprint and resolver can't disagree about which model a config selects. |
 | `model_demands` maps every model-affecting config field to a model key or a pool-size demand; daemon settings are global and never part of it | `src/ops/provider_cache.rs::model_demands` | Avoid serving a stale model after a config change. |
 | Daemon failures never break operations | `src/daemon/remote.rs` falls back to local providers | Daemon is a perf optimization, not a dependency. |
 | All model downloads cache to `dirs::cache_dir() / "engramdb" / "models"` | `crates/engram-storage/src/paths.rs::model_cache_dir` | Restricted-egress environments pre-stage models into one known location. |

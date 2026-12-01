@@ -1,5 +1,11 @@
 # Model-stack alternatives: smaller / faster / better candidates
 
+> **Since 0.11 EngramDB runs no ONNX Runtime.** Every local model runs on
+> `crates/engram-burn` (see [burn-inference.md](./burn-inference.md)), and
+> the providers it does not run were removed. The measurements below were
+> taken on ONNX Runtime and are kept as a record; names such as `fastembed`,
+> `ort` or `onnx.rs` refer to code that no longer exists.
+
 *2026-07-26 · benchmark assets: `examples/embed_matrix.rs`, `examples/embed_model_bench.rs`, `examples/rerank_bench.rs`, `examples/embed_determinism_probe.rs`, corpus `examples/data/embed_eval.json`*
 
 Companion to [embedding-analysis.md](./embedding-analysis.md), which studied

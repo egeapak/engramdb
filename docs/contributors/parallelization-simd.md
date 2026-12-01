@@ -1,5 +1,11 @@
 # Parallelization and SIMD
 
+> **Since 0.11 EngramDB runs no ONNX Runtime.** Every local model runs on
+> `crates/engram-burn` (see [burn-inference.md](./burn-inference.md)), and
+> the providers it does not run were removed. The measurements below were
+> taken on ONNX Runtime and are kept as a record; names such as `fastembed`,
+> `ort` or `onnx.rs` refer to code that no longer exists.
+
 A survey of EngramDB's CPU-bound bulk paths, what each one costs, and which
 ones were worth parallelizing. Everything here is measured;
 `benches/parallel_simd.rs` is the harness and re-running it reproduces the

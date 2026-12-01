@@ -1,21 +1,20 @@
 //! Natural Language Inference (NLI) module for contradiction detection.
 //!
-//! This module provides an NLI provider abstraction and an ONNX-based implementation
+//! This module provides an NLI provider abstraction and a local implementation
 //! that classifies sentence pairs as entailment, neutral, or contradiction.
 //! It is used to automatically detect contradictions between new and existing memories.
 
 pub mod challenge;
-#[cfg(feature = "onnxruntime")]
-pub mod onnx;
+#[cfg(feature = "burn")]
+pub mod local;
 
 pub use challenge::{
     challenge_for_contradictions, challenge_memory, names_nli_contradiction_with,
     route_contradiction, ChallengeResult, ConflictAction, NewMemoryMeta,
 };
-#[cfg(feature = "onnxruntime")]
-pub use onnx::{
-    NliModelSpec, OnnxNliProvider, ALL_NLI_SPECS, DEFAULT_NLI_MODEL, NLI_DEBERTA_XSMALL,
-    NLI_DEBERTA_XSMALL_Q,
+#[cfg(feature = "burn")]
+pub use local::{
+    LocalNliProvider, NliModelSpec, ALL_NLI_SPECS, DEFAULT_NLI_MODEL, NLI_DEBERTA_XSMALL_Q,
 };
 
 use anyhow::Result;
@@ -122,7 +121,7 @@ mod tests {
     /// Single-source-of-truth guard (the loader half): the model the NLI loader
     /// selects by default must equal the repo `types::config` uses for the
     /// `[nli].model` default. The config half is asserted in `types::config`.
-    #[cfg(feature = "onnxruntime")]
+    #[cfg(feature = "burn")]
     #[test]
     fn default_nli_model_tracks_config_default_repo() {
         assert_eq!(DEFAULT_NLI_MODEL.repo, engram_types::DEFAULT_NLI_MODEL_REPO);
@@ -131,7 +130,7 @@ mod tests {
     /// The enumerable list must contain the default, and every entry must be
     /// distinct by repo — a duplicate would make repo→spec attribution
     /// ambiguous for callers that use this list to identify a cached model.
-    #[cfg(feature = "onnxruntime")]
+    #[cfg(feature = "burn")]
     #[test]
     fn all_nli_specs_contains_default_and_is_unique() {
         assert!(ALL_NLI_SPECS
