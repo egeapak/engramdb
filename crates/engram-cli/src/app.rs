@@ -1656,19 +1656,51 @@ mod tests {
     /// The whole tree builds in about 1 MiB today. This keeps a margin below
     /// the 2 MiB default: when it fails, move more arguments out of the
     /// largest frame rather than raise the budget.
+    ///
+    /// The derive generates a second large function per enum, the one that
+    /// turns matches back into a `Command` (`from_arg_matches`), and shell
+    /// completion walks the whole built tree, so the test runs both of those
+    /// on the same stack too. CI runs it on Linux, macOS and Windows: their
+    /// debug frames differ, and Windows gives the main thread only 1 MiB.
     #[test]
     fn the_command_tree_builds_on_a_small_stack() {
-        use clap::CommandFactory;
+        use clap::{CommandFactory, Parser, ValueEnum};
         const STACK_BUDGET: usize = 1536 * 1024;
         std::thread::Builder::new()
             .stack_size(STACK_BUDGET)
             .spawn(|| {
                 let mut cmd = Cli::command();
                 cmd.build();
+                for args in [
+                    &[
+                        "engramdb", "add", "-t", "decision", "-s", "summary", "content",
+                    ][..],
+                    &["engramdb", "update", "abc123", "--tags", "a,b"],
+                    &[
+                        "engramdb",
+                        "query",
+                        "--mode",
+                        "filter",
+                        "some words",
+                        "-n",
+                        "3",
+                    ],
+                    &["engramdb", "list"],
+                    &["engramdb", "harvest", "ledger", "list"],
+                ] {
+                    if let Err(e) = Cli::try_parse_from(args) {
+                        panic!("{args:?} must parse: {e}");
+                    }
+                }
+                for shell in clap_complete::Shell::value_variants() {
+                    let mut out = Vec::new();
+                    clap_complete::generate(*shell, &mut Cli::command(), "engramdb", &mut out);
+                    assert!(!out.is_empty(), "{shell} completions are empty");
+                }
             })
             .expect("spawn the build thread")
             .join()
-            .expect("the command tree builds");
+            .expect("the command tree builds, parses and completes");
     }
 
     /// Every visible subcommand has a `## ` heading in the CLI reference.

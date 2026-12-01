@@ -62,6 +62,7 @@ help_cases! {
     help_setup => ["setup", "--help"],
     help_review => ["review", "--help"],
     help_harvest => ["harvest", "--help"],
+    help_dashboard => ["dashboard", "--help"],
 
     // ---- task (2) -------------------------------------------------------
     help_task_current => ["task", "current", "--help"],

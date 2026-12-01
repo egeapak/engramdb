@@ -488,7 +488,9 @@ jobs:
         # the pinned layout digests hold on every target, `engram-onnx` the
         # runtime search order (its Windows/macOS cwd test runs nowhere
         # else), `daemon::client::` the spawn command and environment, and
-        # `daemon::tests::` the daemon end to end. The concurrency test is
+        # `daemon::tests::` the daemon end to end,
+        # `the_command_tree_builds_on_a_small_stack` that the CLI's debug
+        # stack frames fit on every target. The concurrency test is
         # the cross-process write lock. Everything here uses only temp dirs —
         # no models, no network (see the job comment above before adding
         # filters). The two daemon tests that load the real embedding model
@@ -504,7 +506,8 @@ jobs:
           + (test(daemon::tests::)
              - test(=daemon::tests::daemon_loads_the_bundle_named_by_the_request_not_by_dir)
              - test(=daemon::tests::remote_embedding_end_to_end))
-          + test(=concurrency::concurrent_adds_from_separate_processes_all_persist)'
+          + test(=concurrency::concurrent_adds_from_separate_processes_all_persist)
+          + test(=app::tests::the_command_tree_builds_on_a_small_stack)'
 
       - name: Test the CLI snapshots (macOS)
         # Tier 2 spawns the binary; its fixture already forces offline mode
