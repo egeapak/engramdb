@@ -47,9 +47,9 @@ jobs:
         working-directory: experiments/inference-engines
         run: |
           ./stage_models.sh
-          cargo build --release --locked --target-dir target-ort --features ort
-          cargo build --release --locked --target-dir target-engram-burn --features engram-burn
-          cargo build --release --locked --target-dir target-baseline
+          cargo build --release --target-dir target-ort --features ort
+          cargo build --release --target-dir target-engram-burn --features engram-burn
+          cargo build --release --target-dir target-baseline
           mkdir -p results out
           target-ort/release/inference-engines bench ort-f32 --out out
           for r in 1 2; do
@@ -59,6 +59,7 @@ jobs:
             cat out/summary.md
           done
       - name: Every model, engram-burn examples vs ONNX Runtime (Python)
+        if: always()
         run: |
           ./experiments/hw-check/run.sh
           ./experiments/hw-check/run.sh
