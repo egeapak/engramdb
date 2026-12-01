@@ -3,41 +3,46 @@
 //!
 //! They are written as plain loops over `f32` slices without branches in the
 //! loop body, so the compiler vectorizes them. Each public function is
-//! compiled three times (AVX-512, AVX2 + FMA, and the target's baseline) and
-//! picks one at run time ([`multiversion!`]), so the shipped binary needs no
-//! `target-cpu` flag.
+//! compiled once per SIMD level and picks one at run time ([`multiversion!`]),
+//! so the shipped binary needs no `target-cpu` flag. The levels, their CPU
+//! detection and the `#[target_feature]` copies are `fearless_simd`'s
+//! (`dispatch!`), as in `ops::compress`; nothing here enables a CPU feature
+//! itself.
+//!
+//! The bodies stay scalar loops rather than `fearless_simd` vector types:
+//! GELU written with `f32x16` measured the same speed (0.90–0.94 against
+//! 0.92–0.93 ns per value) and gave bit-identical output
+//! (`examples/fearless_gelu.rs`), so the rewrite would buy nothing.
 //!
 //! Why these exist: profiling the Burn model showed libm's scalar `erff` and
 //! `expf`, a `rintf` call per quantized value, and Burn's generic unary-op
 //! and attention paths taking most of the time of a document embedding
 //! (`docs/contributors/burn-inference.md`, round 1).
 
-/// Generates a public function that dispatches to an AVX-512, AVX2 or
-/// baseline copy of the same inlined body.
+use fearless_simd::Level;
+
+/// Generates a public function that runs the same inlined body at the
+/// `fearless_simd` level [`level`] picks: AVX-512 or AVX2 + FMA on x86-64,
+/// NEON on aarch64, the target's baseline otherwise.
+///
+/// Each level's copy is a `fearless_simd::kernel!` function: an inner
+/// `#[target_feature]` function that takes the arguments as parameters.
+/// `dispatch!` runs the body in a closure instead, which reads the
+/// arguments from the closure's captures; that lost the `noalias` facts of
+/// the slice parameters, and the attention tile then ran 11% slower (twice
+/// the instructions, 235 stack accesses instead of 36), measured with
+/// `examples/kernel_bench.rs`.
 macro_rules! multiversion {
     ($(#[$m:meta])* pub fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block) => {
         $(#[$m])*
         pub fn $name($($arg: $ty),*) $(-> $ret)? {
-            // `FMA` is true in the copies built for CPUs with fused
-            // multiply-add; [`fma`] turns into one instruction there and
-            // into a multiply and an add in the baseline copy.
+            // `FMA` is true at the levels with fused multiply-add; [`fma`]
+            // turns into one instruction there and into a multiply and an
+            // add at the others.
             #[inline(always)]
             #[allow(unused)]
             fn imp<const FMA: bool>($($arg: $ty),*) $(-> $ret)? $body
-            #[cfg(target_arch = "x86_64")]
-            {
-                #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma,bmi2")]
-                unsafe fn v4($($arg: $ty),*) $(-> $ret)? { imp::<true>($($arg),*) }
-                #[target_feature(enable = "avx2,fma,bmi2")]
-                unsafe fn v3($($arg: $ty),*) $(-> $ret)? { imp::<true>($($arg),*) }
-                match $crate::kernels::math::level() {
-                    // SAFETY: the level was read from the CPU's feature flags.
-                    2 => return unsafe { v4($($arg),*) },
-                    1 => return unsafe { v3($($arg),*) },
-                    _ => {}
-                }
-            }
-            imp::<false>($($arg),*)
+            $crate::kernels::math::multiversion!(@levels imp, ($($arg: $ty),*), ($($ret)?))
         }
     };
     ($(#[$m:meta])* pub unsafe fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block) => {
@@ -51,50 +56,82 @@ macro_rules! multiversion {
             #[inline(always)]
             #[allow(unused)]
             unsafe fn imp<const FMA: bool>($($arg: $ty),*) $(-> $ret)? $body
-            #[cfg(target_arch = "x86_64")]
-            {
-                #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma,bmi2")]
-                unsafe fn v4($($arg: $ty),*) $(-> $ret)? { imp::<true>($($arg),*) }
-                #[target_feature(enable = "avx2,fma,bmi2")]
-                unsafe fn v3($($arg: $ty),*) $(-> $ret)? { imp::<true>($($arg),*) }
-                match $crate::kernels::math::level() {
-                    // SAFETY: the level was read from the CPU's feature flags;
-                    // the caller upholds the function's own contract.
-                    2 => return v4($($arg),*),
-                    1 => return v3($($arg),*),
-                    _ => {}
-                }
+            // SAFETY: the caller upholds the function's own contract; the
+            // per-level functions are local to this one.
+            #[allow(unused_unsafe)]
+            unsafe {
+                $crate::kernels::math::multiversion!(@levels imp, ($($arg: $ty),*), ($($ret)?))
             }
-            imp::<false>($($arg),*)
         }
     };
+    (@levels $imp:ident, ($($arg:ident: $ty:ty),*), ($($ret:ty)?)) => {{
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[allow(unused_imports)]
+        use ::fearless_simd::{Avx2, Avx512};
+        #[cfg(target_arch = "aarch64")]
+        #[allow(unused_imports)]
+        use ::fearless_simd::Neon;
+        ::fearless_simd::kernel!(
+            #[allow(clippy::too_many_arguments, unused_unsafe)]
+            fn avx512(_t: Avx512, $($arg: $ty),*) $(-> $ret)? {
+                #[allow(unused_unsafe)]
+                unsafe { $imp::<true>($($arg),*) }
+            }
+        );
+        ::fearless_simd::kernel!(
+            #[allow(clippy::too_many_arguments, unused_unsafe)]
+            fn avx2(_t: Avx2, $($arg: $ty),*) $(-> $ret)? {
+                #[allow(unused_unsafe)]
+                unsafe { $imp::<true>($($arg),*) }
+            }
+        );
+        ::fearless_simd::kernel!(
+            #[allow(clippy::too_many_arguments, unused_unsafe)]
+            fn neon(_t: Neon, $($arg: $ty),*) $(-> $ret)? {
+                #[allow(unused_unsafe)]
+                unsafe { $imp::<true>($($arg),*) }
+            }
+        );
+        match $crate::kernels::math::level() {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            ::fearless_simd::Level::Avx512(t) => avx512(t, $($arg),*),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            ::fearless_simd::Level::Avx2(t) => avx2(t, $($arg),*),
+            #[cfg(target_arch = "aarch64")]
+            ::fearless_simd::Level::Neon(t) => neon(t, $($arg),*),
+            // SSE2 / SSE4.2 (no FMA): the baseline copy, as before.
+            _ => $imp::<false>($($arg),*),
+        }
+    }};
 }
 pub(crate) use multiversion;
 
-/// 2 = AVX-512 (+ the AVX2 set), 1 = AVX2 + FMA + BMI2, 0 = baseline. Read
-/// once.
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn level() -> u8 {
+/// The SIMD level the float kernels run at: the CPU's best
+/// (`Level::new()`), or a lower one forced with `ENGRAMDB_BURN_ISA=scalar`
+/// (the target's baseline) or `avx2`, or by `--cfg disable_dispatch_*`.
+/// Read once.
+pub(crate) fn level() -> Level {
     use std::sync::OnceLock;
-    static LEVEL: OnceLock<u8> = OnceLock::new();
+    static LEVEL: OnceLock<Level> = OnceLock::new();
     *LEVEL.get_or_init(|| {
-        let forced = std::env::var("ENGRAMDB_BURN_ISA").ok();
-        // Every feature the copies in `multiversion!` enable is checked: a
-        // VM can hide one (BMI2, say) while showing the rest.
-        let v3 = is_x86_feature_detected!("avx2")
-            && is_x86_feature_detected!("fma")
-            && is_x86_feature_detected!("bmi2");
-        let v4 = v3
-            && is_x86_feature_detected!("avx512f")
-            && is_x86_feature_detected!("avx512bw")
-            && is_x86_feature_detected!("avx512dq")
-            && is_x86_feature_detected!("avx512vl");
-        match forced.as_deref() {
-            Some("scalar") => 0,
-            Some("avx2") => u8::from(v3),
-            _ if v4 => 2,
-            _ if v3 => 1,
-            _ => 0,
+        let best = Level::new();
+        // `fearless_simd`'s own `--cfg disable_dispatch_*` knobs, which the
+        // `simd-levels` CI job sets to run the tests at each lower level.
+        #[cfg(disable_dispatch_avx512)]
+        let best = match best {
+            Level::Avx512(_) => best.as_avx2().map_or(Level::baseline(), Level::Avx2),
+            b => b,
+        };
+        #[cfg(disable_dispatch_avx2)]
+        let best = match best {
+            Level::Avx512(_) | Level::Avx2(_) => Level::baseline(),
+            b => b,
+        };
+        match std::env::var("ENGRAMDB_BURN_ISA").ok().as_deref() {
+            Some("scalar") => Level::baseline(),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Some("avx2") => best.as_avx2().map_or(best, Level::Avx2),
+            _ => best,
         }
     })
 }

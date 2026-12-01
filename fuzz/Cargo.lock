@@ -1886,6 +1886,7 @@ name = "engram-burn"
 version = "0.10.0"
 dependencies = [
  "anyhow",
+ "fearless_simd",
  "libc",
  "rayon",
  "serde",

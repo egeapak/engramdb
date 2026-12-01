@@ -38,7 +38,8 @@ own vectors differ between batch sizes (see "Agreement" below).
   `DynamicQuantizeLinear` + `MatMulInteger` arithmetic of ONNX Runtime.
   Kernels: AMX (`tdpbusd`, through stable `asm!`), AVX-512 VNNI, AVX2,
   NEON (aarch64) and scalar. The fastest one the CPU supports is chosen
-  once; `ENGRAMDB_BURN_ISA=scalar|avx2|vnni` forces a lower one. AMX needs
+  once; `ENGRAMDB_BURN_ISA=scalar|avx2|vnni` forces a lower one (`scalar`
+  and `avx2` apply to the float kernels too). AMX needs
   Linux's `arch_prctl(ARCH_REQ_XCOMP_PERM)`; without it the engine uses VNNI.
   Weights are packed once at load.
 - **Thread team** (`team.rs`): a fixed group of threads runs the whole
@@ -61,6 +62,13 @@ own vectors differ between batch sizes (see "Agreement" below).
 - **Shape checks**: every weight's shape is checked against `config.json`
   at load, because the kernels write through raw pointers into buffers
   sized from the config.
+- **Float kernels** (`kernels/math.rs`, `kernels/attention.rs`): plain
+  loops the compiler vectorizes, compiled once per SIMD level. The levels,
+  the CPU detection and the `#[target_feature]` copies are `fearless_simd`'s
+  (`kernel!` per level, chosen by `kernels::math::level`), as in
+  `ops::compress`. The int8 multiply keeps its own intrinsics: fearless_simd
+  has no 4-way u8 dot product to i32 (VNNI `vpdpbusd`, NEON `udot`) and no
+  AMX, and its u8 dot product returns u16, which 255 × 255 × 2 overflows.
 - **Fused steps**: bias + GELU in the matrix multiply's epilogue,
   residual add + layer norm in one pass, attention per head with the
   softmax inside (`kernels/attention.rs`, register-blocked for head size 32).
@@ -213,6 +221,18 @@ Starting point: the first working version took about 12 ms per query and
    The engine calls `encode` per text (about 0.1 ms per document).
 
 ## Tried and rejected
+
+- **Writing the float kernels in `fearless_simd` vector types** (`f32x16`
+  and friends) instead of plain loops: GELU measured the same (0.90–0.94
+  against 0.92–0.93 ns per value) with bit-identical output
+  (`examples/fearless_gelu.rs`). The dispatch moved to fearless_simd; the
+  bodies stayed loops.
+- **fearless_simd's `dispatch!` for the float kernels**: it runs the body in
+  a closure that reads the arguments from its captures, which lost the
+  slice parameters' `noalias` facts. The attention tile then ran 11% slower
+  (twice the instructions, 235 stack accesses instead of 36). `kernel!`
+  makes an inner `#[target_feature]` function with the arguments as
+  parameters and matches the old speed.
 
 - **8 query rows per attention tile** (instead of 4): 12× slower on
   AVX-512; the tile no longer fits in registers.

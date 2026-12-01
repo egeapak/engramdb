@@ -689,7 +689,8 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
-  # `ops::compress::dot_unit` is `fearless_simd`, whose `dispatch!` normalises
+  # `ops::compress::dot_unit` and engram-burn's float kernels are
+  # `fearless_simd`, whose `dispatch!` normalises
   # *up* to the best SIMD level the CPU supports and offers no runtime way down.
   # Every runner here has AVX2 or better, so without this job the SSE2 and
   # SSE4.2 kernels would be compiled, shipped, and never once executed by the
@@ -744,6 +745,10 @@ jobs:
         run: |
           cargo nextest run -p engramdb --lib --locked \
             -E 'test(ops::compress::tests::dot_unit) + test(ops::compress::tests::similar_pairs)'
+          # The Burn engine's float kernels dispatch through the same
+          # levels (`engram_burn::kernels::math::level`); its unit tests
+          # need no model.
+          cargo nextest run -p engram-burn --lib --locked
 
       - name: Upload the JUnit report
         # `if: always()`: the report matters most when a test failed or was
