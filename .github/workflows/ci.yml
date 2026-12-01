@@ -399,16 +399,18 @@ jobs:
       # `#[cfg(feature = ...)]` branches (e.g. in src/ops/mod.rs). The
       # all-features build above never compiles the crate with either one off,
       # so a `--no-default-features` compile break would otherwise ship
-      # unnoticed. Cheap `check` only.
+      # unnoticed. Cheap `check` only. Named packages, not `--workspace`:
+      # `--features` must exist in every selected package, and the leaf
+      # crates (engram-burn, engram-types, ...) have no such feature.
       - name: Check (local models only, Ollama compiled out)
-        run: cargo check --workspace --no-default-features --features burn --locked
+        run: cargo check -p engramdb -p engram-models -p engram-mcp -p engram-dashboard -p engram-cli --no-default-features --features burn --locked
 
       # The mirror image: the local model engine compiled out, with Ollama the
       # only embedding backend. `#[cfg(feature = "burn")]` gates a large
       # surface (the reranker loader, NLI, T5), and no other CI job builds
       # the crate without it.
       - name: Check (Ollama only, local models compiled out)
-        run: cargo check --workspace --no-default-features --features ollama --locked
+        run: cargo check -p engramdb -p engram-models -p engram-mcp -p engram-dashboard -p engram-cli --no-default-features --features ollama --locked
 
   # Linux full tests run in the `test` job below; this matrix covers the
   # non-Linux targets that `release.yml` actually ships (macOS + Windows):
