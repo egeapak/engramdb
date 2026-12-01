@@ -42,7 +42,10 @@ engram-burn = { path = "../engram-burn", optional = true, default-features = fal
 
 # ONNX Runtime stack, optional under `onnxruntime` (default). A
 # `--no-default-features` build excludes both.
-fastembed = { version = "7.5", default-features = false, features = ["hf-hub-rustls-tls"], optional = true }
+# `onig` is a default feature of fastembed since 7.8. Name it, so the
+# tokenizer regex backend (and so the vectors) never depends on feature
+# unification with the workspace `tokenizers` dependency.
+fastembed = { version = "7.5", default-features = false, features = ["hf-hub-rustls-tls", "onig"], optional = true }
 # `download-binaries` is enabled only by the `bundled-onnxruntime` strategy
 # (above): under `load-dynamic` nothing is downloaded or linked, so the
 # `ort-sys` build script's download path and its build dependencies (`ureq`,
