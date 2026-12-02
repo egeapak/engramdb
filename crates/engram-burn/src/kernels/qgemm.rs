@@ -58,6 +58,12 @@ pub enum Isa {
     /// lane, exact.
     #[cfg(target_arch = "aarch64")]
     NeonDot,
+    /// The int8 matrix-multiply extension (`ummla`, ARMv8.6: Apple M2 and
+    /// later, Graviton 3 and later, Neoverse N2/V1/V2): a 2 × 8 by 8 × 2
+    /// `u8` product into 2 × 2 `u32` sums per instruction, exact. Its
+    /// panels group 8 k per column instead of 4.
+    #[cfg(target_arch = "aarch64")]
+    NeonI8mm,
 }
 
 impl Isa {
@@ -70,6 +76,8 @@ impl Isa {
             Some("scalar") => Self::Scalar,
             #[cfg(target_arch = "aarch64")]
             Some("neon") => Self::Neon,
+            #[cfg(target_arch = "aarch64")]
+            Some("dotprod") if Self::available().contains(&Self::NeonDot) => Self::NeonDot,
             #[cfg(target_arch = "x86_64")]
             Some("avx2") if Self::available().contains(&Self::Avx2) => Self::Avx2,
             #[cfg(target_arch = "x86_64")]
@@ -113,6 +121,9 @@ impl Isa {
                 if std::arch::is_aarch64_feature_detected!("dotprod") {
                     v.push(Self::NeonDot);
                 }
+                if std::arch::is_aarch64_feature_detected!("i8mm") {
+                    v.push(Self::NeonI8mm);
+                }
             }
         }
         v
@@ -153,26 +164,29 @@ impl PackedWeights {
                 *s += i32::from(v);
             }
         }
-        let kp = pad_k(k);
         let panels = n.div_ceil(PANEL);
-        // Layout, for every ISA: [panel][k / 4][PANEL columns][4 k values].
+        // Layout: [panel][k / g][PANEL columns][g k values], g = 4 (8 for
+        // `NeonI8mm`).
         // VNNI reads one 64-byte register per (k group, 16 columns); the other
         // kernels read the same bytes with their own widening loads.
         // VNNI multiplies unsigned by signed bytes, so its copy stores
         // `w ^ 0x80` (= w - 128 as i8) and the epilogue adds back 128·Σa.
-        let mut data = vec![0u8; panels * kp * PANEL];
+        // `ummla` reads 8 k per column, so its panels group 8 (k padded to
+        // a multiple of 8 with zeros); the layout is otherwise the same.
+        let (group, pk) = panel_group(isa, k);
+        let mut data = vec![0u8; panels * pk * PANEL];
         for p in 0..panels {
-            for kg in 0..kp / K_GROUP {
+            for kg in 0..pk / group {
                 for c in 0..PANEL {
                     let col = p * PANEL + c;
-                    for kk in 0..K_GROUP {
-                        let row = kg * K_GROUP + kk;
+                    for kk in 0..group {
+                        let row = kg * group + kk;
                         let v = if col < n && row < k {
                             w[row * n + col]
                         } else {
                             0
                         };
-                        let dst = ((p * (kp / K_GROUP) + kg) * PANEL + c) * K_GROUP + kk;
+                        let dst = ((p * (pk / group) + kg) * PANEL + c) * group + kk;
                         data[dst] = if isa_flips_sign(isa) { v ^ 0x80 } else { v };
                     }
                 }
@@ -235,7 +249,7 @@ impl PackedWeights {
     }
 
     fn panel(&self, p: usize) -> &[u8] {
-        let len = self.k_padded() * PANEL;
+        let len = panel_group(self.isa, self.k).1 * PANEL;
         &self.data[p * len..(p + 1) * len]
     }
 
@@ -245,6 +259,16 @@ impl PackedWeights {
             + self.col_sums.len() * 4
             + self.per_col.as_ref().map_or(0, |p| p.scales.len() * 8)
     }
+}
+
+/// k values per column group in a packed panel, and `k` padded to it.
+fn panel_group(isa: Isa, k: usize) -> (usize, usize) {
+    #[cfg(target_arch = "aarch64")]
+    if isa == Isa::NeonI8mm {
+        return (8, k.div_ceil(8) * 8);
+    }
+    let _ = isa;
+    (K_GROUP, pad_k(k))
 }
 
 fn isa_flips_sign(isa: Isa) -> bool {
@@ -352,6 +376,8 @@ pub unsafe fn qgemm_tile(
             Isa::Neon => neon::tile(rows, kp, mr, panel, &mut tile),
             #[cfg(target_arch = "aarch64")]
             Isa::NeonDot => neon::tile_dot(rows, kp, mr, panel, &mut tile),
+            #[cfg(target_arch = "aarch64")]
+            Isa::NeonI8mm => neon::tile_i8mm(rows, kp, mr, panel, &mut tile),
             Isa::Scalar => tile_scalar(rows, kp, mr, panel, &mut tile),
         }
         for (r, acc_row) in tile.iter().enumerate().take(mr) {
@@ -986,6 +1012,82 @@ mod neon {
                 3 => dot::<3>(rows, kp, panel, tile),
                 2 => dot::<2>(rows, kp, panel, tile),
                 _ => dot::<1>(rows, kp, panel, tile),
+            }
+        }
+    }
+
+    /// `ummla`: 2 rows × 8 k by 8 k × 2 columns into a 2 × 2 block of sums.
+    /// A tile is two row pairs × 16 columns (8 column pairs): 16
+    /// accumulators. `kp` is a multiple of 4; when it is not one of 8, the
+    /// last group reads 4 bytes per row and the panel's zero padding covers
+    /// the other 4.
+    pub fn tile_i8mm(
+        rows: &[u8],
+        kp: usize,
+        mr: usize,
+        panel: &[u8],
+        tile: &mut [[i32; PANEL]; MR],
+    ) {
+        // SAFETY: only selected when the CPU reports i8mm.
+        unsafe { i8mm(rows, kp, mr, panel, tile) }
+    }
+
+    #[target_feature(enable = "neon,i8mm")]
+    unsafe fn i8mm(rows: &[u8], kp: usize, mr: usize, panel: &[u8], tile: &mut [[i32; PANEL]; MR]) {
+        // `vmmlaq_u32` is not stable yet; the instruction is.
+        macro_rules! ummla {
+            ($acc:expr, $a:expr, $b:expr) => {{
+                let mut r: uint32x4_t = $acc;
+                std::arch::asm!(
+                    "ummla {r:v}.4s, {a:v}.16b, {b:v}.16b",
+                    r = inout(vreg) r,
+                    a = in(vreg) $a,
+                    b = in(vreg) $b,
+                    options(pure, nomem, nostack, preserves_flags)
+                );
+                r
+            }};
+        }
+        let full = kp / 8;
+        let groups = kp.div_ceil(8);
+        let ap = rows.as_ptr();
+        // Rows past `mr` repeat the last row; their sums are not stored.
+        let row = |i: usize| ap.add(i.min(mr - 1) * kp);
+        let (r0, r1, r2, r3) = (row(0), row(1), row(2), row(3));
+        let load = |r: *const u8, g: usize| -> uint8x8_t {
+            if g < full {
+                vld1_u8(r.add(g * 8))
+            } else {
+                vcreate_u8(u64::from((r.add(g * 8) as *const u32).read_unaligned()))
+            }
+        };
+        let step = PANEL * 8;
+        for jb in 0..PANEL / 16 {
+            let mut lo = [vdupq_n_u32(0); 8];
+            let mut hi = [vdupq_n_u32(0); 8];
+            let wb = panel.as_ptr().add(jb * 16 * 8);
+            for g in 0..groups {
+                let x01 = vcombine_u8(load(r0, g), load(r1, g));
+                let x23 = vcombine_u8(load(r2, g), load(r3, g));
+                let w = wb.add(g * step);
+                for cp in 0..8 {
+                    let wv = vld1q_u8(w.add(cp * 16));
+                    lo[cp] = ummla!(lo[cp], x01, wv);
+                    hi[cp] = ummla!(hi[cp], x23, wv);
+                }
+            }
+            // A block is [ra·c0, ra·c1, rb·c0, rb·c1].
+            for cp in 0..8 {
+                let c = jb * 16 + cp * 2;
+                for (pair, acc) in [(0, lo[cp]), (2, hi[cp])] {
+                    let v = vreinterpretq_s32_u32(acc);
+                    if pair < mr {
+                        vst1_s32(tile[pair].as_mut_ptr().add(c), vget_low_s32(v));
+                    }
+                    if pair + 1 < mr {
+                        vst1_s32(tile[pair + 1].as_mut_ptr().add(c), vget_high_s32(v));
+                    }
+                }
             }
         }
     }
