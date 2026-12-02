@@ -9,8 +9,8 @@ Every integration below wires the same MCP server and memory workflow directives
 | Harness | Location | MCP Server | Lifecycle Hooks | Commands / Skills / Workflows |
 |---|---|---|---|---|
 | **Claude Code** | [`.claude-plugin/`](../.claude-plugin/) + [`commands/`](../commands/) | Yes (`engramdb serve`) | Yes (7 events via `engramdb hook`) | `/engram:reflect`, `/engram:harvest`, `/engram:train` |
-| **Antigravity (CLI `agy` & IDE)** | [`antigravity/`](./antigravity/) | Yes (`mcp_config.json`) | Yes (`hooks.json`, 5 events) | Rules + Skills (`/engram-reflect`, `/engram-harvest`, `/engram-train`) |
-| **Cursor** | [`cursor/`](./cursor/) | Yes (`mcp.json`) | Yes (`hooks.json`) | Always-on rule (`rules/engramdb.mdc`) |
+| **Antigravity (CLI `agy` & IDE)** | [`antigravity/`](./antigravity/) | Yes (`mcp_config.json`) | Yes (`hooks.json`, 6 events) | Rules + Skills (`/engram-reflect`, `/engram-harvest`, `/engram-train`) |
+| **Cursor** | [`cursor/`](./cursor/) | Yes (`mcp.json`) | — (MCP + rules) | Always-on rule (`rules/engramdb.mdc`) |
 | **OpenAI Codex CLI** | [`codex/`](./codex/) | Yes (`config.toml`) | — (MCP + `AGENTS.md`) | Agent Skills (`engram-reflect`, `engram-harvest`, `engram-train`) |
 | **Gemini CLI** | [`gemini-cli/`](./gemini-cli/) | Yes (`gemini-extension.json`) | — (MCP + `GEMINI.md`) | `/engram:reflect`, `/engram:harvest`, `/engram:train` |
 | **OpenCode** | [`opencode/`](./opencode/) | Yes (`opencode.json`) | Yes (`plugins/engramdb.ts`) | `/reflect`, `/harvest`, `/train` |

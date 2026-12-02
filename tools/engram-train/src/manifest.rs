@@ -135,14 +135,30 @@ fn write_atomic(parent_dir: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn validate_status(status: &str) -> Result<()> {
+    match status {
+        "active" | "inactive" | "rejected" => Ok(()),
+        other => bail!(
+            "invalid manifest version status '{other}' (expected active, inactive, or rejected)"
+        ),
+    }
+}
+
 impl CustomModelManifest {
     pub fn load_from(dir: &Path) -> Result<Self> {
         let path = dir.join("manifest.toml");
-        if !path.exists() {
-            return Ok(Self {
-                schema_version: 1,
-                roles: BTreeMap::new(),
-            });
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    schema_version: 1,
+                    roles: BTreeMap::new(),
+                });
+            }
+            Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!("refusing to load symlinked manifest {}", path.display());
+            }
+            Ok(_) => {}
         }
         let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         toml::from_str(&raw).with_context(|| format!("parse {}", path.display()))
@@ -200,6 +216,7 @@ impl CustomModelManifest {
         status: &str,
         notes: &str,
     ) -> Result<ModelVersionEntry> {
+        validate_status(status)?;
         let activate = status == "active";
         let engw_bytes =
             fs::read(engw_src).with_context(|| format!("read {}", engw_src.display()))?;
@@ -282,6 +299,7 @@ impl CustomModelManifest {
         status: &str,
         notes: &str,
     ) -> Result<ModelVersionEntry> {
+        validate_status(status)?;
         if !strength.is_finite() {
             bail!("adapter_strength must be finite (got {strength})");
         }
@@ -296,8 +314,58 @@ impl CustomModelManifest {
         let reader = engram_infer::EngwReader::parse(&base_bytes)
             .context("validate base .engw header before registration")?;
         let hdr = reader.header();
-        let _ = engram_infer::LoraAdapter::from_bytes(&adapter_bytes)
+        let adapter = engram_infer::LoraAdapter::from_bytes(&adapter_bytes)
             .context("validate .engl adapter before registration")?;
+
+        let base_digest_arr: [u8; 32] = {
+            let d = Sha256::digest(&base_bytes);
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&d);
+            arr
+        };
+        adapter
+            .verify_base_sha256(&base_digest_arr)
+            .context("verify .engl base_sha256 matches base .engw")?;
+
+        // Verify the base + adapter pair actually loads cleanly for the target role.
+        match role {
+            ModelRole::Embed => {
+                let _ = engram_infer::Encoder::from_engw_with_lora(
+                    &base_bytes,
+                    &adapter_bytes,
+                    strength,
+                )
+                .context("verify embed .engw + .engl compatibility")?;
+            }
+            ModelRole::Rerank => {
+                let ce = engram_infer::CrossEncoder::from_engw_with_lora(
+                    &base_bytes,
+                    &adapter_bytes,
+                    strength,
+                )
+                .context("verify rerank .engw + .engl compatibility")?;
+                if ce.head.num_labels != 1 {
+                    bail!(
+                        "rerank .engw + .engl requires 1-logit head, got {}",
+                        ce.head.num_labels
+                    );
+                }
+            }
+            ModelRole::Nli => {
+                let ce = engram_infer::CrossEncoder::from_engw_with_lora(
+                    &base_bytes,
+                    &adapter_bytes,
+                    strength,
+                )
+                .context("verify NLI .engw + .engl compatibility")?;
+                if ce.head.num_labels != 3 {
+                    bail!(
+                        "NLI .engw + .engl requires 3-class head, got {}",
+                        ce.head.num_labels
+                    );
+                }
+            }
+        }
 
         let base_sha256 = sha256_hex(&base_bytes);
         let adapter_sha256 = sha256_hex(&adapter_bytes);
@@ -320,7 +388,21 @@ impl CustomModelManifest {
         ensure_private_dir(&bases_dir)?;
         let base_rel = format!("bases/{}.engw", &base_sha256[..16]);
         let base_dst = bases_dir.join(format!("{}.engw", &base_sha256[..16]));
-        if !base_dst.is_file() {
+        let need_write_base = match fs::symlink_metadata(&base_dst) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!(
+                    "refusing to reuse symlinked base model {}",
+                    base_dst.display()
+                );
+            }
+            Ok(meta) if meta.is_file() => {
+                let existing = fs::read(&base_dst)
+                    .with_context(|| format!("verify existing {}", base_dst.display()))?;
+                sha256_hex(&existing) != base_sha256
+            }
+            _ => true,
+        };
+        if need_write_base {
             write_atomic(&bases_dir, &base_dst, &base_bytes)?;
         }
 
@@ -402,6 +484,12 @@ impl CustomModelManifest {
             );
         }
         if let Some(ref adapter_rel) = target.adapter_file {
+            if !target.adapter_strength.is_finite() {
+                bail!(
+                    "version '{version_id}' has non-finite adapter_strength ({})",
+                    target.adapter_strength
+                );
+            }
             let adapter_path = safe_subpath(dir, adapter_rel)?;
             let expected_adapter_sha = target.adapter_sha256.as_deref().with_context(|| {
                 format!("version '{version_id}' has adapter_file but missing adapter_sha256")
@@ -458,16 +546,23 @@ impl CustomModelManifest {
         let rm = self.roles.get_mut(role.as_str()).with_context(|| {
             format!("no custom versions registered for role '{}'", role.as_str())
         })?;
-        let current_idx = rm
-            .active
-            .as_deref()
-            .and_then(|aid| rm.versions.iter().position(|v| v.id == aid));
-        // Walk strictly earlier than the active version so repeated rollbacks progress backward.
-        let search_slice = match current_idx {
-            Some(idx) => &rm.versions[..idx],
-            None => &rm.versions[..],
+        // Already at stock: stay at stock (never wrap around to the newest version).
+        let Some(active_id) = rm.active.as_deref() else {
+            return Ok(None);
         };
-        let prev = search_slice
+        let Some(current_idx) = rm.versions.iter().position(|v| v.id == active_id) else {
+            // Active id missing from versions list -> fall back cleanly to stock.
+            for v in &mut rm.versions {
+                if v.status == "active" {
+                    v.status = "inactive".to_string();
+                }
+            }
+            rm.active = None;
+            self.save_to(dir)?;
+            return Ok(None);
+        };
+        // Walk strictly earlier than the active version so repeated rollbacks progress backward.
+        let prev = rm.versions[..current_idx]
             .iter()
             .rev()
             .find(|v| v.status != "rejected")

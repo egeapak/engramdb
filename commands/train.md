@@ -37,19 +37,20 @@ Arguments (optional): $ARGUMENTS
        --out ~/.cache/engramdb/train/rerank-lora.engw \
        --activate
      ```
-   - **Embeddings (improves retrieval recall; requires `engramdb reindex` after activation):**
+   - **Embeddings (improves retrieval recall; requires `engramdb daemon restart && engramdb reindex --embeddings-only` after activation):**
      ```bash
      engramdb train embed \
        --base <path/to/minilm-l6.engw> \
        --tokenizer <path/to/tokenizer.json> \
        --train ~/.cache/engramdb/train/dataset/train.jsonl \
        --val ~/.cache/engramdb/train/dataset/val.jsonl \
-       --out ~/.cache/engramdb/train/embed-lora.engw \
+       --out ~/.cache/engramdb/train/embed-lora.engl \
        --activate
      ```
    If the self-eval gate reports `REJECT`, the model is registered as `"rejected"` and **not** activated unless the user explicitly passes `--force-activate`.
 
 4. **Roll back if needed**
    ```bash
-   engramdb train rollback --role <embed|rerank|nli>
+   engramdb train rollback <embed|rerank|nli>          # previous version
+   engramdb train rollback <embed|rerank|nli> --to-stock
    ```

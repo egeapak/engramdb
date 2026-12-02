@@ -118,6 +118,9 @@ fn cmd_eval(args: &[String]) -> Result<()> {
                 i += 1;
                 let v = args.get(i).context("--strength requires a float value")?;
                 strength = v.parse().context("parse --strength")?;
+                if !strength.is_finite() {
+                    bail!("--strength must be finite");
+                }
             }
             "--rerank-top-k" => {
                 i += 1;
@@ -131,6 +134,9 @@ fn cmd_eval(args: &[String]) -> Result<()> {
             pos => positional.push(pos.to_string()),
         }
         i += 1;
+    }
+    if rerank_lora.is_some() && rerank_model.is_none() {
+        bail!("--reranker-lora requires --reranker <rerank.engw> <tokenizer.json>");
     }
     if positional.len() < 2 || positional.len() > 3 {
         bail!("eval requires <model.engw> <tokenizer.json> [corpus.json]");

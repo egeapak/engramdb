@@ -42,7 +42,18 @@
         ]
       }
     ],
-    "Stop": [
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "engramdb hook post-tool-use --dir ."
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
       {
         "hooks": [
           {

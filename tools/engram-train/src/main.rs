@@ -1,7 +1,7 @@
 //! `engram-train` — optional standalone binary for local, offline,
 //! privacy-preserving LoRA fine-tuning over indexed EngramDB projects.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -26,6 +26,7 @@ struct Cli {
 /// Optional TOML training config file (`--config train.toml`).
 /// Any field omitted falls back to role defaults; CLI flags always override.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TrainConfigFile {
     rank: Option<usize>,
     alpha: Option<f32>,
@@ -91,8 +92,11 @@ struct CommonLoraArgs {
     #[arg(long)]
     strength: Option<f32>,
     /// Keep merged `.engw` weights in fp32 instead of uint8
-    #[arg(long)]
+    #[arg(long, conflicts_with = "u8_quant")]
     f32: bool,
+    /// Force uint8 quantization for merged `.engw` (overrides `f32 = true` in `--config`)
+    #[arg(long = "u8", conflicts_with = "f32")]
+    u8_quant: bool,
 }
 
 struct RoleDefaults {
@@ -141,7 +145,13 @@ fn resolve_lora_cfg(
     let max_steps = args.max_steps.or(file_cfg.max_steps);
     let seed = args.seed.or(file_cfg.seed).unwrap_or(42);
     let strength = args.strength.or(file_cfg.strength).unwrap_or(1.0);
-    let f32_mode = args.f32 || file_cfg.f32.unwrap_or(false);
+    let f32_mode = if args.f32 {
+        true
+    } else if args.u8_quant {
+        false
+    } else {
+        file_cfg.f32.unwrap_or(false)
+    };
 
     if rank == 0 || epochs == 0 || batch_size == 0 || max_tokens == 0 {
         bail!("--rank, --epochs, --batch-size, and --max-tokens must all be >= 1");
@@ -190,12 +200,6 @@ fn resolve_lora_cfg(
             .map(|p| p.to_string_lossy().into_owned()),
     };
     Ok((cfg, strength))
-}
-
-fn is_engl_path(p: &Path) -> bool {
-    p.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("engl"))
 }
 
 #[derive(Subcommand)]
@@ -421,7 +425,11 @@ fn main() -> Result<()> {
                 &out.to_string_lossy(),
                 &cfg,
             )?;
-            let out_is_engl = is_engl_path(&out);
+            let eval_adapter = if engram_train::lora::is_engl_path(&out) {
+                Some(&out)
+            } else {
+                lora.adapter_out.as_ref()
+            };
             let mut gate_passed = true;
             let mut gate_notes = format!(
                 "trained via engram-train embed (r={}, alpha={:.1}, lr={:.1e})",
@@ -433,10 +441,10 @@ fn main() -> Result<()> {
                     &tokenizer.to_string_lossy(),
                     &val_path.to_string_lossy(),
                 )?;
-                let cand_m = if out_is_engl {
+                let cand_m = if let Some(adapter_p) = eval_adapter {
                     engram_train::eval::eval_embed_jsonl_gate_with_lora(
                         &base.to_string_lossy(),
-                        Some(&out.to_string_lossy()),
+                        Some(&adapter_p.to_string_lossy()),
                         strength,
                         &tokenizer.to_string_lossy(),
                         &val_path.to_string_lossy(),
@@ -479,19 +487,7 @@ fn main() -> Result<()> {
                     "rejected"
                 };
                 let (dir, mut m) = CustomModelManifest::load_default()?;
-                let entry = if out_is_engl {
-                    m.register_adapter_version_with_status(
-                        &dir,
-                        ModelRole::Embed,
-                        &base_name,
-                        &base,
-                        &out,
-                        strength,
-                        &tokenizer,
-                        status,
-                        &gate_notes,
-                    )?
-                } else if let Some(ref adapter_p) = lora.adapter_out {
+                let entry = if let Some(adapter_p) = eval_adapter {
                     m.register_adapter_version_with_status(
                         &dir,
                         ModelRole::Embed,
@@ -560,7 +556,11 @@ fn main() -> Result<()> {
                 &out.to_string_lossy(),
                 &cfg,
             )?;
-            let out_is_engl = is_engl_path(&out);
+            let eval_adapter = if engram_train::lora::is_engl_path(&out) {
+                Some(&out)
+            } else {
+                lora.adapter_out.as_ref()
+            };
             let mut gate_passed = true;
             let mut gate_notes = format!(
                 "trained via engram-train rerank (r={}, alpha={:.1}, lr={:.1e})",
@@ -573,10 +573,10 @@ fn main() -> Result<()> {
                     &val_path.to_string_lossy(),
                     200,
                 )?;
-                let cand_m = if out_is_engl {
+                let cand_m = if let Some(adapter_p) = eval_adapter {
                     engram_train::eval::eval_rerank_jsonl_gate_with_lora(
                         &base.to_string_lossy(),
-                        Some(&out.to_string_lossy()),
+                        Some(&adapter_p.to_string_lossy()),
                         strength,
                         &tokenizer.to_string_lossy(),
                         &val_path.to_string_lossy(),
@@ -620,19 +620,7 @@ fn main() -> Result<()> {
                     "rejected"
                 };
                 let (dir, mut m) = CustomModelManifest::load_default()?;
-                let entry = if out_is_engl {
-                    m.register_adapter_version_with_status(
-                        &dir,
-                        ModelRole::Rerank,
-                        &base_name,
-                        &base,
-                        &out,
-                        strength,
-                        &tokenizer,
-                        status,
-                        &gate_notes,
-                    )?
-                } else if let Some(ref adapter_p) = lora.adapter_out {
+                let entry = if let Some(adapter_p) = eval_adapter {
                     m.register_adapter_version_with_status(
                         &dir,
                         ModelRole::Rerank,
@@ -702,7 +690,7 @@ fn main() -> Result<()> {
                     "trained via engram-train nli (r={}, alpha={:.1})",
                     cfg.rank, cfg.alpha
                 );
-                let entry = if is_engl_path(&out) {
+                let entry = if engram_train::lora::is_engl_path(&out) {
                     m.register_adapter_version_with_status(
                         &dir,
                         ModelRole::Nli,
@@ -788,6 +776,9 @@ fn main() -> Result<()> {
                 r.as_str(),
                 active.as_deref().unwrap_or("stock")
             );
+            if r == ModelRole::Embed {
+                println!("NOTE: Embedding space changed — run `engramdb daemon restart && engramdb reindex --embeddings-only`.");
+            }
             Ok(())
         }
     }
@@ -800,7 +791,7 @@ fn copy_md_tree(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
         let p = entry.path();
         if ft.is_dir() {
             let sub = dst.join(entry.file_name());
-            std::fs::create_dir_all(&sub)?;
+            ensure_private_dir(&sub)?;
             copy_md_tree(&p, &sub)?;
         } else if ft.is_file() && p.extension().is_some_and(|e| e == "md") {
             std::fs::copy(&p, dst.join(entry.file_name()))?;

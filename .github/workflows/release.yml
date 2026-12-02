@@ -82,6 +82,14 @@ jobs:
           [ "$market_ver" = "$tag_ver" ] || { echo "::error::marketplace.json ($market_ver) != tag ($tag_ver)"; fail=1; }
           [ "$cargo_ver" = "$tag_ver" ] || { echo "::error::Cargo.toml [workspace.package] version ($cargo_ver) != tag ($tag_ver)"; fail=1; }
           [ -n "$cargo_ver" ] || { echo "::error::could not read [workspace.package] version from Cargo.toml"; fail=1; }
+          for manifest in \
+            plugins/antigravity/plugin.json \
+            plugins/cursor/.cursor-plugin/plugin.json \
+            plugins/gemini-cli/gemini-extension.json; do
+            v=$(jq -r '.version' "$manifest")
+            echo "$manifest: $v"
+            [ "$v" = "$tag_ver" ] || { echo "::error::$manifest ($v) != tag ($tag_ver)"; fail=1; }
+          done
           echo "version=$cargo_ver" >> "$GITHUB_OUTPUT"
           exit $fail
 
@@ -533,7 +541,7 @@ jobs:
           set -euo pipefail
           out=$(target/release/engram-train --version)
           echo "$out"
-          echo "$out" | grep -Fq "$VERSION"
+          printf '%s\n' "$out" | tr -d '\r' | grep -Fxq "engram-train $VERSION"
           target/release/engram-train status
 
       - name: Package engram-train
@@ -577,7 +585,7 @@ jobs:
           set -euo pipefail
           out=$(target/x86_64-apple-darwin/release/engram-train --version)
           echo "$out"
-          echo "$out" | grep -Fq "$VERSION"
+          printf '%s\n' "$out" | tr -d '\r' | grep -Fxq "engram-train $VERSION"
           target/x86_64-apple-darwin/release/engram-train status
 
       - name: Package engram-train
@@ -619,7 +627,7 @@ jobs:
           set -euo pipefail
           out=$(target/release/engram-train --version)
           echo "$out"
-          echo "$out" | grep -Fq "$VERSION"
+          printf '%s\n' "$out" | tr -d '\r' | grep -Fxq "engram-train $VERSION"
           target/release/engram-train status
 
       - name: Package engram-train
@@ -657,7 +665,7 @@ jobs:
           set -euo pipefail
           out=$(target/release/engram-train.exe --version)
           echo "$out"
-          echo "$out" | grep -Fq "$VERSION"
+          printf '%s\n' "$out" | tr -d '\r' | grep -Fxq "engram-train $VERSION"
           target/release/engram-train.exe status
 
       - name: Package engram-train
@@ -698,6 +706,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: 'engram*'
           merge-multiple: true
 
       - name: Attest build provenance

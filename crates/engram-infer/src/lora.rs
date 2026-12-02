@@ -11,15 +11,17 @@
 //!    are folded once at load time (preserving `F32` or `U8` storage), so the
 //!    hot `fearless_simd` inference kernels run unchanged.
 
+use std::collections::HashSet;
+
 use crate::format::FormatError;
-use crate::heads::CrossEncoder;
+use crate::heads::{ClassifierHead, CrossEncoder};
 use crate::transformer::{Encoder, Linear};
 
 const ENGL_MAGIC: &[u8; 4] = b"ENGL";
 const ENGL_VERSION: u32 = 1;
 const MAX_LORA_ENTRIES: usize = 4096;
 const MAX_LORA_RANK: usize = 1024;
-const MAX_HEAD_OVERRIDES: usize = 4;
+const MAX_HEAD_OVERRIDES: usize = 2;
 const MAX_TENSOR_FLOATS: usize = 64 * 1024 * 1024;
 
 /// Which projection inside an [`crate::EncoderLayer`] a LoRA entry adapts.
@@ -68,7 +70,7 @@ pub struct LoraEntry {
 }
 
 impl LoraEntry {
-    /// Validates internal dimensions and finiteness of `alpha`, `a`, and `b`.
+    /// Validates internal dimensions, size caps, and finiteness of `alpha`, `a`, and `b`.
     pub fn validate(&self) -> Result<(), FormatError> {
         if self.rank == 0 || self.rank > MAX_LORA_RANK {
             return Err(FormatError::InvalidHeader(format!(
@@ -95,6 +97,11 @@ impl LoraEntry {
             .out_features
             .checked_mul(self.rank)
             .ok_or_else(|| FormatError::InvalidHeader("LoRA B size overflow".into()))?;
+        if expected_a > MAX_TENSOR_FLOATS || expected_b > MAX_TENSOR_FLOATS {
+            return Err(FormatError::InvalidHeader(
+                "LoRA tensor exceeds maximum element count".into(),
+            ));
+        }
         if self.a.len() != expected_a {
             return Err(FormatError::InvalidHeader(format!(
                 "LoRA A len {} != rank*in ({expected_a})",
@@ -136,7 +143,8 @@ impl HeadKind {
     }
 }
 
-/// Full weight/bias replacement for a trained [`crate::ClassifierHead`] linear layer.
+/// Full weight/bias replacement (or linear blend for `0 < strength < 1`) for a
+/// trained [`crate::ClassifierHead`] linear layer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeadOverride {
     pub kind: HeadKind,
@@ -158,6 +166,11 @@ impl HeadOverride {
             .out_features
             .checked_mul(self.in_features)
             .ok_or_else(|| FormatError::InvalidHeader("head override size overflow".into()))?;
+        if expected > MAX_TENSOR_FLOATS {
+            return Err(FormatError::InvalidHeader(
+                "head override weight exceeds maximum element count".into(),
+            ));
+        }
         if self.weight_nt.len() != expected {
             return Err(FormatError::InvalidHeader(format!(
                 "head override weight len {} != {expected}",
@@ -191,9 +204,25 @@ pub struct LoraAdapter {
     pub head_overrides: Vec<HeadOverride>,
 }
 
+fn to_u32(v: usize, label: &str) -> Result<u32, FormatError> {
+    u32::try_from(v)
+        .map_err(|_| FormatError::InvalidHeader(format!("{label} ({v}) exceeds u32::MAX")))
+}
+
 impl LoraAdapter {
-    /// Serializes the adapter into the compact binary `.engl` v1 format.
-    pub fn to_bytes(&self) -> Result<Vec<u8>, FormatError> {
+    /// Verifies `self.base_sha256` against the SHA-256 digest of the loaded
+    /// base `.engw` bytes. An all-zero `base_sha256` is treated as unspecified.
+    pub fn verify_base_sha256(&self, actual_base_sha256: &[u8; 32]) -> Result<(), FormatError> {
+        if self.base_sha256 != [0u8; 32] && &self.base_sha256 != actual_base_sha256 {
+            return Err(FormatError::InvalidHeader(
+                "LoRA adapter base_sha256 does not match the loaded base .engw".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates all entries, head overrides, and uniqueness constraints.
+    pub fn validate(&self) -> Result<(), FormatError> {
         if self.entries.len() > MAX_LORA_ENTRIES {
             return Err(FormatError::InvalidHeader(format!(
                 "too many LoRA entries ({})",
@@ -206,27 +235,47 @@ impl LoraAdapter {
                 self.head_overrides.len()
             )));
         }
+        let mut seen_entries = HashSet::with_capacity(self.entries.len());
         for e in &self.entries {
             e.validate()?;
+            if !seen_entries.insert((e.layer_idx, e.proj)) {
+                return Err(FormatError::InvalidHeader(format!(
+                    "duplicate LoRA entry for layer {} {:?}",
+                    e.layer_idx, e.proj
+                )));
+            }
         }
+        let mut seen_heads = HashSet::with_capacity(self.head_overrides.len());
         for h in &self.head_overrides {
             h.validate()?;
+            if !seen_heads.insert(h.kind) {
+                return Err(FormatError::InvalidHeader(format!(
+                    "duplicate head override for {:?}",
+                    h.kind
+                )));
+            }
         }
+        Ok(())
+    }
+
+    /// Serializes the adapter into the compact binary `.engl` v1 format.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, FormatError> {
+        self.validate()?;
 
         let mut out = Vec::new();
         out.extend_from_slice(ENGL_MAGIC);
         out.extend_from_slice(&ENGL_VERSION.to_le_bytes());
-        out.extend_from_slice(&(self.num_layers as u32).to_le_bytes());
-        out.extend_from_slice(&(self.hidden_size as u32).to_le_bytes());
+        out.extend_from_slice(&to_u32(self.num_layers, "num_layers")?.to_le_bytes());
+        out.extend_from_slice(&to_u32(self.hidden_size, "hidden_size")?.to_le_bytes());
         out.extend_from_slice(&self.base_sha256);
-        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        out.extend_from_slice(&to_u32(self.entries.len(), "entries.len")?.to_le_bytes());
 
         for e in &self.entries {
-            out.extend_from_slice(&(e.layer_idx as u32).to_le_bytes());
+            out.extend_from_slice(&to_u32(e.layer_idx, "layer_idx")?.to_le_bytes());
             out.push(e.proj as u8);
-            out.extend_from_slice(&(e.rank as u32).to_le_bytes());
-            out.extend_from_slice(&(e.in_features as u32).to_le_bytes());
-            out.extend_from_slice(&(e.out_features as u32).to_le_bytes());
+            out.extend_from_slice(&to_u32(e.rank, "rank")?.to_le_bytes());
+            out.extend_from_slice(&to_u32(e.in_features, "in_features")?.to_le_bytes());
+            out.extend_from_slice(&to_u32(e.out_features, "out_features")?.to_le_bytes());
             out.extend_from_slice(&e.alpha.to_le_bytes());
             for &v in &e.a {
                 out.extend_from_slice(&v.to_le_bytes());
@@ -236,11 +285,13 @@ impl LoraAdapter {
             }
         }
 
-        out.extend_from_slice(&(self.head_overrides.len() as u32).to_le_bytes());
+        out.extend_from_slice(
+            &to_u32(self.head_overrides.len(), "head_overrides.len")?.to_le_bytes(),
+        );
         for h in &self.head_overrides {
             out.push(h.kind as u8);
-            out.extend_from_slice(&(h.out_features as u32).to_le_bytes());
-            out.extend_from_slice(&(h.in_features as u32).to_le_bytes());
+            out.extend_from_slice(&to_u32(h.out_features, "head out_features")?.to_le_bytes());
+            out.extend_from_slice(&to_u32(h.in_features, "head in_features")?.to_le_bytes());
             out.push(u8::from(h.bias.is_some()));
             for &v in &h.weight_nt {
                 out.extend_from_slice(&v.to_le_bytes());
@@ -369,13 +420,15 @@ impl LoraAdapter {
             )));
         }
 
-        Ok(Self {
+        let adapter = Self {
             num_layers,
             hidden_size,
             base_sha256,
             entries,
             head_overrides,
-        })
+        };
+        adapter.validate()?;
+        Ok(adapter)
     }
 }
 
@@ -383,7 +436,8 @@ impl LoraAdapter {
 ///
 /// Preserves the layer's storage format (`F32` stays `F32`; `U8` dequantizes,
 /// folds the delta in `f32`, and re-quantizes back to `U8` so inference stays
-/// full uint8 SIMD speed with zero runtime adapter overhead).
+/// full uint8 SIMD speed with zero runtime adapter overhead). Leaves `linear`
+/// untouched if validation or finite-output checks fail.
 pub fn apply_lora_to_linear(
     linear: &mut Linear,
     entry: &LoraEntry,
@@ -404,18 +458,20 @@ pub fn apply_lora_to_linear(
             entry.in_features
         )));
     }
-    if strength == 0.0 {
+
+    let scale = (entry.alpha / entry.rank as f32) * strength;
+    if !scale.is_finite() {
+        return Err(FormatError::InvalidHeader(
+            "LoRA effective scale overflowed to non-finite".into(),
+        ));
+    }
+    if scale == 0.0 {
         return Ok(());
     }
 
-    let scale = (entry.alpha / entry.rank as f32) * strength;
     let was_u8 = matches!(linear, Linear::U8 { .. });
-    let mut f32_layer = if was_u8 {
-        linear.to_f32()
-    } else {
-        std::mem::replace(linear, Linear::new_f32(1, 1, vec![0.0], None))
-    };
-
+    // Build into a fresh f32 copy so an overflow error never mutates `linear`.
+    let mut f32_layer = linear.to_f32();
     if let Linear::F32 {
         in_features,
         out_features,
@@ -434,10 +490,20 @@ pub fn apply_lora_to_linear(
                 if coeff == 0.0 {
                     continue;
                 }
+                if !coeff.is_finite() {
+                    return Err(FormatError::InvalidHeader(
+                        "LoRA merge coefficient overflowed to non-finite".into(),
+                    ));
+                }
                 let a_row = &entry.a[k * in_f..(k + 1) * in_f];
                 for (w, &a_ki) in w_row.iter_mut().zip(a_row.iter()) {
                     *w += coeff * a_ki;
                 }
+            }
+            if w_row.iter().any(|v| !v.is_finite()) {
+                return Err(FormatError::InvalidHeader(
+                    "LoRA merge produced non-finite weight".into(),
+                ));
             }
         }
     }
@@ -450,14 +516,79 @@ pub fn apply_lora_to_linear(
     Ok(())
 }
 
+fn blend_linear_override(
+    target: &Linear,
+    h: &HeadOverride,
+    strength: f32,
+) -> Result<Linear, FormatError> {
+    let was_u8 = matches!(target, Linear::U8 { .. });
+    let replacement = if (strength - 1.0).abs() <= f32::EPSILON {
+        Linear::new_f32(
+            h.in_features,
+            h.out_features,
+            h.weight_nt.clone(),
+            h.bias.clone(),
+        )
+    } else {
+        let base_f32 = target.to_f32();
+        let Linear::F32 {
+            weight_nt: base_w,
+            bias: base_b,
+            ..
+        } = base_f32
+        else {
+            unreachable!("to_f32 always returns Linear::F32");
+        };
+        let keep = 1.0 - strength;
+        let mut blended_w = Vec::with_capacity(base_w.len());
+        for (&bw, &ow) in base_w.iter().zip(&h.weight_nt) {
+            let v = keep * bw + strength * ow;
+            if !v.is_finite() {
+                return Err(FormatError::InvalidHeader(
+                    "blended head override produced non-finite weight".into(),
+                ));
+            }
+            blended_w.push(v);
+        }
+        let blended_b = match (&base_b, &h.bias) {
+            (Some(bb), Some(ob)) => {
+                let mut out = Vec::with_capacity(bb.len());
+                for (&x, &y) in bb.iter().zip(ob) {
+                    let v = keep * x + strength * y;
+                    if !v.is_finite() {
+                        return Err(FormatError::InvalidHeader(
+                            "blended head override produced non-finite bias".into(),
+                        ));
+                    }
+                    out.push(v);
+                }
+                Some(out)
+            }
+            (None, Some(ob)) => Some(ob.iter().map(|&y| strength * y).collect()),
+            (Some(bb), None) => Some(bb.iter().map(|&x| keep * x).collect()),
+            (None, None) => None,
+        };
+        Linear::new_f32(h.in_features, h.out_features, blended_w, blended_b)
+    };
+    Ok(if was_u8 {
+        replacement.quantize_u8()
+    } else {
+        replacement
+    })
+}
+
 impl Encoder {
-    /// Applies a [`LoraAdapter`] to this encoder's linear projections in-place at load time.
-    pub fn apply_lora(&mut self, adapter: &LoraAdapter, strength: f32) -> Result<(), FormatError> {
+    fn validate_lora_compat(
+        &self,
+        adapter: &LoraAdapter,
+        strength: f32,
+    ) -> Result<(), FormatError> {
         if !strength.is_finite() {
             return Err(FormatError::InvalidHeader(
                 "LoRA strength must be finite".into(),
             ));
         }
+        adapter.validate()?;
         if adapter.num_layers != self.layers.len() {
             return Err(FormatError::InvalidHeader(format!(
                 "LoRA num_layers ({}) != encoder layers ({})",
@@ -473,12 +604,54 @@ impl Encoder {
         }
         let num_layers = self.layers.len();
         for entry in &adapter.entries {
-            let layer = self.layers.get_mut(entry.layer_idx).ok_or_else(|| {
+            let layer = self.layers.get(entry.layer_idx).ok_or_else(|| {
                 FormatError::InvalidHeader(format!(
                     "LoRA layer_idx {} out of range (num_layers={num_layers})",
                     entry.layer_idx
                 ))
             })?;
+            let target = match entry.proj {
+                LoraProj::Query => &layer.query,
+                LoraProj::Key => &layer.key,
+                LoraProj::Value => &layer.value,
+                LoraProj::AttnOut => &layer.attn_out,
+                LoraProj::FfnUp => &layer.ffn_up,
+                LoraProj::FfnDown => &layer.ffn_down,
+            };
+            if target.in_features() != entry.in_features
+                || target.out_features() != entry.out_features
+            {
+                return Err(FormatError::InvalidHeader(format!(
+                    "LoRA shape mismatch at layer {} {:?}: layer is {}x{}, adapter is {}x{}",
+                    entry.layer_idx,
+                    entry.proj,
+                    target.out_features(),
+                    target.in_features(),
+                    entry.out_features,
+                    entry.in_features
+                )));
+            }
+            let scale = (entry.alpha / entry.rank as f32) * strength;
+            if !scale.is_finite() {
+                return Err(FormatError::InvalidHeader(
+                    "LoRA effective scale overflowed to non-finite".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies a [`LoraAdapter`] to this encoder's linear projections in-place at load time.
+    ///
+    /// Pre-validates all entries before mutating any weights so errors leave
+    /// the encoder unchanged.
+    pub fn apply_lora(&mut self, adapter: &LoraAdapter, strength: f32) -> Result<(), FormatError> {
+        self.validate_lora_compat(adapter, strength)?;
+        if strength == 0.0 {
+            return Ok(());
+        }
+        for entry in &adapter.entries {
+            let layer = &mut self.layers[entry.layer_idx];
             let target = match entry.proj {
                 LoraProj::Query => &mut layer.query,
                 LoraProj::Key => &mut layer.key,
@@ -507,20 +680,26 @@ impl Encoder {
 
 impl CrossEncoder {
     /// Applies a [`LoraAdapter`] (backbone LoRA deltas + optional head overrides) in-place.
+    ///
+    /// Pre-validates both backbone entries and head overrides before mutating
+    /// any weights. For `0 < strength < 1`, head overrides linearly interpolate
+    /// between the base head and the override; negative `strength` is rejected
+    /// when `head_overrides` is non-empty.
     pub fn apply_lora(&mut self, adapter: &LoraAdapter, strength: f32) -> Result<(), FormatError> {
-        self.encoder.apply_lora(adapter, strength)?;
-        if strength == 0.0 {
-            return Ok(());
+        self.encoder.validate_lora_compat(adapter, strength)?;
+        if !adapter.head_overrides.is_empty() && strength < 0.0 {
+            return Err(FormatError::InvalidHeader(
+                "negative LoRA strength is not supported with head_overrides".into(),
+            ));
         }
         for h in &adapter.head_overrides {
-            h.validate()?;
             let target = match h.kind {
-                HeadKind::Pooler => self.head.pooler.as_mut().ok_or_else(|| {
+                HeadKind::Pooler => self.head.pooler.as_ref().ok_or_else(|| {
                     FormatError::InvalidHeader(
                         "adapter has Pooler override but CrossEncoder has no pooler".into(),
                     )
                 })?,
-                HeadKind::Classifier => &mut self.head.classifier,
+                HeadKind::Classifier => &self.head.classifier,
             };
             if target.in_features() != h.in_features || target.out_features() != h.out_features {
                 return Err(FormatError::InvalidHeader(format!(
@@ -532,32 +711,104 @@ impl CrossEncoder {
                     h.in_features
                 )));
             }
-            let was_u8 = matches!(target, Linear::U8 { .. });
-            let replacement = Linear::new_f32(
-                h.in_features,
-                h.out_features,
-                h.weight_nt.clone(),
-                h.bias.clone(),
-            );
-            *target = if was_u8 {
-                replacement.quantize_u8()
-            } else {
-                replacement
-            };
+        }
+        if strength == 0.0 {
+            return Ok(());
+        }
+
+        // Compute blended heads first so any numerical error aborts before mutating anything.
+        let mut new_pooler: Option<Linear> = None;
+        let mut new_classifier: Option<Linear> = None;
+        for h in &adapter.head_overrides {
+            match h.kind {
+                HeadKind::Pooler => {
+                    let base = self.head.pooler.as_ref().expect("validated above");
+                    new_pooler = Some(blend_linear_override(base, h, strength)?);
+                }
+                HeadKind::Classifier => {
+                    new_classifier =
+                        Some(blend_linear_override(&self.head.classifier, h, strength)?);
+                }
+            }
+        }
+
+        self.encoder.apply_lora(adapter, strength)?;
+        if let Some(p) = new_pooler {
+            self.head.pooler = Some(p);
+        }
+        if let Some(c) = new_classifier {
+            self.head.classifier = c;
         }
         Ok(())
     }
 
-    /// Loads a base `.engw` cross-encoder and folds a `.engl` LoRA adapter at load time.
+    /// Loads a base `.engw` cross-encoder (or an encoder-only `.engw` when the
+    /// `.engl` adapter provides a `Classifier` [`HeadOverride`], e.g. `<30M`
+    /// MiniLM-based NLI adapters) and folds the `.engl` LoRA adapter at load time.
     pub fn from_engw_with_lora(
         base_engw: &[u8],
         lora_engl: &[u8],
         strength: f32,
     ) -> Result<Self, FormatError> {
-        let mut ce = Self::from_engw(base_engw)?;
         let adapter = LoraAdapter::from_bytes(lora_engl)?;
-        ce.apply_lora(&adapter, strength)?;
-        Ok(ce)
+        match Self::from_engw(base_engw) {
+            Ok(mut ce) => {
+                ce.apply_lora(&adapter, strength)?;
+                Ok(ce)
+            }
+            Err(FormatError::MissingTensor(ref name)) if name == "head.cls.weight" => {
+                if !strength.is_finite() || strength <= 0.0 {
+                    return Err(FormatError::InvalidHeader(
+                        "encoder-only base .engw requires strength > 0.0 to attach adapter Classifier head".into(),
+                    ));
+                }
+                let mut enc = Encoder::from_engw(base_engw)?;
+                let cls_h = adapter
+                    .head_overrides
+                    .iter()
+                    .find(|h| h.kind == HeadKind::Classifier)
+                    .ok_or_else(|| FormatError::MissingTensor("head.cls.weight".to_string()))?;
+                let pooler_h = adapter
+                    .head_overrides
+                    .iter()
+                    .find(|h| h.kind == HeadKind::Pooler);
+                let pooler = if let Some(ph) = pooler_h {
+                    if ph.in_features != enc.config.hidden_size {
+                        return Err(FormatError::InvalidHeader(format!(
+                            "pooler override in_features ({}) != hidden_size ({})",
+                            ph.in_features, enc.config.hidden_size
+                        )));
+                    }
+                    Some(Linear::new_f32(
+                        ph.in_features,
+                        ph.out_features,
+                        ph.weight_nt.clone(),
+                        ph.bias.clone(),
+                    ))
+                } else {
+                    None
+                };
+                let expected_cls_in = pooler
+                    .as_ref()
+                    .map_or(enc.config.hidden_size, Linear::out_features);
+                if cls_h.in_features != expected_cls_in {
+                    return Err(FormatError::InvalidHeader(format!(
+                        "classifier override in_features ({}) != expected ({expected_cls_in})",
+                        cls_h.in_features
+                    )));
+                }
+                enc.apply_lora(&adapter, strength)?;
+                let cls_lin = Linear::new_f32(
+                    cls_h.in_features,
+                    cls_h.out_features,
+                    cls_h.weight_nt.clone(),
+                    cls_h.bias.clone(),
+                );
+                let head = ClassifierHead::new(pooler, cls_lin, cls_h.out_features);
+                Ok(Self { encoder: enc, head })
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -617,6 +868,7 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::ModelKind;
     use crate::transformer::{
         Activation, EmbeddingTable, EncoderConfig, EncoderLayer, NormKind, NormWeights,
     };
@@ -671,12 +923,16 @@ mod tests {
     }
 
     #[test]
-    fn engl_round_trip_and_load_time_apply_matches_manual_merge_and_zero_strength_reverts() {
+    fn engl_round_trip_exact_manual_merge_non_square_and_zero_strength_reverts() {
         let base = tiny_encoder();
         let h = base.config.hidden_size;
+        let inter = base.config.intermediate_size;
         let r = 4;
+        // Non-square FfnUp: in=h (16), out=inter (32)
         let a: Vec<f32> = (0..r * h).map(|i| (i as f32 * 0.11).sin() * 0.2).collect();
-        let b: Vec<f32> = (0..h * r).map(|i| (i as f32 * 0.17).cos() * 0.2).collect();
+        let b: Vec<f32> = (0..inter * r)
+            .map(|i| (i as f32 * 0.17).cos() * 0.2)
+            .collect();
 
         let adapter = LoraAdapter {
             num_layers: 1,
@@ -684,16 +940,19 @@ mod tests {
             base_sha256: [0xAB; 32],
             entries: vec![LoraEntry {
                 layer_idx: 0,
-                proj: LoraProj::Query,
+                proj: LoraProj::FfnUp,
                 rank: r,
                 in_features: h,
-                out_features: h,
+                out_features: inter,
                 alpha: 8.0,
-                a,
-                b,
+                a: a.clone(),
+                b: b.clone(),
             }],
             head_overrides: vec![],
         };
+
+        assert!(adapter.verify_base_sha256(&[0xAB; 32]).is_ok());
+        assert!(adapter.verify_base_sha256(&[0xCD; 32]).is_err());
 
         let bytes = adapter.to_bytes().expect("serialize .engl");
         let parsed = LoraAdapter::from_bytes(&bytes).expect("parse .engl");
@@ -708,17 +967,34 @@ mod tests {
         let rev_emb = reverted.embed(&tokens, None, &mut ws);
         assert_eq!(base_emb, rev_emb);
 
-        // strength = 1.0 changes embedding and matches u8 round-trip closely
+        // Exact manual merge comparison on non-square FfnUp weights
         let mut adapted_f32 = base.clone();
         adapted_f32.apply_lora(&parsed, 1.0).unwrap();
-        let emb_f32 = adapted_f32.embed(&tokens, None, &mut ws);
-        let diff: f32 = base_emb
-            .iter()
-            .zip(&emb_f32)
-            .map(|(x, y)| (x - y).abs())
-            .sum();
-        assert!(diff > 1e-3, "LoRA should change output, diff={diff}");
+        let Linear::F32 {
+            weight_nt: base_w, ..
+        } = &base.layers[0].ffn_up
+        else {
+            panic!("expected F32");
+        };
+        let Linear::F32 {
+            weight_nt: got_w, ..
+        } = &adapted_f32.layers[0].ffn_up
+        else {
+            panic!("expected F32");
+        };
+        let scale = 8.0f32 / r as f32;
+        for o in 0..inter {
+            for i in 0..h {
+                let mut delta = 0.0f32;
+                for k in 0..r {
+                    delta += b[o * r + k] * a[k * h + i];
+                }
+                let expected = base_w[o * h + i] + scale * delta;
+                assert!((got_w[o * h + i] - expected).abs() < 1e-6);
+            }
+        }
 
+        let emb_f32 = adapted_f32.embed(&tokens, None, &mut ws);
         let mut adapted_u8 = base.quantize_u8();
         adapted_u8.apply_lora(&parsed, 1.0).unwrap();
         let emb_u8 = adapted_u8.embed(&tokens, None, &mut ws);
@@ -727,23 +1003,112 @@ mod tests {
     }
 
     #[test]
-    fn rejects_corrupt_or_truncated_engl() {
+    fn cross_encoder_from_encoder_only_base_with_classifier_override_and_atomic_errors() {
+        let base = tiny_encoder();
+        let h = base.config.hidden_size;
+        let base_engw = base.to_engw(ModelKind::Bert);
+
+        let adapter = LoraAdapter {
+            num_layers: 1,
+            hidden_size: h,
+            base_sha256: [0; 32],
+            entries: vec![LoraEntry {
+                layer_idx: 0,
+                proj: LoraProj::Query,
+                rank: 2,
+                in_features: h,
+                out_features: h,
+                alpha: 4.0,
+                a: vec![0.05; 2 * h],
+                b: vec![0.05; h * 2],
+            }],
+            head_overrides: vec![HeadOverride {
+                kind: HeadKind::Classifier,
+                in_features: h,
+                out_features: 3,
+                weight_nt: (0..3 * h).map(|i| (i as f32 * 0.1).sin() * 0.2).collect(),
+                bias: Some(vec![0.1, -0.1, 0.0]),
+            }],
+        };
+        let lora_bytes = adapter.to_bytes().unwrap();
+
+        // Loads an NLI 3-class CrossEncoder from an encoder-only base .engw + .engl!
+        let ce = CrossEncoder::from_engw_with_lora(&base_engw, &lora_bytes, 1.0).unwrap();
+        assert_eq!(ce.head.num_labels, 3);
+        let mut ws = crate::Workspace::default();
+        let probs = ce.nli_probs(&[1, 2, 3], None, None, &mut ws);
+        assert!(probs.iter().all(|p| p.is_finite()));
+        assert!((probs.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+
+        // strength=0.0 on encoder-only base fails cleanly (no base classifier head).
+        assert!(CrossEncoder::from_engw_with_lora(&base_engw, &lora_bytes, 0.0).is_err());
+
+        // Atomic failure: bad second entry leaves encoder weights untouched.
+        let mut enc_copy = base.clone();
+        let mut ws2 = crate::Workspace::default();
+        let before = enc_copy.embed(&[1, 2, 3], None, &mut ws2);
+        let bad_adapter = LoraAdapter {
+            num_layers: 1,
+            hidden_size: h,
+            base_sha256: [0; 32],
+            entries: vec![
+                LoraEntry {
+                    layer_idx: 0,
+                    proj: LoraProj::Query,
+                    rank: 2,
+                    in_features: h,
+                    out_features: h,
+                    alpha: 4.0,
+                    a: vec![0.1; 2 * h],
+                    b: vec![0.1; h * 2],
+                },
+                LoraEntry {
+                    layer_idx: 0,
+                    proj: LoraProj::Value,
+                    rank: 2,
+                    in_features: h + 1, // shape mismatch
+                    out_features: h,
+                    alpha: 4.0,
+                    a: vec![0.1; 2 * (h + 1)],
+                    b: vec![0.1; h * 2],
+                },
+            ],
+            head_overrides: vec![],
+        };
+        assert!(enc_copy.apply_lora(&bad_adapter, 1.0).is_err());
+        let after = enc_copy.embed(&[1, 2, 3], None, &mut ws2);
+        assert_eq!(before, after, "failed apply_lora must not partially mutate");
+    }
+
+    #[test]
+    fn rejects_corrupt_duplicate_and_non_finite_engl() {
         assert!(LoraAdapter::from_bytes(b"NOPE").is_err());
         assert!(LoraAdapter::from_bytes(b"ENGL\x02\x00\x00\x00").is_err());
+        let entry = LoraEntry {
+            layer_idx: 0,
+            proj: LoraProj::Value,
+            rank: 2,
+            in_features: 4,
+            out_features: 4,
+            alpha: 4.0,
+            a: vec![0.1; 8],
+            b: vec![0.2; 8],
+        };
+        // Duplicate (layer_idx, proj) rejected
+        let dup = LoraAdapter {
+            num_layers: 1,
+            hidden_size: 4,
+            base_sha256: [0; 32],
+            entries: vec![entry.clone(), entry.clone()],
+            head_overrides: vec![],
+        };
+        assert!(dup.to_bytes().is_err());
+
         let adapter = LoraAdapter {
             num_layers: 1,
             hidden_size: 4,
             base_sha256: [0; 32],
-            entries: vec![LoraEntry {
-                layer_idx: 0,
-                proj: LoraProj::Value,
-                rank: 2,
-                in_features: 4,
-                out_features: 4,
-                alpha: 4.0,
-                a: vec![0.1; 8],
-                b: vec![0.2; 8],
-            }],
+            entries: vec![entry],
             head_overrides: vec![],
         };
         let mut bytes = adapter.to_bytes().unwrap();

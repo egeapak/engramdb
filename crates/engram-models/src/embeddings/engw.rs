@@ -411,16 +411,33 @@ fn engw_is_fresh(engw_path: &Path, sources: &[&Path]) -> bool {
     true
 }
 
-fn parse_model_max_length(path: &Path) -> Option<usize> {
-    let raw = fs::read_to_string(path).ok()?;
+fn parse_model_max_length_str(raw: &str) -> Option<usize> {
     let key = "\"model_max_length\"";
     let rest = raw.split_once(key)?.1;
     let after_colon = rest.split_once(':')?.1.trim_start();
-    let digits: String = after_colon
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse::<usize>().ok().filter(|&v| v > 0)
+    let digit_end = after_colon
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digit_end == 0 {
+        return None;
+    }
+    // Reject scientific notation (e.g. `1e30`) or floats (`512.5`) by requiring
+    // a JSON value terminator immediately after the integer digits.
+    if let Some(next) = after_colon.as_bytes().get(digit_end) {
+        if !matches!(next, b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}') {
+            return None;
+        }
+    }
+    after_colon[..digit_end]
+        .parse::<usize>()
+        .ok()
+        .filter(|&v| v > 0)
+}
+
+fn parse_model_max_length(path: &Path) -> Option<usize> {
+    let raw = fs::read_to_string(path).ok()?;
+    parse_model_max_length_str(&raw)
 }
 
 fn sibling_engw_path(onnx_path: &Path) -> PathBuf {
@@ -590,5 +607,25 @@ mod tests {
         let p_file =
             EngwEmbeddingProvider::from_files(&engw_file, &tok_file, "engw/file", 64).unwrap();
         assert_eq!(p_file.embed("hello engram memory").await.unwrap(), v1);
+    }
+
+    #[test]
+    fn parse_model_max_length_rejects_scientific_notation() {
+        assert_eq!(
+            parse_model_max_length_str(r#"{"model_max_length": 512}"#),
+            Some(512)
+        );
+        assert_eq!(
+            parse_model_max_length_str(r#"{"model_max_length": 256, "other": 1}"#),
+            Some(256)
+        );
+        assert_eq!(
+            parse_model_max_length_str(r#"{"model_max_length": 1e30}"#),
+            None
+        );
+        assert_eq!(
+            parse_model_max_length_str(r#"{"model_max_length": 512.5}"#),
+            None
+        );
     }
 }

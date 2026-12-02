@@ -535,6 +535,58 @@ impl LoraAdapters {
     }
 }
 
+/// Returns `true` if `path` has a `.engl` extension (case-insensitive).
+pub fn is_engl_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("engl"))
+}
+
+fn write_file_atomic_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            bail!("refusing to overwrite symlink {}", path.display());
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    crate::ingest::ensure_private_dir(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}"));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .with_context(|| format!("create temp file {}", tmp_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| format!("write {}", tmp_path.display()));
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e)
+            .with_context(|| format!("rename {} -> {}", tmp_path.display(), path.display()));
+    }
+    Ok(())
+}
+
 fn write_engl_file(
     path: &str,
     adapter: &engram_infer::LoraAdapter,
@@ -542,12 +594,8 @@ fn write_engl_file(
 ) -> Result<()> {
     let bytes = adapter.to_bytes().context("serialize .engl adapter")?;
     let _ = engram_infer::LoraAdapter::from_bytes(&bytes).context("verify .engl adapter")?;
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    fs::write(path, &bytes).with_context(|| format!("write {path}"))?;
+    write_file_atomic_private(std::path::Path::new(path), &bytes)
+        .with_context(|| format!("write {path}"))?;
     println!(
         "Saved standalone LoRA adapter -> {path} ({:.1} KiB, entries={}, total {:.1}s)",
         bytes.len() as f64 / 1024.0,
@@ -559,6 +607,9 @@ fn write_engl_file(
 
 fn warmup_steps_for(total_steps: usize, warmup_ratio: f32) -> usize {
     let ratio = warmup_ratio.clamp(0.0, 0.5);
+    if ratio == 0.0 {
+        return 0;
+    }
     ((total_steps as f32 * ratio).round() as usize)
         .max(1)
         .min(total_steps.max(1))
@@ -1061,9 +1112,14 @@ pub fn run_train(
         }
     }
 
-    if out_engw_path.ends_with(".engl") {
+    if is_engl_path(std::path::Path::new(out_engw_path)) {
         let engl = adapters.to_engl(&base_enc, cfg.rank, cfg.alpha, &base_bytes, vec![]);
         write_engl_file(out_engw_path, &engl, t_start)?;
+        if let Some(ref adapter_path) = cfg.adapter_out {
+            if adapter_path != out_engw_path {
+                write_engl_file(adapter_path, &engl, t_start)?;
+            }
+        }
         return Ok(());
     }
 
@@ -1077,12 +1133,8 @@ pub fn run_train(
     let out_bytes = merged.to_engw(hdr.model_kind);
     // Round-trip verify before writing.
     let _ = Encoder::from_engw(&out_bytes).context("verify merged .engw")?;
-    if let Some(parent) = std::path::Path::new(out_engw_path).parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    fs::write(out_engw_path, &out_bytes).with_context(|| format!("write {out_engw_path}"))?;
+    write_file_atomic_private(std::path::Path::new(out_engw_path), &out_bytes)
+        .with_context(|| format!("write {out_engw_path}"))?;
     println!(
         "Saved merged LoRA model -> {out_engw_path} ({:.2} MiB, quantize_u8={}, total {:.1}s)",
         out_bytes.len() as f64 / (1024.0 * 1024.0),
@@ -1341,9 +1393,14 @@ pub fn run_train_rerank(
         }
     }
 
-    if out_engw_path.ends_with(".engl") {
+    if is_engl_path(std::path::Path::new(out_engw_path)) {
         let engl = adapters.to_engl(&base_ce.encoder, cfg.rank, cfg.alpha, &base_bytes, vec![]);
         write_engl_file(out_engw_path, &engl, t_start)?;
+        if let Some(ref adapter_path) = cfg.adapter_out {
+            if adapter_path != out_engw_path {
+                write_engl_file(adapter_path, &engl, t_start)?;
+            }
+        }
         return Ok(());
     }
 
@@ -1365,12 +1422,8 @@ pub fn run_train_rerank(
     let out_bytes = merged_ce.to_engw(hdr.model_kind);
     let _ = engram_infer::CrossEncoder::from_engw(&out_bytes)
         .context("verify merged reranker .engw")?;
-    if let Some(parent) = std::path::Path::new(out_engw_path).parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    fs::write(out_engw_path, &out_bytes).with_context(|| format!("write {out_engw_path}"))?;
+    write_file_atomic_private(std::path::Path::new(out_engw_path), &out_bytes)
+        .with_context(|| format!("write {out_engw_path}"))?;
     println!(
         "Saved merged LoRA reranker -> {out_engw_path} ({:.2} MiB, quantize_u8={}, total {:.1}s)",
         out_bytes.len() as f64 / (1024.0 * 1024.0),
@@ -1577,14 +1630,23 @@ pub fn run_train_nli(
         .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
         .init();
 
+    if cfg.max_steps == Some(0) {
+        bail!("max_steps must be >= 1 when specified");
+    }
     let steps_per_epoch = dataset.len().div_ceil(cfg.batch_size);
-    let total_steps = (cfg.epochs * steps_per_epoch).max(1);
+    let uncapped_steps = (cfg.epochs * steps_per_epoch).max(1);
+    let total_steps = cfg
+        .max_steps
+        .map_or(uncapped_steps, |m| uncapped_steps.min(m).max(1));
     let warmup_steps = warmup_steps_for(total_steps, cfg.warmup_ratio);
     let mut rng = SimpleRng::new(cfg.seed ^ 0x60be_e2be_e120_fc15);
     let mut order: Vec<usize> = (0..dataset.len()).collect();
     let mut global_step = 0usize;
 
     for epoch in 0..cfg.epochs {
+        if cfg.max_steps.is_some_and(|m| global_step >= m) {
+            break;
+        }
         for i in (1..order.len()).rev() {
             let j = (rng.next_u64() as usize) % (i + 1);
             order.swap(i, j);
@@ -1594,6 +1656,9 @@ pub fn run_train_nli(
         let t_ep = Instant::now();
 
         for chunk in order.chunks(cfg.batch_size) {
+            if cfg.max_steps.is_some_and(|m| global_step >= m) {
+                break;
+            }
             let mut batch_ids = Vec::with_capacity(chunk.len());
             let mut batch_types = Vec::with_capacity(chunk.len());
             let mut targets = Vec::with_capacity(chunk.len());
@@ -1624,16 +1689,18 @@ pub fn run_train_nli(
             module = optim.step(lr, module, grads);
             global_step += 1;
         }
-        println!(
-            "  epoch {}/{}: avg_ce={:.4} ({:.1}s)",
-            epoch + 1,
-            cfg.epochs,
-            epoch_loss / epoch_batches.max(1) as f64,
-            t_ep.elapsed().as_secs_f64()
-        );
+        if epoch_batches > 0 {
+            println!(
+                "  epoch {}/{}: avg_ce={:.4} ({:.1}s)",
+                epoch + 1,
+                cfg.epochs,
+                epoch_loss / epoch_batches as f64,
+                t_ep.elapsed().as_secs_f64()
+            );
+        }
     }
 
-    // Export `[3, H]` classifier head + merged LoRA encoder into `.engw`.
+    // Export `[3, H]` classifier head + merged LoRA encoder into `.engw` or standalone `.engl`.
     let cls_w_nt = module
         .cls_w
         .val()
@@ -1654,7 +1721,7 @@ pub fn run_train_nli(
         weight_nt: cls_w_nt.clone(),
         bias: Some(cls_b.clone()),
     };
-    if out_engw_path.ends_with(".engl") {
+    if is_engl_path(std::path::Path::new(out_engw_path)) {
         let engl = module.adapters.to_engl(
             &base_enc,
             cfg.rank,
@@ -1663,6 +1730,11 @@ pub fn run_train_nli(
             vec![head_override],
         );
         write_engl_file(out_engw_path, &engl, t_start)?;
+        if let Some(ref adapter_path) = cfg.adapter_out {
+            if adapter_path != out_engw_path {
+                write_engl_file(adapter_path, &engl, t_start)?;
+            }
+        }
         return Ok(());
     }
     if let Some(ref adapter_path) = cfg.adapter_out {
@@ -1685,12 +1757,8 @@ pub fn run_train_nli(
     };
     let out_bytes = merged_ce.to_engw(hdr.model_kind);
     let _ = engram_infer::CrossEncoder::from_engw(&out_bytes).context("verify NLI .engw")?;
-    if let Some(parent) = std::path::Path::new(out_engw_path).parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    fs::write(out_engw_path, &out_bytes).with_context(|| format!("write {out_engw_path}"))?;
+    write_file_atomic_private(std::path::Path::new(out_engw_path), &out_bytes)
+        .with_context(|| format!("write {out_engw_path}"))?;
     println!(
         "Saved <30M LoRA NLI model -> {out_engw_path} ({:.2} MiB, quantize_u8={}, total {:.1}s)",
         out_bytes.len() as f64 / (1024.0 * 1024.0),

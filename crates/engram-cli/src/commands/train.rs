@@ -34,13 +34,34 @@ pub fn resolve_train_binary() -> Option<PathBuf> {
     )
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn resolve_train_binary_with(
     env_override: Option<&std::ffi::OsStr>,
     current_exe: Option<&Path>,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
     if let Some(raw) = env_override {
-        if !raw.is_empty() {
+        let non_empty = raw
+            .to_str()
+            .map_or(!raw.is_empty(), |s| !s.trim().is_empty());
+        if non_empty {
             return Some(PathBuf::from(raw));
         }
     }
@@ -48,7 +69,7 @@ fn resolve_train_binary_with(
     if let Some(exe) = current_exe {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join(TRAIN_BIN_NAME);
-            if sibling.is_file() {
+            if is_executable_file(&sibling) {
                 return Some(sibling);
             }
         }
@@ -60,7 +81,7 @@ fn resolve_train_binary_with(
                 continue;
             }
             let candidate = dir.join(TRAIN_BIN_NAME);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -121,6 +142,15 @@ mod tests {
         let path_bin = path_dir.join(TRAIN_BIN_NAME);
         std::fs::write(&sibling_bin, b"stub").unwrap();
         std::fs::write(&path_bin, b"stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&sibling_bin, &path_bin] {
+                let mut perms = std::fs::metadata(p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(p, perms).unwrap();
+            }
+        }
 
         let path_env = std::env::join_paths([&path_dir]).unwrap();
 
@@ -130,8 +160,9 @@ mod tests {
             resolve_train_binary_with(Some(env_bin.as_os_str()), Some(&fake_exe), Some(&path_env));
         assert_eq!(got.as_deref(), Some(env_bin.as_path()));
 
-        // Empty env override is ignored.
-        let got = resolve_train_binary_with(Some(OsStr::new("")), Some(&fake_exe), Some(&path_env));
+        // Empty or whitespace-only env override is ignored.
+        let got =
+            resolve_train_binary_with(Some(OsStr::new("   ")), Some(&fake_exe), Some(&path_env));
         assert_eq!(got.as_deref(), Some(sibling_bin.as_path()));
 
         // 2. Sibling wins over PATH.

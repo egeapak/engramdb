@@ -1,6 +1,6 @@
 # EngramDB Plugin for Cursor
 
-Connects Cursor to EngramDB via MCP, Cursor lifecycle hooks, and an always-apply `.mdc` rule.
+Connects Cursor to EngramDB via MCP and an always-apply `.mdc` rule.
 
 ## Prerequisites
 
@@ -18,7 +18,6 @@ Copy the config files into your project's `.cursor/` directory:
 ```bash
 mkdir -p .cursor/rules
 cp plugins/cursor/mcp.json .cursor/mcp.json
-cp plugins/cursor/hooks.json .cursor/hooks.json
 cp plugins/cursor/rules/engramdb.mdc .cursor/rules/engramdb.mdc
 ```
 
@@ -30,7 +29,7 @@ engramdb init
 
 ### Global (all projects)
 
-Merge `mcp.json` into `~/.cursor/mcp.json` and `hooks.json` into `~/.cursor/hooks.json`. EngramDB hooks are no-ops in directories without an `.engramdb/` store.
+Merge `mcp.json` into `~/.cursor/mcp.json`.
 
 ### Local LoRA training (optional)
 

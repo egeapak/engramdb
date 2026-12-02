@@ -7,7 +7,7 @@ Tech stack: Rust (edition 2021), LanceDB (vector index), ONNX Runtime via `faste
 
 The repo ships **one core binary** (`engramdb`, `crates/engram-cli/src/main.rs`) that does everything — CLI, `serve` for the MCP server, `daemon` for the shared embedding host, `dashboard` for the local web view, `hook` for Claude Code hook handlers, and `train` (which delegates to the optional `engram-train` binary without pulling Burn into `engramdb`). The same binary is what the Claude Code plugin in `.claude-plugin/` and the other harness plugins in `plugins/` wire up.
 
-This is a **Cargo workspace** (`[workspace] members = ["crates/*"]`). The per-layer crates under `crates/` are, in dependency order:
+This is a **Cargo workspace** (`[workspace] members = ["crates/*", "xtask", "tools/engram-train"]`, with `default-members = [".", "crates/*"]`). The per-layer crates under `crates/` are, in dependency order:
 
 - `engram-types` — config + shared domain types (leaf, no heavy deps; `cargo check -p engram-types` is ~seconds).
 - `engram-onnx` — `ort` execution-provider wiring (re-exported as `engramdb::onnx_ep`).
