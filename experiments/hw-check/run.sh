@@ -1,5 +1,7 @@
 #!/bin/bash
 # Cross-hardware check: Burn and ONNX Runtime on the same inputs, same host.
+# Needs the default models staged (experiments/inference-engines/stage_models.sh)
+# and: pip install onnxruntime==1.24.2 tokenizers numpy
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 CACHE="${CACHE:-$HOME/.cache/engramdb/models}"

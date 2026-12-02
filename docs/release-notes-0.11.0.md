@@ -22,10 +22,16 @@ detection, the reranker and the T5 title model. ONNX Runtime, `ort` and
   The vectors agree with ONNX Runtime's up to quantization rounding. To make
   every vector come from the new engine anyway, run
   `engramdb reindex --embeddings-only --force`.
-- **Faster.** On a 4-core x86-64 machine: queries and documents embed about
-  2× faster, the reranker is about 3.7× faster, NLI about 2.3× faster, and a
-  T5 title takes about 76 ms instead of about 380 ms. Memory after load is
-  lower too. Numbers: `docs/contributors/burn-inference.md`.
+- **Faster, on every CPU measured.** On Intel (AMX, AVX-512), AMD (Zen 3,
+  Zen 4, Zen 5) and ARM (Neoverse-N2) servers at 4 threads, against ONNX
+  Runtime 1.24.2 on the same host: a query embeds 1.1–2× faster, a
+  document as fast or up to 1.3× faster, a batch of 16 1.4–2.4× faster; the
+  reranker scores its candidates 2.3–3.5× faster, NLI is up to 1.6× faster
+  (equal on Zen 3), and a T5 title takes a third to an eighth of the time.
+  New int8 kernels for AVX2, AVX-VNNI and ARM (`udot`, `ummla`) made the
+  AVX2 and ARM machines as fast as the AVX-512 ones relative to ONNX
+  Runtime. Memory after load is lower too. Numbers:
+  `docs/contributors/burn-inference.md`.
 
 ## Removed options
 
