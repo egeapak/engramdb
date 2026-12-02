@@ -14,16 +14,14 @@ jobs:
       matrix:
         # Four x64 jobs: the pool mixes Intel (AMX) and AMD (AVX2-only) hosts.
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        run: [1, 2, 3, 4, 5, 6]
+        run: [1, 2, 3, 4]
         exclude:
+          - os: ubuntu-24.04-arm
+            run: 2
           - os: ubuntu-24.04-arm
             run: 3
           - os: ubuntu-24.04-arm
             run: 4
-          - os: ubuntu-24.04-arm
-            run: 5
-          - os: ubuntu-24.04-arm
-            run: 6
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -32,7 +30,7 @@ jobs:
         run: lscpu; nproc
       - name: Linker (the ARM image has none)
         if: runner.arch == 'ARM64'
-        run: sudo apt-get update -q && sudo apt-get install -y -q build-essential
+        run: sudo apt-get update -q && sudo apt-get install -y -q build-essential lld
       - name: Toolchain
         run: |
           command -v rustup || { curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
@@ -50,6 +48,14 @@ jobs:
           P='pip install --break-system-packages'
           $P onnxruntime==1.24.2 tokenizers numpy
           echo "ORT_DYLIB_PATH=$(python3 -c 'import onnxruntime,glob,os;print(glob.glob(os.path.dirname(onnxruntime.__file__)+"/capi/libonnxruntime.so.*")[0])')" >> "$GITHUB_ENV"
+      - name: Burn kernels and stage profile
+        run: |
+          cargo build --release -p engram-burn --examples
+          B=target/release/examples
+          $B/qgemm_bench
+          $B/kernel_bench
+          ENGRAMDB_BURN_PROFILE=1 ITERS=3 ONLY=doc $B/burn_bench 2>/dev/null
+          ENGRAMDB_BURN_PROFILE=1 $B/nli_parity 2>&1 >/dev/null | grep -v loaded
       - name: Embeddings, Rust harness (ONNX Runtime 1.24.2 vs engram-burn)
         working-directory: experiments/inference-engines
         run: |
