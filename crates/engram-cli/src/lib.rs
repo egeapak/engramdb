@@ -357,6 +357,7 @@ fn is_exempt_command(command: &Command) -> bool {
             | Command::Setup(app::SetupArgs { .. })
             | Command::Daemon { .. }
             | Command::Dashboard(app::DashboardArgs { .. })
+            | Command::Train(app::TrainArgs { .. })
     )
 }
 
@@ -1160,6 +1161,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
+        Command::Train(app::TrainArgs { args }) => commands::run_train(&args),
     }
 }
 

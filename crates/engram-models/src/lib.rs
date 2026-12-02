@@ -13,6 +13,8 @@
 //! `embeddings` / `nli` / `title` module paths (and `retrieval::reranker` for
 //! [`rerank`]).
 
+#[cfg(feature = "engw")]
+pub mod custom;
 pub mod embeddings;
 pub mod integrity;
 pub mod nli;

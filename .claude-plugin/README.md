@@ -101,6 +101,8 @@ project's `.engramdb/config.toml`, where `[daemon]` is ignored.
   your approval, and saves only what you accept. Covers the root of this
   project's hierarchy and everything registered under it by default — from a
   worktree, that includes the main checkout and its siblings.
+- **`/engram:train`** — run local, offline LoRA fine-tuning over your indexed
+  projects via `engramdb train` (requires the optional `engram-train` binary).
 
 Use `harvest` to backfill a project whose earlier sessions were never
 captured; use `reflect` at the end of the session you are in.

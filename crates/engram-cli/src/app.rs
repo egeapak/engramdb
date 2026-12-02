@@ -836,6 +836,27 @@ pub enum Command {
 
     /// Interactive review of challenged/stale memories
     Review(ReviewArgs),
+
+    /// Fine-tune local `.engw` models with LoRA (delegates to the optional `engram-train` binary)
+    ///
+    /// Forwards all trailing arguments to `engram-train` (`prepare`, `embed`,
+    /// `rerank`, `nli`, `status`, `activate`, `rollback`). Keeps `engramdb`
+    /// Burn-free while exposing local training under one CLI. Override the
+    /// binary location with `ENGRAM_TRAIN_BIN`.
+    Train(TrainArgs),
+}
+
+// Arguments of `engramdb train`. Trailing var-args with hyphen values enabled
+// so every subcommand and flag reaches `engram-train` untouched.
+#[derive(Args)]
+pub struct TrainArgs {
+    /// Arguments forwarded verbatim to `engram-train`
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "ARGS"
+    )]
+    pub args: Vec<String>,
 }
 
 // Arguments of `engramdb add`. A plain comment, not a doc
@@ -3565,6 +3586,41 @@ mod tests {
                 help.contains(&format!("`{name}`")),
                 "the long description must name `{name}`: {help}"
             );
+        }
+    }
+
+    #[test]
+    fn train_subcommand_forwards_trailing_args_and_flags() {
+        let cli = Cli::try_parse_from([
+            "engramdb",
+            "train",
+            "embed",
+            "--base",
+            "minilm.engw",
+            "--rank",
+            "8",
+            "--lr",
+            "1e-4",
+            "--help",
+        ])
+        .expect("train subcommand should parse");
+        match cli.command {
+            Command::Train(TrainArgs { args }) => {
+                assert_eq!(
+                    args,
+                    vec![
+                        "embed",
+                        "--base",
+                        "minilm.engw",
+                        "--rank",
+                        "8",
+                        "--lr",
+                        "1e-4",
+                        "--help"
+                    ]
+                );
+            }
+            _ => panic!("Expected Train command"),
         }
     }
 }

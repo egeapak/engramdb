@@ -1,0 +1,847 @@
+//! Custom user-trained `.engw` model discovery, SHA-256 verification, and
+//! pure-Rust `engram-infer` providers (`EngwReranker`, `EngwNliProvider`, and
+//! custom `EngwEmbeddingProvider` loader).
+//!
+//! Reads `<custom_models_dir>/manifest.toml` written by `engram-train`. Any
+//! missing file, path traversal attempt, SHA-256 mismatch, or smoke-test
+//! failure logs a `tracing::warn!` and returns `None` so callers fall back
+//! cleanly to stock weights.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{anyhow, bail, Context, Result};
+use async_trait::async_trait;
+use engram_infer::{CrossEncoder, EngwReader, ModelKind, Workspace};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokenizers::{Tokenizer, TruncationParams, TruncationStrategy};
+
+use crate::embeddings::{EmbeddingProvider, EngwEmbeddingProvider};
+use crate::nli::{NliProvider, NliResult};
+use crate::rerank::{RerankScore, Reranker};
+
+const DEFAULT_MAX_TOKENS: usize = 512;
+
+#[derive(Debug, Deserialize)]
+struct CustomManifest {
+    #[serde(default = "default_schema_version")]
+    schema_version: u32,
+    #[serde(default)]
+    roles: BTreeMap<String, RoleManifest>,
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Deserialize)]
+struct RoleManifest {
+    active: Option<String>,
+    #[serde(default)]
+    versions: Vec<VersionEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VersionEntry {
+    id: String,
+    base_model: String,
+    engw_file: String,
+    tokenizer_file: String,
+    sha256: String,
+    #[serde(default)]
+    adapter_file: Option<String>,
+    #[serde(default)]
+    adapter_sha256: Option<String>,
+    #[serde(default = "default_adapter_strength")]
+    adapter_strength: f32,
+}
+
+fn default_adapter_strength() -> f32 {
+    1.0
+}
+
+/// Verified custom `.engw` artifact (plus optional standalone `.engl` LoRA
+/// adapter) resolved from `manifest.toml`, carrying SHA-256-verified bytes to
+/// avoid TOCTOU or double reads.
+#[derive(Debug, Clone)]
+pub struct ResolvedCustomModel {
+    pub version_id: String,
+    pub base_model: String,
+    pub engw_path: PathBuf,
+    pub tokenizer_path: PathBuf,
+    pub sha256: String,
+    pub engw_bytes: Vec<u8>,
+    pub adapter_bytes: Option<Vec<u8>>,
+    pub adapter_sha256: Option<String>,
+    pub adapter_strength: f32,
+}
+
+impl ResolvedCustomModel {
+    /// Stable model identifier for `EmbeddingFingerprint` mismatch detection
+    /// (e.g. `engw/custom/minilm-l6@a1b2c3d4` or `engw/custom/minilm-l6@a1b2c3d4+e5f60708`).
+    pub fn fingerprint_model_id(&self) -> String {
+        let short: String = self.sha256.chars().take(8).collect();
+        if let Some(ref adapter_sha) = self.adapter_sha256 {
+            let ashort: String = adapter_sha.chars().take(8).collect();
+            format!("engw/custom/{}@{short}+{ashort}", self.base_model)
+        } else {
+            format!("engw/custom/{}@{short}", self.base_model)
+        }
+    }
+}
+
+/// Resolves `<global_data_dir>/models/custom`, overridable via `ENGRAMDB_CUSTOM_MODELS_DIR`.
+pub fn custom_models_dir() -> Result<PathBuf> {
+    if let Ok(v) = std::env::var("ENGRAMDB_CUSTOM_MODELS_DIR") {
+        if !v.trim().is_empty() {
+            return Ok(PathBuf::from(v));
+        }
+    }
+    Ok(engram_storage::paths::global_data_dir()?
+        .join("models")
+        .join("custom"))
+}
+
+fn safe_subpath(dir: &Path, rel: &str) -> Result<PathBuf> {
+    let p = Path::new(rel);
+    if rel.is_empty() || p.is_absolute() {
+        bail!("custom manifest path '{rel}' must be relative");
+    }
+    let mut cur = dir.to_path_buf();
+    for c in p.components() {
+        match c {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        bail!(
+                            "custom manifest path '{rel}' traverses a symlink at {}",
+                            cur.display()
+                        );
+                    }
+                }
+            }
+            _ => bail!("custom manifest path '{rel}' contains disallowed component"),
+        }
+    }
+    Ok(cur)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Resolves and SHA-256-verifies the active custom model for `role` (`"embed"`,
+/// `"rerank"`, or `"nli"`) in `dir`. Returns `None` (logging a warning on
+/// corruption) so callers always fall back safely to stock weights.
+pub fn resolve_active_custom_model_in(dir: &Path, role: &str) -> Option<ResolvedCustomModel> {
+    let manifest_path = dir.join("manifest.toml");
+    if !manifest_path.is_file() {
+        return None;
+    }
+    let raw = match fs::read_to_string(&manifest_path) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(
+                path = %manifest_path.display(),
+                error = %e,
+                "Failed to read custom model manifest; falling back to stock weights"
+            );
+            return None;
+        }
+    };
+    let manifest: CustomManifest = match toml::from_str(&raw) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(
+                path = %manifest_path.display(),
+                error = %e,
+                "Failed to parse custom model manifest; falling back to stock weights"
+            );
+            return None;
+        }
+    };
+    if manifest.schema_version != 1 {
+        tracing::warn!(
+            schema_version = manifest.schema_version,
+            "Unsupported custom model manifest schema_version; falling back to stock weights"
+        );
+        return None;
+    }
+    let rm = manifest.roles.get(role)?;
+    let active_id = rm.active.as_deref()?;
+    let Some(entry) = rm.versions.iter().find(|v| v.id == active_id) else {
+        tracing::warn!(
+            role,
+            active_id,
+            "Active custom model version missing from manifest; falling back to stock weights"
+        );
+        return None;
+    };
+
+    let engw_path = match safe_subpath(dir, &entry.engw_file) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(role, error = %e, "Invalid custom .engw path; falling back to stock");
+            return None;
+        }
+    };
+    let tokenizer_path = match safe_subpath(dir, &entry.tokenizer_file) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(role, error = %e, "Invalid custom tokenizer path; falling back to stock");
+            return None;
+        }
+    };
+    if !tokenizer_path.is_file() {
+        tracing::warn!(
+            role,
+            path = %tokenizer_path.display(),
+            "Custom tokenizer missing; falling back to stock"
+        );
+        return None;
+    }
+    let engw_bytes = match fs::read(&engw_path) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(
+                role,
+                path = %engw_path.display(),
+                error = %e,
+                "Failed to read custom .engw; falling back to stock"
+            );
+            return None;
+        }
+    };
+    let actual_sha = sha256_hex(&engw_bytes);
+    if !actual_sha.eq_ignore_ascii_case(&entry.sha256) {
+        tracing::warn!(
+            role,
+            expected = %entry.sha256,
+            actual = %actual_sha,
+            "Custom .engw SHA-256 mismatch; falling back to stock weights"
+        );
+        return None;
+    }
+
+    let (adapter_bytes, adapter_sha256) = if let Some(ref adapter_rel) = entry.adapter_file {
+        if !entry.adapter_strength.is_finite() {
+            tracing::warn!(
+                role,
+                strength = entry.adapter_strength,
+                "Non-finite custom adapter_strength; falling back to stock weights"
+            );
+            return None;
+        }
+        let Some(ref expected_adapter_sha) = entry.adapter_sha256 else {
+            tracing::warn!(
+                role,
+                "Custom manifest entry has adapter_file without adapter_sha256; falling back to stock"
+            );
+            return None;
+        };
+        let adapter_path = match safe_subpath(dir, adapter_rel) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(role, error = %e, "Invalid custom .engl path; falling back to stock");
+                return None;
+            }
+        };
+        let bytes = match fs::read(&adapter_path) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(
+                    role,
+                    path = %adapter_path.display(),
+                    error = %e,
+                    "Failed to read custom .engl; falling back to stock"
+                );
+                return None;
+            }
+        };
+        let actual_adapter_sha = sha256_hex(&bytes);
+        if !actual_adapter_sha.eq_ignore_ascii_case(expected_adapter_sha) {
+            tracing::warn!(
+                role,
+                expected = %expected_adapter_sha,
+                actual = %actual_adapter_sha,
+                "Custom .engl SHA-256 mismatch; falling back to stock weights"
+            );
+            return None;
+        }
+        (Some(bytes), Some(expected_adapter_sha.clone()))
+    } else {
+        (None, None)
+    };
+
+    Some(ResolvedCustomModel {
+        version_id: entry.id.clone(),
+        base_model: entry.base_model.clone(),
+        engw_path,
+        tokenizer_path,
+        sha256: entry.sha256.clone(),
+        engw_bytes,
+        adapter_bytes,
+        adapter_sha256,
+        adapter_strength: entry.adapter_strength,
+    })
+}
+
+/// Resolves the active custom model for `role` from the default `custom_models_dir()`.
+pub fn resolve_active_custom_model(role: &str) -> Option<ResolvedCustomModel> {
+    let dir = custom_models_dir().ok()?;
+    resolve_active_custom_model_in(&dir, role)
+}
+
+/// Loads the active custom embedding `.engw` (plus optional `.engl` LoRA adapter)
+/// from `dir`, runs a 1-input finite/unit-norm smoke check, and returns an
+/// [`EngwEmbeddingProvider`] whose `model_name()` is `"engw/custom/<base>@<sha8>"`
+/// (or `+adapter8` when adapted, triggering automatic `EmbeddingFingerprint`
+/// mismatch detection when switching vector spaces).
+pub async fn load_custom_embedding_provider_in(dir: &Path) -> Option<EngwEmbeddingProvider> {
+    let resolved = resolve_active_custom_model_in(dir, "embed")?;
+    let model_id = resolved.fingerprint_model_id();
+    let tok_bytes = match fs::read(&resolved.tokenizer_path) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(
+                version = %resolved.version_id,
+                error = %e,
+                "Failed to read custom embed tokenizer; falling back to stock"
+            );
+            return None;
+        }
+    };
+    let provider = match EngwEmbeddingProvider::from_engw_with_lora_bytes(
+        &resolved.engw_bytes,
+        resolved.adapter_bytes.as_deref(),
+        resolved.adapter_strength,
+        &tok_bytes,
+        model_id,
+        DEFAULT_MAX_TOKENS,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(
+                version = %resolved.version_id,
+                error = %e,
+                "Failed to load custom embed .engw; falling back to stock"
+            );
+            return None;
+        }
+    };
+    // Smoke-check 1 embedding for finite, non-zero unit-norm output.
+    match provider.embed("smoke check").await {
+        Ok(vec) => {
+            let norm_sq: f32 = vec.iter().map(|x| x * x).sum();
+            if !vec.is_empty() && vec.iter().all(|x| x.is_finite()) && norm_sq > 0.25 {
+                Some(provider)
+            } else {
+                tracing::warn!(
+                    version = %resolved.version_id,
+                    norm_sq,
+                    "Custom embed .engw failed smoke check (non-finite/zero); falling back to stock"
+                );
+                None
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                version = %resolved.version_id,
+                error = %e,
+                "Custom embed .engw failed smoke check; falling back to stock"
+            );
+            None
+        }
+    }
+}
+
+/// Pure-Rust `engram-infer` cross-encoder reranker (`#![forbid(unsafe_code)]` kernel).
+pub struct EngwReranker {
+    ce: Arc<CrossEncoder>,
+    tokenizer: Arc<Tokenizer>,
+    model_kind: ModelKind,
+}
+
+impl EngwReranker {
+    pub fn from_files(engw_path: &Path, tokenizer_path: &Path) -> Result<Self> {
+        let bytes = fs::read(engw_path).with_context(|| format!("read {}", engw_path.display()))?;
+        let tok_bytes = fs::read(tokenizer_path)
+            .with_context(|| format!("read {}", tokenizer_path.display()))?;
+        Self::from_engw_bytes(&bytes, &tok_bytes)
+    }
+
+    pub fn from_engw_bytes(engw_bytes: &[u8], tokenizer_bytes: &[u8]) -> Result<Self> {
+        Self::from_engw_with_lora_bytes(engw_bytes, None, 1.0, tokenizer_bytes)
+    }
+
+    pub fn from_engw_with_lora_bytes(
+        engw_bytes: &[u8],
+        lora_bytes: Option<&[u8]>,
+        strength: f32,
+        tokenizer_bytes: &[u8],
+    ) -> Result<Self> {
+        let hdr = EngwReader::parse(engw_bytes)
+            .context("parse reranker .engw header")?
+            .header();
+        if !matches!(hdr.model_kind, ModelKind::Bert | ModelKind::JinaBert) {
+            bail!(
+                "EngwReranker supports Bert/JinaBert cross-encoders, got {:?}",
+                hdr.model_kind
+            );
+        }
+        let ce = if let Some(lb) = lora_bytes {
+            CrossEncoder::from_engw_with_lora(engw_bytes, lb, strength)
+                .context("load reranker .engw + .engl")?
+        } else {
+            CrossEncoder::from_engw(engw_bytes).context("load reranker .engw")?
+        };
+        if ce.head.num_labels != 1 {
+            bail!(
+                "EngwReranker requires 1-logit CrossEncoder, got num_labels={}",
+                ce.head.num_labels
+            );
+        }
+        let max_len = ce
+            .encoder
+            .position_embeddings
+            .as_ref()
+            .map_or(DEFAULT_MAX_TOKENS, |p| p.rows().min(DEFAULT_MAX_TOKENS));
+        let mut tok = Tokenizer::from_bytes(tokenizer_bytes)
+            .map_err(|e| anyhow!("parse reranker tokenizer: {e}"))?;
+        tok.with_padding(None);
+        tok.with_truncation(Some(TruncationParams {
+            max_length: max_len,
+            strategy: TruncationStrategy::LongestFirst,
+            ..Default::default()
+        }))
+        .map_err(|e| anyhow!("configure truncation: {e}"))?;
+        Ok(Self {
+            ce: Arc::new(ce),
+            tokenizer: Arc::new(tok),
+            model_kind: hdr.model_kind,
+        })
+    }
+
+    /// Loads the active custom reranker from `dir` using the verified bytes and
+    /// runs a finite-output smoke check (with safe `None` fallback).
+    pub fn try_load_custom_in(dir: &Path) -> Option<Arc<dyn Reranker>> {
+        let resolved = resolve_active_custom_model_in(dir, "rerank")?;
+        let tok_bytes = fs::read(&resolved.tokenizer_path).ok()?;
+        match Self::from_engw_with_lora_bytes(
+            &resolved.engw_bytes,
+            resolved.adapter_bytes.as_deref(),
+            resolved.adapter_strength,
+            &tok_bytes,
+        ) {
+            Ok(r) => {
+                let mut ws = Workspace::default();
+                let ok = encode_pair_checked(&r.ce, &r.tokenizer, "smoke", "check")
+                    .map(|(ids, types)| {
+                        let alibi = matches!(r.model_kind, ModelKind::JinaBert).then(|| {
+                            engram_infer::alibi_bias(r.ce.encoder.config.num_heads, ids.len())
+                        });
+                        r.ce.rerank_logit(&ids, Some(&types), alibi.as_deref(), &mut ws)
+                            .is_finite()
+                    })
+                    .unwrap_or(false);
+                if ok {
+                    Some(Arc::new(r))
+                } else {
+                    tracing::warn!(
+                        version = %resolved.version_id,
+                        "Custom rerank .engw failed smoke check; falling back to stock"
+                    );
+                    None
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    version = %resolved.version_id,
+                    error = %e,
+                    "Failed to load custom rerank .engw; falling back to stock"
+                );
+                None
+            }
+        }
+    }
+
+    pub fn try_load_custom() -> Option<Arc<dyn Reranker>> {
+        let dir = custom_models_dir().ok()?;
+        Self::try_load_custom_in(&dir)
+    }
+}
+
+#[async_trait]
+impl Reranker for EngwReranker {
+    async fn rerank(&self, query: &str, documents: &[String]) -> Result<Vec<RerankScore>> {
+        if documents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ce = Arc::clone(&self.ce);
+        let tok = Arc::clone(&self.tokenizer);
+        let kind = self.model_kind;
+        let q = query.to_string();
+        let docs = documents.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut ws = Workspace::default();
+            let mut scores = Vec::with_capacity(docs.len());
+            for (index, doc) in docs.iter().enumerate() {
+                let (ids, types) = encode_pair_checked(&ce, &tok, &q, doc)?;
+                let alibi = matches!(kind, ModelKind::JinaBert)
+                    .then(|| engram_infer::alibi_bias(ce.encoder.config.num_heads, ids.len()));
+                let score = ce.rerank_logit(&ids, Some(&types), alibi.as_deref(), &mut ws);
+                scores.push(RerankScore { index, score });
+            }
+            Ok(scores)
+        })
+        .await
+        .context("EngwReranker task panicked")?
+    }
+}
+
+/// Pure-Rust `engram-infer` 3-class NLI contradiction detector.
+pub struct EngwNliProvider {
+    ce: Arc<CrossEncoder>,
+    tokenizer: Arc<Tokenizer>,
+    model_kind: ModelKind,
+}
+
+impl EngwNliProvider {
+    pub fn from_files(engw_path: &Path, tokenizer_path: &Path) -> Result<Self> {
+        let bytes = fs::read(engw_path).with_context(|| format!("read {}", engw_path.display()))?;
+        let tok_bytes = fs::read(tokenizer_path)
+            .with_context(|| format!("read {}", tokenizer_path.display()))?;
+        Self::from_engw_bytes(&bytes, &tok_bytes)
+    }
+
+    pub fn from_engw_bytes(engw_bytes: &[u8], tokenizer_bytes: &[u8]) -> Result<Self> {
+        Self::from_engw_with_lora_bytes(engw_bytes, None, 1.0, tokenizer_bytes)
+    }
+
+    pub fn from_engw_with_lora_bytes(
+        engw_bytes: &[u8],
+        lora_bytes: Option<&[u8]>,
+        strength: f32,
+        tokenizer_bytes: &[u8],
+    ) -> Result<Self> {
+        let hdr = EngwReader::parse(engw_bytes)
+            .context("parse NLI .engw header")?
+            .header();
+        if !matches!(hdr.model_kind, ModelKind::Bert | ModelKind::JinaBert) {
+            bail!(
+                "EngwNliProvider supports Bert/JinaBert cross-encoders, got {:?}",
+                hdr.model_kind
+            );
+        }
+        let ce = if let Some(lb) = lora_bytes {
+            CrossEncoder::from_engw_with_lora(engw_bytes, lb, strength)
+                .context("load NLI .engw + .engl")?
+        } else {
+            CrossEncoder::from_engw(engw_bytes).context("load NLI .engw")?
+        };
+        if ce.head.num_labels != 3 {
+            bail!(
+                "EngwNliProvider requires 3-class CrossEncoder, got num_labels={}",
+                ce.head.num_labels
+            );
+        }
+        let max_len = ce
+            .encoder
+            .position_embeddings
+            .as_ref()
+            .map_or(DEFAULT_MAX_TOKENS, |p| p.rows().min(DEFAULT_MAX_TOKENS));
+        let mut tok = Tokenizer::from_bytes(tokenizer_bytes)
+            .map_err(|e| anyhow!("parse NLI tokenizer: {e}"))?;
+        tok.with_padding(None);
+        tok.with_truncation(Some(TruncationParams {
+            max_length: max_len,
+            strategy: TruncationStrategy::LongestFirst,
+            ..Default::default()
+        }))
+        .map_err(|e| anyhow!("configure truncation: {e}"))?;
+        Ok(Self {
+            ce: Arc::new(ce),
+            tokenizer: Arc::new(tok),
+            model_kind: hdr.model_kind,
+        })
+    }
+
+    pub fn try_load_custom_in(dir: &Path) -> Option<Arc<dyn NliProvider>> {
+        let resolved = resolve_active_custom_model_in(dir, "nli")?;
+        let tok_bytes = fs::read(&resolved.tokenizer_path).ok()?;
+        match Self::from_engw_with_lora_bytes(
+            &resolved.engw_bytes,
+            resolved.adapter_bytes.as_deref(),
+            resolved.adapter_strength,
+            &tok_bytes,
+        ) {
+            Ok(p) => {
+                let mut ws = Workspace::default();
+                let ok = encode_pair_checked(&p.ce, &p.tokenizer, "smoke", "check")
+                    .map(|(ids, types)| {
+                        let alibi = matches!(p.model_kind, ModelKind::JinaBert).then(|| {
+                            engram_infer::alibi_bias(p.ce.encoder.config.num_heads, ids.len())
+                        });
+                        let probs =
+                            p.ce.nli_probs(&ids, Some(&types), alibi.as_deref(), &mut ws);
+                        probs.iter().all(|x| x.is_finite())
+                    })
+                    .unwrap_or(false);
+                if ok {
+                    Some(Arc::new(p))
+                } else {
+                    tracing::warn!(
+                        version = %resolved.version_id,
+                        "Custom NLI .engw failed smoke check; falling back to stock"
+                    );
+                    None
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    version = %resolved.version_id,
+                    error = %e,
+                    "Failed to load custom NLI .engw; falling back to stock"
+                );
+                None
+            }
+        }
+    }
+
+    pub fn try_load_custom() -> Option<Arc<dyn NliProvider>> {
+        let dir = custom_models_dir().ok()?;
+        Self::try_load_custom_in(&dir)
+    }
+}
+
+#[async_trait]
+impl NliProvider for EngwNliProvider {
+    async fn classify(&self, premise: &str, hypothesis: &str) -> Result<NliResult> {
+        let mut out = self.classify_batch(&[(premise, hypothesis)]).await?;
+        out.pop().context("empty NLI batch result")
+    }
+
+    async fn classify_batch(&self, pairs: &[(&str, &str)]) -> Result<Vec<NliResult>> {
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ce = Arc::clone(&self.ce);
+        let tok = Arc::clone(&self.tokenizer);
+        let kind = self.model_kind;
+        let owned: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(p, h)| ((*p).to_string(), (*h).to_string()))
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let mut ws = Workspace::default();
+            let mut results = Vec::with_capacity(owned.len());
+            for (premise, hypothesis) in &owned {
+                let (ids, types) = encode_pair_checked(&ce, &tok, premise, hypothesis)?;
+                let alibi = matches!(kind, ModelKind::JinaBert)
+                    .then(|| engram_infer::alibi_bias(ce.encoder.config.num_heads, ids.len()));
+                // CrossEncoder::nli_probs returns [contradiction, entailment, neutral].
+                let probs = ce.nli_probs(&ids, Some(&types), alibi.as_deref(), &mut ws);
+                results.push(NliResult::from_probs(probs[1], probs[2], probs[0]));
+            }
+            Ok(results)
+        })
+        .await
+        .context("EngwNliProvider task panicked")?
+    }
+}
+
+fn encode_pair_checked(
+    ce: &CrossEncoder,
+    tok: &Tokenizer,
+    a: &str,
+    b: &str,
+) -> Result<(Vec<usize>, Vec<usize>)> {
+    let enc = tok
+        .encode((a, b), true)
+        .map_err(|e| anyhow!("tokenize pair failed: {e}"))?;
+    let vocab_size = ce.encoder.word_embeddings.rows();
+    let type_rows = ce.encoder.token_type_embeddings.as_ref().map(|t| t.rows());
+    let pos_rows = ce.encoder.position_embeddings.as_ref().map(|p| p.rows());
+
+    let mut ids = Vec::with_capacity(enc.len());
+    let mut types = Vec::with_capacity(enc.len());
+    for ((&id, &ty), &m) in enc
+        .get_ids()
+        .iter()
+        .zip(enc.get_type_ids().iter())
+        .zip(enc.get_attention_mask().iter())
+    {
+        if m != 0 {
+            let uid = id as usize;
+            let uty = ty as usize;
+            if uid >= vocab_size {
+                bail!("token id {uid} >= vocab {vocab_size}");
+            }
+            if let Some(tr) = type_rows {
+                if uty >= tr {
+                    bail!("token type {uty} >= type_rows {tr}");
+                }
+            }
+            ids.push(uid);
+            types.push(uty);
+        }
+    }
+    if ids.is_empty() {
+        ids.push(0);
+        types.push(0);
+    }
+    if let Some(pr) = pos_rows {
+        if ids.len() > pr {
+            bail!("seq len {} > pos_rows {pr}", ids.len());
+        }
+    }
+    Ok((ids, types))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engram_infer::{
+        Activation, ClassifierHead, EmbeddingTable, Encoder, EncoderConfig, EncoderLayer, Linear,
+        NormKind, NormWeights,
+    };
+
+    const TINY_TOK_JSON: &str = r#"{
+      "version": "1.0",
+      "truncation": null,
+      "padding": null,
+      "added_tokens": [],
+      "normalizer": null,
+      "pre_tokenizer": {"type": "Whitespace"},
+      "post_processor": null,
+      "decoder": null,
+      "model": {
+        "type": "WordLevel",
+        "vocab": {"[UNK]": 0, "hello": 1, "world": 2, "rust": 3, "smoke": 4, "check": 5},
+        "unk_token": "[UNK]"
+      }
+    }"#;
+
+    fn tiny_encoder() -> Encoder {
+        let cfg = EncoderConfig {
+            hidden_size: 8,
+            num_heads: 2,
+            intermediate_size: 16,
+            norm: NormKind::LayerNorm { eps: 1e-12 },
+            activation: Activation::Gelu,
+        };
+        Encoder {
+            config: cfg,
+            word_embeddings: EmbeddingTable::new_f32(8, vec![0.1; 16 * 8]),
+            position_embeddings: Some(EmbeddingTable::new_f32(8, vec![0.01; 16 * 8])),
+            token_type_embeddings: Some(EmbeddingTable::new_f32(8, vec![0.0; 2 * 8])),
+            emb_norm: Some(NormWeights {
+                gamma: vec![1.0; 8],
+                beta: vec![0.0; 8],
+            }),
+            layers: vec![EncoderLayer {
+                query: Linear::new_f32(8, 8, vec![0.05; 64], Some(vec![0.0; 8])),
+                key: Linear::new_f32(8, 8, vec![0.05; 64], Some(vec![0.0; 8])),
+                value: Linear::new_f32(8, 8, vec![0.05; 64], Some(vec![0.0; 8])),
+                attn_out: Linear::new_f32(8, 8, vec![0.05; 64], Some(vec![0.0; 8])),
+                attn_norm: NormWeights {
+                    gamma: vec![1.0; 8],
+                    beta: vec![0.0; 8],
+                },
+                ffn_up: Linear::new_f32(8, 16, vec![0.05; 128], Some(vec![0.0; 16])),
+                ffn_down: Linear::new_f32(16, 8, vec![0.05; 128], Some(vec![0.0; 8])),
+                ffn_norm: NormWeights {
+                    gamma: vec![1.0; 8],
+                    beta: vec![0.0; 8],
+                },
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_manifest_resolves_verifies_sha_and_runs_rerank_and_nli() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+
+        // 1. Register a 1-logit reranker and a 3-class NLI CrossEncoder in manifest.toml.
+        let rerank_ce = CrossEncoder {
+            encoder: tiny_encoder(),
+            head: ClassifierHead::new(
+                None,
+                Linear::new_f32(8, 1, vec![0.1; 8], Some(vec![0.2])),
+                1,
+            ),
+        };
+        let rerank_bytes = rerank_ce.to_engw(ModelKind::Bert);
+        let rerank_sha = sha256_hex(&rerank_bytes);
+        fs::create_dir_all(dir.join("rerank/v1")).unwrap();
+        fs::write(dir.join("rerank/v1/model.engw"), &rerank_bytes).unwrap();
+        fs::write(dir.join("rerank/v1/tokenizer.json"), TINY_TOK_JSON).unwrap();
+
+        let nli_ce = CrossEncoder {
+            encoder: tiny_encoder(),
+            head: ClassifierHead::new(
+                None,
+                Linear::new_f32(8, 3, vec![0.1; 24], Some(vec![0.1, 0.2, -0.1])),
+                3,
+            ),
+        };
+        let nli_bytes = nli_ce.to_engw(ModelKind::Bert);
+        let nli_sha = sha256_hex(&nli_bytes);
+        fs::create_dir_all(dir.join("nli/v1")).unwrap();
+        fs::write(dir.join("nli/v1/model.engw"), &nli_bytes).unwrap();
+        fs::write(dir.join("nli/v1/tokenizer.json"), TINY_TOK_JSON).unwrap();
+
+        let manifest_toml = format!(
+            r#"
+schema_version = 1
+
+[roles.rerank]
+active = "v1"
+[[roles.rerank.versions]]
+id = "v1"
+base_model = "ms-marco-minilm-l6"
+engw_file = "rerank/v1/model.engw"
+tokenizer_file = "rerank/v1/tokenizer.json"
+sha256 = "{rerank_sha}"
+
+[roles.nli]
+active = "v1"
+[[roles.nli.versions]]
+id = "v1"
+base_model = "nli-minilm-l6"
+engw_file = "nli/v1/model.engw"
+tokenizer_file = "nli/v1/tokenizer.json"
+sha256 = "{nli_sha}"
+"#
+        );
+        fs::write(dir.join("manifest.toml"), manifest_toml).unwrap();
+
+        let reranker = EngwReranker::try_load_custom_in(dir).expect("load custom reranker");
+        let scores = reranker
+            .rerank("hello", &["world".into(), "rust".into()])
+            .await
+            .unwrap();
+        assert_eq!(scores.len(), 2);
+        assert!(scores.iter().all(|s| s.score.is_finite()));
+
+        let nli = EngwNliProvider::try_load_custom_in(dir).expect("load custom NLI");
+        let res = nli.classify("hello rust", "world").await.unwrap();
+        let sum = res.entailment + res.neutral + res.contradiction;
+        assert!((sum - 1.0).abs() < 1e-4);
+
+        // Corrupting the .engw triggers SHA-256 mismatch -> safe None fallback.
+        fs::write(dir.join("rerank/v1/model.engw"), b"corrupted").unwrap();
+        assert!(EngwReranker::try_load_custom_in(dir).is_none());
+    }
+}

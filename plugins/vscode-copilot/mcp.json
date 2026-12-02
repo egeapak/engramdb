@@ -1,0 +1,9 @@
+{
+  "servers": {
+    "engramdb": {
+      "type": "stdio",
+      "command": "engramdb",
+      "args": ["serve", "--dir", "${workspaceFolder}"]
+    }
+  }
+}

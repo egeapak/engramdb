@@ -1,0 +1,22 @@
+[package]
+name = "engram-infer"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+description = "Zero-runtime pure-Rust transformer inference with fearless_simd kernels"
+repository = "https://github.com/egeapak/engramdb"
+
+[lib]
+name = "engram_infer"
+path = "src/lib.rs"
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]
+
+[dependencies]
+fearless_simd = "1.2.0"
+rayon = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

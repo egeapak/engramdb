@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "engramdb hook session-start --dir ."
+      }
+    ],
+    "beforeSubmitPrompt": [
+      {
+        "command": "engramdb hook user-prompt-submit --dir ."
+      }
+    ],
+    "beforeReadFile": [
+      {
+        "command": "engramdb hook pre-tool-use --dir ."
+      }
+    ],
+    "afterFileEdit": [
+      {
+        "command": "engramdb hook post-tool-use --dir ."
+      }
+    ],
+    "afterShellExecution": [
+      {
+        "command": "engramdb hook post-tool-use --dir ."
+      }
+    ],
+    "stop": [
+      {
+        "command": "engramdb hook session-end --dir ."
+      }
+    ]
+  }
+}

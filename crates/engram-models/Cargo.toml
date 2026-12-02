@@ -19,6 +19,9 @@ onnxruntime = ["dep:fastembed", "dep:ort", "dep:engram-onnx", "dep:tokenizers", 
 # The `engram-burn` engine for the uint8 MiniLM embedding models
 # (`[embeddings].backend = "burn"`): Rust kernels, no ONNX Runtime.
 burn = ["dep:engram-burn", "dep:hf-hub"]
+# Zero-runtime, `#![forbid(unsafe_code)]` `engram-infer` engine reading `.engw`
+# weights (converting cached ONNX on first use if needed).
+engw = ["dep:engram-infer", "dep:tokenizers", "dep:hf-hub", "dep:toml"]
 # Ollama embedding backend via `reqwest`. Disable for pure offline ONNX.
 ollama = ["reqwest"]
 # ORT execution-provider flags, forwarded to engram-onnx + ort. Imply the
@@ -39,6 +42,7 @@ engram-storage = { path = "../engram-storage" }
 # Without `fp32-reference`: EngramDB runs only the uint8 models (see that
 # feature in engram-burn).
 engram-burn = { path = "../engram-burn", optional = true, default-features = false }
+engram-infer = { path = "../engram-infer", optional = true }
 
 # ONNX Runtime stack, optional under `onnxruntime` (default). A
 # `--no-default-features` build excludes both.
@@ -51,10 +55,9 @@ fastembed = { version = "7.5", default-features = false, features = ["hf-hub-rus
 # `ureq` has a TLS backend (`tls_config(..)` only exists with one). See the
 # longer note in `crates/engram-onnx/Cargo.toml`.
 ort = { workspace = true, features = ["ndarray", "std", "tls-rustls"], optional = true }
-# `tokenizers`, `hf-hub` and `ndarray` are used only by the
-# `onnxruntime`-gated loaders (embeddings override, reranker, NLI, T5) to
-# tokenize, fetch models and shape tensors, so they are optional under that
-# feature: an Ollama-only build compiles none of them.
+# `tokenizers`, `hf-hub` and `ndarray` are optional and enabled only by the
+# model backends that need them (`onnxruntime`, `burn`, `engw`): an Ollama-only
+# build compiles none of them.
 # Kept in lockstep with what `fastembed` requires (`^0.23.2` as of 7.5). A newer major
 # here does NOT unify, so the workspace would build `tokenizers` — and its
 # `onig`/`onig_sys` C dependency — twice for no gain. Bump this only when
@@ -65,6 +68,7 @@ ndarray = { version = "0.17", default-features = false, optional = true }
 reqwest = { workspace = true, optional = true }
 
 serde.workspace = true
+toml = { workspace = true, optional = true }
 # SHA-256 of built-in model files (`integrity`).
 sha2.workspace = true
 

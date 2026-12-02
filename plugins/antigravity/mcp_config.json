@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "engramdb": {
+      "command": "engramdb",
+      "args": ["serve", "--dir", "."],
+      "env": {}
+    }
+  }
+}

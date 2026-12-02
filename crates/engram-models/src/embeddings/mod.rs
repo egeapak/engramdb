@@ -6,6 +6,8 @@
 #[cfg(feature = "burn")]
 mod burn;
 mod chunking;
+#[cfg(feature = "engw")]
+mod engw;
 #[cfg(feature = "ollama")]
 mod ollama;
 #[cfg(feature = "onnxruntime")]
@@ -18,6 +20,11 @@ pub use burn::{
     BURN_ALL_MINILM_L6_U8,
 };
 pub use chunking::chunk_text;
+#[cfg(feature = "engw")]
+pub use engw::{
+    EngwEmbeddingProvider, EngwModelSpec, ALL_ENGW_EMBEDDING_SPECS, ENGW_ALL_MINILM_L12_U8,
+    ENGW_ALL_MINILM_L6_U8,
+};
 #[cfg(feature = "ollama")]
 pub use ollama::{
     OllamaModelSpec, OllamaProvider, ALL_MINILM, MXBAI_EMBED_LARGE, NOMIC_EMBED_TEXT,
