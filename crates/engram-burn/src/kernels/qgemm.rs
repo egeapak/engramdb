@@ -78,6 +78,8 @@ impl Isa {
             Some("neon") => Self::Neon,
             #[cfg(target_arch = "aarch64")]
             Some("dotprod") if Self::available().contains(&Self::NeonDot) => Self::NeonDot,
+            #[cfg(target_arch = "aarch64")]
+            Some("i8mm") if Self::available().contains(&Self::NeonI8mm) => Self::NeonI8mm,
             #[cfg(target_arch = "x86_64")]
             Some("avx2") if Self::available().contains(&Self::Avx2) => Self::Avx2,
             #[cfg(target_arch = "x86_64")]

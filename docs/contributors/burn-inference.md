@@ -52,7 +52,7 @@ own vectors differ between batch sizes (see "Agreement" below).
   (`ummla`, through `asm!` because its intrinsic is unstable), the dot
   product (`udot`, `vdotq_laneq_u32`) and plain NEON. The fastest one the
   CPU supports is chosen once; `ENGRAMDB_BURN_ISA` forces a lower one:
-  `scalar`, `avx2`, `avxvnni`, `vnni`, `neon` or `dotprod` (`scalar` and
+  `scalar`, `avx2`, `avxvnni`, `vnni`, `neon`, `dotprod` or `i8mm` (`scalar` and
   `avx2` apply to the float kernels on x86-64 too). AMX needs Linux's
   `arch_prctl(ARCH_REQ_XCOMP_PERM)`; without it the engine uses VNNI.
   Every kernel gives the same integers, and the tests check each one the

@@ -592,6 +592,55 @@ mod tests {
         }
     }
 
+    /// In-place ALiBi gives exactly what the same values read from a bias
+    /// matrix give, on the tiled path (d = 32, 64) and the plain one
+    /// (d = 4), with and without a causal mask.
+    #[test]
+    fn alibi_in_place_equals_the_bias_matrix() {
+        for &(n, d) in &[(5usize, 4usize), (37, 32), (70, 64)] {
+            let f = |len: usize, seed: usize| -> Vec<f32> {
+                (0..len)
+                    .map(|i| (((i * 31 + seed * 17) % 23) as f32 - 11.0) / 7.0)
+                    .collect()
+            };
+            let (q, k, v) = (f(n * d, 1), f(n * d, 2), f(n * d, 3));
+            let slope = -0.0625f32;
+            let mut matrix = vec![0f32; n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    matrix[i * n + j] = slope * i.abs_diff(j) as f32;
+                }
+            }
+            for causal in [None, Some(3)] {
+                let run = |bias: Option<&[f32]>, alibi: Option<f32>| {
+                    let a = Head {
+                        q: &q,
+                        q_stride: d,
+                        k: &k,
+                        v: &v,
+                        kv_stride: d,
+                        off: 0,
+                        d,
+                        nq: n,
+                        nk: n,
+                        div: 2.0,
+                        bias,
+                        alibi,
+                        causal,
+                        out_stride: d,
+                    };
+                    let mut out = vec![0f32; n * d];
+                    let mut scratch = vec![0f32; general_scratch_len(d, n)];
+                    unsafe { head_general(&a, &mut scratch, out.as_mut_ptr()) };
+                    out
+                };
+                let want = run(Some(&matrix), None);
+                let got = run(None, Some(slope));
+                assert_eq!(got, want, "n {n}, d {d}, causal {causal:?}");
+            }
+        }
+    }
+
     #[test]
     fn general_head_matches_a_plain_reference() {
         for &(nq, nk, d, heads) in &[(3usize, 6usize, 4usize, 2usize), (22, 22, 32, 12)] {
