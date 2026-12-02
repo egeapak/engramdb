@@ -40,6 +40,11 @@ pub enum Isa {
     Scalar,
     #[cfg(target_arch = "x86_64")]
     Avx2,
+    /// The 256-bit VEX form of VNNI (`vpdpbusd ymm`), on CPUs that have it
+    /// without AVX-512 (Intel Alder Lake and later client cores). Same
+    /// weight layout and sign flip as `Avx512Vnni`.
+    #[cfg(target_arch = "x86_64")]
+    AvxVnni,
     #[cfg(target_arch = "x86_64")]
     Avx512Vnni,
     /// Intel AMX tile multiplies (`tdpbusd`). Same weight layout as
@@ -61,6 +66,8 @@ impl Isa {
             #[cfg(target_arch = "x86_64")]
             Some("avx2") if Self::available().contains(&Self::Avx2) => Self::Avx2,
             #[cfg(target_arch = "x86_64")]
+            Some("avxvnni") if Self::available().contains(&Self::AvxVnni) => Self::AvxVnni,
+            #[cfg(target_arch = "x86_64")]
             Some("vnni") if Self::available().contains(&Self::Avx512Vnni) => Self::Avx512Vnni,
             _ => best,
         }
@@ -78,6 +85,9 @@ impl Isa {
         {
             if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
                 v.push(Self::Avx2);
+                if is_x86_feature_detected!("avxvnni") {
+                    v.push(Self::AvxVnni);
+                }
             }
             if is_x86_feature_detected!("avx512f")
                 && is_x86_feature_detected!("avx512bw")
@@ -230,7 +240,7 @@ impl PackedWeights {
 fn isa_flips_sign(isa: Isa) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        matches!(isa, Isa::Avx512Vnni | Isa::Amx)
+        matches!(isa, Isa::AvxVnni | Isa::Avx512Vnni | Isa::Amx)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -326,6 +336,8 @@ pub unsafe fn qgemm_tile(
             Isa::Avx512Vnni | Isa::Amx => x86::tile_vnni(rows, kp, mr, panel, &mut tile),
             #[cfg(target_arch = "x86_64")]
             Isa::Avx2 => x86::tile_avx2(rows, kp, mr, panel, &mut tile),
+            #[cfg(target_arch = "x86_64")]
+            Isa::AvxVnni => x86::tile_avx_vnni(rows, kp, mr, panel, &mut tile),
             #[cfg(target_arch = "aarch64")]
             Isa::Neon => neon::tile(rows, kp, mr, panel, &mut tile),
             Isa::Scalar => tile_scalar(rows, kp, mr, panel, &mut tile),
@@ -526,6 +538,60 @@ mod x86 {
         }
     }
 
+    /// AVX-VNNI: the 256-bit `vpdpbusd`. One register is 8 columns, so a
+    /// panel is 8 registers wide; it is done 16 columns at a time, which
+    /// keeps the R × 2 accumulators in registers.
+    pub fn tile_avx_vnni(
+        rows: &[u8],
+        kp: usize,
+        mr: usize,
+        panel: &[u8],
+        tile: &mut [[i32; PANEL]; MR],
+    ) {
+        // SAFETY: only selected when the CPU reports avx2 and avxvnni.
+        unsafe {
+            match mr {
+                4 => avx_vnni::<4>(rows, kp, panel, tile),
+                3 => avx_vnni::<3>(rows, kp, panel, tile),
+                2 => avx_vnni::<2>(rows, kp, panel, tile),
+                _ => avx_vnni::<1>(rows, kp, panel, tile),
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,avxvnni")]
+    unsafe fn avx_vnni<const R: usize>(
+        rows: &[u8],
+        kp: usize,
+        panel: &[u8],
+        tile: &mut [[i32; PANEL]; MR],
+    ) {
+        let wp = panel.as_ptr();
+        let ap = rows.as_ptr();
+        for jb in 0..4 {
+            let mut acc0 = [_mm256_setzero_si256(); R];
+            let mut acc1 = [_mm256_setzero_si256(); R];
+            let mut w = wp.add(jb * 64);
+            for kg in 0..kp / K_GROUP {
+                let w0 = _mm256_loadu_si256(w as *const _);
+                let w1 = _mm256_loadu_si256(w.add(32) as *const _);
+                for r in 0..R {
+                    let a = _mm256_set1_epi32(
+                        (ap.add(r * kp + kg * K_GROUP) as *const i32).read_unaligned(),
+                    );
+                    acc0[r] = _mm256_dpbusd_avx_epi32(acc0[r], a, w0);
+                    acc1[r] = _mm256_dpbusd_avx_epi32(acc1[r], a, w1);
+                }
+                w = w.add(PANEL * K_GROUP);
+            }
+            for r in 0..R {
+                let t = tile[r].as_mut_ptr().add(jb * 16);
+                _mm256_storeu_si256(t as *mut _, acc0[r]);
+                _mm256_storeu_si256(t.add(8) as *mut _, acc1[r]);
+            }
+        }
+    }
+
     /// AVX2: widen to 16 bits and use `vpmaddwd`, which is exact (unlike
     /// `vpmaddubsw`, whose 16-bit pair sums saturate for these ranges).
     pub fn tile_avx2(
@@ -546,6 +612,11 @@ mod x86 {
         }
     }
 
+    thread_local! {
+        /// The tile's rows widened to `i16`, one `u64` (4 × `i16`) per k group.
+        static WIDE: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     #[target_feature(enable = "avx2")]
     unsafe fn avx2<const R: usize>(
         rows: &[u8],
@@ -554,43 +625,64 @@ mod x86 {
         tile: &mut [[i32; PANEL]; MR],
     ) {
         // The packed group holds, per column, 4 consecutive k bytes. One
-        // 128-bit load = 4 columns × 4 k. Widened to 16 bits that is two
-        // 256-bit registers of (column, k pair) i16 pairs:
-        //   lo: c0(k0,k1) c0(k2,k3) c1(k0,k1) c1(k2,k3) ... (columns 0..3)
+        // 128-bit load = 4 columns × 4 k. Widened to 16 bits that is one
+        // 256-bit register of (column, k pair) i16 pairs:
+        //   c0(k0,k1) c0(k2,k3) c1(k0,k1) c1(k2,k3) ... (columns 0..3)
         // `vpmaddwd` with a = (a_k0,a_k1, a_k2,a_k3) repeated gives, per
         // column, two partial sums in adjacent lanes; they are added at the
         // end by a horizontal pair add.
-        let wp = panel.as_ptr();
-        let ap = rows.as_ptr();
-        // acc[r][j]: 16 column groups of 4 columns → 8 lanes = 4 columns × 2 halves.
-        let mut acc = [[_mm256_setzero_si256(); 16]; R];
-        for kg in 0..kp / K_GROUP {
-            let w = wp.add(kg * PANEL * K_GROUP);
-            let mut a16 = [_mm256_setzero_si256(); R];
-            for r in 0..R {
-                let a4 = (ap.add(r * kp + kg * K_GROUP) as *const i32).read_unaligned();
-                let a = _mm_set1_epi32(a4);
-                a16[r] = _mm256_cvtepu8_epi16(a);
+        //
+        // The rows are widened once per tile, so a row's 4 k values are one
+        // `vpbroadcastq` load. The 64 columns are done two registers (8
+        // columns) at a time, so the accumulators (R × 2) stay in registers:
+        // all 16 at once (R × 16 for 4 rows) spilled on every add.
+        let groups = kp / K_GROUP;
+        WIDE.with(|cell| {
+            let mut wide = cell.borrow_mut();
+            if wide.len() < R * groups {
+                wide.resize(R * groups, 0);
             }
-            for j in 0..16 {
-                let wu = _mm_loadu_si128(w.add(j * 16) as *const _);
-                let w16 = _mm256_cvtepu8_epi16(wu);
-                for r in 0..R {
-                    acc[r][j] = _mm256_add_epi32(acc[r][j], _mm256_madd_epi16(a16[r], w16));
+            let ap = rows.as_ptr();
+            let dst = wide.as_mut_ptr();
+            for r in 0..R {
+                let src = ap.add(r * kp);
+                let out = dst.add(r * groups) as *mut u8;
+                let mut b = 0;
+                while b + 16 <= kp {
+                    let v = _mm256_cvtepu8_epi16(_mm_loadu_si128(src.add(b) as *const _));
+                    _mm256_storeu_si256(out.add(b * 2) as *mut _, v);
+                    b += 16;
+                }
+                while b < kp {
+                    (out.add(b * 2) as *mut u16).write_unaligned(u16::from(*src.add(b)));
+                    b += 1;
                 }
             }
-        }
-        for r in 0..R {
-            for j in 0..16 {
-                // lanes: c0a c0b c1a c1b | c2a c2b c3a c3b → c0 c1 c2 c3
-                let v = acc[r][j];
-                let s = _mm256_hadd_epi32(v, v);
-                let lo = _mm256_castsi256_si128(s);
-                let hi = _mm256_extracti128_si256(s, 1);
-                let out = _mm_unpacklo_epi64(lo, hi);
-                _mm_storeu_si128(tile[r].as_mut_ptr().add(j * 4) as *mut _, out);
+            let wa = wide.as_ptr();
+            let wp = panel.as_ptr();
+            for jb in 0..8 {
+                let mut acc0 = [_mm256_setzero_si256(); R];
+                let mut acc1 = [_mm256_setzero_si256(); R];
+                let mut w = wp.add(jb * 32);
+                for kg in 0..groups {
+                    let w0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(w as *const _));
+                    let w1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(w.add(16) as *const _));
+                    for r in 0..R {
+                        let a = _mm256_set1_epi64x(*(wa.add(r * groups + kg) as *const i64));
+                        acc0[r] = _mm256_add_epi32(acc0[r], _mm256_madd_epi16(a, w0));
+                        acc1[r] = _mm256_add_epi32(acc1[r], _mm256_madd_epi16(a, w1));
+                    }
+                    w = w.add(PANEL * K_GROUP);
+                }
+                for r in 0..R {
+                    // lanes: c0a c0b c1a c1b | c2a c2b c3a c3b, same for c4..c7.
+                    // hadd(acc0, acc1): c0 c1 c4 c5 | c2 c3 c6 c7.
+                    let s = _mm256_hadd_epi32(acc0[r], acc1[r]);
+                    let s = _mm256_permute4x64_epi64(s, 0b11_01_10_00);
+                    _mm256_storeu_si256(tile[r].as_mut_ptr().add(jb * 8) as *mut _, s);
+                }
             }
-        }
+        });
     }
 }
 

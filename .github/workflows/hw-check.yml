@@ -14,18 +14,25 @@ jobs:
       matrix:
         # Four x64 jobs: the pool mixes Intel (AMX) and AMD (AVX2-only) hosts.
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        run: [1, 2, 3, 4]
+        run: [1, 2, 3, 4, 5, 6]
         exclude:
           - os: ubuntu-24.04-arm
             run: 3
           - os: ubuntu-24.04-arm
             run: 4
+          - os: ubuntu-24.04-arm
+            run: 5
+          - os: ubuntu-24.04-arm
+            run: 6
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: CPU
         run: lscpu; nproc
+      - name: Linker (the ARM image has none)
+        if: runner.arch == 'ARM64'
+        run: sudo apt-get update -q && sudo apt-get install -y -q build-essential
       - name: Toolchain
         run: |
           command -v rustup || { curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
