@@ -12,9 +12,11 @@
 //!   Cascade Lake and Cooper Lake (common cloud CPUs) would drop to AVX2.
 //! - AVX2 + FMA: a `fearless_simd::kernel!` copy, entered with the `Avx2`
 //!   token `Level::new()` detected.
-//! - Everything else, aarch64 included: the target's baseline copy, with
-//!   no fused multiply-add. aarch64 has always run this copy; turning on
-//!   FMA there would change every vector it embeds.
+//! - aarch64: the target's baseline copy (NEON) with fused multiply-add,
+//!   which every aarch64 CPU has. (It ran without FMA before 0.11 was
+//!   released; no released version stored vectors from that copy.)
+//! - Everything else: the target's baseline copy, without fused
+//!   multiply-add.
 //!
 //! The bodies stay scalar loops rather than `fearless_simd` vector types:
 //! GELU written with `f32x16` measured the same speed (0.90–0.94 against
@@ -42,10 +44,12 @@ macro_rules! multiversion {
         pub fn $name($($arg: $ty),*) $(-> $ret)? {
             // `FMA` is true at the tiers with fused multiply-add; [`fma`]
             // turns into one instruction there and into a multiply and an
-            // add at the others.
+            // add at the others. `WIDE` is true at the tier with 32 vector
+            // registers of 16 floats (AVX-512), where a register tile may be
+            // twice as wide (see `attention::KEYS`).
             #[inline(always)]
             #[allow(unused)]
-            fn imp<const FMA: bool>($($arg: $ty),*) $(-> $ret)? $body
+            fn imp<const FMA: bool, const WIDE: bool>($($arg: $ty),*) $(-> $ret)? $body
             #[allow(unused_unsafe)]
             // SAFETY: `imp` is safe; the tier was read from the CPU.
             unsafe {
@@ -63,7 +67,7 @@ macro_rules! multiversion {
         pub unsafe fn $name($($arg: $ty),*) $(-> $ret)? {
             #[inline(always)]
             #[allow(unused)]
-            unsafe fn imp<const FMA: bool>($($arg: $ty),*) $(-> $ret)? $body
+            unsafe fn imp<const FMA: bool, const WIDE: bool>($($arg: $ty),*) $(-> $ret)? $body
             // SAFETY: the caller upholds the function's own contract; the
             // per-tier functions are local to this one.
             #[allow(unused_unsafe)]
@@ -78,14 +82,14 @@ macro_rules! multiversion {
             #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma,bmi2")]
             #[allow(clippy::too_many_arguments, unused_unsafe)]
             unsafe fn avx512($($arg: $ty),*) $(-> $ret)? {
-                unsafe { $imp::<true>($($arg),*) }
+                unsafe { $imp::<true, true>($($arg),*) }
             }
             #[allow(unused_imports)]
             use ::fearless_simd::Avx2;
             ::fearless_simd::kernel!(
                 #[allow(clippy::too_many_arguments, unused_unsafe)]
                 fn avx2(_t: Avx2, $($arg: $ty),*) $(-> $ret)? {
-                    unsafe { $imp::<true>($($arg),*) }
+                    unsafe { $imp::<true, false>($($arg),*) }
                 }
             );
             match $crate::kernels::math::tier() {
@@ -93,12 +97,17 @@ macro_rules! multiversion {
                 // every feature the copy enables.
                 $crate::kernels::math::Tier::Avx512 => avx512($($arg),*),
                 $crate::kernels::math::Tier::Avx2(t) => avx2(t, $($arg),*),
-                $crate::kernels::math::Tier::Base => $imp::<false>($($arg),*),
+                $crate::kernels::math::Tier::Base => $imp::<false, false>($($arg),*),
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        // aarch64: NEON always has `fmla`, so FMA is on.
+        #[cfg(target_arch = "aarch64")]
         {
-            $imp::<false>($($arg),*)
+            $imp::<true, false>($($arg),*)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            $imp::<false, false>($($arg),*)
         }
     }};
 }

@@ -497,6 +497,7 @@ impl NliModel {
                         nk: len,
                         div: 1.0,
                         bias: Some(bias),
+                        alibi: None,
                         causal: None,
                         out_stride: h,
                     };

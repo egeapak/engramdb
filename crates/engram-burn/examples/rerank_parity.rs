@@ -38,10 +38,12 @@ fn main() -> anyhow::Result<()> {
         let t = std::time::Instant::now();
         let scores = model.score(q, &refs)?;
         eprintln!("{q:?}: {} pairs in {:?}", refs.len(), t.elapsed());
+        let t = std::time::Instant::now();
         let alone: Vec<f32> = refs
             .iter()
             .map(|d| model.score(q, &[d]).map(|v| v[0]))
             .collect::<anyhow::Result<_>>()?;
+        eprintln!("  one by one in {:?}", t.elapsed());
         let ids = model.tokenize(q, &refs)?;
         out.push(serde_json::json!({"query": q, "ids": ids, "scores": scores, "alone": alone}));
     }

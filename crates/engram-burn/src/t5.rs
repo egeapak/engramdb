@@ -388,6 +388,7 @@ impl T5 {
                         nk: enc_len,
                         div: 1.0,
                         bias: None,
+                        alibi: None,
                         causal: None,
                         out_stride: inner,
                     };
@@ -471,6 +472,7 @@ impl T5 {
                     nk: m,
                     div: 1.0,
                     bias: Some(&bias[hd * m * m..(hd + 1) * m * m]),
+                    alibi: None,
                     causal,
                     out_stride: inner,
                 };
