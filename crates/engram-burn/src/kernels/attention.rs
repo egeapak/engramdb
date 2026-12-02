@@ -270,6 +270,10 @@ pub struct Head<'a> {
     pub div: f32,
     /// `[nq, nk]` row-major, added after the division.
     pub bias: Option<&'a [f32]>,
+    /// ALiBi: `slope · |i − j|` added after the division (after `bias`
+    /// when both are set), computed in place instead of read from a
+    /// `[nq, nk]` matrix. The same value as that matrix would hold.
+    pub alibi: Option<f32>,
     /// Query `i` sees keys `0..causal + i + 1`.
     pub causal: Option<usize>,
     /// Output rows are `out_stride` floats apart.
@@ -379,6 +383,11 @@ unsafe fn head_general_tiled<const F: bool, const N: usize>(
                     *s += b;
                 }
             }
+            if let Some(slope) = a.alibi {
+                for (j, s) in sc.iter_mut().enumerate() {
+                    *s += slope * i.abs_diff(j) as f32;
+                }
+            }
             softmax_row::<F>(sc);
             // Keys this row does not see weigh exactly 0 in the shared loop.
             scores[r * np + keys..r * np + max_keys].fill(0.0);
@@ -438,6 +447,11 @@ unsafe fn head_general_plain<const F: bool>(a: &Head<'_>, scratch: &mut [f32], o
         if let Some(bias) = a.bias {
             for (s, &b) in sc.iter_mut().zip(&bias[i * nk..i * nk + keys]) {
                 *s += b;
+            }
+        }
+        if let Some(slope) = a.alibi {
+            for (j, s) in sc.iter_mut().enumerate() {
+                *s += slope * i.abs_diff(j) as f32;
             }
         }
         softmax_row::<F>(sc);
@@ -605,6 +619,7 @@ mod tests {
                         nk,
                         div: 2.0,
                         bias: Some(&bias),
+                        alibi: None,
                         causal,
                         out_stride: hid,
                     };

@@ -285,7 +285,7 @@ impl CrossEncoder {
         let batch = pack.start.len() - 1;
         let longest = (0..batch).map(|b| pack.len(b)).max().unwrap_or(0);
         let threads = self.team.threads();
-        let scratch_len = general_scratch_len(h / heads, longest) + longest * longest;
+        let scratch_len = general_scratch_len(h / heads, longest);
 
         let mut x2 = vec![0f32; m * h];
         let mut q = vec![0f32; m * h];
@@ -326,7 +326,6 @@ impl CrossEncoder {
             },
             scratch: Shared::new(&mut scratch),
             scratch_len,
-            bias_len: longest * longest,
             cls: Shared::new(&mut cls),
             pooled: Shared::new(&mut pooled),
             logits: Shared::new(logits),
@@ -376,17 +375,10 @@ impl CrossEncoder {
                 let scratch = b
                     .scratch
                     .part(t.id * b.scratch_len, (t.id + 1) * b.scratch_len);
-                let (bias, scratch) = scratch.split_at_mut(b.bias_len);
                 let (q, k, v) = (b.q.get(), b.k.get(), b.v.get());
                 for &(seq, hd) in &attn_items {
                     let (s0, len) = (pack.start[seq], pack.len(seq));
                     let slope = self.slopes[hd];
-                    let bias = &mut bias[..len * len];
-                    for i in 0..len {
-                        for j in 0..len {
-                            bias[i * len + j] = slope * i.abs_diff(j) as f32;
-                        }
-                    }
                     let rows = s0 * h..(s0 + len) * h;
                     let a = Head {
                         q: &q[rows.clone()],
@@ -399,7 +391,8 @@ impl CrossEncoder {
                         nq: len,
                         nk: len,
                         div,
-                        bias: Some(bias),
+                        bias: None,
+                        alibi: Some(slope),
                         causal: None,
                         out_stride: h,
                     };
@@ -493,8 +486,6 @@ struct Bufs {
     qb: QBufs,
     scratch: Shared<f32>,
     scratch_len: usize,
-    /// The ALiBi bias part at the start of each member's scratch.
-    bias_len: usize,
     cls: Shared<f32>,
     pooled: Shared<f32>,
     logits: Shared<f32>,

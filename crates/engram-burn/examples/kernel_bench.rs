@@ -90,6 +90,7 @@ fn main() {
                     nk: 186,
                     div: 8.0,
                     bias: Some(&bias),
+                    alibi: None,
                     causal: None,
                     out_stride: 384,
                 };
