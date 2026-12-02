@@ -1,4 +1,4 @@
-# TEMPORARY: compares engram-burn with ONNX Runtime on runner hardware that
+# TEMPORARY (run 2): compares engram-burn with ONNX Runtime on runner hardware that
 # the development host cannot test (AVX2-only x86, ARM). Remove before merge.
 name: Hardware check
 on:
