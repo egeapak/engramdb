@@ -1,7 +1,7 @@
 //! Times single kernels on synthetic data (development aid).
 use std::time::Instant;
 
-use engram_burn::kernels::attention::{head, scratch_len, AttnShape};
+use engram_burn::kernels::attention::{head, head_general, scratch_len, AttnShape, Head};
 use engram_burn::kernels::math;
 
 fn best(mut f: impl FnMut(), reps: usize) -> f64 {
@@ -69,4 +69,34 @@ fn main() {
         50,
     );
     println!("softmax 186×12 rows of 186: {t:.3} ms");
+
+    // A biased head of 64 (DeBERTa's): 6 heads of 186 tokens.
+    let bias: Vec<f32> = (0..186 * 186)
+        .map(|i| ((i * 7) % 13) as f32 / 10.0)
+        .collect();
+    let mut scr = vec![0f32; 2 * 64 * 192 + 4 * 192 + 186 * 65];
+    let t = best(
+        || {
+            for h in 0..6 {
+                let a = Head {
+                    q: &q,
+                    q_stride: 384,
+                    k: &k,
+                    v: &v,
+                    kv_stride: 384,
+                    off: h * 64,
+                    d: 64,
+                    nq: 186,
+                    nk: 186,
+                    div: 8.0,
+                    bias: Some(&bias),
+                    causal: None,
+                    out_stride: 384,
+                };
+                unsafe { head_general(&a, &mut scr, out.as_mut_ptr()) }
+            }
+        },
+        50,
+    );
+    println!("biased attention 6 heads of 64 × 186 tokens: {t:.3} ms");
 }
