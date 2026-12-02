@@ -12,9 +12,11 @@
 //!   Cascade Lake and Cooper Lake (common cloud CPUs) would drop to AVX2.
 //! - AVX2 + FMA: a `fearless_simd::kernel!` copy, entered with the `Avx2`
 //!   token `Level::new()` detected.
-//! - Everything else, aarch64 included: the target's baseline copy, with
-//!   no fused multiply-add. aarch64 has always run this copy; turning on
-//!   FMA there would change every vector it embeds.
+//! - aarch64: the target's baseline copy (NEON) with fused multiply-add,
+//!   which every aarch64 CPU has. (It ran without FMA before 0.11 was
+//!   released; no released version stored vectors from that copy.)
+//! - Everything else: the target's baseline copy, without fused
+//!   multiply-add.
 //!
 //! The bodies stay scalar loops rather than `fearless_simd` vector types:
 //! GELU written with `f32x16` measured the same speed (0.90–0.94 against
@@ -98,7 +100,12 @@ macro_rules! multiversion {
                 $crate::kernels::math::Tier::Base => $imp::<false, false>($($arg),*),
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        // aarch64: NEON always has `fmla`, so FMA is on.
+        #[cfg(target_arch = "aarch64")]
+        {
+            $imp::<true, false>($($arg),*)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             $imp::<false, false>($($arg),*)
         }
