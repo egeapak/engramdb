@@ -1021,6 +1021,29 @@ live entries (compaction is opportunistic, so a long log is normal) are always
 shown; expired evidence and pinned bytes appear only when there is any. The
 whole subsection is omitted for a project that has never harvested.
 
+## `train` — fine-tune local `.engw` models with LoRA
+
+```bash
+engramdb train <subcommand> [args...]
+engramdb train prepare [--all-projects] [--output <dir>]
+engramdb train embed --base <model.engw> --data <train.jsonl> [--rank <N>] [--config <train.toml>]
+engramdb train rerank --base <model.engw> --data <rerank.jsonl> [--rank <N>] [--config <train.toml>]
+engramdb train nli --base <model.engw> --data <nli.jsonl> [--rank <N>] [--config <train.toml>]
+engramdb train status
+engramdb train activate <embed|rerank|nli> <run-dir>
+engramdb train rollback <embed|rerank|nli>
+```
+
+Delegates verbatim to the optional standalone `engram-train` binary so `engramdb` stays lightweight and Burn-free while exposing local LoRA fine-tuning under a single CLI. All training runs locally on CPU and writes standalone `.engl` LoRA adapter files (applied at load time on top of a deduplicated base `.engw` model) outside the repository so adapters can be reverted or scaled cleanly.
+
+**Binary lookup order:**
+
+1. `ENGRAM_TRAIN_BIN` environment variable (if set and non-empty).
+2. Sibling `engram-train` executable next to `engramdb`.
+3. `engram-train` on `PATH`.
+
+Install `engram-train` from the release assets (`engram-train-*`) or build it from source with `cargo build --release -p engram-train`. Run `engramdb train --help` for the full set of training flags and `--config` options.
+
 ## `completions` — shell completions
 
 ```bash

@@ -1,10 +1,11 @@
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "xtask", "tools/engram-train"]
 # Treat the workspace as a whole: bare root commands (`cargo build`, `test`,
 # `clippy`, `run`) act on every member, matching the `--workspace`-everywhere
 # convention and letting `cargo build --bin engramdb` resolve the binary (which
 # lives in `engram-cli`) without `-p`. Hand-pick a single crate with `-p` when
-# you want a faster, narrower build.
+# you want a faster, narrower build. `xtask` stays out of `default-members`
+# so dev/training tooling never slows down regular workspace builds.
 default-members = [".", "crates/*"]
 
 # Versions (and features every user agrees on) for crates that two or

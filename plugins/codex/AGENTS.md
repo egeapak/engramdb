@@ -1,0 +1,11 @@
+# EngramDB Memory Directives
+
+This project uses EngramDB (`engramdb` MCP server) for persistent agent memory across sessions.
+
+- **Query before answering or editing** — call `query` with `mode: "filter"` for conventions, architecture, or specific keywords, and `mode: "rank"` with the target `path` before editing files. Pass `situation: "debugging"` or `"design_choice"` when it fits.
+- **Expand truncated previews** — call `get` with a surfaced memory's `id` before acting on or updating it.
+- **Store durable discoveries** — call `create` after discovering non-obvious decisions, hazards, conventions, or hard-won fixes (include `premise` and `invalidated_by` for decisions).
+- **Keep memories honest** — call `challenge` (with `source_file`) when code or the user contradicts a memory; `update` or `create` with `supersedes` when replacing it; `verify` when confirmed.
+- **Cross-project scopes** — pass `project: "group:<name>"` for related repos or `project: "global"` for machine-wide preferences.
+- **Task boundaries** — call `task_current` when starting focused work and `task_complete` when it ships.
+- **Local LoRA training** — run `engramdb train status|prepare|rerank|embed|rollback` (requires the optional `engram-train` binary). Keep datasets and `.engw` outputs outside git repositories.

@@ -17,6 +17,9 @@ default = ["ollama", "burn"]
 # (`--no-default-features --features ollama`), embeddings use Ollama and NLI,
 # reranking and T5 titling compile out; keyword titling remains.
 burn = ["dep:engram-burn", "dep:hf-hub"]
+# Zero-runtime, `#![forbid(unsafe_code)]` `engram-infer` engine reading `.engw` / `.engl`
+# weights (converting cached ONNX on first use if needed).
+engw = ["dep:engram-infer", "dep:tokenizers", "dep:hf-hub", "dep:toml"]
 # Ollama embedding backend via `reqwest`.
 ollama = ["reqwest"]
 
@@ -27,11 +30,13 @@ engram-storage = { path = "../engram-storage" }
 # Without `fp32-reference`: EngramDB runs only the uint8 models (see that
 # feature in engram-burn).
 engram-burn = { path = "../engram-burn", optional = true, default-features = false }
-
+engram-infer = { path = "../engram-infer", optional = true }
+tokenizers = { workspace = true, optional = true }
 hf-hub = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 
 serde.workspace = true
+toml = { workspace = true, optional = true }
 # SHA-256 of built-in model files (`integrity`).
 sha2.workspace = true
 

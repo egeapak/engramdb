@@ -1,0 +1,11 @@
+description = "Prepare leakage-free datasets and fine-tune local EngramDB (.engw) models with LoRA via `engramdb train`"
+prompt = """
+Run or inspect local, offline LoRA fine-tuning via `engramdb train`. Arguments: {{args}}
+
+Privacy rule: never write prepared datasets or `.engw` weights inside a git repository (use `~/.cache/engramdb/train/`).
+
+1. Check availability and active custom models with `engramdb train status`.
+2. Prepare disjoint train/val pairs with `engramdb train prepare --all-projects --out ~/.cache/engramdb/train/dataset`.
+3. Fine-tune reranker (`engramdb train rerank ... --val ... --out ~/.cache/engramdb/train/rerank.engl --activate`, zero reindex required) or embeddings (`engramdb train embed ... --val ... --out ~/.cache/engramdb/train/embed.engl --activate`, then `engramdb daemon restart && engramdb reindex --embeddings-only`).
+4. Roll back any role with `engramdb train rollback <embed|rerank|nli>` (or `--to-stock`).
+"""

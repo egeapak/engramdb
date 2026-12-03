@@ -1,0 +1,11 @@
+description = "Reflect on the current session and persist durable project, environment, or preference learnings to EngramDB"
+prompt = """
+Run an EngramDB reflection pass before wrapping up.
+
+Capture only durable knowledge that matters for future sessions. Skip one-off task minutiae or transient state.
+
+1. Call `query` (`mode: "rank"` for touched areas, `mode: "filter"` for key terms) so you update instead of duplicating.
+2. Call `create` (`decision`, `hazard`, `convention`, `debug`, etc.) or `update` stale memories. Include `premise` and `invalidated_by` for decisions.
+3. Call `challenge` on any memory that conflicts with what you observed.
+4. If nothing durable came up this session, say so briefly and stop.
+"""

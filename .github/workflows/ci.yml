@@ -99,6 +99,16 @@ jobs:
           if [ "$plugin_ver" != "$market_ver" ]; then
             echo "::error::plugin.json ($plugin_ver) and marketplace.json ($market_ver) disagree — bump both together"; exit 1
           fi
+          for manifest in \
+            plugins/antigravity/plugin.json \
+            plugins/cursor/.cursor-plugin/plugin.json \
+            plugins/gemini-cli/gemini-extension.json; do
+            v=$(jq -r '.version' "$manifest")
+            echo "$manifest: $v"
+            if [ "$v" != "$plugin_ver" ]; then
+              echo "::error file=$manifest::$manifest ($v) disagrees with .claude-plugin/plugin.json ($plugin_ver)"; exit 1
+            fi
+          done
           echo "OK: versions match ($plugin_ver)"
 
   fuzz-lockfile-parity:

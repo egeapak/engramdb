@@ -1,0 +1,13 @@
+{
+  "name": "engram",
+  "version": "0.10.0",
+  "description": "Project-scoped persistent memory store for coding agents with semantic search, epistemic classes (fact, observation, decision), cross-project scopes, and local LoRA fine-tuning.",
+  "contextFileName": "GEMINI.md",
+  "mcpServers": {
+    "engramdb": {
+      "command": "engramdb",
+      "args": ["serve", "--dir", "."],
+      "env": {}
+    }
+  }
+}

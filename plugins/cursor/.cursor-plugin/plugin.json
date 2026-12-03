@@ -1,0 +1,13 @@
+{
+  "name": "engram",
+  "version": "0.10.0",
+  "description": "Project-scoped persistent memory store for coding agents. Stores decisions, hazards, conventions, and context about the codebase with epistemic classes (fact, observation, decision), semantic search, and cross-project scopes.",
+  "author": {
+    "name": "Ege Apak",
+    "email": "egeapak@gmail.com"
+  },
+  "repository": "https://github.com/egeapak/engramdb",
+  "license": "MIT",
+  "mcpServers": "./mcp.json",
+  "rules": "./rules"
+}

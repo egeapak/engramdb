@@ -33,6 +33,7 @@ pub mod serve;
 pub mod setup;
 pub mod stats;
 pub mod task;
+pub mod train;
 pub mod update;
 pub mod verify;
 
@@ -64,6 +65,7 @@ pub use serve::run_serve;
 pub use setup::run_setup;
 pub use stats::run_stats;
 pub use task::{run_task_complete, run_task_current};
+pub use train::run_train;
 pub use update::{run_update, UpdateParams};
 pub use verify::run_verify;
 

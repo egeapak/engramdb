@@ -16,6 +16,8 @@
 //! `embeddings` / `nli` / `title` module paths (and `retrieval::reranker` for
 //! [`rerank`]).
 
+#[cfg(feature = "engw")]
+pub mod custom;
 pub mod embeddings;
 #[cfg(feature = "burn")]
 mod hub;

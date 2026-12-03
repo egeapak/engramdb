@@ -1,0 +1,16 @@
+---
+description: EngramDB persistent project memory workflow — query before answering or editing, store durable decisions/hazards/conventions, and challenge stale memories.
+alwaysApply: true
+---
+
+# EngramDB
+
+This project uses EngramDB (`engramdb` MCP server) for persistent agent memory.
+
+- **Expand surfaced memories** — memories surfaced with an `id:` may be preview-truncated; call `get` with that id for the full text before acting on or updating it.
+- **Query before answering or modifying** — call `query` with `mode: "filter"` for specific-term lookup (conventions, architecture, workflows) and `mode: "rank"` with the file `path` before editing files. Pass `situation: "debugging"` or `"design_choice"` when it fits.
+- **Store after discovering** — call `create` for durable patterns, decisions, hazards, or conventions. For decisions, record `premise` and `invalidated_by`. For task-specific choices, set `origin_task` and `generality: "task"`.
+- **Save hard-won fixes** — when a command failed and finding the cause took more than one try (and neither the repo nor the error message explained it), call `create` with type `hazard` capturing the command, symptom, cause, and fix.
+- **Keep memories honest** — call `challenge` (with `source_file` when applicable) as soon as code or the user contradicts an existing memory; call `update` or `create` with `supersedes` when you know the replacement, and `verify` when confirmed.
+- **Cross-project scopes** — pass `project: "group:<name>"` for shared multi-repo knowledge or `project: "global"` for machine-wide preferences.
+- **Bound focused work** — call `task_current` when starting focused work and `task_complete` when it ships.

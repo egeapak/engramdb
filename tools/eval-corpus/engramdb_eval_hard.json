@@ -1,0 +1,1014 @@
+{
+  "memories": [
+    {
+      "id": "mem_cache_1",
+      "type": "note",
+      "title": "Singleflight Request Coalescing on Cold Keys",
+      "summary": "Deduplicates concurrent misses for identical keys into one upstream fetch.",
+      "content": "When a hot entry expires, hundreds of concurrent workers previously raced to query the primary database simultaneously. We introduced in-process singleflight groups keyed by canonical resource ID so only the leader executes the origin lookup while followers await the shared future and receive the populated value.",
+      "tags": [
+        "caching",
+        "concurrency",
+        "singleflight"
+      ],
+      "logical": "mem_cache_1"
+    },
+    {
+      "id": "mem_cache_2",
+      "type": "note",
+      "title": "Redis Cluster Eviction Policy Selection",
+      "summary": "Switched volatile-lru to allkeys-lfu for multi-tenant session caches.",
+      "content": "Under bursty tenant traffic, volatile-lru evicted long-lived metadata keys prematurely while retaining one-shot scan keys. Moving to allkeys-lfu with decay-time 2 preserved frequently accessed tenant profiles and raised hit ratio from 81% to 94%.",
+      "tags": [
+        "caching",
+        "redis",
+        "eviction"
+      ],
+      "logical": "mem_cache_2"
+    },
+    {
+      "id": "mem_cache_3",
+      "type": "note",
+      "title": "Why We Rejected Write-Through Cache Synchronous Invalidation",
+      "summary": "Decided against blocking user writes on remote cache purges.",
+      "content": "A proposal to synchronously purge all edge cache shards inside the primary write transaction was rejected because cross-region RPC hiccups would stall checkout commits and inflate p99 write latency past 400ms. Instead we emit asynchronous CDC invalidations.",
+      "tags": [
+        "caching",
+        "adr",
+        "rejected"
+      ],
+      "logical": "mem_cache_3"
+    },
+    {
+      "id": "mem_cache_4",
+      "type": "note",
+      "title": "Negative Caching TTL for Missing Profiles",
+      "summary": "Stores sentinel tombstones for 404 lookups to shield the origin.",
+      "content": "During the quarterly architecture review we audited every service boundary, reviewed SLO burn alerts from the preceding six weeks, and verified that dashboards were linked from the on-call handbook. Several teams noted that staging load generators had drifted from production traffic mixes and scheduled a refresh for next sprint. No schema migrations were blocked by the review, and all owners confirmed their pager escalation schedules were current before the holiday freeze began. For unauthenticated bot traffic probing nonexistent vanity handles, the origin saw 40k misses per minute. We now cache negative tombstones with a strict 17-second TTL and jitter of +/-3 seconds so newly created handles become visible rapidly while absorbing scraper floods. Follow-up notes from the cross-functional sync: documentation links were consolidated into the internal portal, weekly latency histograms were archived for compliance, and capacity spreadsheets were reconciled with finance projections for Q3 and Q4. Infrastructure engineers also rotated read-only Grafana tokens and pruned unused staging namespaces to keep cloud spend within the monthly budget ceiling. ",
+      "tags": [
+        "caching",
+        "tombstone",
+        "ttl"
+      ],
+      "logical": "mem_cache_4"
+    },
+    {
+      "id": "mem_repl_1",
+      "type": "note",
+      "title": "Read-Replica Lag & Sticky Primary Routing",
+      "summary": "Routes post-write reads to the primary for 60s via session LSN cookies.",
+      "content": "Users updating account preferences immediately refreshed the page and saw their old values whenever the load balancer dispatched the GET to an asynchronous follower. We now attach the commit LSN to an HttpOnly cookie and route reads to the primary until the follower catches up or 60 seconds elapse.",
+      "tags": [
+        "postgres",
+        "replication",
+        "consistency"
+      ],
+      "logical": "mem_repl_1"
+    },
+    {
+      "id": "mem_repl_2",
+      "type": "note",
+      "title": "Logical Replication Slot Retention Limits",
+      "summary": "Caps max_slot_wal_keep_size to prevent disk exhaustion on stalled consumers.",
+      "content": "During the quarterly architecture review we audited every service boundary, reviewed SLO burn alerts from the preceding six weeks, and verified that dashboards were linked from the on-call handbook. Several teams noted that staging load generators had drifted from production traffic mixes and scheduled a refresh for next sprint. No schema migrations were blocked by the review, and all owners confirmed their pager escalation schedules were current before the holiday freeze began. After an analytics connector crashed over a weekend, unconsumed WAL segments filled the primary NVMe volume to 98%. We now enforce max_slot_wal_keep_size = 48GB and page the data platform rotation whenever any slot lags past 12GB. Follow-up notes from the cross-functional sync: documentation links were consolidated into the internal portal, weekly latency histograms were archived for compliance, and capacity spreadsheets were reconciled with finance projections for Q3 and Q4. Infrastructure engineers also rotated read-only Grafana tokens and pruned unused staging namespaces to keep cloud spend within the monthly budget ceiling. ",
+      "tags": [
+        "postgres",
+        "wal",
+        "disk"
+      ],
+      "logical": "mem_repl_2"
+    },
+    {
+      "id": "mem_repl_3",
+      "type": "note",
+      "title": "Reverted Synchronous Standby Commit Mode",
+      "summary": "Rolled back synchronous_commit=remote_apply due to cross-AZ tail latency.",
+      "content": "Enabling synchronous_commit=remote_apply eliminated replica staleness in staging, but in production a brief inter-AZ packet drop halted all checkout inserts for 9 seconds. We reverted to asynchronous replication and adopted LSN-gated read routing instead.",
+      "tags": [
+        "postgres",
+        "replication",
+        "rollback"
+      ],
+      "logical": "mem_repl_3"
+    },
+    {
+      "id": "mem_repl_4",
+      "type": "note",
+      "title": "Replica Connection Pool Saturation Runbook",
+      "summary": "Steps to shed reporting queries when follower pools hit 95% utilization.",
+      "content": "When ad-hoc BI dashboards saturate the read-replica PgBouncer pool, API requests queue behind long analytical scans. Terminate queries older than 120s in the reporting role and temporarily flip the BI feature flag to the offline warehouse.",
+      "tags": [
+        "postgres",
+        "pgbouncer",
+        "runbook"
+      ],
+      "logical": "mem_repl_4"
+    },
+    {
+      "id": "mem_auth_1",
+      "type": "note",
+      "title": "Refresh Token Family Revocation on Reuse",
+      "summary": "Detects stolen rotating refresh tokens and invalidates the entire session lineage.",
+      "content": "Each refresh call rotates the opaque token and marks its predecessor consumed. If a previously consumed token is presented again, we assume credential theft, revoke the entire token family immediately, and force interactive re-authentication.",
+      "tags": [
+        "auth",
+        "security",
+        "tokens"
+      ],
+      "logical": "mem_auth_1"
+    },
+    {
+      "id": "mem_auth_2",
+      "type": "note",
+      "title": "JWKS Keyset Caching & Clock Skew Tolerance",
+      "summary": "Allows 90 seconds of clock drift and refreshes signing keys on unknown kid.",
+      "content": "Follow-up notes from the cross-functional sync: documentation links were consolidated into the internal portal, weekly latency histograms were archived for compliance, and capacity spreadsheets were reconciled with finance projections for Q3 and Q4. Infrastructure engineers also rotated read-only Grafana tokens and pruned unused staging namespaces to keep cloud spend within the monthly budget ceiling. Intermittent 401 errors right after key rotation traced back to workers caching the JWKS document for 24 hours without triggering an out-of-band refetch on unknown kid. Verifiers now permit 90 seconds of nbf/exp skew and refetch JWKS at most once per 30s. During the quarterly architecture review we audited every service boundary, reviewed SLO burn alerts from the preceding six weeks, and verified that dashboards were linked from the on-call handbook. Several teams noted that staging load generators had drifted from production traffic mixes and scheduled a refresh for next sprint. No schema migrations were blocked by the review, and all owners confirmed their pager escalation schedules were current before the holiday freeze began. ",
+      "tags": [
+        "auth",
+        "jwt",
+        "jwks"
+      ],
+      "logical": "mem_auth_2"
+    },
+    {
+      "id": "mem_auth_3",
+      "type": "note",
+      "title": "Why We Avoided Storing Permissions Inside Long-Lived JWTs",
+      "summary": "Rejected embedding full RBAC matrices in 7-day access tokens.",
+      "content": "Putting every workspace permission into a 7-day JWT meant revoking a departing contractor's access could not take effect until token expiry. We rejected stateless long-lived permission claims and keep access tokens at 5 minutes with a Redis revoker.",
+      "tags": [
+        "auth",
+        "rbac",
+        "rejected"
+      ],
+      "logical": "mem_auth_3"
+    },
+    {
+      "id": "mem_auth_4",
+      "type": "note",
+      "title": "CSRF Double-Submit Cookie Enforcement",
+      "summary": "Requires matching X-CSRF-Token header on state-changing browser requests.",
+      "content": "Browser sessions using SameSite=Lax cookies still permit top-level cross-site POST edge cases on legacy redirects. All mutating endpoints validate a per-session HMAC header against the cookie value before executing business logic.",
+      "tags": [
+        "auth",
+        "csrf",
+        "cookies"
+      ],
+      "logical": "mem_auth_4"
+    },
+    {
+      "id": "mem_q_1",
+      "type": "note",
+      "title": "Bounded MPSC Channels & Shed-Load Policy",
+      "summary": "Replaces unbounded worker queues with 2048-slot bounded buffers and 503 backpressure.",
+      "content": "Unbounded in-memory ingestion queues absorbed traffic spikes until pods hit OOMKill and lost all queued events. Switching to bounded 2048-slot channels with immediate HTTP 503 Retry-After responses stabilized memory and let callers retry cleanly.",
+      "tags": [
+        "queues",
+        "backpressure",
+        "oom"
+      ],
+      "logical": "mem_q_1"
+    },
+    {
+      "id": "mem_q_2",
+      "type": "note",
+      "title": "Dead-Letter Poison Pill Quarantine",
+      "summary": "Routes messages failing deserialization 5 times to an isolated DLQ topic.",
+      "content": "A malformed UTF-8 webhook payload caused consumer workers to crash-loop indefinitely, blocking all healthy messages behind it in the partition. Messages now carry a delivery counter and move to the poison-pill DLQ after 5 consecutive failures.",
+      "tags": [
+        "queues",
+        "dlq",
+        "poison-pill"
+      ],
+      "logical": "mem_q_2"
+    },
+    {
+      "id": "mem_q_3",
+      "type": "note",
+      "title": "Why We Removed Per-Message Exponential Sleep Inside Consumers",
+      "summary": "Stopped sleeping inside Kafka poll loops to prevent rebalance storms.",
+      "content": "Sleeping 30 seconds inside the consumer thread on downstream timeouts exceeded max.poll.interval.ms and triggered nonstop partition rebalances across the group. We removed inline sleeps and introduced dedicated delayed-retry topics.",
+      "tags": [
+        "queues",
+        "kafka",
+        "rejected"
+      ],
+      "logical": "mem_q_3"
+    },
+    {
+      "id": "mem_q_4",
+      "type": "note",
+      "title": "Priority Lane Isolation for Billing Webhooks",
+      "summary": "Dedicated worker pool so bulk export jobs cannot starve invoice callbacks.",
+      "content": "During the quarterly architecture review we audited every service boundary, reviewed SLO burn alerts from the preceding six weeks, and verified that dashboards were linked from the on-call handbook. Several teams noted that staging load generators had drifted from production traffic mixes and scheduled a refresh for next sprint. No schema migrations were blocked by the review, and all owners confirmed their pager escalation schedules were current before the holiday freeze began. End-of-month CSV exports previously flooded the shared background queue with 500k low-priority tasks, delaying payment settlement webhooks by 40 minutes. We carved out a dedicated 12-worker high-priority lane reserved strictly for billing and auth events. Follow-up notes from the cross-functional sync: documentation links were consolidated into the internal portal, weekly latency histograms were archived for compliance, and capacity spreadsheets were reconciled with finance projections for Q3 and Q4. Infrastructure engineers also rotated read-only Grafana tokens and pruned unused staging namespaces to keep cloud spend within the monthly budget ceiling. ",
+      "tags": [
+        "queues",
+        "priority",
+        "billing"
+      ],
+      "logical": "mem_q_4"
+    },
+    {
+      "id": "mem_srch_1",
+      "type": "note",
+      "title": "Reciprocal Rank Fusion Over Raw Score Blending",
+      "summary": "Combines BM25 and dense cosine lists by rank position rather than min-max scores.",
+      "content": "Linearly blending unbounded BM25 scores with cosine similarities proved brittle across short vs long queries. Reciprocal Rank Fusion with k=60 ignores incompatible score scales and consistently improved top-5 recall without per-corpus calibration.",
+      "tags": [
+        "search",
+        "rrf",
+        "hybrid"
+      ],
+      "logical": "mem_srch_1"
+    },
+    {
+      "id": "mem_srch_2",
+      "type": "note",
+      "title": "Stopword Preservation for Exact Error Code Queries",
+      "summary": "Disables aggressive English stopword stripping on code/log fields.",
+      "content": "Users searching for 'not found' or 'to be' in incident notes got noisy hits because the analyzer stripped common function words. Keeping stopwords in the phrase index fixed exact error-message matching with only a 6% index size increase.",
+      "tags": [
+        "search",
+        "analyzer",
+        "stopwords"
+      ],
+      "logical": "mem_srch_2"
+    },
+    {
+      "id": "mem_srch_3",
+      "type": "note",
+      "title": "Why We Rejected Query-Time LLM Expansion on the Hot Path",
+      "summary": "Dropped synchronous LLM query rewriting due to 650ms p95 latency.",
+      "content": "Prototyping an LLM query rewriter boosted paraphrase recall by 7%, but added 650ms p95 latency and failed open during upstream API outages. We rejected query-time LLM expansion in favor of offline domain-adapted embeddings.",
+      "tags": [
+        "search",
+        "llm",
+        "rejected"
+      ],
+      "logical": "mem_srch_3"
+    },
+    {
+      "id": "mem_srch_4",
+      "type": "note",
+      "title": "HNSW ef_search Tuning for 1M Vector Shards",
+      "summary": "Raised ef_search from 32 to 96 to recover recall@10 above 0.98.",
+      "content": "Follow-up notes from the cross-functional sync: documentation links were consolidated into the internal portal, weekly latency histograms were archived for compliance, and capacity spreadsheets were reconciled with finance projections for Q3 and Q4. Infrastructure engineers also rotated read-only Grafana tokens and pruned unused staging namespaces to keep cloud spend within the monthly budget ceiling. Once the shard crossed 800k vectors, approximate nearest neighbor recall@10 drifted down to 0.91 at the default ef_search=32. Benchmarking showed ef_search=96 restores 0.986 recall@10 while keeping p99 vector lookup latency under 4.2ms. During the quarterly architecture review we audited every service boundary, reviewed SLO burn alerts from the preceding six weeks, and verified that dashboards were linked from the on-call handbook. Several teams noted that staging load generators had drifted from production traffic mixes and scheduled a refresh for next sprint. No schema migrations were blocked by the review, and all owners confirmed their pager escalation schedules were current before the holiday freeze began. ",
+      "tags": [
+        "search",
+        "hnsw",
+        "ann"
+      ],
+      "logical": "mem_srch_4"
+    },
+    {
+      "id": "mem_obs_1",
+      "type": "note",
+      "title": "Tail-Based Trace Sampling for Error Spans",
+      "summary": "Retains 100% of 5xx and slow (>1s) traces while sampling healthy traffic at 2%.",
+      "content": "Head-based 1% sampling missed rare checkout failures because the sampling coin flip happened before the downstream error occurred. Moving to tail-based sampling in the collector guarantees every 5xx and >1s trace is preserved.",
+      "tags": [
+        "tracing",
+        "otel",
+        "sampling"
+      ],
+      "logical": "mem_obs_1"
+    },
+    {
+      "id": "mem_obs_2",
+      "type": "note",
+      "title": "High-Cardinality Label Guardrails in Prometheus",
+      "summary": "Forbids user_id and request_uuid as metric labels to prevent TSDB OOM.",
+      "content": "An accidental deploy added raw request_uuid labels to an HTTP counter, exploding active time series from 40k to 14M and crashing Prometheus. CI now lints metric registrations against a denylist of unbounded identifiers.",
+      "tags": [
+        "metrics",
+        "prometheus",
+        "cardinality"
+      ],
+      "logical": "mem_obs_2"
+    },
+    {
+      "id": "mem_obs_3",
+      "type": "note",
+      "title": "Why We Dropped Synchronous Log Shipping to Elasticsearch",
+      "summary": "Removed blocking HTTP log appenders from application threads.",
+      "content": "Shipping JSON logs directly over HTTP from request threads stalled worker pools whenever the log cluster entered yellow state. We abandoned synchronous appenders and write structured JSON to stdout for Fluent Bit to tail asynchronously.",
+      "tags": [
+        "logging",
+        "elasticsearch",
+        "rejected"
+      ],
+      "logical": "mem_obs_3"
+    },
+    {
+      "id": "mem_obs_4",
+      "type": "note",
+      "title": "Alert Fatigue Reduction via Multi-Window Burn Rates",
+      "summary": "Pages only when both 5m and 1h error-budget burn exceed 14.4x.",
+      "content": "During the quarterly architecture review we audited every service boundary, reviewed SLO burn alerts from the preceding six weeks, and verified that dashboards were linked from the on-call handbook. Several teams noted that staging load generators had drifted from production traffic mixes and scheduled a refresh for next sprint. No schema migrations were blocked by the review, and all owners confirmed their pager escalation schedules were current before the holiday freeze began. Single-threshold latency alerts woke on-call engineers 19 times a week on transient 30-second blips. Switching to dual-window SLO burn alerts (14.4x over 5m and 1h) cut false-positive pages by 83% without missing real incidents. Follow-up notes from the cross-functional sync: documentation links were consolidated into the internal portal, weekly latency histograms were archived for compliance, and capacity spreadsheets were reconciled with finance projections for Q3 and Q4. Infrastructure engineers also rotated read-only Grafana tokens and pruned unused staging namespaces to keep cloud spend within the monthly budget ceiling. ",
+      "tags": [
+        "alerting",
+        "slo",
+        "burn-rate"
+      ],
+      "logical": "mem_obs_4"
+    },
+    {
+      "id": "mem_dep_1",
+      "type": "note",
+      "title": "Expand-and-Contract Zero-Downtime Schema Migrations",
+      "summary": "Splits breaking column renames into additive dual-write and delayed cleanup phases.",
+      "content": "Renaming a column in place broke old pods still serving traffic during rolling deploys. All breaking migrations now follow expand-and-contract: add the new column, dual-write and backfill, switch reads, then drop the legacy column in a subsequent release.",
+      "tags": [
+        "deploy",
+        "migrations",
+        "zero-downtime"
+      ],
+      "logical": "mem_dep_1"
+    },
+    {
+      "id": "mem_dep_2",
+      "type": "note",
+      "title": "Graceful Shutdown PreStop Sleep for Endpoint Propagation",
+      "summary": "Adds a 5-second preStop delay so kube-proxy removes the pod before SIGTERM closes sockets.",
+      "content": "Rolling restarts produced brief 502 Bad Gateway bursts because containers stopped accepting connections before kube-proxy finished updating iptables rules. Adding a 5-second preStop sleep while returning unhealthy on /ready eliminated deploy 502s.",
+      "tags": [
+        "deploy",
+        "kubernetes",
+        "sigterm"
+      ],
+      "logical": "mem_dep_2"
+    },
+    {
+      "id": "mem_dep_3",
+      "type": "note",
+      "title": "Why We Abandoned Blue-Green Full-Fleet Duplication",
+      "summary": "Switched from 200% blue-green clusters to 5%->25%->100% canary rollouts.",
+      "content": "Spinning up a complete mirror fleet for every deploy doubled peak compute costs and exhausted regional GPU/CPU quota during business hours. We abandoned full blue-green duplication in favor of automated progressive canary shifts.",
+      "tags": [
+        "deploy",
+        "canary",
+        "rejected"
+      ],
+      "logical": "mem_dep_3"
+    },
+    {
+      "id": "mem_dep_4",
+      "type": "note",
+      "title": "Automated Canary Rollback Thresholds",
+      "summary": "Aborts rollout if canary 5xx exceeds baseline by 0.25% for 3 consecutive minutes.",
+      "content": "Follow-up notes from the cross-functional sync: documentation links were consolidated into the internal portal, weekly latency histograms were archived for compliance, and capacity spreadsheets were reconciled with finance projections for Q3 and Q4. Infrastructure engineers also rotated read-only Grafana tokens and pruned unused staging namespaces to keep cloud spend within the monthly budget ceiling. Manual rollback decisions during noisy deploys previously took 18 minutes on average. Argo Rollouts now compares canary vs stable Prometheus ratios and automatically aborts if error delta exceeds 0.25% for 3 consecutive minutes. During the quarterly architecture review we audited every service boundary, reviewed SLO burn alerts from the preceding six weeks, and verified that dashboards were linked from the on-call handbook. Several teams noted that staging load generators had drifted from production traffic mixes and scheduled a refresh for next sprint. No schema migrations were blocked by the review, and all owners confirmed their pager escalation schedules were current before the holiday freeze began. ",
+      "tags": [
+        "deploy",
+        "canary",
+        "rollback"
+      ],
+      "logical": "mem_dep_4"
+    },
+    {
+      "id": "mem_rl_1",
+      "type": "note",
+      "title": "Sliding-Window Counter Limiter Against Boundary Bursts",
+      "summary": "Replaces fixed 1-minute buckets to block 2x traffic spikes across minute boundaries.",
+      "content": "With fixed-window counters, an aggressive client could send 100% of its quota at 00:59 and another 100% at 01:00, doubling instantaneous origin load. Sliding-window weighted counters smooth the transition and eliminate boundary-burst spikes.",
+      "tags": [
+        "ratelimit",
+        "sliding-window",
+        "api"
+      ],
+      "logical": "mem_rl_1"
+    },
+    {
+      "id": "mem_rl_2",
+      "type": "note",
+      "title": "Fail-Open Circuit Breaker on Rate-Limiter Redis Outage",
+      "summary": "Allows traffic through with local fallback caps if the central limiter is unreachable.",
+      "content": "When the shared limiter Redis stalled for 45 seconds, fail-closed middleware rejected 100% of legitimate customer traffic. The gateway now trips a fail-open circuit after 15ms timeout and falls back to per-pod local token buckets.",
+      "tags": [
+        "ratelimit",
+        "resilience",
+        "fail-open"
+      ],
+      "logical": "mem_rl_2"
+    },
+    {
+      "id": "mem_rl_3",
+      "type": "note",
+      "title": "Why We Rejected Per-IP Rate Limiting for Enterprise Tenants",
+      "summary": "Stopped throttling shared corporate NAT gateways by source IP.",
+      "content": "Enterprise customers behind a single corporate NAT proxy shared one source IP, so per-IP caps accidentally locked out hundreds of legitimate employees at once. We rejected IP-only throttling on authenticated routes and key quotas by tenant_id.",
+      "tags": [
+        "ratelimit",
+        "nat",
+        "rejected"
+      ],
+      "logical": "mem_rl_3"
+    },
+    {
+      "id": "mem_rl_4",
+      "type": "note",
+      "title": "Adaptive Concurrency Limits via Little's Law",
+      "summary": "Dynamically adjusts max inflight requests using Vegas RTT gradient.",
+      "content": "During the quarterly architecture review we audited every service boundary, reviewed SLO burn alerts from the preceding six weeks, and verified that dashboards were linked from the on-call handbook. Several teams noted that staging load generators had drifted from production traffic mixes and scheduled a refresh for next sprint. No schema migrations were blocked by the review, and all owners confirmed their pager escalation schedules were current before the holiday freeze began. Static concurrency caps either underutilized healthy servers or collapsed during downstream slowdowns. Using a Vegas-style RTT gradient controller with min_limit=16 and max_limit=512 keeps queue latency flat under overload. Follow-up notes from the cross-functional sync: documentation links were consolidated into the internal portal, weekly latency histograms were archived for compliance, and capacity spreadsheets were reconciled with finance projections for Q3 and Q4. Infrastructure engineers also rotated read-only Grafana tokens and pruned unused staging namespaces to keep cloud spend within the monthly budget ceiling. ",
+      "tags": [
+        "ratelimit",
+        "concurrency",
+        "adaptive"
+      ],
+      "logical": "mem_rl_4"
+    },
+    {
+      "id": "mem_st_1",
+      "type": "note",
+      "title": "Leveled Compaction Throttling During Peak Hours",
+      "summary": "Caps background SSTable merge bandwidth to 64 MB/s to protect foreground read p99.",
+      "content": "Unthrottled LSM compactions saturated NVMe IOPS at midday, pushing user read p99 from 8ms to 190ms. Rate-limiting background compaction writes to 64 MB/s kept foreground tail latency flat while still clearing L0 backlogs overnight.",
+      "tags": [
+        "storage",
+        "lsm",
+        "compaction"
+      ],
+      "logical": "mem_st_1"
+    },
+    {
+      "id": "mem_st_2",
+      "type": "note",
+      "title": "Zstd Dictionary Compression for Small JSON Blobs",
+      "summary": "Trains a shared 64KB dictionary to cut small-document storage by 58%.",
+      "content": "Standard per-record gzip barely compressed 400-byte telemetry documents because of repeated JSON keys and header overhead. Training a domain Zstd dictionary reduced disk footprint by 58% and improved decompression throughput 3x.",
+      "tags": [
+        "storage",
+        "zstd",
+        "compression"
+      ],
+      "logical": "mem_st_2"
+    },
+    {
+      "id": "mem_st_3",
+      "type": "note",
+      "title": "Why We Rejected Memory-Mapping Mutable Data Files Across NFS",
+      "summary": "Banned mmap on network mounts due to SIGBUS crashes on transient disconnects.",
+      "content": "Memory-mapping mutable index files over NFS caused uncatchable SIGBUS process aborts whenever the storage filer failed over. We banned mmap on remote filesystems and use explicit pread/pwrite with retryable IO errors.",
+      "tags": [
+        "storage",
+        "mmap",
+        "rejected"
+      ],
+      "logical": "mem_st_3"
+    },
+    {
+      "id": "mem_st_4",
+      "type": "note",
+      "title": "CRC32C Frame Checksums & Silent Corruption Scrubbing",
+      "summary": "Weekly background scrubber verifies block checksums and repairs from replicas.",
+      "content": "Follow-up notes from the cross-functional sync: documentation links were consolidated into the internal portal, weekly latency histograms were archived for compliance, and capacity spreadsheets were reconciled with finance projections for Q3 and Q4. Infrastructure engineers also rotated read-only Grafana tokens and pruned unused staging namespaces to keep cloud spend within the monthly budget ceiling. A faulty RAID controller flipped single bits inside cold archive segments without raising OS read errors. Every 4KB page now carries a hardware-accelerated CRC32C trailer, and a weekly scrubber validates 100% of cold blocks every Sunday at 02:00 UTC. During the quarterly architecture review we audited every service boundary, reviewed SLO burn alerts from the preceding six weeks, and verified that dashboards were linked from the on-call handbook. Several teams noted that staging load generators had drifted from production traffic mixes and scheduled a refresh for next sprint. No schema migrations were blocked by the review, and all owners confirmed their pager escalation schedules were current before the holiday freeze began. ",
+      "tags": [
+        "storage",
+        "checksum",
+        "integrity"
+      ],
+      "logical": "mem_st_4"
+    },
+    {
+      "id": "mem_net_1",
+      "type": "note",
+      "title": "HTTP/2 Connection Pool Striping Under High QPS",
+      "summary": "Opens 4 parallel H2 connections per backend to bypass single-stream head-of-line stalls.",
+      "content": "Multiplexing 5,000 req/s over a single TCP HTTP/2 connection suffered severe TCP head-of-line blocking on minor packet loss and hit MAX_CONCURRENT_STREAMS=100 caps. Striping across 4 H2 connections per upstream cut tail latency by 62%.",
+      "tags": [
+        "networking",
+        "http2",
+        "pooling"
+      ],
+      "logical": "mem_net_1"
+    },
+    {
+      "id": "mem_net_2",
+      "type": "note",
+      "title": "TCP Keepalive Tuning Across Cloud NAT Idle Timeouts",
+      "summary": "Sets keepalive idle to 60s so idle DB connections aren't silently dropped at 350s.",
+      "content": "Cloud NAT gateways silently dropped idle TCP sockets after 350 seconds without sending RST packets, causing pooled workers to hang for 15 minutes on write retries. Enabling TCP keepalive at 60s idle / 10s interval eliminated silent blackhole hangs.",
+      "tags": [
+        "networking",
+        "tcp",
+        "nat"
+      ],
+      "logical": "mem_net_2"
+    },
+    {
+      "id": "mem_net_3",
+      "type": "note",
+      "title": "Why We Disabled TLS 1.3 0-RTT Early Data on API Gateways",
+      "summary": "Turned off 0-RTT to prevent replay attacks on non-idempotent POST endpoints.",
+      "content": "Although TLS 1.3 0-RTT shaved 18ms off mobile handshakes, early data is vulnerable to network-level replay before the handshake completes. We disabled 0-RTT globally so payment and mutation endpoints cannot be replayed by on-path observers.",
+      "tags": [
+        "networking",
+        "tls",
+        "rejected"
+      ],
+      "logical": "mem_net_3"
+    },
+    {
+      "id": "mem_net_4",
+      "type": "note",
+      "title": "CoreDNS ndots:2 Override for External Lookups",
+      "summary": "Reduces 5x DNS search-path amplification on Kubernetes pods.",
+      "content": "During the quarterly architecture review we audited every service boundary, reviewed SLO burn alerts from the preceding six weeks, and verified that dashboards were linked from the on-call handbook. Several teams noted that staging load generators had drifted from production traffic mixes and scheduled a refresh for next sprint. No schema migrations were blocked by the review, and all owners confirmed their pager escalation schedules were current before the holiday freeze began. Default Kubernetes ndots:5 caused every external domain lookup to issue 4 failing cluster search-domain queries before resolving the real FQDN, saturating CoreDNS. Setting ndots:2 in pod dnsConfig cut DNS QPS by 74% and shaved 11ms off cold calls. Follow-up notes from the cross-functional sync: documentation links were consolidated into the internal portal, weekly latency histograms were archived for compliance, and capacity spreadsheets were reconciled with finance projections for Q3 and Q4. Infrastructure engineers also rotated read-only Grafana tokens and pruned unused staging namespaces to keep cloud spend within the monthly budget ceiling. ",
+      "tags": [
+        "networking",
+        "dns",
+        "kubernetes"
+      ],
+      "logical": "mem_net_4"
+    },
+    {
+      "id": "mem_ci_1",
+      "type": "note",
+      "title": "Remote sccache Content-Addressed Artifact Sharing",
+      "summary": "Shares compiled Rust rlibs across ephemeral CI runners via S3.",
+      "content": "Clean PR builds took 19 minutes because every ephemeral runner recompiled the entire dependency tree from scratch. Enabling sccache backed by an S3 bucket with 7-day lifecycle expiry cut median PR compile time from 19m to 3m40s.",
+      "tags": [
+        "ci",
+        "rust",
+        "sccache"
+      ],
+      "logical": "mem_ci_1"
+    },
+    {
+      "id": "mem_ci_2",
+      "type": "note",
+      "title": "Deterministic Test Clock Injection for Expiry Suites",
+      "summary": "Replaces wall-clock SystemTime::now with a controllable fake clock in unit tests.",
+      "content": "TTL and JWT expiration tests flaked randomly under heavy CI CPU load when 50ms sleeps overshot assertions. Injecting a deterministic Clock trait eliminated all timing flakes and made the expiry test suite run 40x faster.",
+      "tags": [
+        "ci",
+        "testing",
+        "flakiness"
+      ],
+      "logical": "mem_ci_2"
+    },
+    {
+      "id": "mem_ci_3",
+      "type": "note",
+      "title": "Why We Removed Auto-Merge on Flaky Test Retries",
+      "summary": "Stopped masking nondeterministic failures with blind 3x pytest/nextest retries.",
+      "content": "Auto-retrying failed CI jobs three times hid genuine race conditions until they hit production. We disabled blind auto-merge retries and now quarantine flaky tests with an automatic tracking issue instead.",
+      "tags": [
+        "ci",
+        "flakiness",
+        "rejected"
+      ],
+      "logical": "mem_ci_3"
+    },
+    {
+      "id": "mem_ci_4",
+      "type": "note",
+      "title": "ThinLTO vs FatLTO Release Binary Tradeoff",
+      "summary": "Uses ThinLTO + codegen-units=4 to keep release links under 95 seconds.",
+      "content": "Follow-up notes from the cross-functional sync: documentation links were consolidated into the internal portal, weekly latency histograms were archived for compliance, and capacity spreadsheets were reconciled with finance projections for Q3 and Q4. Infrastructure engineers also rotated read-only Grafana tokens and pruned unused staging namespaces to keep cloud spend within the monthly budget ceiling. Fat LTO with codegen-units=1 improved benchmark throughput by only 0.8% while blowing release link RAM past 14GB and link time to 11 minutes. Switching to ThinLTO with codegen-units=4 keeps link time under 95 seconds and peak RAM below 3.8GB. During the quarterly architecture review we audited every service boundary, reviewed SLO burn alerts from the preceding six weeks, and verified that dashboards were linked from the on-call handbook. Several teams noted that staging load generators had drifted from production traffic mixes and scheduled a refresh for next sprint. No schema migrations were blocked by the review, and all owners confirmed their pager escalation schedules were current before the holiday freeze began. ",
+      "tags": [
+        "ci",
+        "lto",
+        "rust"
+      ],
+      "logical": "mem_ci_4"
+    },
+    {
+      "id": "mem_bil_1",
+      "type": "note",
+      "title": "Idempotency-Key Ledger for Payment Retries",
+      "summary": "Stores request hash + cached response for 24h so network retries never double-charge.",
+      "content": "Mobile clients retrying timed-out checkout POSTs occasionally charged customers twice. Every charge endpoint now requires a client-generated Idempotency-Key persisted in Postgres within the same transaction as the ledger debit.",
+      "tags": [
+        "billing",
+        "idempotency",
+        "payments"
+      ],
+      "logical": "mem_bil_1"
+    },
+    {
+      "id": "mem_bil_2",
+      "type": "note",
+      "title": "Integer Minor-Unit Accounting (Cents, Never Float)",
+      "summary": "Represents all monetary amounts as signed i64 minor units + ISO currency code.",
+      "content": "Summing invoice line items in IEEE-754 f64 caused 1-cent reconciliation drift on quarterly tax exports. All ledger columns and APIs now use i64 minor units with explicit banker's rounding only at tax-rate multiplication.",
+      "tags": [
+        "billing",
+        "money",
+        "precision"
+      ],
+      "logical": "mem_bil_2"
+    },
+    {
+      "id": "mem_bil_3",
+      "type": "note",
+      "title": "Why We Rejected Distributed 2PC Across Stripe and Internal Ledger",
+      "summary": "Replaced synchronous two-phase commit attempts with the transactional outbox pattern.",
+      "content": "Attempting to coordinate an external payment gateway call inside an open database transaction held row locks for seconds and left orphaned charges on crashes. We rejected 2PC and record pending intents via a transactional outbox worker.",
+      "tags": [
+        "billing",
+        "outbox",
+        "rejected"
+      ],
+      "logical": "mem_bil_3"
+    },
+    {
+      "id": "mem_bil_4",
+      "type": "note",
+      "title": "Daily Ledger Reconciliation Tolerance & Alerting",
+      "summary": "Nightly job compares Stripe settlement CSVs against internal entries at 04:30 UTC.",
+      "content": "During the quarterly architecture review we audited every service boundary, reviewed SLO burn alerts from the preceding six weeks, and verified that dashboards were linked from the on-call handbook. Several teams noted that staging load generators had drifted from production traffic mixes and scheduled a refresh for next sprint. No schema migrations were blocked by the review, and all owners confirmed their pager escalation schedules were current before the holiday freeze began. To catch webhook drops early, a nightly reconciliation job runs at 04:30 UTC and compares every settled payout against our internal ledger; any discrepancy above $0.00 opens a Sev-2 incident and freezes automated dunning emails. Follow-up notes from the cross-functional sync: documentation links were consolidated into the internal portal, weekly latency histograms were archived for compliance, and capacity spreadsheets were reconciled with finance projections for Q3 and Q4. Infrastructure engineers also rotated read-only Grafana tokens and pruned unused staging namespaces to keep cloud spend within the monthly budget ceiling. ",
+      "tags": [
+        "billing",
+        "reconciliation",
+        "audit"
+      ],
+      "logical": "mem_bil_4"
+    }
+  ],
+  "queries": [
+    {
+      "id": "hq_cache_1",
+      "text": "how do we stop a stampeding herd from hammering the primary store right after an expiration wave?",
+      "archetype": "zero_overlap_paraphrase",
+      "relevant": {
+        "mem_cache_1": 2
+      }
+    },
+    {
+      "id": "hq_cache_2",
+      "text": "which synchronous cache clearing design did the team turn down to protect checkout write latency?",
+      "archetype": "semantic_inversion_trap",
+      "relevant": {
+        "mem_cache_3": 2
+      }
+    },
+    {
+      "id": "hq_cache_3",
+      "text": "what exact expiry duration is configured for 404 sentinel entries against handle scrapers?",
+      "archetype": "buried_numeric_fact",
+      "relevant": {
+        "mem_cache_4": 2
+      }
+    },
+    {
+      "id": "hq_cache_4",
+      "text": "one-off bulk scans are pushing frequently used tenant profiles out of memory and tanking hit rates",
+      "archetype": "cross_concept_symptom",
+      "relevant": {
+        "mem_cache_2": 2
+      }
+    },
+    {
+      "id": "hq_repl_1",
+      "text": "customers save their settings, reload immediately, and briefly see their previous data still showing",
+      "archetype": "cross_concept_symptom",
+      "relevant": {
+        "mem_repl_1": 2
+      }
+    },
+    {
+      "id": "hq_repl_2",
+      "text": "what hard byte ceiling stops an abandoned change-stream subscriber from filling the database drive?",
+      "archetype": "buried_numeric_fact",
+      "relevant": {
+        "mem_repl_2": 2
+      }
+    },
+    {
+      "id": "hq_repl_3",
+      "text": "why did we undo strong cross-zone write confirmation even though it fixed stale reads?",
+      "archetype": "semantic_inversion_trap",
+      "relevant": {
+        "mem_repl_3": 2
+      }
+    },
+    {
+      "id": "hq_repl_4",
+      "text": "emergency playbook for clearing slow analytics traffic clogging the follower proxy queue",
+      "archetype": "zero_overlap_paraphrase",
+      "relevant": {
+        "mem_repl_4": 2
+      }
+    },
+    {
+      "id": "hq_auth_1",
+      "text": "how does the backend catch a hijacked credential replay and nuke the compromised login chain?",
+      "archetype": "zero_overlap_paraphrase",
+      "relevant": {
+        "mem_auth_1": 2
+      }
+    },
+    {
+      "id": "hq_auth_2",
+      "text": "how many seconds of timestamp drift are accepted during signature validation?",
+      "archetype": "buried_numeric_fact",
+      "relevant": {
+        "mem_auth_2": 2
+      }
+    },
+    {
+      "id": "hq_auth_3",
+      "text": "why did we decline packing full role grants into week-long bearer tokens?",
+      "archetype": "semantic_inversion_trap",
+      "relevant": {
+        "mem_auth_3": 2
+      }
+    },
+    {
+      "id": "hq_auth_4",
+      "text": "requests start failing with unauthorized errors right after a signing key rollover",
+      "archetype": "cross_concept_symptom",
+      "relevant": {
+        "mem_auth_2": 2
+      }
+    },
+    {
+      "id": "hq_q_1",
+      "text": "ingestion containers keep getting memory-killed during surges and dropping buffered events",
+      "archetype": "cross_concept_symptom",
+      "relevant": {
+        "mem_q_1": 2
+      }
+    },
+    {
+      "id": "hq_q_2",
+      "text": "how do we stop one corrupt event from wedging an entire stream partition in an endless crash cycle?",
+      "archetype": "zero_overlap_paraphrase",
+      "relevant": {
+        "mem_q_2": 2
+      }
+    },
+    {
+      "id": "hq_q_3",
+      "text": "why did we rip out inline backoff delays from the stream consumer loop?",
+      "archetype": "semantic_inversion_trap",
+      "relevant": {
+        "mem_q_3": 2
+      }
+    },
+    {
+      "id": "hq_q_4",
+      "text": "how many dedicated workers are reserved exclusively for the urgent payment and login lane?",
+      "archetype": "buried_numeric_fact",
+      "relevant": {
+        "mem_q_4": 2
+      }
+    },
+    {
+      "id": "hq_srch_1",
+      "text": "how do we merge lexical and vector hit lists without fragile score normalization?",
+      "archetype": "zero_overlap_paraphrase",
+      "relevant": {
+        "mem_srch_1": 2
+      }
+    },
+    {
+      "id": "hq_srch_2",
+      "text": "why did we say no to calling a language model to rewrite user queries live?",
+      "archetype": "semantic_inversion_trap",
+      "relevant": {
+        "mem_srch_3": 2
+      }
+    },
+    {
+      "id": "hq_srch_3",
+      "text": "what search-time beam parameter value brought 1M-vector approximate recall back over 98%?",
+      "archetype": "buried_numeric_fact",
+      "relevant": {
+        "mem_srch_4": 2
+      }
+    },
+    {
+      "id": "hq_srch_4",
+      "text": "searching for literal short error phrases returns irrelevant docs because common words vanish",
+      "archetype": "cross_concept_symptom",
+      "relevant": {
+        "mem_srch_2": 2
+      }
+    },
+    {
+      "id": "hq_obs_1",
+      "text": "rare production crashes never show up in distributed traces because the keep decision runs too early",
+      "archetype": "cross_concept_symptom",
+      "relevant": {
+        "mem_obs_1": 2
+      }
+    },
+    {
+      "id": "hq_obs_2",
+      "text": "how do we stop unbounded per-request identifiers from blowing up the time-series store?",
+      "archetype": "zero_overlap_paraphrase",
+      "relevant": {
+        "mem_obs_2": 2
+      }
+    },
+    {
+      "id": "hq_obs_3",
+      "text": "why did we stop pushing logs directly over the network inside request handlers?",
+      "archetype": "semantic_inversion_trap",
+      "relevant": {
+        "mem_obs_3": 2
+      }
+    },
+    {
+      "id": "hq_obs_4",
+      "text": "what error-budget burn multiplier must trigger across both short and hourly windows before paging?",
+      "archetype": "buried_numeric_fact",
+      "relevant": {
+        "mem_obs_4": 2
+      }
+    },
+    {
+      "id": "hq_dep_1",
+      "text": "brief 502 gateway errors pop up during every rolling restart while traffic is still draining",
+      "archetype": "cross_concept_symptom",
+      "relevant": {
+        "mem_dep_2": 2
+      }
+    },
+    {
+      "id": "hq_dep_2",
+      "text": "how do we rename database fields safely while old and new binary versions run side by side?",
+      "archetype": "zero_overlap_paraphrase",
+      "relevant": {
+        "mem_dep_1": 2
+      }
+    },
+    {
+      "id": "hq_dep_3",
+      "text": "why did we stop provisioning a full duplicate mirror environment for every release?",
+      "archetype": "semantic_inversion_trap",
+      "relevant": {
+        "mem_dep_3": 2
+      }
+    },
+    {
+      "id": "hq_dep_4",
+      "text": "what exact error-rate gap triggers an automatic canary abort?",
+      "archetype": "buried_numeric_fact",
+      "relevant": {
+        "mem_dep_4": 2
+      }
+    },
+    {
+      "id": "hq_rl_1",
+      "text": "clients game our quota by firing full batches right before and right after the clock tick",
+      "archetype": "cross_concept_symptom",
+      "relevant": {
+        "mem_rl_1": 2
+      }
+    },
+    {
+      "id": "hq_rl_2",
+      "text": "how does the API gateway avoid a total outage when the central quota store stops responding?",
+      "archetype": "zero_overlap_paraphrase",
+      "relevant": {
+        "mem_rl_2": 2
+      }
+    },
+    {
+      "id": "hq_rl_3",
+      "text": "why did we drop source-address throttling for authenticated business accounts?",
+      "archetype": "semantic_inversion_trap",
+      "relevant": {
+        "mem_rl_3": 2
+      }
+    },
+    {
+      "id": "hq_rl_4",
+      "text": "what floor and ceiling inflight limits govern the RTT-based adaptive controller?",
+      "archetype": "buried_numeric_fact",
+      "relevant": {
+        "mem_rl_4": 2
+      }
+    },
+    {
+      "id": "hq_st_1",
+      "text": "foreground read latency spikes 20x at noon whenever background table merges kick in",
+      "archetype": "cross_concept_symptom",
+      "relevant": {
+        "mem_st_1": 2
+      }
+    },
+    {
+      "id": "hq_st_2",
+      "text": "how did we shrink tiny repetitive JSON payloads without burning CPU on per-row gzip?",
+      "archetype": "zero_overlap_paraphrase",
+      "relevant": {
+        "mem_st_2": 2
+      }
+    },
+    {
+      "id": "hq_st_3",
+      "text": "why did we forbid virtual-memory file mapping on shared network drives?",
+      "archetype": "semantic_inversion_trap",
+      "relevant": {
+        "mem_st_3": 2
+      }
+    },
+    {
+      "id": "hq_st_4",
+      "text": "when does the background bit-rot verification sweep run and what block size does it check?",
+      "archetype": "buried_numeric_fact",
+      "relevant": {
+        "mem_st_4": 2
+      }
+    },
+    {
+      "id": "hq_net_1",
+      "text": "pooled database sockets hang silently for minutes after sitting quiet behind the cloud gateway",
+      "archetype": "cross_concept_symptom",
+      "relevant": {
+        "mem_net_2": 2
+      }
+    },
+    {
+      "id": "hq_net_2",
+      "text": "how did we fix single-socket multiplexing bottlenecks and stream-limit stalls at high QPS?",
+      "archetype": "zero_overlap_paraphrase",
+      "relevant": {
+        "mem_net_1": 2
+      }
+    },
+    {
+      "id": "hq_net_3",
+      "text": "why did we switch off zero-round-trip handshake resumption even though mobile was faster?",
+      "archetype": "semantic_inversion_trap",
+      "relevant": {
+        "mem_net_3": 2
+      }
+    },
+    {
+      "id": "hq_net_4",
+      "text": "what exact resolver threshold setting cut cluster DNS query volume by 74%?",
+      "archetype": "buried_numeric_fact",
+      "relevant": {
+        "mem_net_4": 2
+      }
+    },
+    {
+      "id": "hq_ci_1",
+      "text": "how did we cut fresh pull-request compilation times from 19 minutes down to under 4 minutes?",
+      "archetype": "zero_overlap_paraphrase",
+      "relevant": {
+        "mem_ci_1": 2
+      }
+    },
+    {
+      "id": "hq_ci_2",
+      "text": "expiry assertions randomly fail when build machines are busy because real sleeps drift",
+      "archetype": "cross_concept_symptom",
+      "relevant": {
+        "mem_ci_2": 2
+      }
+    },
+    {
+      "id": "hq_ci_3",
+      "text": "why did we stop blindly re-running failing test suites three times before merging?",
+      "archetype": "semantic_inversion_trap",
+      "relevant": {
+        "mem_ci_3": 2
+      }
+    },
+    {
+      "id": "hq_ci_4",
+      "text": "what codegen-units count and link-time budget did we settle on for release builds?",
+      "archetype": "buried_numeric_fact",
+      "relevant": {
+        "mem_ci_4": 2
+      }
+    },
+    {
+      "id": "hq_bil_1",
+      "text": "flaky mobile retries after a checkout timeout are causing duplicate credit card charges",
+      "archetype": "cross_concept_symptom",
+      "relevant": {
+        "mem_bil_1": 2
+      }
+    },
+    {
+      "id": "hq_bil_2",
+      "text": "how do we eliminate one-cent rounding discrepancies on quarterly invoice totals?",
+      "archetype": "zero_overlap_paraphrase",
+      "relevant": {
+        "mem_bil_2": 2
+      }
+    },
+    {
+      "id": "hq_bil_3",
+      "text": "why did we refuse to hold an open database transaction across external payment gateway calls?",
+      "archetype": "semantic_inversion_trap",
+      "relevant": {
+        "mem_bil_3": 2
+      }
+    },
+    {
+      "id": "hq_bil_4",
+      "text": "at what UTC time does the nightly payout audit compare external settlements with our ledger?",
+      "archetype": "buried_numeric_fact",
+      "relevant": {
+        "mem_bil_4": 2
+      }
+    }
+  ]
+}

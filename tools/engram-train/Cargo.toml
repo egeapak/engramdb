@@ -1,0 +1,29 @@
+[package]
+name = "engram-train"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Standalone optional local LoRA fine-tuning binary for EngramDB (.engw)"
+
+[lib]
+name = "engram_train"
+path = "src/lib.rs"
+
+[[bin]]
+name = "engram-train"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+burn = { version = "0.22.1", default-features = false, features = ["std", "autodiff", "flex", "optim"] }
+burn-flex = "0.22.1"
+clap = { version = "4", features = ["derive"] }
+dirs.workspace = true
+engram-infer = { path = "../../crates/engram-infer" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokenizers.workspace = true
+toml.workspace = true

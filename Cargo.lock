@@ -4086,6 +4086,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "engram-infer"
+version = "0.10.0"
+dependencies = [
+ "fearless_simd",
+ "rayon",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "engram-mcp"
 version = "0.10.0"
 dependencies = [
@@ -4115,6 +4126,7 @@ dependencies = [
  "chrono",
  "ctor",
  "engram-burn",
+ "engram-infer",
  "engram-storage",
  "engram-test-support",
  "engram-types",
@@ -4124,7 +4136,9 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
+ "tokenizers",
  "tokio",
+ "toml",
  "tracing",
 ]
 
@@ -4165,6 +4179,24 @@ version = "0.10.0"
 dependencies = [
  "ctor",
  "tempfile",
+]
+
+[[package]]
+name = "engram-train"
+version = "0.10.0"
+dependencies = [
+ "anyhow",
+ "burn",
+ "burn-flex",
+ "clap",
+ "dirs 7.0.0",
+ "engram-infer",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "tokenizers",
+ "toml",
 ]
 
 [[package]]
@@ -11907,6 +11939,18 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
+
+[[package]]
+name = "xtask"
+version = "0.10.0"
+dependencies = [
+ "anyhow",
+ "engram-infer",
+ "engram-train",
+ "serde",
+ "serde_json",
+ "tokenizers",
+]
 
 [[package]]
 name = "xxhash-rust"

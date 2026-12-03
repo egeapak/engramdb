@@ -1,0 +1,10 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "engramdb": {
+      "type": "local",
+      "command": ["engramdb", "serve", "--dir", "."],
+      "enabled": true
+    }
+  }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Developer automation for EngramDB: .engw weight pipeline, frameworkless codegen, eval, and benchmarks"
+
+[dependencies]
+anyhow.workspace = true
+engram-infer = { path = "../crates/engram-infer" }
+engram-train = { path = "../tools/engram-train" }
+serde.workspace = true
+serde_json.workspace = true
+tokenizers.workspace = true
