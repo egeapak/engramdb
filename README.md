@@ -19,25 +19,18 @@ EngramDB gives your AI coding agent a memory layer that persists between convers
 - **MCP server** — full Model Context Protocol integration (stdio and SSE transports)
 - **Shared embedding daemon** — auto-spawned and self-healing; loads models once machine-wide instead of once per agent session, stays resident while sessions are connected, and is usable from the CLI too, with graceful in-process fallback
 - **Claude Code plugin** — one-command install with hooks, MCP, and permissions
-- **Offline-first** — all embeddings run locally via ONNX Runtime (or optionally Ollama); ONNX Runtime is installed separately
+- **Offline-first** — every model (embeddings, contradiction detection, reranking, titles) runs locally on EngramDB's own inference engine, with nothing else to install (Ollama is optional)
 - **Multiple output formats** — pretty, JSON, or plain text for scripting
 
 ## Quick Start
 
 ### Install
 
-EngramDB needs ONNX Runtime 1.24 or later on the machine. It is not bundled.
+EngramDB runs its models on its own inference engine, so it needs no other
+library on the machine. The models download on first use (about 33 MB for the
+default embedding model).
 
-```bash
-brew install onnxruntime                 # macOS / Linuxbrew
-sudo apt-get install -y libonnxruntime   # where packaged
-```
-
-Or set `ORT_DYLIB_PATH` to a library you already have. Without a runtime
-EngramDB still runs, with keyword search only. See
-[installation](docs/users/installation.md#onnx-runtime).
-
-Then build from source (needs a recent stable Rust toolchain and `protoc`):
+Build from source (needs a recent stable Rust toolchain and `protoc`):
 
 ```bash
 cargo install --locked --git https://github.com/egeapak/engramdb engram-cli
@@ -215,8 +208,8 @@ complete, copy-pasteable schema with every field and its default.
 
 ```toml
 [embeddings]
-backend = "auto"   # "auto" (default), "onnx", or "ollama"
-provider = "onnx"  # required when [embeddings] is present
+backend = "auto"   # "auto" (default), "burn", or "ollama"
+provider = "onnx"  # required when [embeddings] is present ("onnx" = the default local model)
 dimensions = 384   # required; must match the provider
 max_tokens = 256   # required
 
@@ -238,8 +231,8 @@ idle_timeout_secs = 900   # Daemon reaps this long after the last session discon
 
 ### Embedding backends
 
-- **auto** (default) — tries ONNX first, falls back to Ollama
-- **onnx** — local inference with ONNX Runtime and all-MiniLM-L12-v2 (uint8). Needs ONNX Runtime installed.
+- **auto** (default) — the local model first, falls back to Ollama
+- **burn** — local inference on EngramDB's own engine with all-MiniLM-L12-v2 (uint8). `onnx`, the name before 0.11, still works.
 - **ollama** — uses a local Ollama instance for embeddings (requires `ollama` running)
 
 Models are cached in the system cache directory (`~/Library/Caches/engramdb/models` on macOS).
@@ -248,7 +241,7 @@ Models are cached in the system cache directory (`~/Library/Caches/engramdb/mode
 
 Each `engramdb serve` (stdio MCP) process is one-per-agent-session, so without
 coordination every concurrent session loads its own copy of the embedding (and
-optional NLI/reranker) models — hundreds of MB and a ~240 ms ONNX init each.
+optional NLI/reranker) models — hundreds of MB and a model load each.
 
 When the global `[daemon].enabled` is `true` (the default), MCP processes delegate **all**
 model work to a single long-lived **daemon** over a per-user Unix domain

@@ -475,16 +475,16 @@ async fn search_fanin_previous(
     hits.len()
 }
 
-#[cfg(feature = "onnxruntime")]
+#[cfg(feature = "burn")]
 fn bench_search_fanin(c: &mut Criterion) {
-    use engramdb::embeddings::OnnxProvider;
+    use engramdb::embeddings::BurnProvider;
 
     isolate_data_dir();
     // The real model, not a stub: the whole claim being measured is that the
     // query was embedded once per project, and a stub embedder makes that
     // free. Skipped with a notice when the model or the runtime is missing,
     // so a bench run never fails on a machine without them.
-    let Some(provider) = OnnxProvider::try_new() else {
+    let Some(provider) = BurnProvider::try_new() else {
         eprintln!("search_fanin: embedding model unavailable, skipping");
         return;
     };
@@ -555,7 +555,7 @@ fn bench_search_fanin(c: &mut Criterion) {
     group.finish();
 }
 
-#[cfg(not(feature = "onnxruntime"))]
+#[cfg(not(feature = "burn"))]
 fn bench_search_fanin(_c: &mut Criterion) {}
 
 // ===========================================================================
@@ -635,12 +635,12 @@ async fn index_all_with(
     }
 }
 
-#[cfg(feature = "onnxruntime")]
+#[cfg(feature = "burn")]
 fn bench_index_embed_share(c: &mut Criterion) {
-    use engramdb::embeddings::{EmbeddingProvider, OnnxProvider};
+    use engramdb::embeddings::{BurnProvider, EmbeddingProvider};
 
     isolate_data_dir();
-    let Some(provider) = OnnxProvider::try_new() else {
+    let Some(provider) = BurnProvider::try_new() else {
         eprintln!("index_embed_share: embedding model unavailable, skipping");
         return;
     };
@@ -721,7 +721,7 @@ fn bench_index_embed_share(c: &mut Criterion) {
     group.finish();
 }
 
-#[cfg(not(feature = "onnxruntime"))]
+#[cfg(not(feature = "burn"))]
 fn bench_index_embed_share(_c: &mut Criterion) {}
 
 // ===========================================================================
@@ -789,13 +789,13 @@ async fn index_all_previous(
     }
 }
 
-#[cfg(feature = "onnxruntime")]
+#[cfg(feature = "burn")]
 fn bench_index_all(c: &mut Criterion) {
-    use engramdb::embeddings::{EmbeddingProvider, OnnxProvider};
+    use engramdb::embeddings::{BurnProvider, EmbeddingProvider};
 
     let bench_root = isolate_data_dir();
     let claude = bench_root.join("claude");
-    let Some(provider) = OnnxProvider::try_new() else {
+    let Some(provider) = BurnProvider::try_new() else {
         eprintln!("index_all: embedding model unavailable, skipping");
         return;
     };
@@ -852,7 +852,7 @@ fn bench_index_all(c: &mut Criterion) {
     group.finish();
 }
 
-#[cfg(not(feature = "onnxruntime"))]
+#[cfg(not(feature = "burn"))]
 fn bench_index_all(_c: &mut Criterion) {}
 
 criterion_group!(

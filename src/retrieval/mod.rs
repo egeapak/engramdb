@@ -43,6 +43,6 @@ pub use filters::{
     apply_index_filters, build_filter_expr, build_filter_predicate, Filterable, SearchFilters,
 };
 pub use ingest_tracker::{drain_ingests, pending_ingests};
-#[cfg(feature = "onnxruntime")]
+#[cfg(feature = "burn")]
 pub use reranker::LocalReranker;
 pub use reranker::{RerankScore, Reranker};

@@ -3,7 +3,7 @@
 //! The daemon is spawned **detached**: it outlives the process that started it
 //! and nobody is attached to its streams. Until this module existed both were
 //! `Stdio::null()`, so every reason a daemon could fail to start — a bind
-//! error, a missing ONNX runtime, a panic on first model load — was written to
+//! error, a model that fails to load, a panic on first model load — was written to
 //! a stream that discarded it. The failure was not merely non-fatal (callers
 //! fall back to in-process models by design); it was *invisible*, which is a
 //! different and worse thing.

@@ -21,7 +21,7 @@
 //! Every run points `ENGRAMDB_DATA_DIR` / `ENGRAMDB_CONFIG_DIR` at a temp dir,
 //! so the daemon's metrics snapshots and the bench projects never touch the
 //! real user data. The model cache is the real one (the bench needs the
-//! staged model); when the default ONNX embedding model is not available the
+//! staged model); when the default embedding model is not available the
 //! daemon scenarios are skipped with a message.
 //!
 //! Scenarios:
@@ -29,7 +29,7 @@
 //! - `daemon_request_churn` — one project, many small (query-sized) embed
 //!   requests. RSS must plateau after warm-up; growth here is a true leak.
 //! - `daemon_batch_shapes` — embed requests of growing shape, up to one
-//!   memory with many 256-token chunks. Shows how much memory ONNX Runtime
+//!   memory with many 256-token chunks. Shows how much memory the engine
 //!   keeps after the largest request it has served.
 //! - `daemon_same_config_projects` — several projects that share the default
 //!   model selection. They must share every model: no growth per project.
@@ -110,8 +110,8 @@ fn rss_mib(pid: u32) -> f64 {
 /// Anonymous (heap) part of the RSS of `pid`, in MiB — Linux only.
 ///
 /// RSS also counts file-backed pages: the code of every shared library the
-/// process has touched. Loading ONNX Runtime maps tens of MiB of library code
-/// that stays mapped for the life of the process — that is not memory a
+/// process has touched. Code pages first touched by a model load (tens of MiB
+/// with ONNX Runtime before 0.11) stay mapped for the life of the process — that is not memory a
 /// close can or should give back. The anonymous part is what the process
 /// allocated, so it is the number that shows a leak or a retained arena.
 fn heap_mib(pid: u32) -> Option<f64> {
@@ -426,9 +426,10 @@ async fn embed(provider: &Arc<dyn EmbeddingProvider>, batch: &[String]) {
 /// Allowed RSS growth over a reference point before a bound fails, in MiB.
 const TOLERANCE_MIB: f64 = 64.0;
 
-/// Resident code of the ONNX Runtime library and its dependencies once
-/// loaded, for platforms where the heap cannot be measured on its own.
-/// Measured at ~78 MiB of file-backed RSS on Linux x86-64.
+/// Resident code first touched by a model load, for platforms where the heap
+/// cannot be measured on its own. Sized for the ONNX Runtime library used
+/// before 0.11 (~78 MiB of file-backed RSS on Linux x86-64); the local
+/// engine's own code is far smaller.
 const RUNTIME_CODE_ALLOWANCE_MIB: f64 = 128.0;
 
 async fn daemon_request_churn() -> Report {
@@ -720,8 +721,8 @@ async fn daemon_open_close() -> Report {
 /// 1. Closing must not ratchet: the level after the last close is within
 ///    [`TOLERANCE_MIB`] of the level after the first close.
 /// 2. A close must return to the initial level. Measured on the heap (the
-///    anonymous RSS) where the OS reports it: the first open maps the ONNX
-///    Runtime library, and its code pages stay resident for the life of the
+///    anonymous RSS) where the OS reports it: the first open touches the
+///    model code, and its code pages stay resident for the life of the
 ///    process — that is not memory a close can return. Where only the total
 ///    RSS is known, [`RUNTIME_CODE_ALLOWANCE_MIB`] covers those pages.
 fn open_close_verdict(r: &Report, closed: &[usize]) -> (bool, String) {
@@ -839,7 +840,7 @@ fn main() {
         .build()
         .expect("bench runtime");
 
-    let model_available = engramdb::embeddings::OnnxProvider::try_new().is_some();
+    let model_available = engramdb::embeddings::BurnProvider::try_new().is_some();
     let mut reports = Vec::new();
     rt.block_on(async {
         type Scenario = fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Report>>>;
@@ -858,7 +859,7 @@ fn main() {
                 continue;
             }
             if !model_available {
-                eprintln!("[{name}] SKIP — the default ONNX embedding model is not available");
+                eprintln!("[{name}] SKIP — the default embedding model is not available");
                 continue;
             }
             reports.push(run().await);

@@ -22,25 +22,10 @@ permissions:
 # cannot. Dependabot (`github-actions` in .github/dependabot.yml) bumps the
 # SHA and the comment together.
 
-# No archive contains an ONNX Runtime — not statically linked, not shipped
-# alongside. Every binary resolves one at startup from the user's system, and
-# EngramDB never carries its own copy. Three reasons:
-#   * the prebuilt `ort` downloads and statically links executes quantized
-#     models incorrectly on AVX-512/AMX hosts, so the copy we would ship is the
-#     one we cannot trust — see docs/contributors/embedding-model-alternatives.md
-#     (R6/R9);
-#   * a bundled runtime cannot be patched by whoever maintains the rest of the
-#     machine, and silently wins over the package manager's copy because the
-#     search checks the executable's directory first;
-#   * shipping it for some targets and not others is worse than not shipping it
-#     at all — there is no official x86_64 macOS build past 1.23.x, so Intel Mac
-#     could never have had one, and Homebrew's is not redistributable standalone
-#     (it links abseil / onnx / protobuf / re2).
-#
-# Users install it once (`brew install onnxruntime`, `scoop install onnxruntime`,
-# a distro package, or `ORT_DYLIB_PATH`). Any version providing C API 24 works,
-# i.e. ONNX Runtime >= 1.24. Until one is present EngramDB still runs: `doctor`
-# reports what is missing and search falls back to keyword matching.
+# Every archive holds the binary only. The binary runs its local models
+# (embeddings, NLI, the reranker, T5 titles) on its own inference engine
+# (crates/engram-burn) and needs no shared library beyond the platform's own.
+# The models are downloaded into the model cache on first use.
 
 jobs:
   # Gate the whole release on version consistency: the pushed tag (v0.7.0), the
@@ -95,10 +80,9 @@ jobs:
 
   # Release binaries must come from a commit the test suite passed on: a tag
   # can point at any commit (including one that never went through a PR), so
-  # run the same suites CI runs before any build starts: `--all-features`
-  # (ci.yml `test`) and then default features (ci.yml `test-load-dynamic`),
-  # which is the feature set the binaries below are built with. The second
-  # run costs about one more build of the test binaries per release.
+  # run the same suite CI runs (`--all-features`, ci.yml `test`) before any
+  # build starts. The binaries below use default features, which differ from
+  # `--all-features` only by features that tests and reference checks use.
   #
   # Toolchain: every job runs `rustup toolchain install` with no argument, so
   # the binaries are built by the compiler rust-toolchain.toml pins, the same
@@ -132,34 +116,21 @@ jobs:
       - name: Install nextest
         # Prebuilt binary, same rationale as ci.yml: `cargo install` compiles
         # nextest from source (~7 min on a cache miss).
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest
 
-      - name: Install ONNX Runtime
-        # Same reason as the identical step in ci.yml's `test` job: `--all-features`
-        # enables `load-dynamic` alongside `bundled-onnxruntime`, and `ort` takes the
-        # dlopen path whenever `load-dynamic` is on — so a real shared library has to
-        # be present even though a static one is also linked in. Without it the
-        # model-loading tests (e.g. `stats_embeddings_status_all_minilm_available_via_onnx`)
-        # fail and gate the entire release.
-        #
-        # Microsoft's official build, not the `ort` download: that prebuilt executes
-        # quantized models incorrectly on AVX-512/AMX hosts. See
-        # docs/contributors/embedding-model-alternatives.md (R6/R9).
-        #
-        # The version and its SHA-256 live in the action, once.
-        uses: ./.github/actions/install-onnxruntime
-
-      - name: Restore the ONNX model cache
+      - name: Restore the model cache
         # Same key as ci.yml, whose `coverage` job saves it on master; a cache
         # saved on the default branch is readable from a tag. Restore-only.
         # Anything it lacks is downloaded at run time, as before.
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/engramdb/models
-          key: onnx-models-v1-${{ hashFiles('crates/engram-models/src/embeddings/onnx.rs', 'crates/engram-models/src/nli/onnx.rs', 'crates/engram-models/src/title/t5.rs', 'crates/engram-models/src/rerank.rs') }}
-          restore-keys: onnx-models-v1-
+          key: models-v1-${{ hashFiles('crates/engram-models/src/embeddings/burn.rs', 'crates/engram-models/src/nli/local.rs', 'crates/engram-models/src/title/t5.rs', 'crates/engram-models/src/rerank.rs', 'crates/engram-models/src/integrity.rs') }}
+          restore-keys: |
+            models-v1-
+            onnx-models-v1-
 
       - name: Stage the models
         # One process loads (and, on a cache miss, downloads) every model the
@@ -178,21 +149,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-release-test
-          path: target/nextest/ci/junit.xml
-          retention-days: 7
-          if-no-files-found: warn
-
-      - name: Run tests (default features, what ships)
-        # `--all-features` links a static ONNX Runtime next to the dlopen
-        # path; the release binaries have only the dlopen path. This run uses
-        # the runtime installed above, found through the built-in search path.
-        run: cargo nextest run --workspace --locked
-
-      - name: Upload the JUnit report (default features)
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: junit-release-test-default-features
           path: target/nextest/ci/junit.xml
           retention-days: 7
           if-no-files-found: warn
@@ -228,37 +184,17 @@ jobs:
         # `default-members` (the binary is not in the root core-lib package).
         # `--locked` ensures the shipped binary uses exactly the committed
         # Cargo.lock instead of silently re-resolving newer dependency versions.
-        # Default features select `load-dynamic`: no ONNX Runtime is needed to
-        # build, and none is shipped. The user supplies one at run time.
         run: cargo build --release --bin engramdb --locked
-
-      - name: Binary must not record a load-time dependency on ONNX Runtime
-        # Same property ci.yml asserts on the debug binary, now on the file
-        # that ships: if the runtime becomes a load-time dependency, the
-        # loader resolves it before `main()` and a user without it cannot even
-        # run `engramdb doctor`.
-        shell: bash
-        run: |
-          set -euo pipefail
-          otool -L target/release/engramdb > deps.txt
-          # Guard the guard: an empty or failed listing must not pass.
-          grep -q 'libSystem' deps.txt || { echo "::error::otool printed no libSystem entry"; cat deps.txt; exit 1; }
-          if grep -qi onnxruntime deps.txt; then
-            echo "::error::the release binary links ONNX Runtime at load time:"
-            grep -i onnxruntime deps.txt
-            exit 1
-          fi
-          echo "OK: no load-time ONNX Runtime dependency recorded."
 
       - name: Run the built binary
         # The binary that is about to be published has to start, report its
-        # version, and get through every model-loading command without being
-        # killed (this runner has no ONNX Runtime, and this profile is
-        # `panic = "abort"`). See the script's header.
+        # version, and get through every model-loading command on this
+        # target's CPU, with this profile's `panic = "abort"` and fat LTO.
+        # See the script's header.
         shell: bash
         env:
           VERSION: ${{ needs.version-check.outputs.version }}
-        run: bash .github/scripts/smoke-no-runtime.sh target/release/engramdb "$VERSION"
+        run: bash .github/scripts/smoke-release.sh target/release/engramdb "$VERSION"
 
       - name: Package binary
         run: |
@@ -274,16 +210,8 @@ jobs:
             engramdb-aarch64-apple-darwin.tar.gz
             engramdb-aarch64-apple-darwin.tar.gz.sha256
 
-  # Intel Mac (`x86_64-apple-darwin`) is now an ordinary build. It used to ship
-  # the pure-Rust `tract` backend because no prebuilt ONNX Runtime 1.24+ exists
-  # for this target (Microsoft dropped x86_64 macOS after 1.23.x) and the build
-  # had to link one. Under `load-dynamic` nothing is linked at build time, so the
-  # same default-feature build cross-compiles here like everywhere else.
-  #
-  # Like every other target, this archive carries no runtime; Intel users install
-  # it with `brew install onnxruntime` (which has an Intel bottle). Worth noting
-  # that this target *could* not have shipped one even if we wanted to — there is
-  # no official x86_64 macOS build past 1.23.x.
+  # Intel Mac (`x86_64-apple-darwin`) is an ordinary cross build from the
+  # arm64 runner; Rosetta runs its smoke test.
   build-intel:
     needs: [version-check, test]
     runs-on: macos-15
@@ -309,28 +237,7 @@ jobs:
         run: rustup target add x86_64-apple-darwin
 
       - name: Build release binary
-        # Default features. `load-dynamic` needs no ONNX Runtime at build time,
-        # which is exactly what makes this target buildable without the special
-        # casing it used to need.
         run: cargo build --release --bin engramdb --locked --target x86_64-apple-darwin
-
-      - name: Binary must not record a load-time dependency on ONNX Runtime
-        # Same property ci.yml asserts on the debug binary, now on the file
-        # that ships: if the runtime becomes a load-time dependency, the
-        # loader resolves it before `main()` and a user without it cannot even
-        # run `engramdb doctor`.
-        shell: bash
-        run: |
-          set -euo pipefail
-          otool -L target/x86_64-apple-darwin/release/engramdb > deps.txt
-          # Guard the guard: an empty or failed listing must not pass.
-          grep -q 'libSystem' deps.txt || { echo "::error::otool printed no libSystem entry"; cat deps.txt; exit 1; }
-          if grep -qi onnxruntime deps.txt; then
-            echo "::error::the release binary links ONNX Runtime at load time:"
-            grep -i onnxruntime deps.txt
-            exit 1
-          fi
-          echo "OK: no load-time ONNX Runtime dependency recorded."
 
       - name: Install Rosetta
         # This runner is arm64 and the binary is x86_64. The smoke run below
@@ -339,13 +246,13 @@ jobs:
 
       - name: Run the built binary
         # The binary that is about to be published has to start, report its
-        # version, and get through every model-loading command without being
-        # killed (this runner has no ONNX Runtime, and this profile is
-        # `panic = "abort"`). See the script's header.
+        # version, and get through every model-loading command on this
+        # target's CPU, with this profile's `panic = "abort"` and fat LTO.
+        # See the script's header.
         shell: bash
         env:
           VERSION: ${{ needs.version-check.outputs.version }}
-        run: bash .github/scripts/smoke-no-runtime.sh target/x86_64-apple-darwin/release/engramdb "$VERSION"
+        run: bash .github/scripts/smoke-release.sh target/x86_64-apple-darwin/release/engramdb "$VERSION"
 
       - name: Package binary
         run: |
@@ -376,37 +283,17 @@ jobs:
 
       - name: Build release binary
         # `--bin engramdb` resolves via workspace `default-members` (see build-arm).
-        # Default features select `load-dynamic`: the runtime is `dlopen`ed at
-        # run time from the user's system, not linked in and not shipped.
         run: cargo build --release --bin engramdb --locked
-
-      - name: Binary must not record a load-time dependency on ONNX Runtime
-        # Same property ci.yml asserts on the debug binary, now on the file
-        # that ships: if the runtime becomes a load-time dependency, the
-        # loader resolves it before `main()` and a user without it cannot even
-        # run `engramdb doctor`.
-        shell: bash
-        run: |
-          set -euo pipefail
-          ldd target/release/engramdb > deps.txt
-          # Guard the guard: an empty or failed listing must not pass.
-          grep -q 'libc\.so' deps.txt || { echo "::error::ldd printed no libc entry"; cat deps.txt; exit 1; }
-          if grep -qi onnxruntime deps.txt; then
-            echo "::error::the release binary links ONNX Runtime at load time:"
-            grep -i onnxruntime deps.txt
-            exit 1
-          fi
-          echo "OK: no load-time ONNX Runtime dependency recorded."
 
       - name: Run the built binary
         # The binary that is about to be published has to start, report its
-        # version, and get through every model-loading command without being
-        # killed (this runner has no ONNX Runtime, and this profile is
-        # `panic = "abort"`). See the script's header.
+        # version, and get through every model-loading command on this
+        # target's CPU, with this profile's `panic = "abort"` and fat LTO.
+        # See the script's header.
         shell: bash
         env:
           VERSION: ${{ needs.version-check.outputs.version }}
-        run: bash .github/scripts/smoke-no-runtime.sh target/release/engramdb "$VERSION"
+        run: bash .github/scripts/smoke-release.sh target/release/engramdb "$VERSION"
 
       - name: Package binary
         run: |
@@ -437,45 +324,20 @@ jobs:
 
       - name: Build release binary
         # The shared embedding daemon runs on Windows too, over a named pipe
-        # (`#[cfg(windows)]` in src/daemon/transport.rs). Default features
-        # select `load-dynamic`, so `onnxruntime.dll` is resolved from the
-        # user's system at run time. The release profile keeps the main
-        # thread under Windows' 1 MiB default stack, so no `/STACK` linker flag
-        # is needed.
+        # (`#[cfg(windows)]` in src/daemon/transport.rs). The release profile
+        # keeps the main thread under Windows' 1 MiB default stack, so no
+        # `/STACK` linker flag is needed.
         run: cargo build --release --bin engramdb --locked
-
-      - name: Binary must not record a load-time dependency on ONNX Runtime
-        # Same property ci.yml asserts on the debug binary, now on the file
-        # that ships: if the runtime becomes a load-time dependency, the
-        # loader resolves it before `main()` and a user without it cannot even
-        # run `engramdb doctor`.
-        shell: bash
-        run: |
-          set -euo pipefail
-          # `llvm-readobj` from the toolchain's own llvm-tools: `dumpbin` needs
-          # a Visual Studio environment.
-          rustup component add llvm-tools
-          host=$(rustc -vV | sed -n 's/^host: //p')
-          "$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-readobj.exe" \
-            --coff-imports target/release/engramdb.exe > deps.txt
-          # Guard the guard: an empty or failed listing must not pass.
-          grep -qi 'kernel32' deps.txt || { echo "::error::llvm-readobj printed no KERNEL32 import"; head -n 40 deps.txt; exit 1; }
-          if grep -qi onnxruntime deps.txt; then
-            echo "::error::the release binary links ONNX Runtime at load time:"
-            grep -i onnxruntime deps.txt
-            exit 1
-          fi
-          echo "OK: no load-time ONNX Runtime dependency recorded."
 
       - name: Run the built binary
         # The binary that is about to be published has to start, report its
-        # version, and get through every model-loading command without being
-        # killed (this runner has no ONNX Runtime, and this profile is
-        # `panic = "abort"`). See the script's header.
+        # version, and get through every model-loading command on this
+        # target's CPU, with this profile's `panic = "abort"` and fat LTO.
+        # See the script's header.
         shell: bash
         env:
           VERSION: ${{ needs.version-check.outputs.version }}
-        run: bash .github/scripts/smoke-no-runtime.sh target/release/engramdb.exe "$VERSION"
+        run: bash .github/scripts/smoke-release.sh target/release/engramdb.exe "$VERSION"
 
       - name: Package binary
         shell: pwsh
@@ -726,34 +588,12 @@ jobs:
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           generate_release_notes: true
-          # These archives contain the binary only. Since ONNX Runtime is no
-          # longer bundled, an unpacked tarball is not self-sufficient — say so
-          # at the top of every release rather than letting people discover it
-          # as "why is search keyword-only?".
           body: |
-            ### Prerequisite: ONNX Runtime
-
-            EngramDB loads ONNX Runtime at startup instead of bundling it, so
-            install it once (any version >= 1.24):
-
-            ```
-            brew install onnxruntime          # macOS / Linuxbrew
-            scoop install onnxruntime         # Windows
-            sudo apt-get install -y libonnxruntime   # where packaged
-            ```
-
-            Or point `ORT_DYLIB_PATH` at a library you already have. Installing
-            via Homebrew or Scoop pulls it in automatically.
-
-            Without it EngramDB still starts and runs — semantic search falls
-            back to keyword matching, and `engramdb doctor` reports what is
-            missing and every path it searched.
-
             ### Optional: Local LoRA Fine-Tuning (`engram-train`)
 
             The separate `engram-train-*` archives provide an optional, 100%
-            offline binary (no ONNX Runtime required) to fine-tune `.engw`
-            models locally on your indexed EngramDB projects.
+            offline binary to fine-tune `.engw` / `.engl` models locally on your
+            indexed EngramDB projects (`engramdb train`).
           files: |
             engramdb-*.tar.gz
             engramdb-*.tar.gz.sha256

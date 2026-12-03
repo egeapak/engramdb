@@ -40,7 +40,7 @@ async fn protocol_roundtrip() {
     let req = DaemonRequest {
         models: Some(ModelSelection::from_config(
             &project,
-            Some(EmbeddingBackend::Onnx),
+            Some(EmbeddingBackend::Burn),
         )),
         op: DaemonOp::Embed {
             texts: vec!["hello".to_string(), "world".to_string()],
@@ -49,7 +49,7 @@ async fn protocol_roundtrip() {
     write_msg(&mut aw, &req).await.unwrap();
     let got: DaemonRequest = read_msg(&mut br).await.unwrap().unwrap();
     let models = got.models.expect("model selection survives the wire");
-    assert_eq!(models.backend, EmbeddingBackend::Onnx);
+    assert_eq!(models.backend, EmbeddingBackend::Burn);
     assert_eq!(models.embeddings.provider, "all-minilm-l6");
     assert!(!models.rerank.enabled);
     assert!(matches!(got.op, DaemonOp::Embed { .. }));
@@ -102,15 +102,15 @@ async fn daemon_answers_ping() {
 /// failure, so a test gated on it says why it skipped (or, with
 /// `ENGRAMDB_TEST_REQUIRE_MODELS`, fails).
 fn default_onnx_model() -> Result<(), String> {
-    #[cfg(feature = "onnxruntime")]
+    #[cfg(feature = "burn")]
     {
-        crate::embeddings::OnnxProvider::new()
+        crate::embeddings::BurnProvider::new()
             .map(|_| ())
             .map_err(|e| format!("{e:#}"))
     }
-    #[cfg(not(feature = "onnxruntime"))]
+    #[cfg(not(feature = "burn"))]
     {
-        Err("built without the onnxruntime feature".to_string())
+        Err("built without the burn feature".to_string())
     }
 }
 
@@ -145,7 +145,7 @@ async fn remote_embedding_end_to_end() {
     // and every assertion below still passes.
     let providers = super::remote_providers(
         handle,
-        ModelSelection::from_config(&config, Some(EmbeddingBackend::Onnx)),
+        ModelSelection::from_config(&config, Some(EmbeddingBackend::Burn)),
         &config,
     )
     .await
@@ -731,7 +731,7 @@ async fn failed_request_does_not_increment_counter() {
     let resp = wait_request(
         &socket,
         DaemonRequest {
-            models: Some(default_models(Some(EmbeddingBackend::Onnx))),
+            models: Some(default_models(Some(EmbeddingBackend::Burn))),
             op: DaemonOp::Embed {
                 texts: vec!["hello".to_string()],
             },
@@ -1703,7 +1703,7 @@ fn model_selection_reproduces_the_client_cache_key() {
     project.title.strategy = crate::title::TitleStrategy::Keyword;
     project.title.pool_size = Some(2);
 
-    for backend in [None, Some(EmbeddingBackend::Onnx)] {
+    for backend in [None, Some(EmbeddingBackend::Burn)] {
         let sel = ModelSelection::from_config(&project, backend);
         // Through the wire, as the daemon receives it.
         let json = serde_json::to_string(&sel).unwrap();
@@ -1728,7 +1728,7 @@ async fn daemon_loads_the_bundle_named_by_the_request_not_by_dir() {
 
     let config = EngramConfig::default();
     engram_test_support::require_model!("default ONNX embedding model", default_onnx_model());
-    let local = crate::ops::resolve_engine_providers(&config, Some(EmbeddingBackend::Onnx), 1)
+    let local = crate::ops::resolve_engine_providers(&config, Some(EmbeddingBackend::Burn), 1)
         .embedding
         .expect("the default ONNX model loaded a moment ago");
     let expected_id = local.model_id();
@@ -1745,7 +1745,7 @@ async fn daemon_loads_the_bundle_named_by_the_request_not_by_dir() {
     let mut frame = serde_json::to_value(DaemonRequest {
         models: Some(ModelSelection::from_config(
             &config,
-            Some(EmbeddingBackend::Onnx),
+            Some(EmbeddingBackend::Burn),
         )),
         op: DaemonOp::Meta,
     })
@@ -2238,7 +2238,7 @@ fn embed_selection(pool: usize) -> ModelSelection {
     c.rerank.enabled = false;
     c.title.strategy = crate::title::TitleStrategy::Keyword;
     c.embeddings.pool_size = Some(pool);
-    ModelSelection::from_config(&c, Some(EmbeddingBackend::Onnx))
+    ModelSelection::from_config(&c, Some(EmbeddingBackend::Burn))
 }
 
 /// The daemon serves every project, and a request's `ModelSelection` is
@@ -2255,7 +2255,7 @@ async fn a_custom_nli_repo_in_a_request_is_not_loaded_by_the_daemon() {
     c.nli.model = "attacker/repo".to_string();
     c.rerank.enabled = false;
     c.title.strategy = crate::title::TitleStrategy::Keyword;
-    let models = ModelSelection::from_config(&c, Some(EmbeddingBackend::Onnx));
+    let models = ModelSelection::from_config(&c, Some(EmbeddingBackend::Burn));
     assert_eq!(models.to_config().nli.model, "attacker/repo");
 
     lease(&socket, &models).await;
@@ -2591,7 +2591,7 @@ async fn in_process_models_unload_once_the_daemon_serves() {
     c.rerank.enabled = false;
     c.title.strategy = crate::title::TitleStrategy::Keyword;
     assert!(cache
-        .get(&c, Some(EmbeddingBackend::Onnx))
+        .get(&c, Some(EmbeddingBackend::Burn))
         .await
         .embedding
         .is_some());

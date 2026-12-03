@@ -37,13 +37,13 @@ use std::path::{Path, PathBuf};
 /// backend falls back to Ollama, and
 /// [`OllamaProvider::new`](crate::embeddings::OllamaProvider::new) only builds
 /// an HTTP client, contacting nothing. So the provider exists, `is_some()` is
-/// true, and the failure lands at the *call* — an ONNX runtime that was never
-/// installed, or an Ollama server that is not listening. Naming the fix is the
+/// true, and the failure lands at the *call* — a local model that failed to
+/// load, or an Ollama server that is not listening. Naming the fix is the
 /// point: `doctor` is what reports which backend was selected and whether its
 /// model actually loaded.
 pub const EMBEDDING_FAILED_HINT: &str =
     "The embedding backend is configured but did not answer — it can be selected and still \
-     fail (an ONNX runtime that is not installed, an Ollama server that is not running). Run \
+     fail (a local model that did not load, an Ollama server that is not running). Run \
      `engramdb doctor` to see which backend was chosen and whether its model loaded.";
 
 /// What to tell someone with no backend at all.
@@ -1075,7 +1075,7 @@ mod tests {
     }
 
     /// A provider that constructs fine and fails on every call — the shape of
-    /// a default build whose ONNX runtime is missing (the `Auto` backend then
+    /// a default build whose local model did not load (the `Auto` backend then
     /// falls back to Ollama, whose constructor contacts nothing) or whose
     /// Ollama server is not running.
     struct UnreachableEmbedder;

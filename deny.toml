@@ -35,6 +35,13 @@ ignore = [
   # loads. REMOVE THIS once lancedb makes lindera optional or lindera drops
   # serde_yaml_ng.
   { id = "RUSTSEC-2024-0449", reason = "unmaintained; reaches us only via lancedb -> lindera, which EngramDB does not configure" },
+  # `chrono` is flagged unmaintained (no safe upgrade exists). It is not only
+  # our own dependency: arrow, datafusion, lance, lancedb and object_store all
+  # depend on it, so dropping it from our crates alone would not remove it.
+  # Moving our own code to `jiff` is a separate decision. REMOVE THIS once the
+  # Arrow/DataFusion stack leaves chrono, or once we migrate and it is gone
+  # from the graph.
+  { id = "RUSTSEC-2026-0543", reason = "unmaintained; a direct dependency and a transitive one of arrow/datafusion/lance, no safe upgrade" },
 ]
 
 [licenses]

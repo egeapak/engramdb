@@ -4,8 +4,8 @@
 //! committed: in a cloned repository its author wrote it. Embeddings, the
 //! reranker and T5 resolve through fixed spec tables, so a config can only
 //! pick among built-in models. `[nli].model` was different: it is a Hugging
-//! Face repository id, and any id was downloaded and handed to ONNX Runtime
-//! and `tokenizers`, in the shared daemon when one is up, at session start.
+//! Face repository id, and any id was downloaded and handed to the model
+//! loader and `tokenizers`, in the shared daemon when one is up, at session start.
 //!
 //! The rule here: `[nli].model` must be one of the built-in NLI repositories,
 //! unless the **global** config sets `[security] allow_custom_model_repos =
@@ -27,11 +27,11 @@ use std::sync::{Mutex, OnceLock};
 
 /// The NLI repositories a project config may select without the opt-in.
 pub fn builtin_nli_repos() -> Vec<&'static str> {
-    #[cfg(feature = "onnxruntime")]
+    #[cfg(feature = "burn")]
     {
         crate::nli::ALL_NLI_SPECS.iter().map(|s| s.repo).collect()
     }
-    #[cfg(not(feature = "onnxruntime"))]
+    #[cfg(not(feature = "burn"))]
     {
         vec![crate::types::config::DEFAULT_NLI_MODEL_REPO]
     }

@@ -1,13 +1,15 @@
 # Burn inference engine (`engram-burn`)
 
-`crates/engram-burn` runs the uint8 MiniLM embedding models without ONNX
-Runtime. It is selected with `[embeddings] backend = "burn"` (or
-`--embedding-backend burn` / `ENGRAMDB_EMBEDDING_BACKEND=burn`) and is
-compiled in by the `burn` feature, which is on by default.
+`crates/engram-burn` runs every local model of EngramDB: the uint8 MiniLM
+embedding models, the NLI cross-encoder, the reranker and the T5 title
+model. It is compiled in by the `burn` feature, which is on by default.
+Since 0.11 it is the only local engine: ONNX Runtime, `ort` and `fastembed`
+are gone from the build. The embedding backend is `burn` (or `auto`, which
+uses it first); `onnx` is still accepted as an alias.
 
-This is phase 1 of the plan to replace ONNX Runtime: embeddings only. NLI,
-the reranker and the T5 title model still run on ONNX Runtime, and the
-default backend is still `auto` (ONNX Runtime first).
+The engine reads the published ONNX model files (it parses the graph's
+initializers; it does not run the graph). Phase 1 (#181) ported the embedding
+models; phase 2 ported NLI, the reranker and T5 and removed ONNX Runtime.
 
 ## What it runs
 
@@ -15,15 +17,22 @@ default backend is still `auto` (ONNX Runtime first).
 |---|---|---|
 | `all-minilm` / `onnx` / `all-minilm-l12` | `Xenova/all-MiniLM-L12-v2`, `onnx/model_uint8.onnx` | `onnx/all-MiniLM-L12-v2-u8` |
 | `all-minilm-l6` | `Xenova/all-MiniLM-L6-v2`, `onnx/model_uint8.onnx` | `onnx/all-MiniLM-L6-v2-u8` |
+| NLI (`[nli]`) | `Xenova/nli-deberta-v3-xsmall`, `onnx/model_quantized.onnx` | — |
+| Reranker `jina-turbo-q` | `jinaai/jina-reranker-v1-turbo-en`, `onnx/model_uint8.onnx` | — |
+| T5 titles | `Xenova/t5-small`, `onnx/{encoder,decoder}_model_quantized.onnx` | — |
 
-Any other provider string under `backend = "burn"` disables embeddings. It
-never falls back to another model or to ONNX Runtime.
+An embedding provider with no local model (`nomic-embed-text`,
+`mxbai-embed-large`) runs on Ollama; under `backend = "burn"` it disables
+embeddings. An unknown reranker name falls back to `jina-turbo-q` with a
+warning. 0.11 removed the models the engine does not run: the signed-int8
+and fp32 MiniLM exports, the quantized 1024-dimension embedders, the fp32
+NLI model and the other fastembed rerankers.
 
 The engine reads the same files from the same model cache as the ONNX
-Runtime path, verifies them with `integrity::verify`, and records the same
-model id. A store can switch between `onnx` and `burn` without a reindex.
+Runtime path did, verifies them with `integrity::verify`, and records the same
+model id. A store embedded by 0.10 needs no reindex.
 Because the id (and so the embed digest) is the same, a plain `reindex`
-after a switch re-embeds nothing. To make every vector of a store come from
+after the upgrade re-embeds nothing. To make every vector of a store come from
 one engine, run `engramdb reindex --embeddings-only --force`.
 The reason: the id names the model, and the vectors differ from ONNX
 Runtime's only by quantization rounding, by about as much as ONNX Runtime's
@@ -36,11 +45,19 @@ own vectors differ between batch sizes (see "Agreement" below).
   order of operations.
 - **Integer matrix multiply** (`kernels/qgemm.rs`): the
   `DynamicQuantizeLinear` + `MatMulInteger` arithmetic of ONNX Runtime.
-  Kernels: AMX (`tdpbusd`, through stable `asm!`), AVX-512 VNNI, AVX2,
-  NEON (aarch64) and scalar. The fastest one the CPU supports is chosen
-  once; `ENGRAMDB_BURN_ISA=scalar|avx2|vnni` forces a lower one. AMX needs
-  Linux's `arch_prctl(ARCH_REQ_XCOMP_PERM)`; without it the engine uses VNNI.
-  Weights are packed once at load.
+  Kernels on x86-64: AMX (`tdpbusd`, through stable `asm!`), AVX-512 VNNI
+  (`vpdpbusd`), AVX-VNNI (the 256-bit `vpdpbusd` of Alder Lake and later,
+  and of some AMD servers), AVX2 (`vpmaddwd` on rows widened to i16, so no
+  `vpmaddubsw` saturation) and scalar. On aarch64: the int8 matrix multiply
+  (`ummla`, through `asm!` because its intrinsic is unstable), the dot
+  product (`udot`, `vdotq_laneq_u32`) and plain NEON. The fastest one the
+  CPU supports is chosen once; `ENGRAMDB_BURN_ISA` forces a lower one:
+  `scalar`, `avx2`, `avxvnni`, `vnni`, `neon`, `dotprod` or `i8mm` (`scalar` and
+  `avx2` apply to the float kernels on x86-64 too). AMX needs Linux's
+  `arch_prctl(ARCH_REQ_XCOMP_PERM)`; without it the engine uses VNNI.
+  Every kernel gives the same integers, and the tests check each one the
+  CPU has against the scalar reference. Weights are packed once at load
+  (`ummla` reads 8 bytes of k per column, the others 4).
 - **Thread team** (`team.rs`): a fixed group of threads runs the whole
   forward pass together. Each thread takes its share of each step and waits
   for the others at a barrier. One pass runs at a time per team.
@@ -61,6 +78,22 @@ own vectors differ between batch sizes (see "Agreement" below).
 - **Shape checks**: every weight's shape is checked against `config.json`
   at load, because the kernels write through raw pointers into buffers
   sized from the config.
+- **Float kernels** (`kernels/math.rs`, `kernels/attention.rs`): plain
+  loops the compiler vectorizes, compiled once per x86-64 tier and chosen
+  by `kernels::math::tier`. The AVX2 + FMA copy is a `fearless_simd`
+  `kernel!`. The AVX-512 copy is a hand-written `#[target_feature]`
+  function, because fearless_simd's `Avx512` level needs the whole Ice
+  Lake feature set (VBMI, GFNI, SHA, ...) and Skylake-SP, Cascade Lake and
+  Cooper Lake would drop to AVX2. aarch64 runs the baseline copy with
+  fused multiply-add (NEON always has it); no released version stored
+  vectors from the copy without it, so no store needs a reindex. x86-64
+  CPUs without AVX2 run the baseline copy without FMA. Attention's
+  register tiles are 32 keys wide on AVX-512 and 16 below it (`tile_keys`):
+  a 32-key tile spilled registers on AVX2 and NEON. Each output follows the
+  same chain of operations at either width, so the results are identical.
+  The int8 multiply keeps its own intrinsics: fearless_simd
+  has no 4-way u8 dot product to i32 (VNNI `vpdpbusd`, NEON `udot`) and no
+  AMX, and its u8 dot product returns u16, which 255 × 255 × 2 overflows.
 - **Fused steps**: bias + GELU in the matrix multiply's epilogue,
   residual add + layer norm in one pass, attention per head with the
   softmax inside (`kernels/attention.rs`, register-blocked for head size 32).
@@ -95,8 +128,23 @@ The plan's first gate was cosine ≥ 0.999 against ONNX Runtime. A quantized
 model cannot meet that against an engine whose own vectors move by 0.99
 when only the batch size changes. The gate used instead: agree with ONNX
 Runtime as closely as ONNX Runtime agrees with itself, and keep the same
-retrieval metrics. `embeddings::burn::tests::burn_agrees_with_onnx_runtime`
-checks cosine > 0.985 per text.
+retrieval metrics. Until ONNX Runtime was removed,
+`embeddings::burn::tests::burn_agrees_with_onnx_runtime` checked cosine >
+0.985 per text.
+
+The models ported in phase 2, against ONNX Runtime 1.24.2 on the same files
+(the `*_parity` examples of `engram-burn` write the outputs a comparison
+script reads):
+
+| Model | Burn vs ONNX Runtime | ONNX Runtime vs itself | Speed (4 threads) |
+|---|---|---|---|
+| Reranker, 24 pairs | max score diff 0.022–0.035, Spearman 0.997–0.999, same top 5 | batch of 4 vs alone: max 0.058–0.084 | about 3.7× faster |
+| NLI, 32 pairs (14–512 tokens) | max logit diff 0.56 (mean 0.12); 2 argmax changes, both near ties on 512-token pairs | graph optimizations on vs off: 0.44 (mean 0.10) | 1.56 s vs 3.64 s |
+| T5 titles, 40 texts | 33 of 40 titles identical | 34 of 40 between two ONNX Runtime settings | 76 ms vs about 380 ms per title |
+
+Each pair and each text is computed with its own quantization ranges, so a
+score never depends on the other inputs of the call (Burn batch vs Burn
+alone: identical).
 
 ## Speed and memory
 
@@ -123,17 +171,43 @@ in turn in one process after a 200 ms pause, the p95 is 28.1 ms (Burn)
 and 28.7 ms (ONNX Runtime). The first-call column is noisy for both: the
 harness's own tokenizer starts rayon's global pool on its first call.
 
-ARM (aarch64) was checked for correctness, not speed: the crate's tests
-pass under QEMU (the NEON matrix kernel equals the integer reference), and
-its vectors agree with the x86 build at cosine ≥ 0.9946 (mean 0.998 for
-documents, 0.9998 for queries). They are not bit-identical: the integer
-parts are exact on both, but the float steps round differently (no fused
-multiply-add in the baseline copy), and quantization magnifies that.
+### Across CPUs
 
-Not measured: speed on AVX2-only and ARM CPUs. On this machine the forced AVX2
-kernel takes about 2.6–3.1 ms per query, slower than ONNX Runtime with AMX;
-an AVX2 host's ONNX Runtime would also use AVX2, so that comparison has to
-be made on such a host.
+GitHub's hosted runners, 4 threads, ONNX Runtime 1.24.2 (the Python wheel)
+on the same host and the same inputs, two rounds per runner
+(`experiments/hw-check/run.sh`). Each cell is Burn / ONNX Runtime, in ms
+except NLI and T5 (seconds). Rerank is 24 pairs: Burn in one call / ONNX
+Runtime one pair at a time / ONNX Runtime in one call (padded, as
+`fastembed` called it in 0.10).
+
+| CPU (int8 kernel) | Query p50 | Document p50 | Batch of 16 | NLI, 32 pairs | Rerank, 24 pairs | T5, 40 titles |
+|---|---:|---:|---:|---:|---:|---:|
+| Intel Xeon 6975P (AMX) | 1.2 / 2.15 | 12.4–13.2 / 15.1–15.4 | 184 / 385–393 | 1.74 / 2.85–2.90 | 400 / 448 / 1382 | 2.4–2.5 / 18.0–20.9 |
+| Intel Xeon 8370C (AVX-512 VNNI) | 1.56–1.61 / 2.6 | 20.7–21.2 / 22.0–22.5 | 296 / 563–570 | 2.9–3.0 / 3.7–3.9 | 615 / 635 / 1825 | 3.2–3.4 / 13.1–13.2 |
+| AMD EPYC 9V74, Zen 4 (AVX-512 VNNI) | 1.18 / 1.83–1.87 | 16.4–16.5 / 19.7–20.0 | 235 / 477 | 2.04–2.05 / 2.92–2.94 | 453 / 456 / 1335 | 2.25 / 9.4 |
+| AMD EPYC 9V45, Zen 5 (AVX-512 VNNI)¹ | 0.75–0.77 / 1.40–1.62 | 9.1–9.3 / 11.8–11.9 | 126 / 302–308 | 1.31–1.32 / 1.90–1.99 | 280 / 290 / 920 | 1.8–1.9 / 7.2–8.0 |
+| AMD EPYC 7763, Zen 3 (AVX2) | 2.95–3.25 / 3.36–3.37 | 42.4–42.6 / 42.9 | 606 / 933 | 4.13–4.16 / 4.18–4.19 | 976 / 913 / 2277 | 4.2–4.4 / 12.2 |
+| Arm Neoverse-N2 (`ummla`) | 1.76–2.06 / 2.21–2.55 | 22.1–22.6 / 21.6–22.7 | 324–327 / 437–455 | 2.51–2.56 / 3.02–3.19 | 493–517 / 440–464 / 1201–1235 | 2.2–2.4 / 6.6–7.4 |
+
+¹ Measured before the 16-key attention tiles (only one round of runners
+had this CPU); the change does not touch the AVX-512 path.
+
+Burn is faster or equal on every model and CPU in the way EngramDB calls
+it. One document on Zen 3 and ARM is equal within the runners' noise. The
+reranker is 7–12% slower than ONNX Runtime fed one pair at a time on Zen 3
+and ARM, but the engine reranks its candidates in one call, where ONNX
+Runtime pads every pair to the longest and takes 2.3–2.5× as long. The
+reranker's ALiBi bias is computed in place, not read from a matrix: no
+speed change measured, but it removes a `len × len` scratch per thread.
+
+Agreement on every runner: embedding cosine Burn vs ONNX Runtime mean
+0.993 (documents) and 0.999 (queries), the same as ONNX Runtime batched vs
+alone; NLI argmax 31–32 of 32, logit max diff ≤ 0.63; reranker top 5
+identical, Spearman ≥ 0.996; T5 31–33 of 40 titles identical (ONNX Runtime
+against itself: 34). ARM vectors are not bit-identical to x86 ones: the
+integer parts are exact on both, but the float steps round differently and
+quantization magnifies that. The ARM kernels were first checked under QEMU
+(`cargo nextest run -p engram-burn --target aarch64-unknown-linux-gnu`).
 
 ## Memory
 
@@ -211,9 +285,35 @@ Starting point: the first working version took about 12 ms per query and
 9. **Tokenizing on the calling thread**. `Tokenizer::encode_batch` runs on
    rayon's global pool; its threads then spin on the cores the team needs.
    The engine calls `encode` per text (about 0.1 ms per document).
+10. **Kernels for the CPUs most users have** (measured on GitHub's runners,
+    see "Across CPUs"). The AVX2 kernel widens each row to i16 once and
+    uses `vpmaddwd` over 8 blocks of 8 columns: on Zen 3 a query went from
+    slower than ONNX Runtime to faster. AVX-VNNI gets its own 256-bit
+    kernel. On ARM, `udot` and then `ummla` replaced the widening NEON
+    kernel (Neoverse-N2 query 8.6 → 1.8 ms, NLI 9.6 → 2.5 s).
+11. **Attention tiles of 16 keys below AVX-512**: the 32-key tile spilled
+    on AVX2 and NEON.
+12. **FMA in the aarch64 float kernels.**
 
 ## Tried and rejected
 
+- **Writing the float kernels in `fearless_simd` vector types** (`f32x16`
+  and friends) instead of plain loops: GELU measured the same (0.90–0.94
+  against 0.92–0.93 ns per value) with bit-identical output
+  (`examples/fearless_gelu.rs`). The AVX2 dispatch moved to fearless_simd;
+  the bodies stayed loops.
+- **fearless_simd's `Avx512` level for the float kernels**: it is detected
+  only on CPUs with the whole Ice Lake feature set, so pre-Ice Lake
+  AVX-512 servers lost their AVX-512 copy. That copy stays hand-written.
+- **fearless_simd's `dispatch!` for the float kernels**: it runs the body in
+  a closure that reads the arguments from its captures, which lost the
+  slice parameters' `noalias` facts. The attention tile then ran 11% slower
+  (twice the instructions, 235 stack accesses instead of 36). `kernel!`
+  makes an inner `#[target_feature]` function with the arguments as
+  parameters and matches the old speed.
+
+- **AVX2 weights stored widened to i16** (so the kernel widens only the
+  rows): no speed change, twice the weight memory.
 - **8 query rows per attention tile** (instead of 4): 12× slower on
   AVX-512; the tile no longer fits in registers.
 - **Burn's own tensor ops for the uint8 path** (Flex backend): per-operation
@@ -236,6 +336,10 @@ ENGRAMDB_BURN_PROFILE=1 cargo run --release -p engram-burn --example burn_bench
 ONLY=lengths cargo run --release -p engram-burn --example burn_bench
 # Kernel timings (GELU, attention, softmax).
 cargo run --release -p engram-burn --example kernel_bench
+# int8 multiply per kernel the CPU has (GMAC/s).
+cargo run --release -p engram-burn --example qgemm_bench
+# Every model against ONNX Runtime on this host (needs Python and the staged models).
+experiments/hw-check/run.sh
 
 # Against ONNX Runtime (see experiments/inference-engines/README.md):
 cd experiments/inference-engines

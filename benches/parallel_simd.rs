@@ -529,18 +529,17 @@ fn reindex_cpu_benchmarks(c: &mut Criterion) {
 /// This measures what that costs. Both arms do the same total number of
 /// embeddings — the only difference is how many times the model is invoked.
 /// A batched call amortizes the per-invocation overhead (lock acquisition,
-/// `spawn_blocking` hop, tokenizer setup, ONNX session entry, output tensor
-/// allocation) and lets ONNX Runtime schedule the batch as one padded matmul
-/// instead of N separate ones.
+/// `spawn_blocking` hop, tokenizer setup, model entry, output allocation)
+/// and lets the engine run the batch as one packed matmul instead of N
+/// separate ones.
 ///
-/// Requires the embedding model in the local cache and a resolvable ONNX
-/// Runtime; skipped with a notice otherwise, so it never fails a bench run on
-/// a machine without them.
-#[cfg(feature = "onnxruntime")]
+/// Requires the embedding model in the local cache; skipped with a notice
+/// otherwise, so it never fails a bench run on a machine without it.
+#[cfg(feature = "burn")]
 fn embed_batching_benchmarks(c: &mut Criterion) {
-    use engramdb::embeddings::{EmbeddingProvider, OnnxProvider};
+    use engramdb::embeddings::{BurnProvider, EmbeddingProvider};
 
-    let Some(provider) = OnnxProvider::try_new() else {
+    let Some(provider) = BurnProvider::try_new() else {
         eprintln!("embed_batching: embedding model unavailable, skipping");
         return;
     };
@@ -586,7 +585,7 @@ fn embed_batching_benchmarks(c: &mut Criterion) {
     group.finish();
 }
 
-#[cfg(not(feature = "onnxruntime"))]
+#[cfg(not(feature = "burn"))]
 fn embed_batching_benchmarks(_c: &mut Criterion) {}
 
 // ===========================================================================

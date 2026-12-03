@@ -15,7 +15,7 @@
 //!    usage events: query time with each knob off and on.
 //!
 //! No embedding model is used (keyword and degraded scoring only), so the
-//! numbers are deterministic and the harness runs without an ONNX runtime.
+//! numbers are deterministic and the harness runs without any model.
 //!
 //! Run: `cargo run --profile eval --example graph_scoring_eval`
 //! (debug timings mostly measure unoptimized LanceDB).

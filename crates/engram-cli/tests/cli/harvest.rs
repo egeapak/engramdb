@@ -764,10 +764,10 @@ fn ledger_rm_in_json_mode_requires_force() {
 /// under `--format json`, printing nothing at all.
 ///
 /// The no-provider state is built the way the contributor docs describe it: an
-/// empty model cache plus `ENGRAMDB_OFFLINE`, pinned to the ONNX backend so
+/// empty model cache plus `ENGRAMDB_OFFLINE`, pinned to the local backend so
 /// there is no Ollama fallback to reach for, and in-process so a daemon that
 /// happens to be running cannot serve the embedding anyway. That is exactly
-/// the state a user with no ONNX runtime is in.
+/// the state a user whose model could not be downloaded is in.
 #[test]
 fn mark_with_an_unembeddable_summary_still_records_the_decision() {
     let c = build_corpus();

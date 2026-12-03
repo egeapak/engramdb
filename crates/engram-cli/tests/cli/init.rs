@@ -120,7 +120,7 @@ fn init_does_not_skip_a_documented_provider() {
     helpers::init_store(dir.path());
     std::fs::write(
         dir.path().join(".engramdb/config.toml"),
-        "[embeddings]\nprovider = \"all-minilm-l12-fp32\"\ndimensions = 384\nmax_tokens = 256\n",
+        "[embeddings]\nprovider = \"all-minilm-l6\"\ndimensions = 384\nmax_tokens = 256\n",
     )
     .unwrap();
     let empty_cache = TempDir::new().unwrap();
@@ -132,7 +132,7 @@ fn init_does_not_skip_a_documented_provider() {
             "--dir",
             dir.path().to_str().unwrap(),
             "--embedding-backend",
-            "onnx",
+            "burn",
             "init",
         ])
         .output()
@@ -147,5 +147,5 @@ fn init_does_not_skip_a_documented_provider() {
         "the test config did not load: {all}"
     );
     assert!(!all.contains("Unknown embedding provider"), "{all}");
-    assert!(all.contains("all-minilm-l12-fp32"), "{all}");
+    assert!(all.contains("all-minilm-l6"), "{all}");
 }

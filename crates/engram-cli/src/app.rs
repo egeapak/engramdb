@@ -604,7 +604,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub dir: Option<PathBuf>,
 
-    /// Embedding backend: auto, onnx, ollama, or burn
+    /// Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)
     #[arg(long = "embedding-backend", global = true)]
     pub embedding_backend: Option<engramdb::types::EmbeddingBackend>,
 
@@ -1677,19 +1677,54 @@ mod tests {
     /// The whole tree builds in about 1 MiB today. This keeps a margin below
     /// the 2 MiB default: when it fails, move more arguments out of the
     /// largest frame rather than raise the budget.
+    ///
+    /// The derive generates a second large function per enum, the one that
+    /// turns the matches into a `Cli` value (`from_arg_matches`), and shell
+    /// completion walks the whole built tree, so the test runs both of those
+    /// on the same stack too. CI runs it on Linux, macOS and Windows, whose
+    /// debug frames differ. The binary itself parses on its main thread,
+    /// which has 8 MiB on every platform (the OS default on Linux and macOS,
+    /// `build.rs` on Windows); the 1.5 MiB budget is an early warning, and
+    /// test threads get only the 2 MiB default.
     #[test]
     fn the_command_tree_builds_on_a_small_stack() {
-        use clap::CommandFactory;
+        use clap::{CommandFactory, Parser, ValueEnum};
         const STACK_BUDGET: usize = 1536 * 1024;
         std::thread::Builder::new()
             .stack_size(STACK_BUDGET)
             .spawn(|| {
                 let mut cmd = Cli::command();
                 cmd.build();
+                for args in [
+                    &[
+                        "engramdb", "add", "-t", "decision", "-s", "summary", "content",
+                    ][..],
+                    &["engramdb", "update", "abc123", "--tags", "a,b"],
+                    &[
+                        "engramdb",
+                        "query",
+                        "--mode",
+                        "filter",
+                        "some words",
+                        "-n",
+                        "3",
+                    ],
+                    &["engramdb", "list"],
+                    &["engramdb", "harvest", "ledger", "list"],
+                ] {
+                    if let Err(e) = Cli::try_parse_from(args) {
+                        panic!("{args:?} must parse: {e}");
+                    }
+                }
+                for shell in clap_complete::Shell::value_variants() {
+                    let mut out = Vec::new();
+                    clap_complete::generate(*shell, &mut Cli::command(), "engramdb", &mut out);
+                    assert!(!out.is_empty(), "{shell} completions are empty");
+                }
             })
             .expect("spawn the build thread")
             .join()
-            .expect("the command tree builds");
+            .expect("the command tree builds, parses and completes");
     }
 
     /// Every visible subcommand has a `## ` heading in the CLI reference.
@@ -2832,7 +2867,7 @@ mod tests {
 
     #[test]
     fn test_embedding_backend_values() {
-        for backend in &["onnx", "ollama", "auto"] {
+        for backend in &["burn", "onnx", "ollama", "auto"] {
             let result = Cli::try_parse_from(["engramdb", "--embedding-backend", backend, "list"]);
             assert!(
                 result.is_ok(),

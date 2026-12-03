@@ -3,10 +3,8 @@
     "description": "Project-scoped persistent memory store for coding agents",
     "homepage": "https://github.com/egeapak/engramdb",
     "license": "MIT",
-    "depends": "onnxruntime",
     "notes": [
-        "EngramDB loads ONNX Runtime at run time rather than embedding it, so the runtime is installed as a separate, updatable Scoop package.",
-        "Run 'engramdb doctor' to confirm which runtime was resolved.",
+        "Run 'engramdb doctor' to confirm the embedding model loads.",
         "Run 'engramdb setup' to register the MCP server and hooks with Claude Code."
     ],
     "architecture": {

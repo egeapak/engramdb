@@ -10,7 +10,7 @@
 //!   the latency of the "connect, send Meta, receive providers" round-trip once
 //!   the daemon is already running.
 //!
-//! **Guard:** if `OnnxProvider::try_new()` returns `None` (model not staged),
+//! **Guard:** if `BurnProvider::try_new()` returns `None` (model not staged),
 //! the bench prints a skip message and returns without registering any
 //! Criterion measurements, so it never fails on CI when models are unavailable.
 
@@ -21,7 +21,7 @@ use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
 use engramdb::daemon::{resolve_providers, DaemonCell, DaemonPolicy};
-use engramdb::embeddings::OnnxProvider;
+use engramdb::embeddings::BurnProvider;
 use engramdb::ops::resolve_engine_providers;
 use engramdb::types::EngramConfig;
 
@@ -57,7 +57,7 @@ async fn poll_until_connectable(socket: &std::path::Path) {
 
 fn daemon_lifecycle_benchmarks(c: &mut Criterion) {
     // Guard: skip if model is not staged.
-    if OnnxProvider::try_new().is_none() {
+    if BurnProvider::try_new().is_none() {
         eprintln!(
             "[daemon_lifecycle bench] SKIP — ONNX embedding model not staged. \
              Stage the quantized all-MiniLM-L6-v2 model to run this bench."
