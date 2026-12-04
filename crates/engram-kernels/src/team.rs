@@ -96,6 +96,15 @@ impl Team {
 
     /// Runs `f` once on every member and returns when all are done.
     pub fn run(&self, f: impl Fn(&Member<'_>) + Sync) {
+        struct PoisonOnPanic<'a>(&'a SpinBarrier);
+        impl Drop for PoisonOnPanic<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.poison();
+                }
+            }
+        }
+
         let _one_pass = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let barrier = SpinBarrier::new(self.threads);
         match &self.pool {
@@ -106,11 +115,12 @@ impl Team {
             }),
             Some(pool) => {
                 pool.broadcast(|ctx| {
+                    let _guard = PoisonOnPanic(&barrier);
                     f(&Member {
                         id: ctx.index(),
                         threads: self.threads,
                         barrier: &barrier,
-                    })
+                    });
                 });
             }
         }
@@ -131,6 +141,7 @@ pub struct SpinBarrier {
     arrived: AtomicUsize,
     generation: AtomicUsize,
     sleepers: AtomicUsize,
+    poisoned: std::sync::atomic::AtomicBool,
     lock: Mutex<()>,
     wake: Condvar,
 }
@@ -142,12 +153,24 @@ impl SpinBarrier {
             arrived: AtomicUsize::new(0),
             generation: AtomicUsize::new(0),
             sleepers: AtomicUsize::new(0),
+            poisoned: std::sync::atomic::AtomicBool::new(false),
             lock: Mutex::new(()),
             wake: Condvar::new(),
         }
     }
 
+    /// Marks the barrier poisoned and wakes every waiting member so a panic in
+    /// one worker never deadlocks the rest of the team.
+    pub fn poison(&self) {
+        self.poisoned.store(true, Ordering::SeqCst);
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.wake.notify_all();
+    }
+
     pub fn wait(&self) {
+        if self.poisoned.load(Ordering::Acquire) {
+            panic!("SpinBarrier poisoned by another team member");
+        }
         let gen = self.generation.load(Ordering::Acquire);
         if self.arrived.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
             // Last one in: reset the count before releasing the others, so
@@ -166,6 +189,9 @@ impl SpinBarrier {
             if self.generation.load(Ordering::Acquire) != gen {
                 return;
             }
+            if self.poisoned.load(Ordering::Acquire) {
+                panic!("SpinBarrier poisoned by another team member");
+            }
             std::hint::spin_loop();
         }
         let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -173,6 +199,10 @@ impl SpinBarrier {
         // Checked under the lock: the releaser takes it before notifying,
         // so the wake-up cannot fall between this check and the wait.
         while self.generation.load(Ordering::SeqCst) == gen {
+            if self.poisoned.load(Ordering::SeqCst) {
+                self.sleepers.fetch_sub(1, Ordering::SeqCst);
+                panic!("SpinBarrier poisoned by another team member");
+            }
             g = self.wake.wait(g).unwrap_or_else(|e| e.into_inner());
         }
         self.sleepers.fetch_sub(1, Ordering::SeqCst);
@@ -270,5 +300,19 @@ mod tests {
             });
             assert!(v.iter().enumerate().all(|(i, &x)| x == i / n + 1));
         }
+    }
+
+    #[test]
+    fn panic_in_member_does_not_deadlock_team() {
+        let team = Team::new(2);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            team.run(|m| {
+                if m.id == 0 {
+                    panic!("simulated worker panic");
+                }
+                m.sync();
+            });
+        }));
+        assert!(res.is_err(), "worker panic must propagate without deadlock");
     }
 }

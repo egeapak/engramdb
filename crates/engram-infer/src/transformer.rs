@@ -1247,6 +1247,14 @@ impl Encoder {
             }
             return x;
         }
+        if let Some(bias) = attn_bias {
+            assert_eq!(
+                bias.len(),
+                heads * seq * seq,
+                "attn_bias len {} != heads ({heads}) * seq ({seq}) * seq ({seq})",
+                bias.len()
+            );
+        }
         // Fast path: when every layer is U8, run the entire forward pass on a
         // spin-barriered `Team` using `engram-kernels` (AVX2 / AVX-VNNI /
         // AVX-512 VNNI / AMX / NEON / udot / i8mm) with zero per-op Rayon

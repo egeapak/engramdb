@@ -13,9 +13,7 @@
 
 use crate::kernels::attention::{self as attn, AttnShape, Head};
 use crate::kernels::math;
-use crate::kernels::qgemm::{
-    pad_k, qgemm_tile, release_tiles, Epilogue, PackedWeights, QuantizedRows,
-};
+use crate::kernels::qgemm::{pad_k, qgemm_tile, Epilogue, PackedWeights, QuantizedRows, TileGuard};
 use crate::kernels::quant::{params_from_range, QParams};
 use crate::team::{Member, Shared, Team};
 
@@ -134,17 +132,24 @@ unsafe impl Sync for Job<'_> {}
 
 fn attention_items(t: &Member<'_>, pack: &Packing, heads: usize) -> Vec<(usize, usize)> {
     let batch = pack.start.len() - 1;
-    let cost = |b: usize| (pack.len(b) * pack.len(b)).max(1);
+    let cost = |b: usize| {
+        let len = pack.len(b);
+        len * len
+    };
     let total: usize = (0..batch).map(|b| cost(b) * heads).sum();
     let (lo, hi) = t.share(total);
     let mut items = Vec::new();
     let mut at = 0;
     for b in 0..batch {
+        let c = cost(b);
+        if c == 0 {
+            continue;
+        }
         for hd in 0..heads {
             if at >= lo && at < hi {
                 items.push((b, hd));
             }
-            at += cost(b);
+            at += c;
         }
     }
     items
@@ -257,17 +262,119 @@ pub fn run_u8_encoder_pass(
 ) {
     let pack = Packing::new(seq_lens);
     let m = pack.rows();
+    assert!(hidden_size > 0, "hidden_size must be >= 1");
     assert_eq!(x.len(), m * hidden_size, "x shape mismatch");
-    if m == 0 || layers.is_empty() {
+    if let Some((eg, eb)) = emb_norm {
+        assert_eq!(eg.len(), hidden_size, "emb_norm gamma len mismatch");
+        if matches!(norm, PassNorm::LayerNorm { .. }) {
+            assert_eq!(eb.len(), hidden_size, "emb_norm beta len mismatch");
+        }
+    }
+    if m == 0 {
+        return;
+    }
+    if layers.is_empty() {
+        if let Some((eg, eb)) = emb_norm {
+            match norm {
+                PassNorm::LayerNorm { eps } => math::layer_norm(x, eg, eb, eps),
+                PassNorm::RmsNorm { eps } => {
+                    for row in x.chunks_exact_mut(hidden_size) {
+                        let sq: f32 = row.iter().map(|&v| v * v).sum();
+                        let inv = 1.0 / (sq / hidden_size as f32 + eps).sqrt();
+                        for (v, &g) in row.iter_mut().zip(eg) {
+                            *v = *v * inv * g;
+                        }
+                    }
+                }
+            }
+        }
         return;
     }
     assert!(heads > 0, "num_heads must be >= 1");
-    if attn_bias.is_some() {
+    assert!(intermediate_size > 0, "intermediate_size must be >= 1");
+    if let Some(bias) = attn_bias {
         assert_eq!(
             seq_lens.len(),
             1,
             "attn_bias is only supported for single-sequence passes"
         );
+        let need = heads
+            .checked_mul(seq_lens[0])
+            .and_then(|v| v.checked_mul(seq_lens[0]))
+            .expect("attn_bias size overflow");
+        assert!(
+            bias.len() >= need,
+            "attn_bias len {} < required {need}",
+            bias.len()
+        );
+    }
+
+    for (li, l) in layers.iter().enumerate() {
+        let attn_dim = l.query_w.n;
+        assert!(
+            attn_dim > 0 && attn_dim.is_multiple_of(heads),
+            "layer {li}: attn_dim {attn_dim} must be > 0 and divisible by heads {heads}"
+        );
+        assert_eq!(l.query_w.k, hidden_size, "layer {li}: query_w.k mismatch");
+        assert_eq!(l.key_w.k, hidden_size, "layer {li}: key_w.k mismatch");
+        assert_eq!(l.key_w.n, attn_dim, "layer {li}: key_w.n mismatch");
+        assert_eq!(l.value_w.k, hidden_size, "layer {li}: value_w.k mismatch");
+        assert_eq!(l.value_w.n, attn_dim, "layer {li}: value_w.n mismatch");
+        assert_eq!(
+            l.attn_out_w.k, attn_dim,
+            "layer {li}: attn_out_w.k mismatch"
+        );
+        assert_eq!(
+            l.attn_out_w.n, hidden_size,
+            "layer {li}: attn_out_w.n mismatch"
+        );
+        assert_eq!(l.ffn_up_w.k, hidden_size, "layer {li}: ffn_up_w.k mismatch");
+        assert_eq!(
+            l.ffn_up_w.n, intermediate_size,
+            "layer {li}: ffn_up_w.n mismatch"
+        );
+        assert_eq!(
+            l.ffn_down_w.k, intermediate_size,
+            "layer {li}: ffn_down_w.k mismatch"
+        );
+        assert_eq!(
+            l.ffn_down_w.n, hidden_size,
+            "layer {li}: ffn_down_w.n mismatch"
+        );
+        for (name, b, expected) in [
+            ("query_b", l.query_b, attn_dim),
+            ("key_b", l.key_b, attn_dim),
+            ("value_b", l.value_b, attn_dim),
+            ("attn_out_b", l.attn_out_b, hidden_size),
+            ("ffn_up_b", l.ffn_up_b, intermediate_size),
+            ("ffn_down_b", l.ffn_down_b, hidden_size),
+        ] {
+            if let Some(bv) = b {
+                assert_eq!(bv.len(), expected, "layer {li}: {name} len mismatch");
+            }
+        }
+        assert_eq!(
+            l.attn_norm_gamma.len(),
+            hidden_size,
+            "layer {li}: attn_norm_gamma len mismatch"
+        );
+        assert_eq!(
+            l.ffn_norm_gamma.len(),
+            hidden_size,
+            "layer {li}: ffn_norm_gamma len mismatch"
+        );
+        if matches!(norm, PassNorm::LayerNorm { .. }) {
+            assert_eq!(
+                l.attn_norm_beta.len(),
+                hidden_size,
+                "layer {li}: attn_norm_beta len mismatch"
+            );
+            assert_eq!(
+                l.ffn_norm_beta.len(),
+                hidden_size,
+                "layer {li}: ffn_norm_beta len mismatch"
+            );
+        }
     }
 
     let max_attn_dim = layers
@@ -335,6 +442,7 @@ pub fn run_u8_encoder_pass(
 
     let last = layers.len() - 1;
     team.run(|t| {
+        let _tile_guard = TileGuard;
         let (r0, r1) = t.share(m);
         let attn_items = attention_items(t, &pack, heads);
 
@@ -399,7 +507,7 @@ pub fn run_u8_encoder_pass(
                     .scratch
                     .part(t.id * shared.scratch_len, (t.id + 1) * shared.scratch_len);
                 let (q_all, k_all, v_all) = (shared.q.get(), shared.k.get(), shared.v.get());
-                let inv_sqrt_d = (head_dim as f32).sqrt();
+                let sqrt_d = (head_dim as f32).sqrt();
                 for &(seq_idx, hd) in &attn_items {
                     let (s0, len) = (pack.start[seq_idx], pack.len(seq_idx));
                     let rows = s0 * attn_dim..(s0 + len) * attn_dim;
@@ -416,7 +524,7 @@ pub fn run_u8_encoder_pass(
                             d: head_dim,
                             nq: len,
                             nk: len,
-                            div: inv_sqrt_d,
+                            div: sqrt_d,
                             bias: Some(head_bias),
                             alibi: None,
                             causal: None,
@@ -535,6 +643,125 @@ pub fn run_u8_encoder_pass(
                 }
             }
         }
-        release_tiles();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::qgemm::Isa;
+
+    fn mk_weight(k: usize, n: usize, seed: usize) -> PackedWeights {
+        let raw: Vec<u8> = (0..n * k)
+            .map(|i| (((i * 31 + seed * 17) % 200) + 28) as u8)
+            .collect();
+        PackedWeights::pack_nt(
+            &raw,
+            k,
+            n,
+            QParams {
+                scale: 0.01,
+                zero_point: 128,
+            },
+            Isa::detect(),
+        )
+    }
+
+    #[test]
+    fn encoder_pass_handles_empty_seqs_trimmed_attn_rmsnorm_and_threads() {
+        let h = 48;
+        let attn_dim = 40; // head-trimmed: 5 heads * 8 != 48
+        let heads = 5;
+        let inter = 64;
+        let q = mk_weight(h, attn_dim, 1);
+        let k = mk_weight(h, attn_dim, 2);
+        let v = mk_weight(h, attn_dim, 3);
+        let ao = mk_weight(attn_dim, h, 4);
+        let up = mk_weight(h, inter, 5);
+        let dn = mk_weight(inter, h, 6);
+        let gamma = vec![1.0f32; h];
+        let beta = vec![0.0f32; h];
+        let layer = U8LayerRef {
+            query_w: &q,
+            query_b: None,
+            key_w: &k,
+            key_b: None,
+            value_w: &v,
+            value_b: None,
+            attn_out_w: &ao,
+            attn_out_b: None,
+            attn_norm_gamma: &gamma,
+            attn_norm_beta: &beta,
+            ffn_up_w: &up,
+            ffn_up_b: None,
+            ffn_down_w: &dn,
+            ffn_down_b: None,
+            ffn_norm_gamma: &gamma,
+            ffn_norm_beta: &beta,
+        };
+
+        // Mixed empty and non-empty sequences in one packed batch.
+        let seq_lens = [0usize, 5, 0, 7];
+        let total: usize = seq_lens.iter().sum();
+        let x0: Vec<f32> = (0..total * h)
+            .map(|i| ((i % 37) as f32 - 18.0) / 10.0)
+            .collect();
+
+        let mut x1 = x0.clone();
+        let mut x2 = x0.clone();
+        let mut b1 = PassBuffers::default();
+        let mut b2 = PassBuffers::default();
+        let t1 = Team::new(1);
+        let t2 = Team::new(2);
+
+        run_u8_encoder_pass(
+            &t1,
+            &[layer],
+            h,
+            heads,
+            inter,
+            PassNorm::RmsNorm { eps: 1e-6 },
+            Epilogue::Relu,
+            Some((&gamma, &[])),
+            &seq_lens,
+            None,
+            &mut x1,
+            &mut b1,
+        );
+        // Recreate layer ref (all fields are Copy references).
+        let layer2 = U8LayerRef {
+            query_w: &q,
+            query_b: None,
+            key_w: &k,
+            key_b: None,
+            value_w: &v,
+            value_b: None,
+            attn_out_w: &ao,
+            attn_out_b: None,
+            attn_norm_gamma: &gamma,
+            attn_norm_beta: &beta,
+            ffn_up_w: &up,
+            ffn_up_b: None,
+            ffn_down_w: &dn,
+            ffn_down_b: None,
+            ffn_norm_gamma: &gamma,
+            ffn_norm_beta: &beta,
+        };
+        run_u8_encoder_pass(
+            &t2,
+            &[layer2],
+            h,
+            heads,
+            inter,
+            PassNorm::RmsNorm { eps: 1e-6 },
+            Epilogue::Relu,
+            Some((&gamma, &[])),
+            &seq_lens,
+            None,
+            &mut x2,
+            &mut b2,
+        );
+        assert_eq!(x1, x2, "1T and 2T outputs must be bit-identical");
+        assert!(x1.iter().all(|v| v.is_finite()));
+    }
 }

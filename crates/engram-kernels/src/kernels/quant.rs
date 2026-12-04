@@ -33,12 +33,18 @@ pub fn dynamic_params(x: &[f32]) -> QParams {
 
 /// [`dynamic_params`] from a known range. `lo <= 0 <= hi` is enforced here.
 pub fn params_from_range(lo: f32, hi: f32) -> QParams {
-    let lo = lo.min(0.0);
-    let hi = hi.max(0.0);
-    let scale = if hi == lo { 1.0 } else { (hi - lo) / 255.0 };
-    let zp = (0.0 - lo / scale).clamp(0.0, 255.0).round();
+    let lo = if lo.is_finite() { lo.min(0.0) } else { 0.0 };
+    let hi = if hi.is_finite() { hi.max(0.0) } else { 0.0 };
+    let raw_scale = (hi - lo) / 255.0;
+    if !raw_scale.is_finite() || raw_scale < f32::MIN_POSITIVE || !(1.0 / raw_scale).is_finite() {
+        return QParams {
+            scale: 1.0,
+            zero_point: 0,
+        };
+    }
+    let zp = (0.0 - lo / raw_scale).clamp(0.0, 255.0).round();
     QParams {
-        scale,
+        scale: raw_scale,
         zero_point: zp as u8,
     }
 }
