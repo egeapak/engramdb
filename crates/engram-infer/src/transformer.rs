@@ -23,7 +23,7 @@ fn packed_for<'a>(
     k: usize,
     n: usize,
 ) -> Option<&'a PackedU8> {
-    PackedU8::supported().then(|| cell.get_or_init(|| PackedU8::pack(weight_nt, k, n)))
+    PackedU8::supported(k).then(|| cell.get_or_init(|| PackedU8::pack(weight_nt, k, n)))
 }
 
 /// Normalization variant used by a transformer block.
@@ -1165,6 +1165,26 @@ impl Encoder {
 
     /// Runs the encoder with explicit optional `token_types` (segment IDs).
     pub fn forward_with_types(
+        &self,
+        token_ids: &[usize],
+        token_types: Option<&[usize]>,
+        attn_bias: Option<&[f32]>,
+        ws: &mut Workspace,
+    ) -> Vec<f32> {
+        // Run the whole pass on a pool thread. Each split inside it is then
+        // a local job the idle workers steal, instead of a job injected from
+        // outside the pool, which costs this thread a sleep and a wake-up
+        // per step (a pass has ~80 of them).
+        #[cfg(feature = "parallel")]
+        if rayon::current_thread_index().is_none() && rayon::current_num_threads() > 1 {
+            let mut out = Vec::new();
+            rayon::scope(|_| out = self.forward_pass(token_ids, token_types, attn_bias, ws));
+            return out;
+        }
+        self.forward_pass(token_ids, token_types, attn_bias, ws)
+    }
+
+    fn forward_pass(
         &self,
         token_ids: &[usize],
         token_types: Option<&[usize]>,

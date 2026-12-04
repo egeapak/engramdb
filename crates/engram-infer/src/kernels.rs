@@ -937,6 +937,11 @@ pub const PANEL: usize = 64;
 /// `k` values per packed group: one `vpdpbusd` lane sums 4 byte products.
 const K_GROUP: usize = 4;
 
+/// Largest `k` the packed kernel takes: its epilogue sums in `i32`, exact
+/// below `2^31 / (255·128 + 255·128 + 255·255)` ≈ 16_480. Larger layers run
+/// the `i16` kernel.
+pub const PACKED_MAX_K: usize = 16_384;
+
 /// A `u8` weight matrix packed for the `u8 × i8` dot-product kernels.
 ///
 /// Layout `[panel][k / 4][64 columns][4 k]`, `k` padded to a multiple of 4
@@ -957,6 +962,10 @@ impl PackedU8 {
     /// Packs `weight_nt` (`[n, k]`, row-major: one row per output column).
     pub fn pack(weight_nt: &[u8], k: usize, n: usize) -> Self {
         assert_eq!(weight_nt.len(), n * k);
+        assert!(
+            k <= PACKED_MAX_K,
+            "packed u8 kernel k={k} exceeds {PACKED_MAX_K}"
+        );
         let kp = k.div_ceil(K_GROUP) * K_GROUP;
         let panels = n.div_ceil(PANEL);
         let mut data = vec![0x80u8; panels * kp * PANEL];
@@ -976,9 +985,12 @@ impl PackedU8 {
         Self { k, kp, n, data }
     }
 
-    /// Whether the current SIMD level runs the packed kernel. Layers pack
-    /// their weights only when it does.
-    pub fn supported() -> bool {
+    /// Whether the current SIMD level runs the packed kernel on a layer with
+    /// inner dimension `k`. Layers pack their weights only when it does.
+    pub fn supported(k: usize) -> bool {
+        if k > PACKED_MAX_K {
+            return false;
+        }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
             level().as_avx512().is_some()
@@ -1008,7 +1020,7 @@ mod dot_u8i8 {
     use core::arch::x86_64::*;
     use std::cell::RefCell;
 
-    use fearless_simd::{i32x16, prelude::*, u8x64, Avx512};
+    use fearless_simd::{f32x16, i32x16, prelude::*, u8x64, Avx512};
     #[cfg(feature = "parallel")]
     use rayon::prelude::*;
 
@@ -1034,7 +1046,12 @@ mod dot_u8i8 {
         ) {
             let mut acc = [[_mm512_setzero_si512(); 4]; R];
             let a_rows: [&[u8]; R] = core::array::from_fn(|r| &rows[r * kp..(r + 1) * kp]);
-            for (kg, wg) in panel.chunks_exact(PANEL * K_GROUP).enumerate() {
+            for (kg, wg) in panel
+                .as_chunks::<{ PANEL * K_GROUP }>()
+                .0
+                .iter()
+                .enumerate()
+            {
                 let w0: __m512i = u8x64::from_slice(t, &wg[0..64]).into();
                 let w1: __m512i = u8x64::from_slice(t, &wg[64..128]).into();
                 let w2: __m512i = u8x64::from_slice(t, &wg[128..192]).into();
@@ -1058,59 +1075,110 @@ mod dot_u8i8 {
         }
     );
 
-    /// Rows `[0, rows)` of one row block: every panel, then the epilogue.
-    #[allow(clippy::too_many_arguments)]
-    #[inline(always)]
-    fn block(
+    /// The integer and float parts of one multiply that every block shares.
+    #[derive(Clone, Copy)]
+    struct Job<'a> {
         t: Avx512,
-        qa: &[u8],
+        qa: &'a [u8],
         kp: usize,
-        row_sums: &[i32],
-        za: i64,
-        zw: i64,
-        k_za_zw: i64,
+        row_sums: &'a [i32],
+        za: i32,
+        zw: i32,
+        k_za_zw: i32,
         combined_scale: f32,
-        packed: &PackedU8,
-        w_col_sums: &[i32],
-        bias: Option<&[f32]>,
+        packed: &'a PackedU8,
+        w_col_sums: &'a [i32],
+        bias: Option<&'a [f32]>,
         epilogue: Epilogue,
-        out: &mut [f32],
-    ) {
-        let n = packed.n;
-        let rows = row_sums.len();
-        let mut tile_buf = [[0i32; PANEL]; MR];
-        for p in 0..n.div_ceil(PANEL) {
-            let col0 = p * PANEL;
-            let cols = PANEL.min(n - col0);
-            let panel = packed.panel(p);
-            let mut r = 0;
-            while r < rows {
-                let mr = MR.min(rows - r);
-                let a = &qa[r * kp..(r + mr) * kp];
-                match mr {
-                    4 => tile::<4>(t, a, kp, panel, &mut tile_buf),
-                    3 => tile::<3>(t, a, kp, panel, &mut tile_buf),
-                    2 => tile::<2>(t, a, kp, panel, &mut tile_buf),
-                    _ => tile::<1>(t, a, kp, panel, &mut tile_buf),
+    }
+
+    impl Job<'_> {
+        /// `dst[c] = ((acc[c] + base - za·Σw[c]) as f32) · scale + bias[c]`,
+        /// 16 columns at a time. The integer is exact in `i32` (see
+        /// [`linear`]) and converts with the same rounding as the scalar
+        /// form; multiply and add stay separate (no FMA), so the result has
+        /// the same bits as the `i16` kernel's.
+        #[inline(always)]
+        fn dequant(&self, acc: &[i32; PANEL], base: i32, col0: usize, dst: &mut [f32]) {
+            let t = self.t;
+            let cols = dst.len();
+            let vbase = i32x16::splat(t, base);
+            let vza = i32x16::splat(t, self.za);
+            let vscale = f32x16::splat(t, self.combined_scale);
+            let mut c = 0;
+            while c + 16 <= cols {
+                let a = i32x16::from_slice(t, &acc[c..c + 16]);
+                let cs = i32x16::from_slice(t, &self.w_col_sums[col0 + c..col0 + c + 16]);
+                let v = a + vbase - vza * cs;
+                let mut f = v.to_float::<f32x16<Avx512>>() * vscale;
+                if let Some(b) = self.bias {
+                    f += f32x16::from_slice(t, &b[col0 + c..col0 + c + 16]);
                 }
-                for (rr, acc) in tile_buf.iter().enumerate().take(mr) {
-                    let row = r + rr;
-                    let rs = i64::from(row_sums[row]);
-                    // `+ 128·Σa` undoes the weight sign flip: `d = Σ a·w`.
-                    let flip = 128 * rs;
-                    let rt = k_za_zw - zw * rs;
-                    let dst = &mut out[row * n + col0..row * n + col0 + cols];
-                    for (c, d) in dst.iter_mut().enumerate() {
-                        let col = col0 + c;
-                        let ct = za * i64::from(w_col_sums[col]);
-                        let b = bias.map_or(0.0, |b| b[col]);
-                        *d = ((i64::from(acc[c]) + flip + rt - ct) as f32) * combined_scale + b;
-                    }
-                }
-                r += mr;
+                f.store_slice(&mut dst[c..c + 16]);
+                c += 16;
+            }
+            for (cc, d) in dst.iter_mut().enumerate().skip(c) {
+                let col = col0 + cc;
+                let v = acc[cc] + base - self.za * self.w_col_sums[col];
+                *d = (v as f32) * self.combined_scale + self.bias.map_or(0.0, |b| b[col]);
             }
         }
-        apply_epilogue_rows(t, out, epilogue);
+
+        /// Panels `panels` of every row into `out`, a row-major buffer of
+        /// row stride `ld` whose column 0 is output column `col_base`, then
+        /// the epilogue over `out`.
+        #[inline(always)]
+        fn panels(
+            &self,
+            panels: std::ops::Range<usize>,
+            out: &mut [f32],
+            ld: usize,
+            col_base: usize,
+        ) {
+            let n = self.packed.n;
+            let kp = self.kp;
+            let rows = self.row_sums.len();
+            let mut tile_buf = [[0i32; PANEL]; MR];
+            for p in panels {
+                let col0 = p * PANEL;
+                let cols = PANEL.min(n - col0);
+                let panel = self.packed.panel(p);
+                let mut r = 0;
+                while r < rows {
+                    let mr = MR.min(rows - r);
+                    let a = &self.qa[r * kp..(r + mr) * kp];
+                    match mr {
+                        4 => tile::<4>(self.t, a, kp, panel, &mut tile_buf),
+                        3 => tile::<3>(self.t, a, kp, panel, &mut tile_buf),
+                        2 => tile::<2>(self.t, a, kp, panel, &mut tile_buf),
+                        _ => tile::<1>(self.t, a, kp, panel, &mut tile_buf),
+                    }
+                    for (rr, acc) in tile_buf.iter().enumerate().take(mr) {
+                        let row = r + rr;
+                        let rs = self.row_sums[row];
+                        // `d = Σ a·(w - 128) + 128·Σa = Σ a·w`, then the zero
+                        // points: `d - zw·Σa + K·za·zw - za·Σw`.
+                        let base = 128 * rs + self.k_za_zw - self.zw * rs;
+                        let o = row * ld + col0 - col_base;
+                        self.dequant(acc, base, col0, &mut out[o..o + cols]);
+                    }
+                    r += mr;
+                }
+            }
+            apply_epilogue_rows(self.t, out, self.epilogue);
+        }
+    }
+
+    /// Minimum `m · k · n` before a multiply with fewer rows than
+    /// `4 · threads` (a short query) is split across threads by column
+    /// panels. Below it one thread is faster: measured on the eval corpus
+    /// at 1M, 3M and 8M (`examples/embed_bench.rs`).
+    #[cfg(feature = "parallel")]
+    const PANEL_SPLIT_MACS: usize = 3_000_000;
+
+    thread_local! {
+        /// Per-panel results of a multiply split across threads.
+        static PANEL_OUT: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     }
 
     /// [`super::linear_u8_prequant_i16`] on the packed weights.
@@ -1140,44 +1208,81 @@ mod dot_u8i8 {
                     *d = s as u8;
                 }
             }
-            // `vectorize` runs the block with AVX-512 enabled, so the
-            // portable vector ops in it (the epilogue) inline.
-            let run = |m0: usize, out_blk: &mut [f32]| {
-                let rows = out_blk.len() / n;
-                t.vectorize(
-                    #[inline(always)]
-                    || {
-                        block(
-                            t,
-                            &qa[m0 * kp..(m0 + rows) * kp],
-                            kp,
-                            &row_sums[m0..m0 + rows],
-                            za,
-                            zw,
-                            k_za_zw,
-                            combined_scale,
-                            packed,
-                            w_col_sums,
-                            bias,
-                            epilogue,
-                            out_blk,
-                        )
-                    },
-                );
+            // Every partial sum of the epilogue stays below
+            // `(255·128 + 255·128 + 255·255)·k < 2^31` for
+            // `k <= PACKED_MAX_K`, so it is exact in `i32`.
+            let job = Job {
+                t,
+                qa,
+                kp,
+                row_sums: &row_sums[..m],
+                za: za as i32,
+                zw: zw as i32,
+                k_za_zw: k_za_zw as i32,
+                combined_scale,
+                packed,
+                w_col_sums,
+                bias,
+                epilogue,
             };
+            let panels = n.div_ceil(PANEL);
             #[cfg(feature = "parallel")]
-            if m >= 8 && m.saturating_mul(k).saturating_mul(n) >= super::PARALLEL_MAC_THRESHOLD {
-                let threads = rayon::current_num_threads().max(1);
-                let block_rows = m.div_ceil(threads).div_ceil(4) * 4;
-                let block_rows = block_rows.clamp(4, 32);
+            let threads = rayon::current_num_threads().max(1);
+            // Enough rows for every thread: split by row blocks, which
+            // writes `out` directly.
+            #[cfg(feature = "parallel")]
+            if m >= 4 * threads
+                && m.saturating_mul(k).saturating_mul(n) >= super::PARALLEL_MAC_THRESHOLD
+            {
+                let block_rows = (m.div_ceil(threads).div_ceil(MR) * MR).clamp(MR, 32);
                 out.par_chunks_mut(block_rows * n)
+                    .zip(job.row_sums.par_chunks(block_rows))
                     .enumerate()
-                    .for_each(|(b, out_blk)| run(b * block_rows, out_blk));
+                    .for_each(|(b, (out_blk, rs))| {
+                        let m0 = b * block_rows;
+                        let sub = Job {
+                            qa: &job.qa[m0 * kp..(m0 + rs.len()) * kp],
+                            row_sums: rs,
+                            ..job
+                        };
+                        t.vectorize(
+                            #[inline(always)]
+                            || sub.panels(0..panels, out_blk, n, 0),
+                        );
+                    });
                 return;
             }
-            for (b, out_blk) in out.chunks_mut(32 * n).enumerate() {
-                run(b * 32, out_blk);
+            // Few rows (a short query): split by column panels.
+            #[cfg(feature = "parallel")]
+            if panels > 1 && m.saturating_mul(k).saturating_mul(n) >= PANEL_SPLIT_MACS {
+                // Each task writes one panel's `[m, 64]` block, contiguous,
+                // so the split needs no shared mutable output; the blocks
+                // are then copied into place.
+                PANEL_OUT.with_borrow_mut(|tmp| {
+                    tmp.clear();
+                    tmp.resize(panels * m * PANEL, 0.0);
+                    tmp.par_chunks_mut(m * PANEL)
+                        .enumerate()
+                        .for_each(|(p, blk)| {
+                            t.vectorize(
+                                #[inline(always)]
+                                || job.panels(p..p + 1, blk, PANEL, p * PANEL),
+                            );
+                        });
+                    for (p, blk) in tmp.chunks_exact(m * PANEL).enumerate() {
+                        let col0 = p * PANEL;
+                        let cols = PANEL.min(n - col0);
+                        for (dst, src) in out.chunks_exact_mut(n).zip(blk.as_chunks::<PANEL>().0) {
+                            dst[col0..col0 + cols].copy_from_slice(&src[..cols]);
+                        }
+                    }
+                });
+                return;
             }
+            t.vectorize(
+                #[inline(always)]
+                || job.panels(0..panels, out, n, 0),
+            );
         });
     }
 }
