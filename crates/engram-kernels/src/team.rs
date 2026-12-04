@@ -163,15 +163,17 @@ impl SpinBarrier {
     /// one worker never deadlocks the rest of the team.
     pub fn poison(&self) {
         self.poisoned.store(true, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.wake.notify_all();
     }
 
+    #[inline]
     pub fn wait(&self) {
+        let gen = self.generation.load(Ordering::Acquire);
         if self.poisoned.load(Ordering::Acquire) {
             panic!("SpinBarrier poisoned by another team member");
         }
-        let gen = self.generation.load(Ordering::Acquire);
         if self.arrived.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
             // Last one in: reset the count before releasing the others, so
             // a member that races ahead to the next barrier counts from 0.
@@ -187,10 +189,10 @@ impl SpinBarrier {
         }
         for _ in 0..SPINS_BEFORE_SLEEP {
             if self.generation.load(Ordering::Acquire) != gen {
+                if self.poisoned.load(Ordering::Acquire) {
+                    panic!("SpinBarrier poisoned by another team member");
+                }
                 return;
-            }
-            if self.poisoned.load(Ordering::Acquire) {
-                panic!("SpinBarrier poisoned by another team member");
             }
             std::hint::spin_loop();
         }
@@ -199,13 +201,12 @@ impl SpinBarrier {
         // Checked under the lock: the releaser takes it before notifying,
         // so the wake-up cannot fall between this check and the wait.
         while self.generation.load(Ordering::SeqCst) == gen {
-            if self.poisoned.load(Ordering::SeqCst) {
-                self.sleepers.fetch_sub(1, Ordering::SeqCst);
-                panic!("SpinBarrier poisoned by another team member");
-            }
             g = self.wake.wait(g).unwrap_or_else(|e| e.into_inner());
         }
         self.sleepers.fetch_sub(1, Ordering::SeqCst);
+        if self.poisoned.load(Ordering::Acquire) {
+            panic!("SpinBarrier poisoned by another team member");
+        }
     }
 }
 
@@ -251,6 +252,7 @@ impl<T> Shared<T> {
         Self { ptr, len }
     }
 
+    #[inline]
     pub fn ptr(&self) -> *mut T {
         self.ptr
     }
@@ -260,6 +262,7 @@ impl<T> Shared<T> {
     /// # Safety
     ///
     /// No member writes any part of it until the next barrier.
+    #[inline]
     pub unsafe fn get(&self) -> &[T] {
         std::slice::from_raw_parts(self.ptr, self.len)
     }
@@ -270,6 +273,7 @@ impl<T> Shared<T> {
     ///
     /// No other member reads or writes them until the next barrier.
     #[allow(clippy::mut_from_ref)]
+    #[inline]
     pub unsafe fn part(&self, start: usize, end: usize) -> &mut [T] {
         assert!(start <= end && end <= self.len, "range out of bounds");
         std::slice::from_raw_parts_mut(self.ptr.add(start), end - start)
