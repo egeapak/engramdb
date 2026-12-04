@@ -9,10 +9,34 @@
 use crate::format::{DType, EngwHeader, EngwReader, EngwWriter, FormatError, ModelKind};
 use crate::kernels::{
     add_in_place, add_layer_norm, add_rms_norm, attention_scratch_len_parallel,
-    dynamic_quant_params, layer_norm_in_place, linear_f32, linear_u8, linear_u8_prequant_i16,
-    mean_pool_l2, multi_head_attention, quantize_activations_i16, quantize_u8, rms_norm_in_place,
-    Epilogue, QuantParams,
+    dynamic_quant_params, layer_norm_in_place, linear_f32, mean_pool_l2, multi_head_attention,
+    quantize_u8, rms_norm_in_place, Epilogue, QuantParams,
 };
+use engram_kernels::encoder_pass::{run_u8_encoder_pass, PassBuffers, PassNorm, U8LayerRef};
+use engram_kernels::kernels::qgemm::{
+    pad_k, qgemm as kernel_qgemm, Epilogue as KernelEpilogue, Isa, PackedWeights, QuantizedRows,
+};
+use engram_kernels::kernels::quant::{
+    dynamic_params as kernel_dynamic_params, quantize_rows as kernel_quantize_rows, QParams,
+};
+use engram_kernels::team::Team;
+
+#[inline]
+fn to_kqp(qp: QuantParams) -> QParams {
+    QParams {
+        scale: qp.scale,
+        zero_point: qp.zero_point,
+    }
+}
+
+#[inline]
+fn to_kepi(epilogue: Epilogue) -> KernelEpilogue {
+    match epilogue {
+        Epilogue::None => KernelEpilogue::Plain,
+        Epilogue::Gelu => KernelEpilogue::Gelu,
+        Epilogue::Relu => KernelEpilogue::Relu,
+    }
+}
 
 /// Normalization variant used by a transformer block.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -258,6 +282,7 @@ pub enum Linear {
         qp: QuantParams,
         col_sums: Vec<i32>,
         bias: Option<Vec<f32>>,
+        packed: PackedWeights,
     },
 }
 
@@ -298,6 +323,13 @@ impl Linear {
         if let Some(b) = &bias {
             assert_eq!(b.len(), out_features);
         }
+        let packed = PackedWeights::pack_nt(
+            &weight_nt,
+            in_features,
+            out_features,
+            to_kqp(qp),
+            Isa::detect(),
+        );
         Self::U8 {
             in_features,
             out_features,
@@ -305,6 +337,7 @@ impl Linear {
             qp,
             col_sums,
             bias,
+            packed,
         }
     }
 
@@ -331,6 +364,7 @@ impl Linear {
                         &mut q[c * k..(c + 1) * k],
                     );
                 }
+                let packed = PackedWeights::pack_nt(&q, k, n, to_kqp(qp), Isa::detect());
                 Self::U8 {
                     in_features: k,
                     out_features: n,
@@ -338,6 +372,7 @@ impl Linear {
                     qp,
                     col_sums,
                     bias: bias.clone(),
+                    packed,
                 }
             }
         }
@@ -512,71 +547,55 @@ impl Linear {
             ),
             Self::U8 {
                 in_features,
-                out_features,
-                weight_nt,
-                qp,
-                col_sums,
                 bias,
+                packed,
+                ..
             } => {
-                let need_qa = m * *in_features;
-                if scratch.qa.len() < need_qa {
-                    scratch.qa.resize(need_qa, 0);
+                let k = *in_features;
+                let kp = pad_k(k);
+                let need_qa = m * kp;
+                if scratch.qa_u8.len() < need_qa {
+                    scratch.qa_u8.resize(need_qa, 0);
                 }
                 if scratch.row_sums.len() < m {
                     scratch.row_sums.resize(m, 0);
                 }
-                linear_u8(
+                if scratch.row_q.len() < m {
+                    scratch.row_q.resize(
+                        m,
+                        QParams {
+                            scale: 1.0,
+                            zero_point: 0,
+                        },
+                    );
+                }
+                let q = kernel_dynamic_params(x);
+                kernel_quantize_rows(
                     x,
-                    weight_nt,
-                    *qp,
-                    col_sums,
-                    bias.as_deref(),
                     m,
-                    *in_features,
-                    *out_features,
-                    epilogue,
-                    &mut scratch.qa,
-                    &mut scratch.row_sums,
-                    out,
+                    k,
+                    kp,
+                    q,
+                    &mut scratch.qa_u8[..need_qa],
+                    &mut scratch.row_sums[..m],
                 );
+                scratch.row_q[..m].fill(q);
+                let qrows = QuantizedRows {
+                    data: &scratch.qa_u8[..need_qa],
+                    row_sums: &scratch.row_sums[..m],
+                    m,
+                    row_q: &scratch.row_q[..m],
+                };
+                kernel_qgemm(&qrows, packed, bias.as_deref(), to_kepi(epilogue), out);
             }
         }
     }
 
-    fn forward_prequant_u8(
-        &self,
-        qa_i16: &[i16],
-        row_sums: &[i32],
-        a_qp: QuantParams,
-        m: usize,
-        epilogue: Epilogue,
-        out: &mut [f32],
-    ) {
-        let Self::U8 {
-            in_features,
-            out_features,
-            weight_nt,
-            qp,
-            col_sums,
-            bias,
-        } = self
-        else {
+    fn forward_prequant_u8(&self, qrows: &QuantizedRows<'_>, epilogue: Epilogue, out: &mut [f32]) {
+        let Self::U8 { bias, packed, .. } = self else {
             unreachable!("forward_prequant_u8 called on non-U8 linear");
         };
-        linear_u8_prequant_i16(
-            qa_i16,
-            row_sums,
-            a_qp,
-            weight_nt,
-            *qp,
-            col_sums,
-            bias.as_deref(),
-            m,
-            *in_features,
-            *out_features,
-            epilogue,
-            out,
-        );
+        kernel_qgemm(qrows, packed, bias.as_deref(), to_kepi(epilogue), out);
     }
 
     pub(crate) fn write_engw(&self, w: &mut EngwWriter, prefix: &str) {
@@ -603,6 +622,7 @@ impl Linear {
                 qp,
                 col_sums,
                 bias,
+                ..
             } => {
                 w.add_u8(
                     format!("{prefix}.weight"),
@@ -693,6 +713,13 @@ impl Linear {
                         reason: format!("col_sums out of valid range [0, {max_col_sum}]"),
                     });
                 }
+                let packed = PackedWeights::pack_nt(
+                    bytes,
+                    expected_in,
+                    expected_out,
+                    to_kqp(qp),
+                    Isa::detect(),
+                );
                 Ok(Self::U8 {
                     in_features: expected_in,
                     out_features: expected_out,
@@ -700,6 +727,7 @@ impl Linear {
                     qp,
                     col_sums,
                     bias,
+                    packed,
                 })
             }
             other => Err(FormatError::InvalidTensor {
@@ -765,8 +793,9 @@ impl EncoderLayer {
 /// Scratch buffers used solely by quantized linear projections.
 #[derive(Debug, Default)]
 pub struct LinearScratch {
-    qa: Vec<i16>,
+    qa_u8: Vec<u8>,
     row_sums: Vec<i32>,
+    row_q: Vec<QParams>,
 }
 
 /// Reusable scratch buffers for a forward pass (zero per-layer allocations).
@@ -781,9 +810,20 @@ pub struct Workspace {
     inter: Vec<f32>,
     attn_scratch: Vec<f32>,
     pub(crate) linear: LinearScratch,
+    pass_bufs: PassBuffers,
+    team: Option<Team>,
 }
 
 impl Workspace {
+    /// Creates a workspace bound to a dedicated thread team of `threads`
+    /// threads (`1` runs strictly on the caller's thread).
+    pub fn with_threads(threads: usize) -> Self {
+        Self {
+            team: Some(Team::new(threads)),
+            ..Self::default()
+        }
+    }
+
     fn ensure(
         &mut self,
         seq: usize,
@@ -806,9 +846,16 @@ impl Workspace {
         self.attn_scratch
             .resize(attention_scratch_len_parallel(seq, heads, head_dim), 0.0);
         self.linear
-            .qa
-            .resize(seq * hidden.max(attn_dim).max(intermediate), 0);
+            .qa_u8
+            .resize(seq * pad_k(hidden.max(attn_dim).max(intermediate)), 0);
         self.linear.row_sums.resize(seq, 0);
+        self.linear.row_q.resize(
+            seq,
+            QParams {
+                scale: 1.0,
+                zero_point: 0,
+            },
+        );
     }
 }
 
@@ -1200,6 +1247,49 @@ impl Encoder {
             }
             return x;
         }
+        // Fast path: when every layer is U8, run the entire forward pass on a
+        // spin-barriered `Team` using `engram-kernels` (AVX2 / AVX-VNNI /
+        // AVX-512 VNNI / AMX / NEON / udot / i8mm) with zero per-op Rayon
+        // wake-ups.
+        if let Some(u8_layers) = self.borrow_u8_layers() {
+            let mut x = vec![0.0f32; seq * h];
+            for (pos, &tok) in token_ids.iter().enumerate() {
+                let dst = &mut x[pos * h..(pos + 1) * h];
+                self.word_embeddings.write_row(tok, dst);
+                if let Some(tt_emb) = &self.token_type_embeddings {
+                    let tid = token_types.map_or(0, |t| t[pos]);
+                    tt_emb.add_row(tid, dst);
+                }
+                if let Some(pos_emb) = &self.position_embeddings {
+                    pos_emb.add_row(pos, dst);
+                }
+            }
+            let pass_norm = match self.config.norm {
+                NormKind::LayerNorm { eps } => PassNorm::LayerNorm { eps },
+                NormKind::RmsNorm { eps } => PassNorm::RmsNorm { eps },
+            };
+            let emb_norm = self
+                .emb_norm
+                .as_ref()
+                .map(|n| (n.gamma.as_slice(), n.beta.as_slice()));
+            let team = ws.team.as_ref().unwrap_or_else(|| Team::global());
+            run_u8_encoder_pass(
+                team,
+                &u8_layers,
+                h,
+                heads,
+                self.config.intermediate_size,
+                pass_norm,
+                to_kepi(self.config.activation.as_epilogue()),
+                emb_norm,
+                &[seq],
+                attn_bias,
+                &mut x,
+                &mut ws.pass_bufs,
+            );
+            return x;
+        }
+
         let max_attn_dim = self
             .layers
             .iter()
@@ -1238,39 +1328,33 @@ impl Encoder {
             let head_dim = attn_dim / heads;
             let ma = seq * attn_dim;
             if layer.query.is_u8() && layer.key.is_u8() && layer.value.is_u8() {
-                let a_qp = quantize_activations_i16(
+                let kp = pad_k(h);
+                let q = kernel_dynamic_params(&x);
+                kernel_quantize_rows(
                     &x,
                     seq,
                     h,
-                    &mut ws.linear.qa,
-                    &mut ws.linear.row_sums,
+                    kp,
+                    q,
+                    &mut ws.linear.qa_u8[..seq * kp],
+                    &mut ws.linear.row_sums[..seq],
                 );
-                let qa = &ws.linear.qa[..mh];
-                let rsums = &ws.linear.row_sums[..seq];
-                layer.query.forward_prequant_u8(
-                    qa,
-                    rsums,
-                    a_qp,
-                    seq,
-                    Epilogue::None,
-                    &mut ws.q[..ma],
-                );
-                layer.key.forward_prequant_u8(
-                    qa,
-                    rsums,
-                    a_qp,
-                    seq,
-                    Epilogue::None,
-                    &mut ws.k[..ma],
-                );
-                layer.value.forward_prequant_u8(
-                    qa,
-                    rsums,
-                    a_qp,
-                    seq,
-                    Epilogue::None,
-                    &mut ws.v[..ma],
-                );
+                ws.linear.row_q[..seq].fill(q);
+                let qrows = QuantizedRows {
+                    data: &ws.linear.qa_u8[..seq * kp],
+                    row_sums: &ws.linear.row_sums[..seq],
+                    m: seq,
+                    row_q: &ws.linear.row_q[..seq],
+                };
+                layer
+                    .query
+                    .forward_prequant_u8(&qrows, Epilogue::None, &mut ws.q[..ma]);
+                layer
+                    .key
+                    .forward_prequant_u8(&qrows, Epilogue::None, &mut ws.k[..ma]);
+                layer
+                    .value
+                    .forward_prequant_u8(&qrows, Epilogue::None, &mut ws.v[..ma]);
             } else {
                 layer
                     .query
@@ -1339,6 +1423,79 @@ impl Encoder {
         x
     }
 
+    fn borrow_u8_layers(&self) -> Option<Vec<U8LayerRef<'_>>> {
+        let mut out = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            let Linear::U8 {
+                packed: query_w,
+                bias: query_b,
+                ..
+            } = &l.query
+            else {
+                return None;
+            };
+            let Linear::U8 {
+                packed: key_w,
+                bias: key_b,
+                ..
+            } = &l.key
+            else {
+                return None;
+            };
+            let Linear::U8 {
+                packed: value_w,
+                bias: value_b,
+                ..
+            } = &l.value
+            else {
+                return None;
+            };
+            let Linear::U8 {
+                packed: attn_out_w,
+                bias: attn_out_b,
+                ..
+            } = &l.attn_out
+            else {
+                return None;
+            };
+            let Linear::U8 {
+                packed: ffn_up_w,
+                bias: ffn_up_b,
+                ..
+            } = &l.ffn_up
+            else {
+                return None;
+            };
+            let Linear::U8 {
+                packed: ffn_down_w,
+                bias: ffn_down_b,
+                ..
+            } = &l.ffn_down
+            else {
+                return None;
+            };
+            out.push(U8LayerRef {
+                query_w,
+                query_b: query_b.as_deref(),
+                key_w,
+                key_b: key_b.as_deref(),
+                value_w,
+                value_b: value_b.as_deref(),
+                attn_out_w,
+                attn_out_b: attn_out_b.as_deref(),
+                attn_norm_gamma: &l.attn_norm.gamma,
+                attn_norm_beta: &l.attn_norm.beta,
+                ffn_up_w,
+                ffn_up_b: ffn_up_b.as_deref(),
+                ffn_down_w,
+                ffn_down_b: ffn_down_b.as_deref(),
+                ffn_norm_gamma: &l.ffn_norm.gamma,
+                ffn_norm_beta: &l.ffn_norm.beta,
+            });
+        }
+        Some(out)
+    }
+
     /// Runs [`Self::forward`] and returns a single L2-normalized mean-pooled
     /// embedding vector of length `hidden_size`.
     pub fn embed(
@@ -1350,6 +1507,100 @@ impl Encoder {
         let rows = self.forward(token_ids, attn_bias, ws);
         let mut out = vec![0.0f32; self.config.hidden_size];
         mean_pool_l2(&rows, token_ids.len(), self.config.hidden_size, &mut out);
+        out
+    }
+
+    /// Runs a batch of token sequences packed contiguously (zero padding
+    /// tokens) and returns one L2-normalized mean-pooled embedding per
+    /// sequence.
+    ///
+    /// For all-U8 encoders, all sequences share one packed `[total_tokens, *]`
+    /// QGEMM per linear layer while keeping dynamic quantization ranges and
+    /// self-attention strictly per-sequence (so each text's vector is
+    /// invariant to batching).
+    pub fn embed_batch(&self, seqs: &[&[usize]], ws: &mut Workspace) -> Vec<Vec<f32>> {
+        if seqs.is_empty() {
+            return Vec::new();
+        }
+        if seqs.len() == 1 {
+            return vec![self.embed(seqs[0], None, ws)];
+        }
+        let h = self.config.hidden_size;
+        let heads = self.config.num_heads;
+        let vocab = self.word_embeddings.rows();
+        let max_pos = self.position_embeddings.as_ref().map(|p| p.rows());
+
+        let Some(u8_layers) = self.borrow_u8_layers() else {
+            return seqs.iter().map(|s| self.embed(s, None, ws)).collect();
+        };
+        if u8_layers.is_empty() {
+            return seqs.iter().map(|s| self.embed(s, None, ws)).collect();
+        }
+
+        let seq_lens: Vec<usize> = seqs.iter().map(|s| s.len()).collect();
+        let total_tokens: usize = seq_lens.iter().sum();
+        if total_tokens == 0 {
+            return vec![vec![0.0f32; h]; seqs.len()];
+        }
+
+        let mut x = vec![0.0f32; total_tokens * h];
+        let mut offset = 0usize;
+        for &tokens in seqs {
+            if let Some(mp) = max_pos {
+                assert!(
+                    tokens.len() <= mp,
+                    "seq len {} exceeds position_embeddings rows {mp}",
+                    tokens.len()
+                );
+            }
+            for (pos, &tok) in tokens.iter().enumerate() {
+                assert!(tok < vocab, "token id {tok} out of range 0..{vocab}");
+                let dst = &mut x[(offset + pos) * h..(offset + pos + 1) * h];
+                self.word_embeddings.write_row(tok, dst);
+                if let Some(tt_emb) = &self.token_type_embeddings {
+                    tt_emb.add_row(0, dst);
+                }
+                if let Some(pos_emb) = &self.position_embeddings {
+                    pos_emb.add_row(pos, dst);
+                }
+            }
+            offset += tokens.len();
+        }
+
+        let pass_norm = match self.config.norm {
+            NormKind::LayerNorm { eps } => PassNorm::LayerNorm { eps },
+            NormKind::RmsNorm { eps } => PassNorm::RmsNorm { eps },
+        };
+        let emb_norm = self
+            .emb_norm
+            .as_ref()
+            .map(|n| (n.gamma.as_slice(), n.beta.as_slice()));
+        let team = ws.team.as_ref().unwrap_or_else(|| Team::global());
+        run_u8_encoder_pass(
+            team,
+            &u8_layers,
+            h,
+            heads,
+            self.config.intermediate_size,
+            pass_norm,
+            to_kepi(self.config.activation.as_epilogue()),
+            emb_norm,
+            &seq_lens,
+            None,
+            &mut x,
+            &mut ws.pass_bufs,
+        );
+
+        let mut out = Vec::with_capacity(seqs.len());
+        let mut row_off = 0usize;
+        for &len in &seq_lens {
+            let mut emb = vec![0.0f32; h];
+            if len > 0 {
+                mean_pool_l2(&x[row_off * h..(row_off + len) * h], len, h, &mut emb);
+            }
+            out.push(emb);
+            row_off += len;
+        }
         out
     }
 }
@@ -1662,6 +1913,40 @@ mod tests {
             let reloaded = Encoder::from_engw(&bytes).expect("reload trimmed engw");
             let v2 = reloaded.embed(&tokens, None, &mut ws);
             assert_eq!(v1, v2, "trimmed .engw round-trip must be bit-identical");
+        }
+    }
+
+    #[test]
+    fn embed_batch_and_thread_invariance() {
+        let cfg = EncoderConfig {
+            hidden_size: 64,
+            num_heads: 4,
+            intermediate_size: 128,
+            norm: NormKind::LayerNorm { eps: 1e-12 },
+            activation: Activation::Gelu,
+        };
+        let enc = synthetic_encoder(cfg, 64, 32, 3).quantize_u8();
+        let s0 = [1usize, 5, 12, 3, 27];
+        let s1 = [2usize, 8, 19, 4, 11, 22, 7, 15, 30, 6, 9, 14, 21];
+        let s2 = [3usize, 10, 17, 25, 4, 18, 29, 1];
+        let seqs: [&[usize]; 3] = [&s0, &s1, &s2];
+
+        let mut ws1 = Workspace::with_threads(1);
+        let mut ws2 = Workspace::with_threads(2);
+
+        let singles_1t: Vec<Vec<f32>> = seqs.iter().map(|s| enc.embed(s, None, &mut ws1)).collect();
+        let batch_1t = enc.embed_batch(&seqs, &mut ws1);
+        let batch_2t = enc.embed_batch(&seqs, &mut ws2);
+
+        for i in 0..seqs.len() {
+            assert_eq!(
+                singles_1t[i], batch_1t[i],
+                "packed batch must match single-sequence output bit-for-bit (seq {i})"
+            );
+            assert_eq!(
+                batch_1t[i], batch_2t[i],
+                "2-thread Team output must match 1-thread output bit-for-bit (seq {i})"
+            );
         }
     }
 }

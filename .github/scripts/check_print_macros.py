@@ -60,6 +60,7 @@ LIB_ROOTS = [
     "crates/engram-types/src",
     "crates/engram-burn/src",
     "crates/engram-infer/src",
+    "crates/engram-kernels/src",
     "crates/engram-dashboard/src",
 ]
 

@@ -22,6 +22,14 @@ pub struct Team {
     lock: Mutex<()>,
 }
 
+impl std::fmt::Debug for Team {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Team")
+            .field("threads", &self.threads)
+            .finish()
+    }
+}
+
 /// What one team member knows about its place in the team.
 pub struct Member<'a> {
     /// This thread's index, `0..threads`.
@@ -53,7 +61,7 @@ impl Team {
         let pool = (threads > 1).then(|| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
-                .thread_name(|i| format!("engram-burn-{i}"))
+                .thread_name(|i| format!("engram-kern-{i}"))
                 .build()
                 .ok()
         });
@@ -66,9 +74,17 @@ impl Team {
         }
     }
 
-    /// The default size: `ENGRAMDB_BURN_THREADS`, else the number of CPUs.
+    /// Shared process-wide team initialized lazily with [`Self::default_threads`].
+    pub fn global() -> &'static Self {
+        static GLOBAL: std::sync::OnceLock<Team> = std::sync::OnceLock::new();
+        GLOBAL.get_or_init(|| Self::new(Self::default_threads()))
+    }
+
+    /// The default size: `ENGRAMDB_INFER_THREADS` or `ENGRAMDB_BURN_THREADS`,
+    /// else the number of CPUs.
     pub fn default_threads() -> usize {
-        std::env::var("ENGRAMDB_BURN_THREADS")
+        std::env::var("ENGRAMDB_INFER_THREADS")
+            .or_else(|_| std::env::var("ENGRAMDB_BURN_THREADS"))
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))

@@ -4019,8 +4019,8 @@ dependencies = [
  "anyhow",
  "burn",
  "burn-flex",
+ "engram-kernels",
  "fearless_simd",
- "libc",
  "rayon",
  "serde",
  "serde_json",
@@ -4089,11 +4089,21 @@ dependencies = [
 name = "engram-infer"
 version = "0.10.0"
 dependencies = [
+ "engram-kernels",
  "fearless_simd",
  "rayon",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "engram-kernels"
+version = "0.10.0"
+dependencies = [
+ "fearless_simd",
+ "libc",
+ "rayon",
 ]
 
 [[package]]

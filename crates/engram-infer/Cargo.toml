@@ -15,6 +15,7 @@ default = ["parallel"]
 parallel = ["dep:rayon"]
 
 [dependencies]
+engram-kernels = { path = "../engram-kernels" }
 fearless_simd = "1.2.0"
 rayon = { workspace = true, optional = true }
 serde.workspace = true

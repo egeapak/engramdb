@@ -205,6 +205,51 @@ impl PackedWeights {
         }
     }
 
+    /// Packs a row-major transposed `[n, k]` weight matrix (`w_nt[col * k + row]`),
+    /// matching `engram-infer`'s `[out_features, in_features]` storage without an
+    /// intermediate transpose buffer.
+    pub fn pack_nt(w_nt: &[u8], k: usize, n: usize, q: QParams, isa: Isa) -> Self {
+        assert_eq!(w_nt.len(), n * k, "weight_nt shape");
+        let mut col_sums = vec![0i32; n];
+        for (c, row) in w_nt.chunks_exact(k).enumerate() {
+            let mut sum = 0i32;
+            for &v in row {
+                sum += i32::from(v);
+            }
+            col_sums[c] = sum;
+        }
+        let panels = n.div_ceil(PANEL);
+        let (group, pk) = panel_group(isa, k);
+        let mut data = vec![0u8; panels * pk * PANEL];
+        let flip = isa_flips_sign(isa);
+        for p in 0..panels {
+            for kg in 0..pk / group {
+                for c in 0..PANEL {
+                    let col = p * PANEL + c;
+                    for kk in 0..group {
+                        let row = kg * group + kk;
+                        let v = if col < n && row < k {
+                            w_nt[col * k + row]
+                        } else {
+                            0
+                        };
+                        let dst = ((p * (pk / group) + kg) * PANEL + c) * group + kk;
+                        data[dst] = if flip { v ^ 0x80 } else { v };
+                    }
+                }
+            }
+        }
+        Self {
+            k,
+            n,
+            q,
+            isa,
+            col_sums,
+            data,
+            per_col: None,
+        }
+    }
+
     /// Packs a weight quantized per output column. One shared scale and
     /// zero point packs as [`PackedWeights::pack`].
     pub fn pack_per_column(
@@ -303,6 +348,31 @@ pub enum Epilogue {
     Plain,
     /// GELU of that.
     Gelu,
+    /// ReLU of that.
+    Relu,
+}
+
+/// Safe single-threaded wrapper computing all panels of `out = epi(dequant(a × w) + bias)`.
+pub fn qgemm(
+    a: &QuantizedRows<'_>,
+    w: &PackedWeights,
+    bias: Option<&[f32]>,
+    epi: Epilogue,
+    out: &mut [f32],
+) {
+    assert_eq!(out.len(), a.m * w.n, "qgemm output shape");
+    if let Some(b) = bias {
+        assert_eq!(b.len(), w.n, "qgemm bias shape");
+    }
+    if a.m == 0 || w.n == 0 {
+        return;
+    }
+    let out_ptr = out.as_mut_ptr();
+    for p in 0..w.panels() {
+        // SAFETY: `out` has length `a.m * w.n`, and panels are disjoint.
+        unsafe { qgemm_tile(a, w, bias, out_ptr, p, 0, a.m, epi) };
+    }
+    release_tiles();
 }
 
 /// Computes columns `[panel_start * PANEL, panel_end * PANEL)` of
@@ -412,6 +482,7 @@ struct Correction<'a> {
     col_sums: &'a [i32],
     bias: &'a [f32],
     gelu: bool,
+    relu: bool,
     n: usize,
     /// `128` for the sign-flipped kernels, else 0.
     flip: i32,
@@ -437,6 +508,7 @@ impl<'a> Correction<'a> {
             col_sums: &w.col_sums,
             bias: bias.unwrap_or(&[]),
             gelu: epi == Epilogue::Gelu,
+            relu: epi == Epilogue::Relu,
             n: w.n,
             flip,
             per_col: w.per_col.as_ref(),
@@ -471,6 +543,13 @@ impl<'a> Correction<'a> {
                 self.gelu,
                 dst,
             );
+            if self.relu {
+                for v in dst.iter_mut() {
+                    if *v < 0.0 {
+                        *v = 0.0;
+                    }
+                }
+            }
             return;
         }
         let rt = self.row_mul * self.row_sums[m] + self.k * za * self.zw;
@@ -493,6 +572,13 @@ impl<'a> Correction<'a> {
             self.gelu,
             dst,
         );
+        if self.relu {
+            for v in dst.iter_mut() {
+                if *v < 0.0 {
+                    *v = 0.0;
+                }
+            }
+        }
     }
 }
 
