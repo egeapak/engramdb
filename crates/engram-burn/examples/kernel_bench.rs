@@ -100,4 +100,67 @@ fn main() {
         50,
     );
     println!("biased attention 6 heads of 64 × 186 tokens: {t:.3} ms");
+
+    // Dynamic activation quantization: 192 × 384 rows (FFN/QKV input).
+    let (qm, qk) = (192usize, 384usize);
+    let qkp = engram_burn::kernels::qgemm::pad_k(qk);
+    let qx: Vec<f32> = (0..qm * qk)
+        .map(|i| ((i * 7919) % 2001) as f32 / 300.0 - 3.3)
+        .collect();
+    let mut qout = vec![0u8; qm * qkp];
+    let mut qsums = vec![0i32; qm];
+    let t = best(
+        || {
+            let (lo, hi) = math::min_max(&qx);
+            let qp = engram_burn::kernels::quant::params_from_range(lo, hi);
+            math::quantize_rows_fast(&qx, qk, qkp, qp.scale, qp.zero_point, &mut qout, &mut qsums);
+        },
+        100,
+    );
+    println!("quantize_rows_fast 192×384: {t:.3} ms");
+
+    // Fused residual add + layer norm: 192 × 384.
+    let mut ln_out = vec![0f32; qm * qk];
+    let ln_g = vec![1.0f32; qk];
+    let ln_b = vec![0.01f32; qk];
+    let t = best(
+        || {
+            math::add_layer_norm(&qx, &qx, &ln_g, &ln_b, 1e-12, &mut ln_out);
+        },
+        100,
+    );
+    println!("add_layer_norm 192×384: {t:.3} ms");
+
+    // Weight packing: 384 × 1536.
+    let pw_src: Vec<u8> = (0..384 * 1536).map(|i| ((i * 7919) % 251) as u8).collect();
+    let qp = engram_burn::kernels::quant::QParams {
+        scale: 0.01,
+        zero_point: 128,
+    };
+    let isa = engram_burn::kernels::qgemm::Isa::available()
+        .into_iter()
+        .last()
+        .unwrap();
+    let t = best(
+        || {
+            let pw = engram_burn::kernels::qgemm::PackedWeights::pack(&pw_src, 384, 1536, qp, isa);
+            std::hint::black_box(pw);
+        },
+        20,
+    );
+    println!("PackedWeights::pack 384×1536 ({isa:?}): {t:.3} ms");
+
+    // SpinBarrier: 2000 barriers across 2 threads (mirrors ~20 MiniLM passes).
+    let team = engram_burn::team::Team::new(2);
+    let t = best(
+        || {
+            team.run(|m| {
+                for _ in 0..2000 {
+                    m.sync();
+                }
+            });
+        },
+        20,
+    );
+    println!("SpinBarrier 2000×2T: {t:.3} ms");
 }
