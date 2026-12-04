@@ -8,6 +8,7 @@
 //! (`ENGW` overrides the path) and that model's `tokenizer.json`. `ITERS`
 //! sets the repetitions, `RAYON_NUM_THREADS` the thread count. The printed
 //! digest covers every vector bit, so a change that keeps it kept the output.
+//! `BATCH=1` embeds each batch of 16 in one pass.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -24,6 +25,8 @@ fn p50(mut v: Vec<f64>) -> f64 {
 struct Model {
     encoder: Encoder,
     tokenizer: Tokenizer,
+    /// `BATCH=1`: embed several texts in one pass (`Encoder::forward_batch`).
+    batch: bool,
 }
 
 impl Model {
@@ -47,6 +50,21 @@ impl Model {
 
     fn embed(&self, texts: &[&str], ws: &mut Workspace) -> Vec<Vec<f32>> {
         let h = self.encoder.config.hidden_size;
+        if self.batch && texts.len() > 1 {
+            let toks: Vec<Vec<usize>> = texts.iter().map(|t| self.tokens(t).0).collect();
+            let seqs: Vec<&[usize]> = toks.iter().map(Vec::as_slice).collect();
+            let rows = self.encoder.forward_batch(&seqs, ws);
+            let mut r0 = 0;
+            return toks
+                .iter()
+                .map(|t| {
+                    let mut out = vec![0.0f32; h];
+                    mean_pool_l2(&rows[r0 * h..(r0 + t.len()) * h], t.len(), h, &mut out);
+                    r0 += t.len();
+                    out
+                })
+                .collect();
+        }
         texts
             .iter()
             .map(|t| {
@@ -84,7 +102,12 @@ fn main() {
             ..Default::default()
         }))
         .expect("truncation");
-    let model = Model { encoder, tokenizer };
+    let batch = std::env::var("BATCH").as_deref() == Ok("1");
+    let model = Model {
+        encoder,
+        tokenizer,
+        batch,
+    };
     eprintln!("load {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
 
     let data: serde_json::Value = serde_json::from_str(

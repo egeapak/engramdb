@@ -9,11 +9,37 @@
 use crate::format::{DType, EngwHeader, EngwReader, EngwWriter, FormatError, ModelKind};
 use crate::kernels::{
     add_in_place, add_layer_norm, add_rms_norm, attention_scratch_len_parallel,
-    dynamic_quant_params, layer_norm_in_place, linear_f32, linear_u8, linear_u8_prequant_i16,
+    dynamic_quant_params, layer_norm_in_place, linear_f32, linear_u8, linear_u8_prequant_rows,
     mean_pool_l2, multi_head_attention, quantize_activations_i16, quantize_u8, rms_norm_in_place,
     Epilogue, PackedU8, QuantParams,
 };
 use std::sync::OnceLock;
+
+/// Quantizes each sequence of a batch on its own (`bounds` are the row
+/// offsets of the sequences, `0` first and `m` last), so every row gets the
+/// parameters its sequence gets alone. Fills `scratch.qa`, `scratch.row_sums`
+/// and one `scratch.qps` entry per row.
+fn quantize_segments(x: &[f32], bounds: &[usize], k: usize, scratch: &mut LinearScratch) {
+    let m = *bounds.last().unwrap_or(&0);
+    if scratch.qa.len() < m * k {
+        scratch.qa.resize(m * k, 0);
+    }
+    if scratch.row_sums.len() < m {
+        scratch.row_sums.resize(m, 0);
+    }
+    scratch.qps.clear();
+    for w in bounds.windows(2) {
+        let (r0, r1) = (w[0], w[1]);
+        let qp = quantize_activations_i16(
+            &x[r0 * k..r1 * k],
+            r1 - r0,
+            k,
+            &mut scratch.qa[r0 * k..r1 * k],
+            &mut scratch.row_sums[r0..r1],
+        );
+        scratch.qps.extend(std::iter::repeat_n(qp, r1 - r0));
+    }
+}
 
 /// The packed copy of a `u8` layer's weights, packing it on first use, when
 /// the CPU runs the packed kernel.
@@ -503,6 +529,34 @@ impl Linear {
         }
     }
 
+    /// [`Self::forward`] over a batch of sequences stacked by rows, `bounds`
+    /// their row offsets (`0` first, `m` last). Each sequence is quantized on
+    /// its own, so its rows come out as they do alone.
+    pub fn forward_segments(
+        &self,
+        x: &[f32],
+        bounds: &[usize],
+        epilogue: Epilogue,
+        scratch: &mut LinearScratch,
+        out: &mut [f32],
+    ) {
+        let m = *bounds.last().unwrap_or(&0);
+        if bounds.len() <= 2 || !self.is_u8() {
+            return self.forward(x, m, epilogue, scratch, out);
+        }
+        quantize_segments(x, bounds, self.in_features(), scratch);
+        let qps = std::mem::take(&mut scratch.qps);
+        self.forward_prequant_u8(
+            &scratch.qa[..m * self.in_features()],
+            &scratch.row_sums[..m],
+            &qps,
+            m,
+            epilogue,
+            out,
+        );
+        scratch.qps = qps;
+    }
+
     pub fn forward(
         &self,
         x: &[f32],
@@ -567,7 +621,7 @@ impl Linear {
         &self,
         qa_i16: &[i16],
         row_sums: &[i32],
-        a_qp: QuantParams,
+        a_qp: &[QuantParams],
         m: usize,
         epilogue: Epilogue,
         out: &mut [f32],
@@ -585,7 +639,7 @@ impl Linear {
             unreachable!("forward_prequant_u8 called on non-U8 linear");
         };
         let packed = packed_for(packed, weight_nt, *in_features, *out_features);
-        linear_u8_prequant_i16(
+        linear_u8_prequant_rows(
             qa_i16,
             row_sums,
             a_qp,
@@ -792,6 +846,7 @@ impl EncoderLayer {
 pub struct LinearScratch {
     qa: Vec<i16>,
     row_sums: Vec<i32>,
+    qps: Vec<QuantParams>,
 }
 
 /// Reusable scratch buffers for a forward pass (zero per-layer allocations).
@@ -809,9 +864,11 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    #[allow(clippy::too_many_arguments)]
     fn ensure(
         &mut self,
         seq: usize,
+        max_seq: usize,
         hidden: usize,
         attn_dim: usize,
         heads: usize,
@@ -828,8 +885,10 @@ impl Workspace {
         self.tmp.resize(mh, 0.0);
         self.x2.resize(mh, 0.0);
         self.inter.resize(mi, 0.0);
-        self.attn_scratch
-            .resize(attention_scratch_len_parallel(seq, heads, head_dim), 0.0);
+        self.attn_scratch.resize(
+            attention_scratch_len_parallel(max_seq, heads, head_dim),
+            0.0,
+        );
         self.linear
             .qa
             .resize(seq * hidden.max(attn_dim).max(intermediate), 0);
@@ -1175,23 +1234,61 @@ impl Encoder {
         // a local job the idle workers steal, instead of a job injected from
         // outside the pool, which costs this thread a sleep and a wake-up
         // per step (a pass has ~80 of them).
+        self.in_pool(|| {
+            self.forward_pass(token_ids, token_types, attn_bias, &[0, token_ids.len()], ws)
+        })
+    }
+
+    /// Runs the encoder over a batch of sequences in one pass and returns
+    /// their hidden rows stacked in order (`Σ len × hidden_size`). Each
+    /// sequence's rows have the bits [`Self::forward`] gives it alone: it is
+    /// quantized and attended on its own, only the multiplies are shared.
+    pub fn forward_batch(&self, seqs: &[&[usize]], ws: &mut Workspace) -> Vec<f32> {
+        let mut bounds = Vec::with_capacity(seqs.len() + 1);
+        bounds.push(0);
+        for s in seqs {
+            bounds.push(bounds[bounds.len() - 1] + s.len());
+        }
+        let ids: Vec<usize> = seqs.iter().flat_map(|s| s.iter().copied()).collect();
+        self.in_pool(|| self.forward_pass(&ids, None, None, &bounds, ws))
+    }
+
+    /// Runs `f` on a rayon pool thread. Each split inside it is then a local
+    /// job the idle workers steal, instead of a job injected from outside
+    /// the pool, which costs this thread a sleep and a wake-up per step (a
+    /// pass has ~80 of them).
+    fn in_pool(&self, f: impl FnOnce() -> Vec<f32> + Send) -> Vec<f32> {
         #[cfg(feature = "parallel")]
         if rayon::current_thread_index().is_none() && rayon::current_num_threads() > 1 {
             let mut out = Vec::new();
-            rayon::scope(|_| out = self.forward_pass(token_ids, token_types, attn_bias, ws));
+            rayon::scope(|_| out = f());
             return out;
         }
-        self.forward_pass(token_ids, token_types, attn_bias, ws)
+        f()
     }
 
+    /// `bounds`: the row offsets of the sequences in `token_ids`, `0` first
+    /// and `token_ids.len()` last. `attn_bias` needs a single sequence.
     fn forward_pass(
         &self,
         token_ids: &[usize],
         token_types: Option<&[usize]>,
         attn_bias: Option<&[f32]>,
+        bounds: &[usize],
         ws: &mut Workspace,
     ) -> Vec<f32> {
         let seq = token_ids.len();
+        assert!(
+            bounds.len() >= 2 && bounds[0] == 0 && bounds[bounds.len() - 1] == seq,
+            "bounds must run from 0 to the token count"
+        );
+        assert!(
+            bounds.len() == 2 || attn_bias.is_none(),
+            "attn_bias needs a single sequence"
+        );
+        let max_seq = bounds.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+        // Position of each row within its own sequence.
+        let positions: Vec<usize> = bounds.windows(2).flat_map(|w| 0..w[1] - w[0]).collect();
         let h = self.config.hidden_size;
         if seq == 0 {
             return Vec::new();
@@ -1206,8 +1303,8 @@ impl Encoder {
         if let Some(pos_emb) = &self.position_embeddings {
             let max_pos = pos_emb.rows();
             assert!(
-                seq <= max_pos,
-                "sequence length {seq} exceeds position_embeddings max_pos ({max_pos})"
+                max_seq <= max_pos,
+                "sequence length {max_seq} exceeds position_embeddings max_pos ({max_pos})"
             );
         }
         if let Some(tt_ids) = token_types {
@@ -1237,7 +1334,7 @@ impl Encoder {
                     tt_emb.add_row(tid, dst);
                 }
                 if let Some(pos_emb) = &self.position_embeddings {
-                    pos_emb.add_row(pos, dst);
+                    pos_emb.add_row(positions[pos], dst);
                 }
             }
             if let Some(norm) = &self.emb_norm {
@@ -1254,7 +1351,7 @@ impl Encoder {
         let max_head_dim = max_attn_dim / heads;
         let inter = self.config.intermediate_size;
 
-        ws.ensure(seq, h, max_attn_dim, heads, max_head_dim, inter);
+        ws.ensure(seq, max_seq, h, max_attn_dim, heads, max_head_dim, inter);
         let mut x = vec![0.0f32; seq * h];
 
         // Match BERT ONNX order: word + token_type, then position, then LayerNorm.
@@ -1266,7 +1363,7 @@ impl Encoder {
                 tt_emb.add_row(tid, dst);
             }
             if let Some(pos_emb) = &self.position_embeddings {
-                pos_emb.add_row(pos, dst);
+                pos_emb.add_row(positions[pos], dst);
             }
         }
         if let Some(norm) = &self.emb_norm {
@@ -1283,15 +1380,10 @@ impl Encoder {
             let head_dim = attn_dim / heads;
             let ma = seq * attn_dim;
             if layer.query.is_u8() && layer.key.is_u8() && layer.value.is_u8() {
-                let a_qp = quantize_activations_i16(
-                    &x,
-                    seq,
-                    h,
-                    &mut ws.linear.qa,
-                    &mut ws.linear.row_sums,
-                );
+                quantize_segments(&x, bounds, h, &mut ws.linear);
                 let qa = &ws.linear.qa[..mh];
                 let rsums = &ws.linear.row_sums[..seq];
+                let a_qp = &ws.linear.qps[..];
                 layer.query.forward_prequant_u8(
                     qa,
                     rsums,
@@ -1317,32 +1409,47 @@ impl Encoder {
                     &mut ws.v[..ma],
                 );
             } else {
-                layer
-                    .query
-                    .forward(&x, seq, Epilogue::None, &mut ws.linear, &mut ws.q[..ma]);
-                layer
-                    .key
-                    .forward(&x, seq, Epilogue::None, &mut ws.linear, &mut ws.k[..ma]);
-                layer
-                    .value
-                    .forward(&x, seq, Epilogue::None, &mut ws.linear, &mut ws.v[..ma]);
+                layer.query.forward_segments(
+                    &x,
+                    bounds,
+                    Epilogue::None,
+                    &mut ws.linear,
+                    &mut ws.q[..ma],
+                );
+                layer.key.forward_segments(
+                    &x,
+                    bounds,
+                    Epilogue::None,
+                    &mut ws.linear,
+                    &mut ws.k[..ma],
+                );
+                layer.value.forward_segments(
+                    &x,
+                    bounds,
+                    Epilogue::None,
+                    &mut ws.linear,
+                    &mut ws.v[..ma],
+                );
             }
 
-            multi_head_attention(
-                &ws.q[..ma],
-                &ws.k[..ma],
-                &ws.v[..ma],
-                seq,
-                heads,
-                head_dim,
-                attn_bias,
-                &mut ws.attn_scratch,
-                &mut ws.ctx[..ma],
-            );
+            for w in bounds.windows(2) {
+                let (a0, a1) = (w[0] * attn_dim, w[1] * attn_dim);
+                multi_head_attention(
+                    &ws.q[a0..a1],
+                    &ws.k[a0..a1],
+                    &ws.v[a0..a1],
+                    w[1] - w[0],
+                    heads,
+                    head_dim,
+                    attn_bias,
+                    &mut ws.attn_scratch,
+                    &mut ws.ctx[a0..a1],
+                );
+            }
 
-            layer.attn_out.forward(
+            layer.attn_out.forward_segments(
                 &ws.ctx[..ma],
-                seq,
+                bounds,
                 Epilogue::None,
                 &mut ws.linear,
                 &mut ws.tmp[..mh],
@@ -1356,17 +1463,17 @@ impl Encoder {
                 &mut ws.x2[..mh],
             );
 
-            layer.ffn_up.forward(
+            layer.ffn_up.forward_segments(
                 &ws.x2[..mh],
-                seq,
+                bounds,
                 ffn_epi,
                 &mut ws.linear,
                 &mut ws.inter[..mi],
             );
 
-            layer.ffn_down.forward(
+            layer.ffn_down.forward_segments(
                 &ws.inter[..mi],
-                seq,
+                bounds,
                 Epilogue::None,
                 &mut ws.linear,
                 &mut ws.tmp[..mh],
@@ -1597,6 +1704,34 @@ mod tests {
         assert!((s12[0] - 0.5).abs() < 1e-6);
         assert!((s12[8] - 2.0f32.powf(-0.5)).abs() < 1e-6);
         assert!((s12[9] - 2.0f32.powf(-1.5)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_batch_returns_the_bits_of_each_sequence_alone() {
+        let cfg = EncoderConfig {
+            hidden_size: 64,
+            num_heads: 4,
+            intermediate_size: 128,
+            norm: NormKind::LayerNorm { eps: 1e-12 },
+            activation: Activation::Gelu,
+        };
+        let f32_enc = synthetic_encoder(cfg, 64, 32, 2);
+        let u8_enc = f32_enc.quantize_u8();
+        let seqs: [&[usize]; 4] = [
+            &[1, 5, 12, 3, 27, 2],
+            &[7],
+            &[30, 2, 9],
+            &[4, 4, 4, 8, 1, 0, 3, 11, 2],
+        ];
+        for enc in [&f32_enc, &u8_enc] {
+            let mut ws = Workspace::default();
+            let batch = enc.forward_batch(&seqs, &mut ws);
+            let mut alone = Vec::new();
+            for s in seqs {
+                alone.extend(enc.forward(s, None, &mut ws));
+            }
+            assert_eq!(batch, alone);
+        }
     }
 
     #[test]

@@ -19,6 +19,27 @@ pub struct QuantParams {
     pub zero_point: u8,
 }
 
+/// The activation quantization of row `r`: `a_qp` holds one entry shared by
+/// every row, or one per row (a batch of sequences, each quantized alone).
+#[inline(always)]
+fn row_qp(a_qp: &[QuantParams], r: usize) -> QuantParams {
+    if a_qp.len() == 1 {
+        a_qp[0]
+    } else {
+        a_qp[r]
+    }
+}
+
+/// `a_qp` for rows `r0..r1` (see [`row_qp`]).
+#[inline(always)]
+fn rows_qp(a_qp: &[QuantParams], r0: usize, r1: usize) -> &[QuantParams] {
+    if a_qp.len() == 1 {
+        a_qp
+    } else {
+        &a_qp[r0..r1]
+    }
+}
+
 /// Optional fused activation applied to each output row of a linear layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Epilogue {
@@ -585,6 +606,47 @@ pub fn linear_u8_prequant_i16(
     packed: Option<&PackedU8>,
     out: &mut [f32],
 ) {
+    linear_u8_prequant_rows(
+        qa_i16,
+        row_sums,
+        &[a_qp],
+        weight_nt,
+        w_qp,
+        w_col_sums,
+        bias,
+        m,
+        k,
+        n,
+        epilogue,
+        packed,
+        out,
+    );
+}
+
+/// [`linear_u8_prequant_i16`] with the activation quantization given per
+/// row (`a_qp.len() == m`) or shared (`a_qp.len() == 1`). A batch of
+/// sequences quantized one by one runs as one multiply and returns, row for
+/// row, the bits each sequence gets alone.
+#[allow(clippy::too_many_arguments)]
+pub fn linear_u8_prequant_rows(
+    qa_i16: &[i16],
+    row_sums: &[i32],
+    a_qp: &[QuantParams],
+    weight_nt: &[u8],
+    w_qp: QuantParams,
+    w_col_sums: &[i32],
+    bias: Option<&[f32]>,
+    m: usize,
+    k: usize,
+    n: usize,
+    epilogue: Epilogue,
+    packed: Option<&PackedU8>,
+    out: &mut [f32],
+) {
+    assert!(
+        a_qp.len() == 1 || a_qp.len() == m,
+        "a_qp must have 1 or m entries"
+    );
     assert_eq!(qa_i16.len(), m * k);
     assert_eq!(row_sums.len(), m);
     assert_eq!(weight_nt.len(), n * k);
@@ -601,13 +663,6 @@ pub fn linear_u8_prequant_i16(
         return;
     }
 
-    const COL_PANEL: usize = 48; // multiple of 3; 48 * 1536 = 72 KiB fits comfortably in L2
-    const ROW_BLOCK: usize = 32; // 32 * 1536 * 2 = 96 KiB fits in L2 alongside weight panel
-
-    let za = i64::from(a_qp.zero_point);
-    let zw = i64::from(w_qp.zero_point);
-    let combined_scale = a_qp.scale * w_qp.scale;
-    let k_za_zw = (k as i64) * za * zw;
     let level = level();
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -617,25 +672,37 @@ pub fn linear_u8_prequant_i16(
             "packed weights do not match the layer"
         );
         dot_u8i8::linear(
-            t,
-            qa_i16,
-            row_sums,
-            za,
-            zw,
-            k_za_zw,
-            combined_scale,
-            packed,
-            w_col_sums,
-            bias,
-            m,
-            epilogue,
-            out,
+            t, qa_i16, row_sums, a_qp, w_qp, packed, w_col_sums, bias, m, epilogue, out,
         );
         return;
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    let _ = packed;
+    let _ = (level, packed);
+    i16_path(
+        qa_i16, row_sums, a_qp, w_qp, weight_nt, w_col_sums, bias, m, k, n, epilogue, out,
+    );
+}
 
+/// The `i16` kernel: weights widened to `i16` per load. Widening them once
+/// at load instead was measured 12% slower (twice the bytes to stream).
+#[allow(clippy::too_many_arguments)]
+fn i16_path(
+    qa_i16: &[i16],
+    row_sums: &[i32],
+    a_qp: &[QuantParams],
+    w_qp: QuantParams,
+    weight_nt: &[u8],
+    w_col_sums: &[i32],
+    bias: Option<&[f32]>,
+    m: usize,
+    k: usize,
+    n: usize,
+    epilogue: Epilogue,
+    out: &mut [f32],
+) {
+    const COL_PANEL: usize = 48;
+    const ROW_BLOCK: usize = 32;
+    let level = level();
     #[cfg(feature = "parallel")]
     if m >= 8 && m.saturating_mul(k).saturating_mul(n) >= PARALLEL_MAC_THRESHOLD {
         // Choose a row-block chunk size that is a multiple of 4 (for 4x3 tiling),
@@ -658,10 +725,8 @@ pub fn linear_u8_prequant_i16(
                             simd,
                             qa_blk,
                             rs_blk,
-                            za,
-                            zw,
-                            k_za_zw,
-                            combined_scale,
+                            rows_qp(a_qp, m0, m0 + rows),
+                            w_qp,
                             weight_nt,
                             w_col_sums,
                             bias,
@@ -695,10 +760,8 @@ pub fn linear_u8_prequant_i16(
                     simd,
                     qa_blk,
                     rs_blk,
-                    za,
-                    zw,
-                    k_za_zw,
-                    combined_scale,
+                    rows_qp(a_qp, m0, m1),
+                    w_qp,
                     weight_nt,
                     w_col_sums,
                     bias,
@@ -734,10 +797,8 @@ fn qgemm_4x3_panel<S: Simd>(
     simd: S,
     qa_i16: &[i16],
     row_sums: &[i32],
-    za: i64,
-    zw: i64,
-    k_za_zw: i64,
-    combined_scale: f32,
+    a_qp: &[QuantParams],
+    w_qp: QuantParams,
     weight_nt: &[u8],
     w_col_sums: &[i32],
     bias: Option<&[f32]>,
@@ -750,6 +811,17 @@ fn qgemm_4x3_panel<S: Simd>(
 ) {
     let w8 = S::u8s::LEN;
     let w16 = S::i16s::LEN;
+    let zw = i64::from(w_qp.zero_point);
+    // Per row: `za`, `K·za·zw - zw·Σa` and the combined scale.
+    let row_terms = |r: usize| {
+        let q = row_qp(a_qp, r);
+        let za = i64::from(q.zero_point);
+        (
+            za,
+            (k as i64) * za * zw - zw * i64::from(row_sums[r]),
+            q.scale * w_qp.scale,
+        )
+    };
 
     let mut col = col0;
     while col + 3 <= col1 {
@@ -757,9 +829,11 @@ fn qgemm_4x3_panel<S: Simd>(
         let w1 = &weight_nt[(col + 1) * k..(col + 2) * k];
         let w2 = &weight_nt[(col + 2) * k..(col + 3) * k];
 
-        let c0t = za * i64::from(w_col_sums[col]);
-        let c1t = za * i64::from(w_col_sums[col + 1]);
-        let c2t = za * i64::from(w_col_sums[col + 2]);
+        let (cs0, cs1, cs2) = (
+            i64::from(w_col_sums[col]),
+            i64::from(w_col_sums[col + 1]),
+            i64::from(w_col_sums[col + 2]),
+        );
         let (b0, b1, b2) = match bias {
             Some(b) => (b[col], b[col + 1], b[col + 2]),
             None => (0.0, 0.0, 0.0),
@@ -873,39 +947,34 @@ fn qgemm_4x3_panel<S: Simd>(
                 d32 += v3 * b2v;
             }
 
-            let rt0 = k_za_zw - zw * i64::from(row_sums[r]);
-            let rt1 = k_za_zw - zw * i64::from(row_sums[r + 1]);
-            let rt2 = k_za_zw - zw * i64::from(row_sums[r + 2]);
-            let rt3 = k_za_zw - zw * i64::from(row_sums[r + 3]);
-
-            out[r * n + col] = ((d00 + rt0 - c0t) as f32) * combined_scale + b0;
-            out[r * n + col + 1] = ((d01 + rt0 - c1t) as f32) * combined_scale + b1;
-            out[r * n + col + 2] = ((d02 + rt0 - c2t) as f32) * combined_scale + b2;
-
-            out[(r + 1) * n + col] = ((d10 + rt1 - c0t) as f32) * combined_scale + b0;
-            out[(r + 1) * n + col + 1] = ((d11 + rt1 - c1t) as f32) * combined_scale + b1;
-            out[(r + 1) * n + col + 2] = ((d12 + rt1 - c2t) as f32) * combined_scale + b2;
-
-            out[(r + 2) * n + col] = ((d20 + rt2 - c0t) as f32) * combined_scale + b0;
-            out[(r + 2) * n + col + 1] = ((d21 + rt2 - c1t) as f32) * combined_scale + b1;
-            out[(r + 2) * n + col + 2] = ((d22 + rt2 - c2t) as f32) * combined_scale + b2;
-
-            out[(r + 3) * n + col] = ((d30 + rt3 - c0t) as f32) * combined_scale + b0;
-            out[(r + 3) * n + col + 1] = ((d31 + rt3 - c1t) as f32) * combined_scale + b1;
-            out[(r + 3) * n + col + 2] = ((d32 + rt3 - c2t) as f32) * combined_scale + b2;
+            for (rr, [d0, d1, d2]) in [
+                [d00, d01, d02],
+                [d10, d11, d12],
+                [d20, d21, d22],
+                [d30, d31, d32],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (za, rt, scale) = row_terms(r + rr);
+                let o = &mut out[(r + rr) * n + col..(r + rr) * n + col + 3];
+                o[0] = ((d0 + rt - za * cs0) as f32) * scale + b0;
+                o[1] = ((d1 + rt - za * cs1) as f32) * scale + b1;
+                o[2] = ((d2 + rt - za * cs2) as f32) * scale + b2;
+            }
 
             r += 4;
         }
         // Remaining 1..3 rows for these 3 columns.
         while r < rows {
             let ar = &qa_i16[r * k..(r + 1) * k];
-            let rt = k_za_zw - zw * i64::from(row_sums[r]);
+            let (za, rt, scale) = row_terms(r);
             let d0 = i64::from(dot_i16_u8_kernel(simd, ar, w0));
             let d1 = i64::from(dot_i16_u8_kernel(simd, ar, w1));
             let d2 = i64::from(dot_i16_u8_kernel(simd, ar, w2));
-            out[r * n + col] = ((d0 + rt - c0t) as f32) * combined_scale + b0;
-            out[r * n + col + 1] = ((d1 + rt - c1t) as f32) * combined_scale + b1;
-            out[r * n + col + 2] = ((d2 + rt - c2t) as f32) * combined_scale + b2;
+            out[r * n + col] = ((d0 + rt - za * cs0) as f32) * scale + b0;
+            out[r * n + col + 1] = ((d1 + rt - za * cs1) as f32) * scale + b1;
+            out[r * n + col + 2] = ((d2 + rt - za * cs2) as f32) * scale + b2;
             r += 1;
         }
         col += 3;
@@ -914,13 +983,13 @@ fn qgemm_4x3_panel<S: Simd>(
     // Remaining 1..2 columns.
     while col < col1 {
         let wc = &weight_nt[col * k..(col + 1) * k];
-        let ct = za * i64::from(w_col_sums[col]);
+        let csc = i64::from(w_col_sums[col]);
         let bv = bias.map_or(0.0, |b| b[col]);
         for r in 0..rows {
             let ar = &qa_i16[r * k..(r + 1) * k];
-            let rt = k_za_zw - zw * i64::from(row_sums[r]);
+            let (za, rt, scale) = row_terms(r);
             let d = i64::from(dot_i16_u8_kernel(simd, ar, wc));
-            out[r * n + col] = ((d + rt - ct) as f32) * combined_scale + bv;
+            out[r * n + col] = ((d + rt - za * csc) as f32) * scale + bv;
         }
         col += 1;
     }
@@ -962,6 +1031,7 @@ impl PackedU8 {
     /// Packs `weight_nt` (`[n, k]`, row-major: one row per output column).
     pub fn pack(weight_nt: &[u8], k: usize, n: usize) -> Self {
         assert_eq!(weight_nt.len(), n * k);
+
         assert!(
             k <= PACKED_MAX_K,
             "packed u8 kernel k={k} exceeds {PACKED_MAX_K}"
@@ -1024,7 +1094,9 @@ mod dot_u8i8 {
     #[cfg(feature = "parallel")]
     use rayon::prelude::*;
 
-    use super::{apply_epilogue_rows, Epilogue, PackedU8, K_GROUP, PANEL};
+    use super::{
+        apply_epilogue_rows, row_qp, rows_qp, Epilogue, PackedU8, QuantParams, K_GROUP, PANEL,
+    };
 
     /// Rows per register tile: 4 rows × 4 registers = 16 accumulators.
     const MR: usize = 4;
@@ -1082,10 +1154,9 @@ mod dot_u8i8 {
         qa: &'a [u8],
         kp: usize,
         row_sums: &'a [i32],
-        za: i32,
+        a_qp: &'a [QuantParams],
         zw: i32,
-        k_za_zw: i32,
-        combined_scale: f32,
+        w_scale: f32,
         packed: &'a PackedU8,
         w_col_sums: &'a [i32],
         bias: Option<&'a [f32]>,
@@ -1099,12 +1170,18 @@ mod dot_u8i8 {
         /// form; multiply and add stay separate (no FMA), so the result has
         /// the same bits as the `i16` kernel's.
         #[inline(always)]
-        fn dequant(&self, acc: &[i32; PANEL], base: i32, col0: usize, dst: &mut [f32]) {
+        fn dequant(
+            &self,
+            acc: &[i32; PANEL],
+            (base, za, scale): (i32, i32, f32),
+            col0: usize,
+            dst: &mut [f32],
+        ) {
             let t = self.t;
             let cols = dst.len();
             let vbase = i32x16::splat(t, base);
-            let vza = i32x16::splat(t, self.za);
-            let vscale = f32x16::splat(t, self.combined_scale);
+            let vza = i32x16::splat(t, za);
+            let vscale = f32x16::splat(t, scale);
             let mut c = 0;
             while c + 16 <= cols {
                 let a = i32x16::from_slice(t, &acc[c..c + 16]);
@@ -1119,8 +1196,8 @@ mod dot_u8i8 {
             }
             for (cc, d) in dst.iter_mut().enumerate().skip(c) {
                 let col = col0 + cc;
-                let v = acc[cc] + base - self.za * self.w_col_sums[col];
-                *d = (v as f32) * self.combined_scale + self.bias.map_or(0.0, |b| b[col]);
+                let v = acc[cc] + base - za * self.w_col_sums[col];
+                *d = (v as f32) * scale + self.bias.map_or(0.0, |b| b[col]);
             }
         }
 
@@ -1156,11 +1233,15 @@ mod dot_u8i8 {
                     for (rr, acc) in tile_buf.iter().enumerate().take(mr) {
                         let row = r + rr;
                         let rs = self.row_sums[row];
+                        let q = row_qp(self.a_qp, row);
+                        let za = i32::from(q.zero_point);
                         // `d = Σ a·(w - 128) + 128·Σa = Σ a·w`, then the zero
                         // points: `d - zw·Σa + K·za·zw - za·Σw`.
-                        let base = 128 * rs + self.k_za_zw - self.zw * rs;
+                        let k_za_zw = self.packed.k as i32 * za * self.zw;
+                        let base = 128 * rs + k_za_zw - self.zw * rs;
                         let o = row * ld + col0 - col_base;
-                        self.dequant(acc, base, col0, &mut out[o..o + cols]);
+                        let terms = (base, za, q.scale * self.w_scale);
+                        self.dequant(acc, terms, col0, &mut out[o..o + cols]);
                     }
                     r += mr;
                 }
@@ -1187,10 +1268,8 @@ mod dot_u8i8 {
         t: Avx512,
         qa_i16: &[i16],
         row_sums: &[i32],
-        za: i64,
-        zw: i64,
-        k_za_zw: i64,
-        combined_scale: f32,
+        a_qp: &[QuantParams],
+        w_qp: QuantParams,
         packed: &PackedU8,
         w_col_sums: &[i32],
         bias: Option<&[f32]>,
@@ -1216,10 +1295,9 @@ mod dot_u8i8 {
                 qa,
                 kp,
                 row_sums: &row_sums[..m],
-                za: za as i32,
-                zw: zw as i32,
-                k_za_zw: k_za_zw as i32,
-                combined_scale,
+                a_qp,
+                zw: i32::from(w_qp.zero_point),
+                w_scale: w_qp.scale,
                 packed,
                 w_col_sums,
                 bias,
@@ -1243,6 +1321,7 @@ mod dot_u8i8 {
                         let sub = Job {
                             qa: &job.qa[m0 * kp..(m0 + rs.len()) * kp],
                             row_sums: rs,
+                            a_qp: rows_qp(job.a_qp, m0, m0 + rs.len()),
                             ..job
                         };
                         t.vectorize(

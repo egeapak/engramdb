@@ -20,6 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokenizers::{Tokenizer, TruncationParams, TruncationStrategy};
 
+/// Most tokens `EngwEmbeddingProvider::embed_batch` packs into one encoder pass, so
+/// a pass's working memory is bounded by its tokens (as in `engram-burn`).
+const MAX_TOKENS_PER_RUN: usize = 2048;
+
 /// A HuggingFace MiniLM model runnable on the `engram-infer` `.engw` engine.
 #[derive(Debug, Clone, Copy)]
 pub struct EngwModelSpec {
@@ -76,7 +80,56 @@ struct EngwInner {
 }
 
 impl EngwInner {
-    fn embed_one(&self, text: &str, ws: &mut Workspace) -> Result<Vec<f32>> {
+    /// Embeds `texts`, packing runs of up to [`MAX_TOKENS_PER_RUN`] tokens
+    /// into one encoder pass. Each text is quantized and attended on its
+    /// own, so its vector has the bits it gets alone.
+    fn embed_many(&self, texts: &[String], ws: &mut Workspace) -> Result<Vec<Vec<f32>>> {
+        let h = self.encoder.config.hidden_size;
+        let toks = texts
+            .iter()
+            .map(|t| self.tokens(t))
+            .collect::<Result<Vec<_>>>()?;
+        // A pass takes no token types and no attention bias.
+        let packable = |(ids, types): &(Vec<usize>, Vec<usize>)| {
+            !ids.is_empty()
+                && types.iter().all(|&t| t == 0)
+                && !matches!(self.model_kind, ModelKind::JinaBert)
+        };
+        let mut out = vec![Vec::new(); toks.len()];
+        let mut run: Vec<usize> = Vec::new();
+        let mut run_tokens = 0;
+        let flush = |run: &mut Vec<usize>, out: &mut Vec<Vec<f32>>, ws: &mut Workspace| {
+            let seqs: Vec<&[usize]> = run.iter().map(|&i| toks[i].0.as_slice()).collect();
+            let rows = self.encoder.forward_batch(&seqs, ws);
+            let mut r0 = 0;
+            for (&i, s) in run.iter().zip(&seqs) {
+                let mut v = vec![0.0f32; h];
+                mean_pool_l2(&rows[r0 * h..(r0 + s.len()) * h], s.len(), h, &mut v);
+                out[i] = v;
+                r0 += s.len();
+            }
+            run.clear();
+        };
+        for (i, t) in toks.iter().enumerate() {
+            if !packable(t) {
+                out[i] = self.embed_tokens(&t.0, &t.1, ws);
+                continue;
+            }
+            if run_tokens + t.0.len() > MAX_TOKENS_PER_RUN && !run.is_empty() {
+                flush(&mut run, &mut out, ws);
+                run_tokens = 0;
+            }
+            run.push(i);
+            run_tokens += t.0.len();
+        }
+        if !run.is_empty() {
+            flush(&mut run, &mut out, ws);
+        }
+        Ok(out)
+    }
+
+    /// The token ids and types of `text`, validated against the model.
+    fn tokens(&self, text: &str) -> Result<(Vec<usize>, Vec<usize>)> {
         let encoding = self
             .tokenizer
             .encode(text, true)
@@ -109,9 +162,6 @@ impl EngwInner {
                 types.push(uty);
             }
         }
-        if ids.is_empty() {
-            return Ok(vec![0.0f32; self.encoder.config.hidden_size]);
-        }
         if let Some(pos_emb) = &self.encoder.position_embeddings {
             if ids.len() > pos_emb.rows() {
                 bail!(
@@ -121,14 +171,21 @@ impl EngwInner {
                 );
             }
         }
+        Ok((ids, types))
+    }
+
+    fn embed_tokens(&self, ids: &[usize], types: &[usize], ws: &mut Workspace) -> Vec<f32> {
+        if ids.is_empty() {
+            return vec![0.0f32; self.encoder.config.hidden_size];
+        }
         let alibi = matches!(self.model_kind, ModelKind::JinaBert)
             .then(|| alibi_bias(self.encoder.config.num_heads, ids.len()));
         let rows = self
             .encoder
-            .forward_with_types(&ids, Some(&types), alibi.as_deref(), ws);
+            .forward_with_types(ids, Some(types), alibi.as_deref(), ws);
         let mut out = vec![0.0f32; self.encoder.config.hidden_size];
         mean_pool_l2(&rows, ids.len(), self.encoder.config.hidden_size, &mut out);
-        Ok(out)
+        out
     }
 }
 
@@ -462,11 +519,7 @@ impl EmbeddingProvider for EngwEmbeddingProvider {
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
             let mut ws = Workspace::default();
-            let mut out = Vec::with_capacity(owned.len());
-            for t in &owned {
-                out.push(inner.embed_one(t, &mut ws)?);
-            }
-            Ok(out)
+            inner.embed_many(&owned, &mut ws)
         })
         .await
         .context("embedding task panicked")?
@@ -586,6 +639,13 @@ mod tests {
             .unwrap();
         assert_eq!(batch.len(), 2);
         assert_ne!(batch[0], batch[1]);
+        // One pass over the batch gives each text the bits it gets alone,
+        // an empty text included.
+        let texts = ["hello world", "", "engram rust", "hello engram memory"];
+        let packed = p.embed_batch(&texts).await.unwrap();
+        for (t, v) in texts.iter().zip(&packed) {
+            assert_eq!(&p.embed(t).await.unwrap(), v, "{t:?}");
+        }
 
         // Empty input returns zero vector without panicking.
         let empty = p.embed("").await.unwrap();
