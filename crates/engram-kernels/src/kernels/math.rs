@@ -178,7 +178,8 @@ pub fn exp<const F: bool>(x: f32) -> f32 {
     const LN2_HI: f32 = 0.693_145_75;
     const LN2_LO: f32 = 1.428_606_8e-6;
     const MAGIC: f32 = 12_582_912.0; // 1.5 * 2^23
-    let xc = x.clamp(-87.33654, 88.0);
+    let xc = if x < -87.33654 { -87.33654 } else { x };
+    let xc = if xc > 88.0 { 88.0 } else { xc };
     // Round to an integer with the magic-number trick, which also leaves the
     // integer in the low mantissa bits: no float-to-int conversion (Rust's
     // `as i32` saturates, which blocked vectorization).
@@ -414,29 +415,302 @@ fn min_max_of(x: &[f32]) -> (f32, f32) {
     (l, h)
 }
 
-multiversion! {
-    /// Quantizes `[rows, k]` into `[rows, kp]` u8 (padding 0) and returns
-    /// row sums: [`super::quant::quantize_rows`] without a libm call.
-    pub fn quantize_rows_fast(x: &[f32], k: usize, kp: usize, scale: f32, zp: u8, out: &mut [u8], row_sums: &mut [i32]) {
-        let zpf = f32::from(zp);
-        for ((src, dst), s) in x.chunks_exact(k).zip(out.chunks_exact_mut(kp)).zip(row_sums.iter_mut()) {
-            let mut acc = 0i32;
-            // As MLAS does: divide, clamp to the range around the zero
-            // point, round to nearest even, add the zero point. The rounding
-            // and the conversion to an integer share one step: after adding
-            // 1.5·2^23 the integer is in the low mantissa bits.
-            const MAGIC: f32 = 12_582_912.0;
-            let (lo, hi) = (-zpf, 255.0 - zpf);
-            let zpi = i32::from(zp) - MAGIC.to_bits() as i32;
-            for (d, &v) in dst[..k].iter_mut().zip(src) {
-                let r = (v / scale).clamp(lo, hi) + MAGIC;
-                let q = r.to_bits() as i32 + zpi;
-                *d = q as u8;
-                acc += q;
-            }
-            dst[k..].fill(0);
-            *s = acc;
+/// Quantizes `[rows, k]` into `[rows, kp]` u8 (padding 0) and returns
+/// row sums: [`super::quant::quantize_rows`] without a libm call.
+pub fn quantize_rows_fast(
+    x: &[f32],
+    k: usize,
+    kp: usize,
+    scale: f32,
+    zp: u8,
+    out: &mut [u8],
+    row_sums: &mut [i32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match tier() {
+            // SAFETY: `tier()` verified avx512f/bw/dq/vl.
+            Tier::Avx512 => unsafe {
+                quantize_rows_avx512(x, k, kp, scale, zp, out, row_sums);
+            },
+            // SAFETY: `tier()` verified avx2.
+            Tier::Avx2(_) => unsafe {
+                quantize_rows_avx2(x, k, kp, scale, zp, out, row_sums);
+            },
+            Tier::Base => quantize_rows_scalar(x, k, kp, scale, zp, out, row_sums),
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe {
+            quantize_rows_neon(x, k, kp, scale, zp, out, row_sums);
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        quantize_rows_scalar(x, k, kp, scale, zp, out, row_sums);
+    }
+}
+
+#[inline]
+fn quantize_rows_scalar(
+    x: &[f32],
+    k: usize,
+    kp: usize,
+    scale: f32,
+    zp: u8,
+    out: &mut [u8],
+    row_sums: &mut [i32],
+) {
+    const MAGIC: f32 = 12_582_912.0;
+    let zpf = f32::from(zp);
+    let (lo, hi) = (-zpf, 255.0 - zpf);
+    let zpi = i32::from(zp) - MAGIC.to_bits() as i32;
+    for ((src, dst), s) in x
+        .chunks_exact(k)
+        .zip(out.chunks_exact_mut(kp))
+        .zip(row_sums.iter_mut())
+    {
+        let mut acc = 0i32;
+        for (d, &v) in dst[..k].iter_mut().zip(src) {
+            let r = (v / scale).clamp(lo, hi) + MAGIC;
+            let q = r.to_bits() as i32 + zpi;
+            *d = q as u8;
+            acc += q;
+        }
+        dst[k..].fill(0);
+        *s = acc;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+unsafe fn quantize_rows_avx512(
+    x: &[f32],
+    k: usize,
+    kp: usize,
+    scale: f32,
+    zp: u8,
+    out: &mut [u8],
+    row_sums: &mut [i32],
+) {
+    use std::arch::x86_64::*;
+    const MAGIC: f32 = 12_582_912.0;
+    let zpf = f32::from(zp);
+    let (lo, hi) = (-zpf, 255.0 - zpf);
+    let zpi = i32::from(zp);
+    let zpi_magic = zpi - MAGIC.to_bits() as i32;
+    let v_scale = _mm512_set1_ps(scale);
+    let v_lo = _mm512_set1_ps(lo);
+    let v_hi = _mm512_set1_ps(hi);
+    let v_zp = _mm512_set1_epi32(zpi);
+
+    for ((src, dst), s) in x
+        .chunks_exact(k)
+        .zip(out.chunks_exact_mut(kp))
+        .zip(row_sums.iter_mut())
+    {
+        let mut vsum = _mm512_setzero_si512();
+        let mut i = 0usize;
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        while i + 16 <= k {
+            let v = _mm512_div_ps(_mm512_loadu_ps(sp.add(i)), v_scale);
+            // Order `(v, v_lo)` returns `v_lo` when `v` is NaN -> 0 after `+ zp`.
+            let c = _mm512_min_ps(_mm512_max_ps(v, v_lo), v_hi);
+            let q = _mm512_add_epi32(_mm512_cvtps_epi32(c), v_zp);
+            vsum = _mm512_add_epi32(vsum, q);
+            let packed = _mm512_cvtusepi32_epi8(q);
+            _mm_storeu_si128(dp.add(i) as *mut __m128i, packed);
+            i += 16;
+        }
+        let mut acc = _mm512_reduce_add_epi32(vsum);
+        while i < k {
+            let r = (src[i] / scale).clamp(lo, hi) + MAGIC;
+            let q = r.to_bits() as i32 + zpi_magic;
+            dst[i] = q as u8;
+            acc += q;
+            i += 1;
+        }
+        dst[k..].fill(0);
+        *s = acc;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_rows_avx2(
+    x: &[f32],
+    k: usize,
+    kp: usize,
+    scale: f32,
+    zp: u8,
+    out: &mut [u8],
+    row_sums: &mut [i32],
+) {
+    use std::arch::x86_64::*;
+    const MAGIC: f32 = 12_582_912.0;
+    let zpf = f32::from(zp);
+    let (lo, hi) = (-zpf, 255.0 - zpf);
+    let zpi = i32::from(zp);
+    let zpi_magic = zpi - MAGIC.to_bits() as i32;
+    let v_scale = _mm256_set1_ps(scale);
+    let v_lo = _mm256_set1_ps(lo);
+    let v_hi = _mm256_set1_ps(hi);
+    let v_zp = _mm256_set1_epi32(zpi);
+    let v_zero = _mm256_setzero_si256();
+    // Fixes cross-lane interleave after two in-lane `packus` instructions.
+    let v_perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+    for ((src, dst), s) in x
+        .chunks_exact(k)
+        .zip(out.chunks_exact_mut(kp))
+        .zip(row_sums.iter_mut())
+    {
+        let mut vsum = _mm256_setzero_si256();
+        let mut i = 0usize;
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        while i + 32 <= k {
+            let q0 = _mm256_add_epi32(
+                _mm256_cvtps_epi32(_mm256_min_ps(
+                    _mm256_max_ps(_mm256_div_ps(_mm256_loadu_ps(sp.add(i)), v_scale), v_lo),
+                    v_hi,
+                )),
+                v_zp,
+            );
+            let q1 = _mm256_add_epi32(
+                _mm256_cvtps_epi32(_mm256_min_ps(
+                    _mm256_max_ps(
+                        _mm256_div_ps(_mm256_loadu_ps(sp.add(i + 8)), v_scale),
+                        v_lo,
+                    ),
+                    v_hi,
+                )),
+                v_zp,
+            );
+            let q2 = _mm256_add_epi32(
+                _mm256_cvtps_epi32(_mm256_min_ps(
+                    _mm256_max_ps(
+                        _mm256_div_ps(_mm256_loadu_ps(sp.add(i + 16)), v_scale),
+                        v_lo,
+                    ),
+                    v_hi,
+                )),
+                v_zp,
+            );
+            let q3 = _mm256_add_epi32(
+                _mm256_cvtps_epi32(_mm256_min_ps(
+                    _mm256_max_ps(
+                        _mm256_div_ps(_mm256_loadu_ps(sp.add(i + 24)), v_scale),
+                        v_lo,
+                    ),
+                    v_hi,
+                )),
+                v_zp,
+            );
+            let p01 = _mm256_packus_epi32(q0, q1);
+            let p23 = _mm256_packus_epi32(q2, q3);
+            let packed = _mm256_packus_epi16(p01, p23);
+            vsum = _mm256_add_epi64(vsum, _mm256_sad_epu8(packed, v_zero));
+            let ordered = _mm256_permutevar8x32_epi32(packed, v_perm);
+            _mm256_storeu_si256(dp.add(i) as *mut __m256i, ordered);
+            i += 32;
+        }
+        let sum_lo = _mm256_castsi256_si128(vsum);
+        let sum_hi = _mm256_extracti128_si256(vsum, 1);
+        let sum2 = _mm_add_epi64(sum_lo, sum_hi);
+        let sum1 = _mm_add_epi64(sum2, _mm_unpackhi_epi64(sum2, sum2));
+        let mut acc = _mm_cvtsi128_si64(sum1) as i32;
+        while i < k {
+            let r = (src[i] / scale).clamp(lo, hi) + MAGIC;
+            let q = r.to_bits() as i32 + zpi_magic;
+            dst[i] = q as u8;
+            acc += q;
+            i += 1;
+        }
+        dst[k..].fill(0);
+        *s = acc;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn quantize_rows_neon(
+    x: &[f32],
+    k: usize,
+    kp: usize,
+    scale: f32,
+    zp: u8,
+    out: &mut [u8],
+    row_sums: &mut [i32],
+) {
+    use std::arch::aarch64::*;
+    const MAGIC: f32 = 12_582_912.0;
+    let zpf = f32::from(zp);
+    let (lo, hi) = (-zpf, 255.0 - zpf);
+    let zpi = i32::from(zp);
+    let zpi_magic = zpi - MAGIC.to_bits() as i32;
+    let v_scale = vdupq_n_f32(scale);
+    let v_lo = vdupq_n_f32(lo);
+    let v_hi = vdupq_n_f32(hi);
+    let v_zp = vdupq_n_s32(zpi);
+
+    for ((src, dst), s) in x
+        .chunks_exact(k)
+        .zip(out.chunks_exact_mut(kp))
+        .zip(row_sums.iter_mut())
+    {
+        let mut vsum = vdupq_n_u32(0);
+        let mut i = 0usize;
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        while i + 16 <= k {
+            let q0 = vaddq_s32(
+                vcvtnq_s32_f32(vminq_f32(
+                    vmaxq_f32(vdivq_f32(vld1q_f32(sp.add(i)), v_scale), v_lo),
+                    v_hi,
+                )),
+                v_zp,
+            );
+            let q1 = vaddq_s32(
+                vcvtnq_s32_f32(vminq_f32(
+                    vmaxq_f32(vdivq_f32(vld1q_f32(sp.add(i + 4)), v_scale), v_lo),
+                    v_hi,
+                )),
+                v_zp,
+            );
+            let q2 = vaddq_s32(
+                vcvtnq_s32_f32(vminq_f32(
+                    vmaxq_f32(vdivq_f32(vld1q_f32(sp.add(i + 8)), v_scale), v_lo),
+                    v_hi,
+                )),
+                v_zp,
+            );
+            let q3 = vaddq_s32(
+                vcvtnq_s32_f32(vminq_f32(
+                    vmaxq_f32(vdivq_f32(vld1q_f32(sp.add(i + 12)), v_scale), v_lo),
+                    v_hi,
+                )),
+                v_zp,
+            );
+            let p01 = vcombine_u16(vqmovun_s32(q0), vqmovun_s32(q1));
+            let p23 = vcombine_u16(vqmovun_s32(q2), vqmovun_s32(q3));
+            let packed = vcombine_u8(vqmovn_u16(p01), vqmovn_u16(p23));
+            vst1q_u8(dp.add(i), packed);
+            vsum = vpadalq_u16(vsum, vpaddlq_u8(packed));
+            i += 16;
+        }
+        let mut acc = vaddvq_u32(vsum) as i32;
+        while i < k {
+            let r = (src[i] / scale).clamp(lo, hi) + MAGIC;
+            let q = r.to_bits() as i32 + zpi_magic;
+            dst[i] = q as u8;
+            acc += q;
+            i += 1;
+        }
+        dst[k..].fill(0);
+        *s = acc;
     }
 }
 
