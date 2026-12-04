@@ -462,6 +462,49 @@ impl EmbeddingProvider for EngwEmbeddingProvider {
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
             let mut ws = Workspace::default();
+            if owned.len() > 1 && matches!(inner.model_kind, ModelKind::Bert) {
+                let vocab_size = inner.encoder.word_embeddings.rows();
+                let pos_rows = inner.encoder.position_embeddings.as_ref().map(|p| p.rows());
+                let mut token_seqs: Vec<Vec<usize>> = Vec::with_capacity(owned.len());
+                let mut all_type_zero = true;
+                for t in &owned {
+                    let enc = inner
+                        .tokenizer
+                        .encode(t.as_str(), true)
+                        .map_err(|e| anyhow!("tokenize text: {e}"))?;
+                    let mut ids = Vec::with_capacity(enc.get_ids().len());
+                    for ((&id, &ty), &m) in enc
+                        .get_ids()
+                        .iter()
+                        .zip(enc.get_type_ids().iter())
+                        .zip(enc.get_attention_mask().iter())
+                    {
+                        if m != 0 {
+                            let uid = id as usize;
+                            if uid >= vocab_size {
+                                bail!("token id {uid} exceeds model vocab size {vocab_size}");
+                            }
+                            if ty != 0 {
+                                all_type_zero = false;
+                            }
+                            ids.push(uid);
+                        }
+                    }
+                    if let Some(mp) = pos_rows {
+                        if ids.len() > mp {
+                            bail!(
+                                "sequence length {} exceeds position_embeddings rows {mp}",
+                                ids.len()
+                            );
+                        }
+                    }
+                    token_seqs.push(ids);
+                }
+                if all_type_zero {
+                    let refs: Vec<&[usize]> = token_seqs.iter().map(Vec::as_slice).collect();
+                    return Ok(inner.encoder.embed_batch(&refs, &mut ws));
+                }
+            }
             let mut out = Vec::with_capacity(owned.len());
             for t in &owned {
                 out.push(inner.embed_one(t, &mut ws)?);

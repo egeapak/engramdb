@@ -160,10 +160,16 @@ impl PackedWeights {
     /// Packs a row-major `[k, n]` matrix (`w[k * n + n]`).
     pub fn pack(w: &[u8], k: usize, n: usize, q: QParams, isa: Isa) -> Self {
         assert_eq!(w.len(), k * n, "weight shape");
+        assert!(
+            Isa::available().contains(&isa),
+            "requested ISA {isa:?} is not supported on this CPU"
+        );
         let mut col_sums = vec![0i32; n];
-        for row in w.chunks_exact(n) {
-            for (s, &v) in col_sums.iter_mut().zip(row) {
-                *s += i32::from(v);
+        if n > 0 {
+            for row in w.chunks_exact(n) {
+                for (s, &v) in col_sums.iter_mut().zip(row) {
+                    *s += i32::from(v);
+                }
             }
         }
         let panels = n.div_ceil(PANEL);
@@ -190,6 +196,57 @@ impl PackedWeights {
                         };
                         let dst = ((p * (pk / group) + kg) * PANEL + c) * group + kk;
                         data[dst] = if isa_flips_sign(isa) { v ^ 0x80 } else { v };
+                    }
+                }
+            }
+        }
+        Self {
+            k,
+            n,
+            q,
+            isa,
+            col_sums,
+            data,
+            per_col: None,
+        }
+    }
+
+    /// Packs a row-major transposed `[n, k]` weight matrix (`w_nt[col * k + row]`),
+    /// matching `engram-infer`'s `[out_features, in_features]` storage without an
+    /// intermediate transpose buffer.
+    pub fn pack_nt(w_nt: &[u8], k: usize, n: usize, q: QParams, isa: Isa) -> Self {
+        assert_eq!(w_nt.len(), n * k, "weight_nt shape");
+        assert!(
+            Isa::available().contains(&isa),
+            "requested ISA {isa:?} is not supported on this CPU"
+        );
+        let mut col_sums = vec![0i32; n];
+        if k > 0 {
+            for (c, row) in w_nt.chunks_exact(k).enumerate() {
+                let mut sum = 0i32;
+                for &v in row {
+                    sum += i32::from(v);
+                }
+                col_sums[c] = sum;
+            }
+        }
+        let panels = n.div_ceil(PANEL);
+        let (group, pk) = panel_group(isa, k);
+        let mut data = vec![0u8; panels * pk * PANEL];
+        let flip = isa_flips_sign(isa);
+        for p in 0..panels {
+            for kg in 0..pk / group {
+                for c in 0..PANEL {
+                    let col = p * PANEL + c;
+                    for kk in 0..group {
+                        let row = kg * group + kk;
+                        let v = if col < n && row < k {
+                            w_nt[col * k + row]
+                        } else {
+                            0
+                        };
+                        let dst = ((p * (pk / group) + kg) * PANEL + c) * group + kk;
+                        data[dst] = if flip { v ^ 0x80 } else { v };
                     }
                 }
             }
@@ -303,6 +360,44 @@ pub enum Epilogue {
     Plain,
     /// GELU of that.
     Gelu,
+    /// ReLU of that.
+    Relu,
+}
+
+/// RAII guard that calls [`release_tiles`] on drop (including stack unwind),
+/// ensuring AMX tile state is never left dirty after a panic.
+pub struct TileGuard;
+
+impl Drop for TileGuard {
+    fn drop(&mut self) {
+        release_tiles();
+    }
+}
+
+/// Safe single-threaded wrapper computing all panels of `out = epi(dequant(a × w) + bias)`.
+pub fn qgemm(
+    a: &QuantizedRows<'_>,
+    w: &PackedWeights,
+    bias: Option<&[f32]>,
+    epi: Epilogue,
+    out: &mut [f32],
+) {
+    assert_eq!(out.len(), a.m * w.n, "qgemm output shape");
+    assert!(a.row_sums.len() >= a.m, "qgemm row_sums len");
+    assert!(a.row_q.len() >= a.m, "qgemm row_q len");
+    assert!(a.data.len() >= a.m * w.k_padded(), "qgemm data len");
+    if let Some(b) = bias {
+        assert_eq!(b.len(), w.n, "qgemm bias shape");
+    }
+    if a.m == 0 || w.n == 0 {
+        return;
+    }
+    let _guard = TileGuard;
+    let out_ptr = out.as_mut_ptr();
+    for p in 0..w.panels() {
+        // SAFETY: `out` has length `a.m * w.n`, and panels are disjoint.
+        unsafe { qgemm_tile(a, w, bias, out_ptr, p, 0, a.m, epi) };
+    }
 }
 
 /// Computes columns `[panel_start * PANEL, panel_end * PANEL)` of
@@ -323,10 +418,10 @@ pub unsafe fn qgemm_panels(
     panel_start: usize,
     panel_end: usize,
 ) {
+    let _guard = TileGuard;
     for p in panel_start..panel_end {
         qgemm_tile(a, w, bias, out, p, 0, a.m, Epilogue::Plain);
     }
-    release_tiles();
 }
 
 /// Computes panel `p` of rows `[m0, m1)` of the multiply into `out`
@@ -357,7 +452,7 @@ pub unsafe fn qgemm_tile(
     );
     let corr = Correction::new(a, w, bias, epi);
     #[cfg(target_arch = "x86_64")]
-    if w.isa == Isa::Amx && kp.is_multiple_of(amx::K_STEP) {
+    if w.isa == Isa::Amx && kp > 0 && kp.is_multiple_of(amx::K_STEP) {
         return amx::tile(a, w, &corr, out, p, m0, m1);
     }
     let panel = w.panel(p);
@@ -412,6 +507,7 @@ struct Correction<'a> {
     col_sums: &'a [i32],
     bias: &'a [f32],
     gelu: bool,
+    relu: bool,
     n: usize,
     /// `128` for the sign-flipped kernels, else 0.
     flip: i32,
@@ -437,6 +533,7 @@ impl<'a> Correction<'a> {
             col_sums: &w.col_sums,
             bias: bias.unwrap_or(&[]),
             gelu: epi == Epilogue::Gelu,
+            relu: epi == Epilogue::Relu,
             n: w.n,
             flip,
             per_col: w.per_col.as_ref(),
@@ -471,6 +568,11 @@ impl<'a> Correction<'a> {
                 self.gelu,
                 dst,
             );
+            if self.relu {
+                for v in dst.iter_mut() {
+                    *v = v.max(0.0);
+                }
+            }
             return;
         }
         let rt = self.row_mul * self.row_sums[m] + self.k * za * self.zw;
@@ -493,6 +595,11 @@ impl<'a> Correction<'a> {
             self.gelu,
             dst,
         );
+        if self.relu {
+            for v in dst.iter_mut() {
+                *v = v.max(0.0);
+            }
+        }
     }
 }
 
@@ -1300,6 +1407,75 @@ mod tests {
                 unsafe { qgemm_panels(&rows, &pw, Some(&bias), out.as_mut_ptr(), 0, pw.panels()) };
                 assert_eq!(out, want, "isa {isa:?} m={m} k={k} n={n}");
             }
+        }
+    }
+
+    #[test]
+    fn pack_nt_relu_and_zero_dim_qgemm() {
+        let mut seed = 77u64;
+        let (m, k, n) = (5, 37, 70);
+        let kp = pad_k(k);
+        let w_kn: Vec<u8> = (0..k * n).map(|_| lcg(&mut seed) as u8).collect();
+        let mut w_nt = vec![0u8; n * k];
+        for r in 0..k {
+            for c in 0..n {
+                w_nt[c * k + r] = w_kn[r * n + c];
+            }
+        }
+        let x: Vec<f32> = (0..m * k)
+            .map(|_| (lcg(&mut seed) % 1000) as f32 / 100.0 - 5.0)
+            .collect();
+        let bias: Vec<f32> = (0..n).map(|i| i as f32 * 0.02 - 0.5).collect();
+        let qa = QParams {
+            scale: 0.04,
+            zero_point: 127,
+        };
+        let qw = QParams {
+            scale: 0.02,
+            zero_point: 128,
+        };
+        let mut a = vec![0u8; m * kp];
+        let mut sums = vec![0i32; m];
+        quantize_rows(&x, m, k, kp, qa, &mut a, &mut sums);
+        let row_q = vec![qa; m];
+        let rows = QuantizedRows {
+            data: &a,
+            row_sums: &sums,
+            m,
+            row_q: &row_q,
+        };
+
+        for isa in Isa::available() {
+            let p_kn = PackedWeights::pack(&w_kn, k, n, qw, isa);
+            let p_nt = PackedWeights::pack_nt(&w_nt, k, n, qw, isa);
+            let mut out_kn = vec![0f32; m * n];
+            let mut out_nt = vec![0f32; m * n];
+            qgemm(&rows, &p_kn, Some(&bias), Epilogue::Plain, &mut out_kn);
+            qgemm(&rows, &p_nt, Some(&bias), Epilogue::Plain, &mut out_nt);
+            assert_eq!(out_kn, out_nt, "pack_nt must equal pack for {isa:?}");
+
+            let mut out_relu = vec![0f32; m * n];
+            qgemm(&rows, &p_nt, Some(&bias), Epilogue::Relu, &mut out_relu);
+            for (&plain, &relued) in out_kn.iter().zip(&out_relu) {
+                let want = plain.max(0.0);
+                assert_eq!(
+                    relued.to_bits(),
+                    want.to_bits(),
+                    "ReLU mismatch for {isa:?}"
+                );
+            }
+
+            // Zero-dimension edge cases must not panic or UB.
+            let p_k0 = PackedWeights::pack_nt(&[], 0, 4, qw, isa);
+            let empty_rows = QuantizedRows {
+                data: &[],
+                row_sums: &[0, 0],
+                m: 2,
+                row_q: &[qa, qa],
+            };
+            let mut out_k0 = vec![-1.0f32; 8];
+            qgemm(&empty_rows, &p_k0, None, Epilogue::Relu, &mut out_k0);
+            assert!(out_k0.iter().all(|&v| v.to_bits() == 0.0f32.to_bits()));
         }
     }
 }

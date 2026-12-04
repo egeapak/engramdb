@@ -22,6 +22,14 @@ pub struct Team {
     lock: Mutex<()>,
 }
 
+impl std::fmt::Debug for Team {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Team")
+            .field("threads", &self.threads)
+            .finish()
+    }
+}
+
 /// What one team member knows about its place in the team.
 pub struct Member<'a> {
     /// This thread's index, `0..threads`.
@@ -53,7 +61,7 @@ impl Team {
         let pool = (threads > 1).then(|| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
-                .thread_name(|i| format!("engram-burn-{i}"))
+                .thread_name(|i| format!("engram-kern-{i}"))
                 .build()
                 .ok()
         });
@@ -66,9 +74,17 @@ impl Team {
         }
     }
 
-    /// The default size: `ENGRAMDB_BURN_THREADS`, else the number of CPUs.
+    /// Shared process-wide team initialized lazily with [`Self::default_threads`].
+    pub fn global() -> &'static Self {
+        static GLOBAL: std::sync::OnceLock<Team> = std::sync::OnceLock::new();
+        GLOBAL.get_or_init(|| Self::new(Self::default_threads()))
+    }
+
+    /// The default size: `ENGRAMDB_INFER_THREADS` or `ENGRAMDB_BURN_THREADS`,
+    /// else the number of CPUs.
     pub fn default_threads() -> usize {
-        std::env::var("ENGRAMDB_BURN_THREADS")
+        std::env::var("ENGRAMDB_INFER_THREADS")
+            .or_else(|_| std::env::var("ENGRAMDB_BURN_THREADS"))
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
@@ -80,6 +96,15 @@ impl Team {
 
     /// Runs `f` once on every member and returns when all are done.
     pub fn run(&self, f: impl Fn(&Member<'_>) + Sync) {
+        struct PoisonOnPanic<'a>(&'a SpinBarrier);
+        impl Drop for PoisonOnPanic<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.poison();
+                }
+            }
+        }
+
         let _one_pass = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let barrier = SpinBarrier::new(self.threads);
         match &self.pool {
@@ -90,11 +115,12 @@ impl Team {
             }),
             Some(pool) => {
                 pool.broadcast(|ctx| {
+                    let _guard = PoisonOnPanic(&barrier);
                     f(&Member {
                         id: ctx.index(),
                         threads: self.threads,
                         barrier: &barrier,
-                    })
+                    });
                 });
             }
         }
@@ -115,6 +141,7 @@ pub struct SpinBarrier {
     arrived: AtomicUsize,
     generation: AtomicUsize,
     sleepers: AtomicUsize,
+    poisoned: std::sync::atomic::AtomicBool,
     lock: Mutex<()>,
     wake: Condvar,
 }
@@ -126,13 +153,27 @@ impl SpinBarrier {
             arrived: AtomicUsize::new(0),
             generation: AtomicUsize::new(0),
             sleepers: AtomicUsize::new(0),
+            poisoned: std::sync::atomic::AtomicBool::new(false),
             lock: Mutex::new(()),
             wake: Condvar::new(),
         }
     }
 
+    /// Marks the barrier poisoned and wakes every waiting member so a panic in
+    /// one worker never deadlocks the rest of the team.
+    pub fn poison(&self) {
+        self.poisoned.store(true, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.wake.notify_all();
+    }
+
+    #[inline]
     pub fn wait(&self) {
         let gen = self.generation.load(Ordering::Acquire);
+        if self.poisoned.load(Ordering::Acquire) {
+            panic!("SpinBarrier poisoned by another team member");
+        }
         if self.arrived.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
             // Last one in: reset the count before releasing the others, so
             // a member that races ahead to the next barrier counts from 0.
@@ -148,6 +189,9 @@ impl SpinBarrier {
         }
         for _ in 0..SPINS_BEFORE_SLEEP {
             if self.generation.load(Ordering::Acquire) != gen {
+                if self.poisoned.load(Ordering::Acquire) {
+                    panic!("SpinBarrier poisoned by another team member");
+                }
                 return;
             }
             std::hint::spin_loop();
@@ -160,6 +204,9 @@ impl SpinBarrier {
             g = self.wake.wait(g).unwrap_or_else(|e| e.into_inner());
         }
         self.sleepers.fetch_sub(1, Ordering::SeqCst);
+        if self.poisoned.load(Ordering::Acquire) {
+            panic!("SpinBarrier poisoned by another team member");
+        }
     }
 }
 
@@ -205,6 +252,7 @@ impl<T> Shared<T> {
         Self { ptr, len }
     }
 
+    #[inline]
     pub fn ptr(&self) -> *mut T {
         self.ptr
     }
@@ -214,6 +262,7 @@ impl<T> Shared<T> {
     /// # Safety
     ///
     /// No member writes any part of it until the next barrier.
+    #[inline]
     pub unsafe fn get(&self) -> &[T] {
         std::slice::from_raw_parts(self.ptr, self.len)
     }
@@ -224,6 +273,7 @@ impl<T> Shared<T> {
     ///
     /// No other member reads or writes them until the next barrier.
     #[allow(clippy::mut_from_ref)]
+    #[inline]
     pub unsafe fn part(&self, start: usize, end: usize) -> &mut [T] {
         assert!(start <= end && end <= self.len, "range out of bounds");
         std::slice::from_raw_parts_mut(self.ptr.add(start), end - start)
@@ -254,5 +304,19 @@ mod tests {
             });
             assert!(v.iter().enumerate().all(|(i, &x)| x == i / n + 1));
         }
+    }
+
+    #[test]
+    fn panic_in_member_does_not_deadlock_team() {
+        let team = Team::new(2);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            team.run(|m| {
+                if m.id == 0 {
+                    panic!("simulated worker panic");
+                }
+                m.sync();
+            });
+        }));
+        assert!(res.is_err(), "worker panic must propagate without deadlock");
     }
 }

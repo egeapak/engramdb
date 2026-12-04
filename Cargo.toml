@@ -218,6 +218,12 @@ debug = false
 [profile.dev.package.engram-burn]
 opt-level = 3
 
+[profile.dev.package.engram-kernels]
+opt-level = 3
+
+[profile.dev.package.engram-infer]
+opt-level = 3
+
 [profile.dev.package.fearless_simd]
 opt-level = 3
 

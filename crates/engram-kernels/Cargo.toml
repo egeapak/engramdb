@@ -1,0 +1,24 @@
+[package]
+name = "engram-kernels"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+description = "Shared low-level CPU SIMD kernels (AVX2, AVX-VNNI, AVX-512 VNNI, AMX, NEON, udot, i8mm) and spin-barrier thread team for EngramDB"
+repository = "https://github.com/egeapak/engramdb"
+
+[lib]
+name = "engram_kernels"
+path = "src/lib.rs"
+
+[dependencies]
+fearless_simd = "1.2.0"
+rayon.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# arch_prctl, to ask the kernel for the AMX tile state.
+libc.workspace = true
+
+[lints.rust]
+# `fearless_simd`'s `--cfg disable_dispatch_avx512` / `disable_dispatch_avx2`,
+# which `kernels::math::tier` honours (the `simd-levels` CI job).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(disable_dispatch_avx512)", "cfg(disable_dispatch_avx2)"] }

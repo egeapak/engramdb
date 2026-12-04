@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
-//! Zero-runtime pure-Rust transformer inference using `fearless_simd` and an
-//! offline `.engw` binary weight format.
+//! Zero-runtime pure-Rust transformer inference using `fearless_simd`,
+//! `engram-kernels`, and an offline `.engw` binary weight format.
 //!
 //! No inference framework (`ort`, `fastembed`, `burn`, `ndarray`) is required:
-//! every linear projection, normalization, activation, attention head, and
-//! pooling op runs on portable `fearless_simd` kernels with zero `unsafe`.
+//! this crate is `#![forbid(unsafe_code)]` and delegates uint8 GEMM + thread
+//! team execution to the shared `engram-kernels` crate (AVX2, AVX-VNNI,
+//! AVX-512 VNNI, AMX, NEON, `udot`, `i8mm`).
 
 pub mod convert;
 pub mod format;
