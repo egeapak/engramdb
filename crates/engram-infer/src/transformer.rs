@@ -11,8 +11,20 @@ use crate::kernels::{
     add_in_place, add_layer_norm, add_rms_norm, attention_scratch_len_parallel,
     dynamic_quant_params, layer_norm_in_place, linear_f32, linear_u8, linear_u8_prequant_i16,
     mean_pool_l2, multi_head_attention, quantize_activations_i16, quantize_u8, rms_norm_in_place,
-    Epilogue, QuantParams,
+    Epilogue, PackedU8, QuantParams,
 };
+use std::sync::OnceLock;
+
+/// The packed copy of a `u8` layer's weights, packing it on first use, when
+/// the CPU runs the packed kernel.
+fn packed_for<'a>(
+    cell: &'a OnceLock<PackedU8>,
+    weight_nt: &[u8],
+    k: usize,
+    n: usize,
+) -> Option<&'a PackedU8> {
+    PackedU8::supported().then(|| cell.get_or_init(|| PackedU8::pack(weight_nt, k, n)))
+}
 
 /// Normalization variant used by a transformer block.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -258,6 +270,9 @@ pub enum Linear {
         qp: QuantParams,
         col_sums: Vec<i32>,
         bias: Option<Vec<f32>>,
+        /// `weight_nt` packed for the `u8 × i8` dot-product kernel, built on
+        /// the first forward pass when the CPU runs that kernel.
+        packed: OnceLock<PackedU8>,
     },
 }
 
@@ -305,6 +320,7 @@ impl Linear {
             qp,
             col_sums,
             bias,
+            packed: OnceLock::new(),
         }
     }
 
@@ -338,6 +354,7 @@ impl Linear {
                     qp,
                     col_sums,
                     bias: bias.clone(),
+                    packed: OnceLock::new(),
                 }
             }
         }
@@ -517,7 +534,9 @@ impl Linear {
                 qp,
                 col_sums,
                 bias,
+                packed,
             } => {
+                let packed = packed_for(packed, weight_nt, *in_features, *out_features);
                 let need_qa = m * *in_features;
                 if scratch.qa.len() < need_qa {
                     scratch.qa.resize(need_qa, 0);
@@ -535,6 +554,7 @@ impl Linear {
                     *in_features,
                     *out_features,
                     epilogue,
+                    packed,
                     &mut scratch.qa,
                     &mut scratch.row_sums,
                     out,
@@ -559,10 +579,12 @@ impl Linear {
             qp,
             col_sums,
             bias,
+            packed,
         } = self
         else {
             unreachable!("forward_prequant_u8 called on non-U8 linear");
         };
+        let packed = packed_for(packed, weight_nt, *in_features, *out_features);
         linear_u8_prequant_i16(
             qa_i16,
             row_sums,
@@ -575,6 +597,7 @@ impl Linear {
             *in_features,
             *out_features,
             epilogue,
+            packed,
             out,
         );
     }
@@ -603,6 +626,7 @@ impl Linear {
                 qp,
                 col_sums,
                 bias,
+                ..
             } => {
                 w.add_u8(
                     format!("{prefix}.weight"),
@@ -700,6 +724,7 @@ impl Linear {
                     qp,
                     col_sums,
                     bias,
+                    packed: OnceLock::new(),
                 })
             }
             other => Err(FormatError::InvalidTensor {

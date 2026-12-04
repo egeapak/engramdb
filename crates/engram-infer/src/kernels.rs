@@ -27,6 +27,21 @@ pub enum Epilogue {
     Relu,
 }
 
+/// The SIMD level every kernel runs at: the CPU's best, detected once, or a
+/// lower one forced with `ENGRAM_INFER_ISA=avx2` (x86) for tests and
+/// benchmarks. An unknown or unsupported value keeps the detected level.
+pub fn level() -> Level {
+    static LEVEL: std::sync::OnceLock<Level> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let best = Level::new();
+        match std::env::var("ENGRAM_INFER_ISA").as_deref() {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Ok("avx2") => best.as_avx2().map_or(best, Level::Avx2),
+            _ => best,
+        }
+    })
+}
+
 /// Minimum MACs (`m * k * n`) before spawning parallel row work.
 #[cfg(feature = "parallel")]
 const PARALLEL_MAC_THRESHOLD: usize = 262_144;
@@ -38,7 +53,7 @@ const PARALLEL_MAC_THRESHOLD: usize = 262_144;
 /// `f32` dot product with 4 independent FMA accumulator chains.
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
-    dispatch!(Level::new(), simd => dot_f32_kernel(simd, a, b))
+    dispatch!(level(), simd => dot_f32_kernel(simd, a, b))
 }
 
 #[inline(always)]
@@ -75,7 +90,7 @@ fn dot_f32_kernel<S: Simd>(simd: S, a: &[f32], b: &[f32]) -> f32 {
 /// `dst[i] += scale * x[i]`.
 pub fn axpy_f32(dst: &mut [f32], scale: f32, x: &[f32]) {
     assert_eq!(dst.len(), x.len());
-    dispatch!(Level::new(), simd => axpy_f32_kernel(simd, dst, scale, x))
+    dispatch!(level(), simd => axpy_f32_kernel(simd, dst, scale, x))
 }
 
 #[inline(always)]
@@ -101,7 +116,7 @@ fn axpy_f32_kernel<S: Simd>(simd: S, dst: &mut [f32], scale: f32, x: &[f32]) {
 /// `dst[i] += src[i]`.
 pub fn add_in_place(dst: &mut [f32], src: &[f32]) {
     assert_eq!(dst.len(), src.len());
-    dispatch!(Level::new(), simd => add_in_place_kernel(simd, dst, src));
+    dispatch!(level(), simd => add_in_place_kernel(simd, dst, src));
 }
 
 #[inline(always)]
@@ -143,7 +158,7 @@ pub fn linear_f32(
         return;
     }
 
-    let level = Level::new();
+    let level = level();
 
     #[cfg(feature = "parallel")]
     if m >= 2 && m.saturating_mul(k).saturating_mul(n) >= PARALLEL_MAC_THRESHOLD {
@@ -260,7 +275,7 @@ fn linear_f32_row<S: Simd>(
 /// Computes `min(0, min(x))` and `max(0, max(x))` and derives ONNX
 /// `DynamicQuantizeLinear` parameters.
 pub fn dynamic_quant_params(x: &[f32]) -> QuantParams {
-    let (lo, hi) = dispatch!(Level::new(), simd => min_max_kernel(simd, x));
+    let (lo, hi) = dispatch!(level(), simd => min_max_kernel(simd, x));
     let lo = if lo.is_finite() { lo.min(0.0) } else { 0.0 };
     let hi = if hi.is_finite() { hi.max(0.0) } else { 0.0 };
     let raw_scale = (hi - lo) / 255.0;
@@ -316,7 +331,7 @@ pub fn quantize_to_i16(x: &[f32], qp: QuantParams, out_i16: &mut [i16]) -> i32 {
         "invalid QuantParams scale {}",
         qp.scale
     );
-    dispatch!(Level::new(), simd => quantize_to_i16_kernel(simd, x, qp, out_i16))
+    dispatch!(level(), simd => quantize_to_i16_kernel(simd, x, qp, out_i16))
 }
 
 #[inline(always)]
@@ -379,7 +394,7 @@ pub fn quantize_activations_i16(
         "quantize_activations_i16 k={k} could overflow i32 row_sum"
     );
     let qp = dynamic_quant_params(x);
-    let level = Level::new();
+    let level = level();
 
     #[cfg(feature = "parallel")]
     if m >= 8 && m.saturating_mul(k) >= 32_768 {
@@ -419,7 +434,7 @@ pub fn quantize_u8(x: &[f32], qp: QuantParams, out: &mut [u8]) -> i32 {
         "invalid QuantParams scale {}",
         qp.scale
     );
-    dispatch!(Level::new(), simd => quantize_u8_kernel(simd, x, qp, out))
+    dispatch!(level(), simd => quantize_u8_kernel(simd, x, qp, out))
 }
 
 #[inline(always)]
@@ -469,7 +484,7 @@ pub fn dot_u8_i32(a: &[u8], b: &[u8]) -> i32 {
         "dot_u8_i32 len {} exceeds MAX_U8_DOT_K ({MAX_U8_DOT_K})",
         a.len()
     );
-    dispatch!(Level::new(), simd => dot_u8_i32_kernel(simd, a, b))
+    dispatch!(level(), simd => dot_u8_i32_kernel(simd, a, b))
 }
 
 #[inline(always)]
@@ -527,6 +542,7 @@ pub fn linear_u8(
     k: usize,
     n: usize,
     epilogue: Epilogue,
+    packed: Option<&PackedU8>,
     qa_i16_buf: &mut [i16],
     row_sums_buf: &mut [i32],
     out: &mut [f32],
@@ -544,6 +560,7 @@ pub fn linear_u8(
         k,
         n,
         epilogue,
+        packed,
         out,
     );
 }
@@ -565,6 +582,7 @@ pub fn linear_u8_prequant_i16(
     k: usize,
     n: usize,
     epilogue: Epilogue,
+    packed: Option<&PackedU8>,
     out: &mut [f32],
 ) {
     assert_eq!(qa_i16.len(), m * k);
@@ -590,7 +608,33 @@ pub fn linear_u8_prequant_i16(
     let zw = i64::from(w_qp.zero_point);
     let combined_scale = a_qp.scale * w_qp.scale;
     let k_za_zw = (k as i64) * za * zw;
-    let level = Level::new();
+    let level = level();
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if let (Some(packed), Some(t)) = (packed, level.as_avx512()) {
+        assert!(
+            packed.k == k && packed.n == n,
+            "packed weights do not match the layer"
+        );
+        dot_u8i8::linear(
+            t,
+            qa_i16,
+            row_sums,
+            za,
+            zw,
+            k_za_zw,
+            combined_scale,
+            packed,
+            w_col_sums,
+            bias,
+            m,
+            epilogue,
+            out,
+        );
+        return;
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let _ = packed;
 
     #[cfg(feature = "parallel")]
     if m >= 8 && m.saturating_mul(k).saturating_mul(n) >= PARALLEL_MAC_THRESHOLD {
@@ -883,6 +927,262 @@ fn qgemm_4x3_panel<S: Simd>(
 }
 
 // ---------------------------------------------------------------------------
+// u8 × i8 dot-product kernels (AVX-512 VNNI `vpdpbusd`)
+// ---------------------------------------------------------------------------
+
+/// Output columns per packed weight panel: four AVX-512 registers of 16
+/// `i32` sums.
+pub const PANEL: usize = 64;
+
+/// `k` values per packed group: one `vpdpbusd` lane sums 4 byte products.
+const K_GROUP: usize = 4;
+
+/// A `u8` weight matrix packed for the `u8 × i8` dot-product kernels.
+///
+/// Layout `[panel][k / 4][64 columns][4 k]`, `k` padded to a multiple of 4
+/// and `n` to a multiple of [`PANEL`] with zeros. `vpdpbusd` multiplies
+/// unsigned activation bytes by *signed* weight bytes, so each weight is
+/// stored as `w ^ 0x80` (`w - 128` as `i8`); the kernel adds `128 · Σa` back,
+/// which makes the integer sums exactly `Σ a · w`, the same integers as the
+/// `i16` kernel.
+#[derive(Debug, Clone)]
+pub struct PackedU8 {
+    k: usize,
+    kp: usize,
+    n: usize,
+    data: Vec<u8>,
+}
+
+impl PackedU8 {
+    /// Packs `weight_nt` (`[n, k]`, row-major: one row per output column).
+    pub fn pack(weight_nt: &[u8], k: usize, n: usize) -> Self {
+        assert_eq!(weight_nt.len(), n * k);
+        let kp = k.div_ceil(K_GROUP) * K_GROUP;
+        let panels = n.div_ceil(PANEL);
+        let mut data = vec![0x80u8; panels * kp * PANEL];
+        for p in 0..panels {
+            for c in 0..PANEL {
+                let col = p * PANEL + c;
+                if col >= n {
+                    continue;
+                }
+                let w = &weight_nt[col * k..(col + 1) * k];
+                for (row, &v) in w.iter().enumerate() {
+                    let (kg, kk) = (row / K_GROUP, row % K_GROUP);
+                    data[((p * (kp / K_GROUP) + kg) * PANEL + c) * K_GROUP + kk] = v ^ 0x80;
+                }
+            }
+        }
+        Self { k, kp, n, data }
+    }
+
+    /// Whether the current SIMD level runs the packed kernel. Layers pack
+    /// their weights only when it does.
+    pub fn supported() -> bool {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            level().as_avx512().is_some()
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            false
+        }
+    }
+
+    /// Resident bytes of the packed copy.
+    pub fn bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    fn panel(&self, p: usize) -> &[u8] {
+        let len = self.kp * PANEL;
+        &self.data[p * len..(p + 1) * len]
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod dot_u8i8 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+    use std::cell::RefCell;
+
+    use fearless_simd::{i32x16, prelude::*, u8x64, Avx512};
+    #[cfg(feature = "parallel")]
+    use rayon::prelude::*;
+
+    use super::{apply_epilogue_rows, Epilogue, PackedU8, K_GROUP, PANEL};
+
+    /// Rows per register tile: 4 rows × 4 registers = 16 accumulators.
+    const MR: usize = 4;
+
+    thread_local! {
+        /// The activations as bytes, `k` padded to `kp`; reused across calls.
+        static QA_U8: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fearless_simd::kernel!(
+        /// `tile[r][c] = Σ_k a[r][k] · (w[k][c] - 128)` over one panel.
+        #[inline]
+        fn tile<const R: usize>(
+            t: Avx512,
+            rows: &[u8],
+            kp: usize,
+            panel: &[u8],
+            out: &mut [[i32; PANEL]; MR],
+        ) {
+            let mut acc = [[_mm512_setzero_si512(); 4]; R];
+            let a_rows: [&[u8]; R] = core::array::from_fn(|r| &rows[r * kp..(r + 1) * kp]);
+            for (kg, wg) in panel.chunks_exact(PANEL * K_GROUP).enumerate() {
+                let w0: __m512i = u8x64::from_slice(t, &wg[0..64]).into();
+                let w1: __m512i = u8x64::from_slice(t, &wg[64..128]).into();
+                let w2: __m512i = u8x64::from_slice(t, &wg[128..192]).into();
+                let w3: __m512i = u8x64::from_slice(t, &wg[192..256]).into();
+                let o = kg * K_GROUP;
+                for (acc_r, ar) in acc.iter_mut().zip(&a_rows) {
+                    let four: [u8; 4] = ar[o..o + K_GROUP].try_into().unwrap();
+                    let a = _mm512_set1_epi32(i32::from_le_bytes(four));
+                    acc_r[0] = _mm512_dpbusd_epi32(acc_r[0], a, w0);
+                    acc_r[1] = _mm512_dpbusd_epi32(acc_r[1], a, w1);
+                    acc_r[2] = _mm512_dpbusd_epi32(acc_r[2], a, w2);
+                    acc_r[3] = _mm512_dpbusd_epi32(acc_r[3], a, w3);
+                }
+            }
+            for (acc_r, out_r) in acc.iter().zip(out.iter_mut()) {
+                for (j, &v) in acc_r.iter().enumerate() {
+                    let v: i32x16<Avx512> = v.simd_into(t);
+                    v.store_slice(&mut out_r[j * 16..(j + 1) * 16]);
+                }
+            }
+        }
+    );
+
+    /// Rows `[0, rows)` of one row block: every panel, then the epilogue.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn block(
+        t: Avx512,
+        qa: &[u8],
+        kp: usize,
+        row_sums: &[i32],
+        za: i64,
+        zw: i64,
+        k_za_zw: i64,
+        combined_scale: f32,
+        packed: &PackedU8,
+        w_col_sums: &[i32],
+        bias: Option<&[f32]>,
+        epilogue: Epilogue,
+        out: &mut [f32],
+    ) {
+        let n = packed.n;
+        let rows = row_sums.len();
+        let mut tile_buf = [[0i32; PANEL]; MR];
+        for p in 0..n.div_ceil(PANEL) {
+            let col0 = p * PANEL;
+            let cols = PANEL.min(n - col0);
+            let panel = packed.panel(p);
+            let mut r = 0;
+            while r < rows {
+                let mr = MR.min(rows - r);
+                let a = &qa[r * kp..(r + mr) * kp];
+                match mr {
+                    4 => tile::<4>(t, a, kp, panel, &mut tile_buf),
+                    3 => tile::<3>(t, a, kp, panel, &mut tile_buf),
+                    2 => tile::<2>(t, a, kp, panel, &mut tile_buf),
+                    _ => tile::<1>(t, a, kp, panel, &mut tile_buf),
+                }
+                for (rr, acc) in tile_buf.iter().enumerate().take(mr) {
+                    let row = r + rr;
+                    let rs = i64::from(row_sums[row]);
+                    // `+ 128·Σa` undoes the weight sign flip: `d = Σ a·w`.
+                    let flip = 128 * rs;
+                    let rt = k_za_zw - zw * rs;
+                    let dst = &mut out[row * n + col0..row * n + col0 + cols];
+                    for (c, d) in dst.iter_mut().enumerate() {
+                        let col = col0 + c;
+                        let ct = za * i64::from(w_col_sums[col]);
+                        let b = bias.map_or(0.0, |b| b[col]);
+                        *d = ((i64::from(acc[c]) + flip + rt - ct) as f32) * combined_scale + b;
+                    }
+                }
+                r += mr;
+            }
+        }
+        apply_epilogue_rows(t, out, epilogue);
+    }
+
+    /// [`super::linear_u8_prequant_i16`] on the packed weights.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn linear(
+        t: Avx512,
+        qa_i16: &[i16],
+        row_sums: &[i32],
+        za: i64,
+        zw: i64,
+        k_za_zw: i64,
+        combined_scale: f32,
+        packed: &PackedU8,
+        w_col_sums: &[i32],
+        bias: Option<&[f32]>,
+        m: usize,
+        epilogue: Epilogue,
+        out: &mut [f32],
+    ) {
+        let (k, kp, n) = (packed.k, packed.kp, packed.n);
+        QA_U8.with_borrow_mut(|qa| {
+            qa.clear();
+            qa.resize(m * kp, 0);
+            for (dst, src) in qa.chunks_exact_mut(kp).zip(qa_i16.chunks_exact(k)) {
+                // Values are `0..=255` by construction.
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d = s as u8;
+                }
+            }
+            // `vectorize` runs the block with AVX-512 enabled, so the
+            // portable vector ops in it (the epilogue) inline.
+            let run = |m0: usize, out_blk: &mut [f32]| {
+                let rows = out_blk.len() / n;
+                t.vectorize(
+                    #[inline(always)]
+                    || {
+                        block(
+                            t,
+                            &qa[m0 * kp..(m0 + rows) * kp],
+                            kp,
+                            &row_sums[m0..m0 + rows],
+                            za,
+                            zw,
+                            k_za_zw,
+                            combined_scale,
+                            packed,
+                            w_col_sums,
+                            bias,
+                            epilogue,
+                            out_blk,
+                        )
+                    },
+                );
+            };
+            #[cfg(feature = "parallel")]
+            if m >= 8 && m.saturating_mul(k).saturating_mul(n) >= super::PARALLEL_MAC_THRESHOLD {
+                let threads = rayon::current_num_threads().max(1);
+                let block_rows = m.div_ceil(threads).div_ceil(4) * 4;
+                let block_rows = block_rows.clamp(4, 32);
+                out.par_chunks_mut(block_rows * n)
+                    .enumerate()
+                    .for_each(|(b, out_blk)| run(b * block_rows, out_blk));
+                return;
+            }
+            for (b, out_blk) in out.chunks_mut(32 * n).enumerate() {
+                run(b * 32, out_blk);
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Normalization: LayerNorm, Fused Add+LayerNorm, RMSNorm, Fused Add+RMSNorm
 // ---------------------------------------------------------------------------
 
@@ -891,7 +1191,7 @@ fn qgemm_4x3_panel<S: Simd>(
 pub fn layer_norm_in_place(x: &mut [f32], gamma: &[f32], beta: &[f32], eps: f32) {
     debug_assert_eq!(x.len(), gamma.len());
     debug_assert_eq!(x.len(), beta.len());
-    dispatch!(Level::new(), simd => layer_norm_kernel(simd, x, gamma, beta, eps))
+    dispatch!(level(), simd => layer_norm_kernel(simd, x, gamma, beta, eps))
 }
 
 #[inline(always)]
@@ -964,7 +1264,7 @@ pub fn add_layer_norm(
     debug_assert_eq!(a.len(), b.len());
     debug_assert_eq!(a.len(), out.len());
     debug_assert_eq!(a.len() % h, 0);
-    dispatch!(Level::new(), simd => {
+    dispatch!(level(), simd => {
         for ((ra, rb), ro) in a
             .chunks_exact(h)
             .zip(b.chunks_exact(h))
@@ -985,7 +1285,7 @@ pub fn add_rms_norm(a: &[f32], b: &[f32], weight: &[f32], eps: f32, out: &mut [f
     debug_assert_eq!(a.len(), b.len());
     debug_assert_eq!(a.len(), out.len());
     debug_assert_eq!(a.len() % h, 0);
-    dispatch!(Level::new(), simd => {
+    dispatch!(level(), simd => {
         for ((ra, rb), ro) in a
             .chunks_exact(h)
             .zip(b.chunks_exact(h))
@@ -1019,7 +1319,7 @@ fn add_slices_kernel<S: Simd>(simd: S, a: &[f32], b: &[f32], out: &mut [f32]) {
 /// T5-style RMSNorm in place: `y_i = x_i / sqrt(mean(x^2) + eps) * weight_i`.
 pub fn rms_norm_in_place(x: &mut [f32], weight: &[f32], eps: f32) {
     debug_assert_eq!(x.len(), weight.len());
-    dispatch!(Level::new(), simd => rms_norm_kernel(simd, x, weight, eps))
+    dispatch!(level(), simd => rms_norm_kernel(simd, x, weight, eps))
 }
 
 #[inline(always)]
@@ -1100,7 +1400,7 @@ fn exp_f32s<S: Simd>(simd: S, x: S::f32s) -> S::f32s {
 
 /// Softmax in place over `x`. All-`-inf` rows yield all zeros instead of `NaN`.
 pub fn softmax_in_place(x: &mut [f32]) {
-    dispatch!(Level::new(), simd => softmax_kernel(simd, x))
+    dispatch!(level(), simd => softmax_kernel(simd, x))
 }
 
 #[inline(always)]
@@ -1187,7 +1487,7 @@ fn erf_f32s<S: Simd>(simd: S, x: S::f32s) -> S::f32s {
 
 /// Exact erf-based GELU in place: `0.5 * x * (1 + erf(x / sqrt(2)))`.
 pub fn gelu_in_place(x: &mut [f32]) {
-    dispatch!(Level::new(), simd => gelu_kernel(simd, x))
+    dispatch!(level(), simd => gelu_kernel(simd, x))
 }
 
 #[inline(always)]
@@ -1243,7 +1543,7 @@ fn gelu_scalar(x: f32) -> f32 {
 
 /// ReLU in place: `max(x, 0)` (used by T5 FFN).
 pub fn relu_in_place(x: &mut [f32]) {
-    dispatch!(Level::new(), simd => relu_kernel(simd, x))
+    dispatch!(level(), simd => relu_kernel(simd, x))
 }
 
 #[inline(always)]
@@ -1263,7 +1563,7 @@ fn relu_kernel<S: Simd>(simd: S, x: &mut [f32]) {
 pub fn geglu(gate: &[f32], up: &[f32], out: &mut [f32]) {
     debug_assert_eq!(gate.len(), up.len());
     debug_assert_eq!(gate.len(), out.len());
-    dispatch!(Level::new(), simd => geglu_kernel(simd, gate, up, out))
+    dispatch!(level(), simd => geglu_kernel(simd, gate, up, out))
 }
 
 #[inline(always)]
@@ -1352,7 +1652,7 @@ pub fn multi_head_attention(
         return;
     }
 
-    let level = Level::new();
+    let level = level();
 
     #[cfg(feature = "parallel")]
     if heads >= 2 && seq_len >= 16 {
@@ -1606,7 +1906,7 @@ pub fn mean_pool_l2(rows: &[f32], seq_len: usize, hidden: usize, out: &mut [f32]
         return;
     }
     let inv_len = 1.0 / (seq_len as f32);
-    dispatch!(Level::new(), simd => {
+    dispatch!(level(), simd => {
         for row in rows.chunks_exact(hidden) {
             axpy_f32_kernel(simd, out, inv_len, row);
         }
@@ -1708,6 +2008,7 @@ mod tests {
                 k,
                 n,
                 Epilogue::None,
+                None,
                 &mut qa,
                 &mut rsums,
                 &mut got_u8,
@@ -1727,6 +2028,7 @@ mod tests {
                 k,
                 n,
                 Epilogue::Gelu,
+                None,
                 &mut qa,
                 &mut rsums,
                 &mut got_u8_gelu,
@@ -1735,6 +2037,62 @@ mod tests {
             gelu_in_place(&mut expected_gelu);
             for (a, b) in got_u8_gelu.iter().zip(&expected_gelu) {
                 assert!((a - b).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn packed_u8_kernel_returns_the_same_bits_as_the_i16_kernel() {
+        // Odd k (padding), n beyond one panel and not a multiple of it, and
+        // m large enough for the parallel row split.
+        for (m, k, n) in [
+            (1, 48, 21),
+            (3, 50, 70),
+            (5, 384, 64),
+            (37, 130, 129),
+            (64, 384, 384),
+        ] {
+            let x = synth(m * k, 7);
+            let w = synth(n * k, 8);
+            let bias = synth(n, 9);
+            let w_qp = dynamic_quant_params(&w);
+            let mut w_q = vec![0u8; n * k];
+            let mut col_sums = vec![0i32; n];
+            for c in 0..n {
+                col_sums[c] =
+                    quantize_u8(&w[c * k..(c + 1) * k], w_qp, &mut w_q[c * k..(c + 1) * k]);
+            }
+            let packed = PackedU8::pack(&w_q, k, n);
+            for epi in [Epilogue::None, Epilogue::Gelu] {
+                let mut qa = vec![0i16; m * k];
+                let mut rsums = vec![0i32; m];
+                let mut plain = vec![0.0; m * n];
+                let mut fast = vec![0.0; m * n];
+                for (p, out) in [(None, &mut plain), (Some(&packed), &mut fast)] {
+                    linear_u8(
+                        &x,
+                        &w_q,
+                        w_qp,
+                        &col_sums,
+                        Some(&bias),
+                        m,
+                        k,
+                        n,
+                        epi,
+                        p,
+                        &mut qa,
+                        &mut rsums,
+                        out,
+                    );
+                }
+                let same = plain
+                    .iter()
+                    .zip(&fast)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(
+                    same,
+                    "m={m} k={k} n={n} {epi:?}: packed kernel changed the output"
+                );
             }
         }
     }

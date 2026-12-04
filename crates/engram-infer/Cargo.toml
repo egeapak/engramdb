@@ -20,3 +20,8 @@ rayon = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# `examples/embed_bench.rs` tokenizes the eval corpus the same way the
+# `engw` embedding provider does.
+tokenizers.workspace = true
