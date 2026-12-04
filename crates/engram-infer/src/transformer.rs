@@ -13,12 +13,13 @@ use crate::kernels::{
     quantize_u8, rms_norm_in_place, Epilogue, QuantParams,
 };
 use engram_kernels::encoder_pass::{run_u8_encoder_pass, PassBuffers, PassNorm, U8LayerRef};
+use engram_kernels::kernels::math::{
+    min_max as kernel_min_max, quantize_rows_fast as kernel_quantize_rows_fast,
+};
 use engram_kernels::kernels::qgemm::{
     pad_k, qgemm as kernel_qgemm, Epilogue as KernelEpilogue, Isa, PackedWeights, QuantizedRows,
 };
-use engram_kernels::kernels::quant::{
-    dynamic_params as kernel_dynamic_params, quantize_rows as kernel_quantize_rows, QParams,
-};
+use engram_kernels::kernels::quant::{params_from_range as kernel_params_from_range, QParams};
 use engram_kernels::team::Team;
 
 #[inline]
@@ -569,13 +570,14 @@ impl Linear {
                         },
                     );
                 }
-                let q = kernel_dynamic_params(x);
-                kernel_quantize_rows(
+                let (lo, hi) = kernel_min_max(x);
+                let q = kernel_params_from_range(lo, hi);
+                kernel_quantize_rows_fast(
                     x,
-                    m,
                     k,
                     kp,
-                    q,
+                    q.scale,
+                    q.zero_point,
                     &mut scratch.qa_u8[..need_qa],
                     &mut scratch.row_sums[..m],
                 );
@@ -1337,13 +1339,14 @@ impl Encoder {
             let ma = seq * attn_dim;
             if layer.query.is_u8() && layer.key.is_u8() && layer.value.is_u8() {
                 let kp = pad_k(h);
-                let q = kernel_dynamic_params(&x);
-                kernel_quantize_rows(
+                let (lo, hi) = kernel_min_max(&x);
+                let q = kernel_params_from_range(lo, hi);
+                kernel_quantize_rows_fast(
                     &x,
-                    seq,
                     h,
                     kp,
-                    q,
+                    q.scale,
+                    q.zero_point,
                     &mut ws.linear.qa_u8[..seq * kp],
                     &mut ws.linear.row_sums[..seq],
                 );
