@@ -8344,11 +8344,15 @@ fn defang_json_reaches_nested_strings_and_leaves_keys() {
 
 /// Memory content is multi-line and comes back whole: no cap, newlines kept,
 /// and code generics untouched.
+///
+/// 80 lines (~4 KB) is twice the largest text cap in the code (2,000 chars),
+/// so a cap would still show. It was 400 lines, and embedding that under
+/// coverage instrumentation took 200–300 s and hit nextest's 300 s limit.
 #[tokio::test]
 async fn get_returns_multi_line_content_whole() {
     let (_dir, server) = setup().await;
     let line = "fn f(d: Option<Decay>) -> Vec<String> { todo!() }\n";
-    let content = format!("# Heading\n\n{}", line.repeat(400));
+    let content = format!("# Heading\n\n{}", line.repeat(80));
     let id = create_and_get_id(&server, "convention", "Multi-line content", &content).await;
     let val = parse_ok(
         &server
