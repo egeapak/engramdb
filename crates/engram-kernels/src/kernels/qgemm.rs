@@ -679,13 +679,9 @@ impl<'a> Correction<'a> {
                 &pc.scales[cs],
                 bias,
                 self.gelu,
+                self.relu,
                 dst,
             );
-            if self.relu {
-                for v in dst.iter_mut() {
-                    *v = v.max(0.0);
-                }
-            }
             return;
         }
         let rt = self.row_mul * self.row_sums[m] + self.k * za * self.zw;
@@ -706,13 +702,9 @@ impl<'a> Correction<'a> {
             scale,
             bias,
             self.gelu,
+            self.relu,
             dst,
         );
-        if self.relu {
-            for v in dst.iter_mut() {
-                *v = v.max(0.0);
-            }
-        }
     }
 }
 

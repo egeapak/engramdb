@@ -521,7 +521,7 @@ unsafe fn head_general_tiled<const F: bool, const N: usize>(
             }
             if let Some(slope) = a.alibi {
                 for (j, s) in sc.iter_mut().enumerate() {
-                    *s += slope * i.abs_diff(j) as f32;
+                    *s += slope * (i as i32 - j as i32).abs() as f32;
                 }
             }
             softmax_row::<F>(sc);
@@ -587,7 +587,7 @@ unsafe fn head_general_plain<const F: bool>(a: &Head<'_>, scratch: &mut [f32], o
         }
         if let Some(slope) = a.alibi {
             for (j, s) in sc.iter_mut().enumerate() {
-                *s += slope * i.abs_diff(j) as f32;
+                *s += slope * (i as i32 - j as i32).abs() as f32;
             }
         }
         softmax_row::<F>(sc);

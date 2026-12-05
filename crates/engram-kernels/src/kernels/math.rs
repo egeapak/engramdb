@@ -263,11 +263,25 @@ fn gelu_in_place<const F: bool>(x: &mut [f32]) {
 }
 
 multiversion! {
+    /// Fused GEGLU across `[rows, 2 * ff]` -> `[rows, ff]`:
+    /// `out[c] = gelu(row[c]) * row[ff + c]` in a single pass.
+    pub fn geglu(gated: &[f32], ff: usize, out: &mut [f32]) {
+        for (row, dst) in gated.chunks_exact(2 * ff).zip(out.chunks_exact_mut(ff)) {
+            let (a, b) = row.split_at(ff);
+            for ((o, &x), &gate) in dst.iter_mut().zip(a).zip(b) {
+                let e = erf::<FMA>(x * std::f32::consts::FRAC_1_SQRT_2);
+                *o = ((x * (e + 1.0)) * 0.5) * gate;
+            }
+        }
+    }
+}
+
+multiversion! {
     /// The float epilogue of one row of a quantized multiply:
     /// `dst[c] = (acc[c] + row_term - za·col_sums[c]) as f32 · scale + bias[c]`
-    /// (`bias` empty = no bias), then GELU when `gelu` is set.
+    /// (`bias` empty = no bias), then GELU when `gelu` is set or ReLU when `relu` is set.
     #[allow(clippy::too_many_arguments)]
-    pub fn dequant_row(acc: &[i32], row_term: i32, za: i32, col_sums: &[i32], scale: f32, bias: &[f32], gelu: bool, dst: &mut [f32]) {
+    pub fn dequant_row(acc: &[i32], row_term: i32, za: i32, col_sums: &[i32], scale: f32, bias: &[f32], gelu: bool, relu: bool, dst: &mut [f32]) {
         let n = dst.len();
         let (acc, cs) = (&acc[..n], &col_sums[..n]);
         if bias.is_empty() {
@@ -282,6 +296,12 @@ multiversion! {
         }
         if gelu {
             gelu_in_place::<FMA>(dst);
+        } else if relu {
+            for v in dst.iter_mut() {
+                if *v < 0.0 {
+                    *v = 0.0;
+                }
+            }
         }
     }
 }
@@ -291,7 +311,7 @@ multiversion! {
     /// zero point `zw[c]` and scale `sa · sw[c]` (one f32 product, as the
     /// ONNX graph's `Mul` of the two scales forms it).
     #[allow(clippy::too_many_arguments)]
-    pub fn dequant_row_cols(acc: &[i32], flip_term: i32, row_sum: i32, k_za: i32, za: i32, col_sums: &[i32], zw: &[i32], sa: f32, sw: &[f32], bias: &[f32], gelu: bool, dst: &mut [f32]) {
+    pub fn dequant_row_cols(acc: &[i32], flip_term: i32, row_sum: i32, k_za: i32, za: i32, col_sums: &[i32], zw: &[i32], sa: f32, sw: &[f32], bias: &[f32], gelu: bool, relu: bool, dst: &mut [f32]) {
         let n = dst.len();
         let (acc, cs, zw, sw) = (&acc[..n], &col_sums[..n], &zw[..n], &sw[..n]);
         for c in 0..n {
@@ -305,6 +325,12 @@ multiversion! {
         }
         if gelu {
             gelu_in_place::<FMA>(dst);
+        } else if relu {
+            for v in dst.iter_mut() {
+                if *v < 0.0 {
+                    *v = 0.0;
+                }
+            }
         }
     }
 }
@@ -325,14 +351,34 @@ multiversion! {
 
 multiversion! {
     /// `out[i] = LayerNorm(a[i] + b[i])` over rows of `gamma.len()` values
-    /// (the residual add fused into the norm). `out` may alias neither input.
+    /// (the residual add and mean sum fused into one pass). `out` may alias neither input.
     pub fn add_layer_norm(a: &[f32], b: &[f32], gamma: &[f32], beta: &[f32], eps: f32, out: &mut [f32]) {
         let h = gamma.len();
         for ((ra, rb), ro) in a.chunks_exact(h).zip(b.chunks_exact(h)).zip(out.chunks_exact_mut(h)) {
-            for ((o, &x), &y) in ro.iter_mut().zip(ra).zip(rb) {
-                *o = x + y;
+            let mut acc = [0f32; 16];
+            let mut ca = ra.chunks_exact(16);
+            let mut cb = rb.chunks_exact(16);
+            let mut co = ro.chunks_exact_mut(16);
+            for ((xa, xb), xo) in (&mut ca).zip(&mut cb).zip(&mut co) {
+                for i in 0..16 {
+                    let s = xa[i] + xb[i];
+                    xo[i] = s;
+                    acc[i] += s;
+                }
             }
-            norm_row(ro, gamma, beta, eps);
+            let mut rem_sum = 0f32;
+            for ((o, &x), &y) in co
+                .into_remainder()
+                .iter_mut()
+                .zip(ca.remainder())
+                .zip(cb.remainder())
+            {
+                let s = x + y;
+                *o = s;
+                rem_sum += s;
+            }
+            let row_sum = acc.iter().sum::<f32>() + rem_sum;
+            norm_row_with_sum(ro, row_sum, gamma, beta, eps);
         }
     }
 }
@@ -342,15 +388,83 @@ multiversion! {
     pub fn layer_norm(x: &mut [f32], gamma: &[f32], beta: &[f32], eps: f32) {
         let h = gamma.len();
         for row in x.chunks_exact_mut(h) {
-            norm_row(row, gamma, beta, eps);
+            let s = sum(row);
+            norm_row_with_sum(row, s, gamma, beta, eps);
+        }
+    }
+}
+
+multiversion! {
+    /// `out[r] = w * (x[r] * (1 / sqrt(mean(x[r]^2) + eps))) * scale` across rows of `w.len()`.
+    pub fn rms_norm(x: &[f32], w: &[f32], eps: f32, scale: f32, out: &mut [f32]) {
+        let h = w.len();
+        let inv_h = 1.0 / h as f32;
+        for (xr, or) in x.chunks_exact(h).zip(out.chunks_exact_mut(h)) {
+            let mut acc = [0f32; 16];
+            let mut chunks = xr.chunks_exact(16);
+            for c in &mut chunks {
+                for i in 0..16 {
+                    acc[i] = fma::<FMA>(c[i], c[i], acc[i]);
+                }
+            }
+            let mut sq = acc.iter().sum::<f32>();
+            for &v in chunks.remainder() {
+                sq = fma::<FMA>(v, v, sq);
+            }
+            let inv = 1.0 / (sq * inv_h + eps).sqrt();
+            if scale == 1.0 {
+                for ((o, &v), &g) in or.iter_mut().zip(xr).zip(w) {
+                    *o = g * (v * inv);
+                }
+            } else {
+                for ((o, &v), &g) in or.iter_mut().zip(xr).zip(w) {
+                    *o = (g * (v * inv)) * scale;
+                }
+            }
+        }
+    }
+}
+
+multiversion! {
+    /// `out[r] = RmsNorm(a[r] + b[r])` over rows of `gamma.len()` values in 2 passes.
+    pub fn add_rms_norm(a: &[f32], b: &[f32], gamma: &[f32], eps: f32, out: &mut [f32]) {
+        let h = gamma.len();
+        let inv_h = 1.0 / h as f32;
+        for ((ra, rb), ro) in a.chunks_exact(h).zip(b.chunks_exact(h)).zip(out.chunks_exact_mut(h)) {
+            let mut acc = [0f32; 16];
+            let mut ca = ra.chunks_exact(16);
+            let mut cb = rb.chunks_exact(16);
+            let mut co = ro.chunks_exact_mut(16);
+            for ((xa, xb), xo) in (&mut ca).zip(&mut cb).zip(&mut co) {
+                for i in 0..16 {
+                    let s = xa[i] + xb[i];
+                    xo[i] = s;
+                    acc[i] = fma::<FMA>(s, s, acc[i]);
+                }
+            }
+            let mut sq = acc.iter().sum::<f32>();
+            for ((o, &x), &y) in co
+                .into_remainder()
+                .iter_mut()
+                .zip(ca.remainder())
+                .zip(cb.remainder())
+            {
+                let s = x + y;
+                *o = s;
+                sq = fma::<FMA>(s, s, sq);
+            }
+            let inv = 1.0 / (sq * inv_h + eps).sqrt();
+            for (o, &g) in ro.iter_mut().zip(gamma) {
+                *o = *o * inv * g;
+            }
         }
     }
 }
 
 #[inline(always)]
-fn norm_row(row: &mut [f32], gamma: &[f32], beta: &[f32], eps: f32) {
+fn norm_row_with_sum(row: &mut [f32], row_sum: f32, gamma: &[f32], beta: &[f32], eps: f32) {
     let n = row.len() as f32;
-    let mean = sum(row) / n;
+    let mean = row_sum / n;
     let mut var = 0f32;
     let mut acc = [0f32; 16];
     let mut chunks = row.chunks_exact(16);

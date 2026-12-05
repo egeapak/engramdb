@@ -221,23 +221,7 @@ unsafe fn gemm_step(t: &Member<'_>, b: &QBufs, m: usize, k: usize, jobs: &[Job<'
 }
 
 fn add_rms_norm_rows(a: &[f32], b: &[f32], gamma: &[f32], eps: f32, out: &mut [f32]) {
-    let d = gamma.len();
-    for ((ar, br), or) in a
-        .chunks_exact(d)
-        .zip(b.chunks_exact(d))
-        .zip(out.chunks_exact_mut(d))
-    {
-        let mut sq = 0.0f32;
-        for ((&av, &bv), ov) in ar.iter().zip(br).zip(or.iter_mut()) {
-            let s = av + bv;
-            *ov = s;
-            sq += s * s;
-        }
-        let inv = 1.0 / (sq / d as f32 + eps).sqrt();
-        for (ov, &g) in or.iter_mut().zip(gamma) {
-            *ov = *ov * inv * g;
-        }
-    }
+    math::add_rms_norm(a, b, gamma, eps, out);
 }
 
 /// Runs all `layers` of a uint8 Post-LN Transformer encoder in place on `x`
