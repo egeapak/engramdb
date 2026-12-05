@@ -426,6 +426,31 @@ multiversion! {
 }
 
 multiversion! {
+    /// In-place RMSNorm across rows of `w.len()` values.
+    pub fn rms_norm_in_place(x: &mut [f32], w: &[f32], eps: f32) {
+        let h = w.len();
+        let inv_h = 1.0 / h as f32;
+        for row in x.chunks_exact_mut(h) {
+            let mut acc = [0f32; 16];
+            let mut chunks = row.chunks_exact(16);
+            for c in &mut chunks {
+                for i in 0..16 {
+                    acc[i] = fma::<FMA>(c[i], c[i], acc[i]);
+                }
+            }
+            let mut sq = acc.iter().sum::<f32>();
+            for &v in chunks.remainder() {
+                sq = fma::<FMA>(v, v, sq);
+            }
+            let inv = 1.0 / (sq * inv_h + eps).sqrt();
+            for (v, &g) in row.iter_mut().zip(w) {
+                *v = *v * inv * g;
+            }
+        }
+    }
+}
+
+multiversion! {
     /// `out[r] = RmsNorm(a[r] + b[r])` over rows of `gamma.len()` values in 2 passes.
     pub fn add_rms_norm(a: &[f32], b: &[f32], gamma: &[f32], eps: f32, out: &mut [f32]) {
         let h = gamma.len();

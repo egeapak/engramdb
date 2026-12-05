@@ -233,9 +233,7 @@ impl T5Model {
         for layer in &self.enc_layers {
             // 1. Pre-RMSNorm + unscaled multi-head self-attention + residual.
             normed.copy_from_slice(&hidden);
-            for t in 0..seq {
-                rms_norm_in_place(&mut normed[t * d..(t + 1) * d], &layer.attn_norm, eps);
-            }
+            rms_norm_in_place(&mut normed, &layer.attn_norm, eps);
             layer
                 .q
                 .forward(&normed, seq, Epilogue::None, &mut scratch, &mut q);
@@ -266,9 +264,7 @@ impl T5Model {
 
             // 2. Pre-RMSNorm + ReLU FFN + residual.
             normed.copy_from_slice(&hidden);
-            for t in 0..seq {
-                rms_norm_in_place(&mut normed[t * d..(t + 1) * d], &layer.ffn_norm, eps);
-            }
+            rms_norm_in_place(&mut normed, &layer.ffn_norm, eps);
             layer
                 .wi
                 .forward(&normed, seq, Epilogue::Relu, &mut scratch, &mut ffn_mid);
@@ -279,9 +275,7 @@ impl T5Model {
         }
 
         // Final encoder RMSNorm.
-        for t in 0..seq {
-            rms_norm_in_place(&mut hidden[t * d..(t + 1) * d], &self.enc_final_norm, eps);
-        }
+        rms_norm_in_place(&mut hidden, &self.enc_final_norm, eps);
         hidden
     }
 

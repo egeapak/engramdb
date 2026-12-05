@@ -891,60 +891,10 @@ fn qgemm_4x3_panel<S: Simd>(
 pub fn layer_norm_in_place(x: &mut [f32], gamma: &[f32], beta: &[f32], eps: f32) {
     debug_assert_eq!(x.len(), gamma.len());
     debug_assert_eq!(x.len(), beta.len());
-    dispatch!(Level::new(), simd => layer_norm_kernel(simd, x, gamma, beta, eps))
-}
-
-#[inline(always)]
-fn layer_norm_kernel<S: Simd>(simd: S, x: &mut [f32], gamma: &[f32], beta: &[f32], eps: f32) {
-    let n = x.len();
-    if n == 0 {
+    if x.is_empty() {
         return;
     }
-    let w = S::f32s::LEN;
-
-    let mut vsum = S::f32s::splat(simd, 0.0);
-    let mut chunks = x.chunks_exact(w);
-    for c in &mut chunks {
-        vsum += S::f32s::from_slice(simd, c);
-    }
-    let mut sum = vsum.reduce_sum();
-    for &v in chunks.remainder() {
-        sum += v;
-    }
-    let mean = sum / (n as f32);
-    let vmean = S::f32s::splat(simd, mean);
-
-    let mut vvar = S::f32s::splat(simd, 0.0);
-    let mut chunks = x.chunks_exact(w);
-    for c in &mut chunks {
-        let d = S::f32s::from_slice(simd, c) - vmean;
-        vvar = d.mul_add(d, vvar);
-    }
-    let mut var = vvar.reduce_sum();
-    for &v in chunks.remainder() {
-        let d = v - mean;
-        var += d * d;
-    }
-    let inv_std = 1.0 / (var / (n as f32) + eps).sqrt();
-    let vinv = S::f32s::splat(simd, inv_std);
-
-    let mut xc = x.chunks_exact_mut(w);
-    let mut gc = gamma.chunks_exact(w);
-    let mut bc = beta.chunks_exact(w);
-    for ((xr, gr), br) in (&mut xc).zip(&mut gc).zip(&mut bc) {
-        let v = (S::f32s::from_slice(simd, xr) - vmean) * vinv;
-        let g = S::f32s::from_slice(simd, gr);
-        let b = S::f32s::from_slice(simd, br);
-        v.mul_add(g, b).store_slice(xr);
-    }
-    for ((xr, &g), &b) in xc
-        .into_remainder()
-        .iter_mut()
-        .zip(gc.remainder())
-        .zip(bc.remainder())
-    {
-        *xr = (*xr - mean) * inv_std * g + b;
-    }
+    engram_kernels::kernels::math::layer_norm(x, gamma, beta, eps);
 }
 
 /// Fused residual add + LayerNorm: `out = LayerNorm(a + b)`.
@@ -964,16 +914,7 @@ pub fn add_layer_norm(
     debug_assert_eq!(a.len(), b.len());
     debug_assert_eq!(a.len(), out.len());
     debug_assert_eq!(a.len() % h, 0);
-    dispatch!(Level::new(), simd => {
-        for ((ra, rb), ro) in a
-            .chunks_exact(h)
-            .zip(b.chunks_exact(h))
-            .zip(out.chunks_exact_mut(h))
-        {
-            add_slices_kernel(simd, ra, rb, ro);
-            layer_norm_kernel(simd, ro, gamma, beta, eps);
-        }
-    });
+    engram_kernels::kernels::math::add_layer_norm(a, b, gamma, beta, eps, out);
 }
 
 /// Fused residual add + RMSNorm: `out = RmsNorm(a + b)`.
@@ -985,72 +926,17 @@ pub fn add_rms_norm(a: &[f32], b: &[f32], weight: &[f32], eps: f32, out: &mut [f
     debug_assert_eq!(a.len(), b.len());
     debug_assert_eq!(a.len(), out.len());
     debug_assert_eq!(a.len() % h, 0);
-    dispatch!(Level::new(), simd => {
-        for ((ra, rb), ro) in a
-            .chunks_exact(h)
-            .zip(b.chunks_exact(h))
-            .zip(out.chunks_exact_mut(h))
-        {
-            add_slices_kernel(simd, ra, rb, ro);
-            rms_norm_kernel(simd, ro, weight, eps);
-        }
-    });
-}
-
-#[inline(always)]
-fn add_slices_kernel<S: Simd>(simd: S, a: &[f32], b: &[f32], out: &mut [f32]) {
-    let w = S::f32s::LEN;
-    let mut ac = a.chunks_exact(w);
-    let mut bc = b.chunks_exact(w);
-    let mut oc = out.chunks_exact_mut(w);
-    for ((ar, br), or) in (&mut ac).zip(&mut bc).zip(&mut oc) {
-        (S::f32s::from_slice(simd, ar) + S::f32s::from_slice(simd, br)).store_slice(or);
-    }
-    for ((&av, &bv), ov) in ac
-        .remainder()
-        .iter()
-        .zip(bc.remainder())
-        .zip(oc.into_remainder())
-    {
-        *ov = av + bv;
-    }
+    engram_kernels::kernels::math::add_rms_norm(a, b, weight, eps, out);
 }
 
 /// T5-style RMSNorm in place: `y_i = x_i / sqrt(mean(x^2) + eps) * weight_i`.
+/// Supports one or multiple contiguous rows of `weight.len()`.
 pub fn rms_norm_in_place(x: &mut [f32], weight: &[f32], eps: f32) {
-    debug_assert_eq!(x.len(), weight.len());
-    dispatch!(Level::new(), simd => rms_norm_kernel(simd, x, weight, eps))
-}
-
-#[inline(always)]
-fn rms_norm_kernel<S: Simd>(simd: S, x: &mut [f32], weight: &[f32], eps: f32) {
-    let n = x.len();
-    if n == 0 {
+    if weight.is_empty() || x.is_empty() {
         return;
     }
-    let w = S::f32s::LEN;
-    let mut vss = S::f32s::splat(simd, 0.0);
-    let mut chunks = x.chunks_exact(w);
-    for c in &mut chunks {
-        let v = S::f32s::from_slice(simd, c);
-        vss = v.mul_add(v, vss);
-    }
-    let mut ss = vss.reduce_sum();
-    for &v in chunks.remainder() {
-        ss += v * v;
-    }
-    let inv_rms = 1.0 / (ss / (n as f32) + eps).sqrt();
-    let vinv = S::f32s::splat(simd, inv_rms);
-
-    let mut xc = x.chunks_exact_mut(w);
-    let mut wc = weight.chunks_exact(w);
-    for (xr, wr) in (&mut xc).zip(&mut wc) {
-        let v = S::f32s::from_slice(simd, xr) * vinv * S::f32s::from_slice(simd, wr);
-        v.store_slice(xr);
-    }
-    for (xr, &wv) in xc.into_remainder().iter_mut().zip(wc.remainder()) {
-        *xr = *xr * inv_rms * wv;
-    }
+    debug_assert_eq!(x.len() % weight.len(), 0);
+    engram_kernels::kernels::math::rms_norm_in_place(x, weight, eps);
 }
 
 // ---------------------------------------------------------------------------
