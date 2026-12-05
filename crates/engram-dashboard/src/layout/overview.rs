@@ -9,6 +9,7 @@
 // statement for statement.
 #![allow(clippy::needless_range_loop)]
 
+use fearless_simd::{dispatch, prelude::*, Level};
 use serde::Serialize;
 
 use super::scope_force::{pack, PACK_MAX};
@@ -73,6 +74,193 @@ pub struct OverviewOutput {
     pub routes: Vec<[[f64; 2]; 3]>,
     pub labels: Vec<OverviewLabel>,
     pub bounds: OverviewBounds,
+}
+
+/// A candidate spot: rect x, rect y, label x, label y, anchor.
+type Spot = (f64, f64, f64, f64, &'static str);
+
+#[inline(always)]
+fn discs_clear<S: Simd>(
+    simd: S,
+    px: &[f64],
+    py: &[f64],
+    r2: &[f64],
+    bx: f64,
+    bx1: f64,
+    by: f64,
+    by1: f64,
+) -> bool {
+    let ws = S::f64s::LEN;
+    let v_bx = S::f64s::splat(simd, bx);
+    let v_bx1 = S::f64s::splat(simd, bx1);
+    let v_by = S::f64s::splat(simd, by);
+    let v_by1 = S::f64s::splat(simd, by1);
+    let len = px.len();
+    let mut j = 0;
+    while j + ws <= len {
+        let xj = S::f64s::from_slice(simd, &px[j..j + ws]);
+        let yj = S::f64s::from_slice(simd, &py[j..j + ws]);
+        let r2j = S::f64s::from_slice(simd, &r2[j..j + ws]);
+        let nx = xj.min(v_bx1).max(v_bx);
+        let ny = yj.min(v_by1).max(v_by);
+        let ddx = nx - xj;
+        let ddy = ny - yj;
+        if (ddx * ddx + ddy * ddy).simd_lt(r2j).any_true() {
+            return false;
+        }
+        j += ws;
+    }
+    while j < len {
+        let nx = bx.max(px[j].min(bx1));
+        let ny = by.max(py[j].min(by1));
+        let ddx = nx - px[j];
+        let ddy = ny - py[j];
+        if ddx * ddx + ddy * ddy < r2[j] {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn place_overview_labels<S: Simd>(
+    simd: S,
+    nodes: &[OverviewNode],
+    order: &[usize],
+    px: &[f64],
+    py: &[f64],
+    r: &[f64],
+    r2: &[f64],
+    w_box: f64,
+    h_box: f64,
+) -> Vec<OverviewLabel> {
+    let m = nodes.len();
+    let ws = S::f64s::LEN;
+    let mut bx0: Vec<f64> = Vec::with_capacity(m);
+    let mut bx1: Vec<f64> = Vec::with_capacity(m);
+    let mut by0: Vec<f64> = Vec::with_capacity(m);
+    let mut by1: Vec<f64> = Vec::with_capacity(m);
+
+    let free = |bx0: &[f64],
+                bx1: &[f64],
+                by0: &[f64],
+                by1: &[f64],
+                bx: f64,
+                by: f64,
+                w: f64,
+                own: usize|
+     -> bool {
+        let rx1 = bx + w;
+        let ry1 = by + LABEL_H;
+        if bx < 2.0 || by < 2.0 || rx1 > w_box - 2.0 || ry1 > h_box - 2.0 {
+            return false;
+        }
+        let n_boxes = bx0.len();
+        let v_bx = S::f64s::splat(simd, bx);
+        let v_rx1 = S::f64s::splat(simd, rx1);
+        let v_by = S::f64s::splat(simd, by);
+        let v_ry1 = S::f64s::splat(simd, ry1);
+        let mut k = 0;
+        while k + ws <= n_boxes {
+            let hit = v_bx.simd_lt(S::f64s::from_slice(simd, &bx1[k..k + ws]))
+                & v_rx1.simd_gt(S::f64s::from_slice(simd, &bx0[k..k + ws]))
+                & v_by.simd_lt(S::f64s::from_slice(simd, &by1[k..k + ws]))
+                & v_ry1.simd_gt(S::f64s::from_slice(simd, &by0[k..k + ws]));
+            if hit.any_true() {
+                return false;
+            }
+            k += ws;
+        }
+        while k < n_boxes {
+            if bx < bx1[k] && rx1 > bx0[k] && by < by1[k] && ry1 > by0[k] {
+                return false;
+            }
+            k += 1;
+        }
+        discs_clear(simd, &px[..own], &py[..own], &r2[..own], bx, rx1, by, ry1)
+            && discs_clear(
+                simd,
+                &px[own + 1..],
+                &py[own + 1..],
+                &r2[own + 1..],
+                bx,
+                rx1,
+                by,
+                ry1,
+            )
+    };
+
+    let spots_for = |i: usize, w: f64| -> [Spot; 4] {
+        let x = px[i];
+        let y = py[i];
+        let rr = r[i];
+        [
+            (
+                x - w / 2.0,
+                y - rr - 3.0 - LABEL_H,
+                x,
+                y - rr - 7.0,
+                "middle",
+            ),
+            (
+                x - w / 2.0,
+                y + rr + 3.0,
+                x,
+                y + rr + 3.0 + LABEL_H - 5.0,
+                "middle",
+            ),
+            (
+                x + rr + 5.0,
+                y - LABEL_H / 2.0,
+                x + rr + 8.0,
+                y + 4.5,
+                "start",
+            ),
+            (
+                x - rr - 5.0 - w,
+                y - LABEL_H / 2.0,
+                x - rr - 8.0,
+                y + 4.5,
+                "end",
+            ),
+        ]
+    };
+    let width_of = |len: usize| (len as f64 * CHAR_W).ceil() + 6.0;
+    let mut labels: Vec<Option<OverviewLabel>> = vec![None; m];
+    for &i in order {
+        let nd = &nodes[i];
+        let mut done: Option<(Spot, f64, bool, bool)> = None;
+        'texts: for (len, short) in [(nd.full_len, false), (nd.short_len, true)] {
+            let w = width_of(len);
+            for sp in spots_for(i, w) {
+                if free(&bx0, &bx1, &by0, &by1, sp.0, sp.1, w, i) {
+                    done = Some((sp, w, short, false));
+                    break 'texts;
+                }
+            }
+        }
+        let (sp, w, short, forced) = done.unwrap_or_else(|| {
+            let w = width_of(nd.full_len);
+            let s = spots_for(i, w);
+            (if s[0].1 >= 2.0 { s[0] } else { s[1] }, w, false, true)
+        });
+        bx0.push(sp.0);
+        bx1.push(sp.0 + w);
+        by0.push(sp.1);
+        by1.push(sp.1 + LABEL_H);
+        labels[i] = Some(OverviewLabel {
+            x: sp.2,
+            y: sp.3,
+            w,
+            anchor: sp.4,
+            placed: true,
+            short,
+            forced,
+        });
+    }
+    labels.into_iter().map(|l| l.expect("labelled")).collect()
 }
 
 pub fn layout(input: &OverviewInput) -> OverviewOutput {
@@ -155,12 +343,21 @@ pub fn layout(input: &OverviewInput) -> OverviewOutput {
     let ox = (w_box - bw * sc) / 2.0 - x0 * sc;
     let oy = (h_box - bh * sc) / 2.0 - y0 * sc;
     let mut pos = vec![0.0f64; 2 * m];
+    let mut px = vec![0.0f64; m];
+    let mut py = vec![0.0f64; m];
     let mut r = vec![0.0f64; m];
+    let mut r2 = vec![0.0f64; m];
     for i in 0..m {
         let k = rank[i];
-        pos[2 * i] = ox + c[2 * k] * sc;
-        pos[2 * i + 1] = oy + c[2 * k + 1] * sc;
-        r[i] = MIN_R.max(rad[k] * sc);
+        let x = ox + c[2 * k] * sc;
+        let y = oy + c[2 * k + 1] * sc;
+        let ri = MIN_R.max(rad[k] * sc);
+        pos[2 * i] = x;
+        pos[2 * i + 1] = y;
+        px[i] = x;
+        py[i] = y;
+        r[i] = ri;
+        r2[i] = ri * ri;
     }
 
     let routes = input
@@ -195,102 +392,13 @@ pub fn layout(input: &OverviewInput) -> OverviewOutput {
 
     // Labels, biggest scope first: the first free side of above, below,
     // right, left; then the name alone; then forced above (or below).
-    let mut boxes: Vec<[f64; 3]> = Vec::new();
-    let free = |boxes: &[[f64; 3]], bx: f64, by: f64, w: f64, own: usize| -> bool {
-        if bx < 2.0 || by < 2.0 || bx + w > w_box - 2.0 || by + LABEL_H > h_box - 2.0 {
-            return false;
-        }
-        for q in boxes {
-            if bx < q[0] + q[2] && bx + w > q[0] && by < q[1] + LABEL_H && by + LABEL_H > q[1] {
-                return false;
-            }
-        }
-        for j in 0..m {
-            if j == own {
-                continue;
-            }
-            let nx = bx.max(pos[2 * j].min(bx + w));
-            let ny = by.max(pos[2 * j + 1].min(by + LABEL_H));
-            let ddx = nx - pos[2 * j];
-            let ddy = ny - pos[2 * j + 1];
-            if ddx * ddx + ddy * ddy < r[j] * r[j] {
-                return false;
-            }
-        }
-        true
-    };
-    let spots_for = |i: usize, w: f64| -> [(f64, f64, f64, f64, &'static str); 4] {
-        let x = pos[2 * i];
-        let y = pos[2 * i + 1];
-        let rr = r[i];
-        [
-            (
-                x - w / 2.0,
-                y - rr - 3.0 - LABEL_H,
-                x,
-                y - rr - 7.0,
-                "middle",
-            ),
-            (
-                x - w / 2.0,
-                y + rr + 3.0,
-                x,
-                y + rr + 3.0 + LABEL_H - 5.0,
-                "middle",
-            ),
-            (
-                x + rr + 5.0,
-                y - LABEL_H / 2.0,
-                x + rr + 8.0,
-                y + 4.5,
-                "start",
-            ),
-            (
-                x - rr - 5.0 - w,
-                y - LABEL_H / 2.0,
-                x - rr - 8.0,
-                y + 4.5,
-                "end",
-            ),
-        ]
-    };
-    /// A candidate spot: x, y, rect x, rect y, anchor.
-    type Spot = (f64, f64, f64, f64, &'static str);
-    let width_of = |len: usize| (len as f64 * CHAR_W).ceil() + 6.0;
-    let mut labels: Vec<Option<OverviewLabel>> = vec![None; m];
-    for &i in &order {
-        let nd = &nodes[i];
-        let mut done: Option<(Spot, f64, bool, bool)> = None;
-        'texts: for (len, short) in [(nd.full_len, false), (nd.short_len, true)] {
-            let w = width_of(len);
-            for sp in spots_for(i, w) {
-                if free(&boxes, sp.0, sp.1, w, i) {
-                    done = Some((sp, w, short, false));
-                    break 'texts;
-                }
-            }
-        }
-        let (sp, w, short, forced) = done.unwrap_or_else(|| {
-            let w = width_of(nd.full_len);
-            let s = spots_for(i, w);
-            (if s[0].1 >= 2.0 { s[0] } else { s[1] }, w, false, true)
-        });
-        boxes.push([sp.0, sp.1, w]);
-        labels[i] = Some(OverviewLabel {
-            x: sp.2,
-            y: sp.3,
-            w,
-            anchor: sp.4,
-            placed: true,
-            short,
-            forced,
-        });
-    }
+    let labels =
+        dispatch!(Level::new(), simd => place_overview_labels(simd, nodes, &order, &px, &py, &r, &r2, w_box, h_box));
     OverviewOutput {
         pos,
         r,
         routes,
-        labels: labels.into_iter().map(|l| l.expect("labelled")).collect(),
+        labels,
         bounds: OverviewBounds {
             x: 0.0,
             y: 0.0,
