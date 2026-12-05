@@ -423,9 +423,7 @@ impl T5 {
         let vocab = self.shared.rows();
         let (v0, v1) = t.share(vocab);
         let logits = b.logits.part(v0, v1);
-        for (v, out) in (v0..v1).zip(logits) {
-            *out = self.shared.dot_row(v, y);
-        }
+        self.shared.dot_rows(v0, y, logits);
     }
 
     /// Self-attention from the normed rows in `h` into `tmp` (the output
