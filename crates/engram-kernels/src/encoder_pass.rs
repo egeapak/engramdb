@@ -55,13 +55,11 @@ pub struct U8LayerRef<'a> {
 /// allocations once warmed up).
 #[derive(Debug, Default)]
 pub struct PassBuffers {
-    q: Vec<f32>,
-    k: Vec<f32>,
-    v: Vec<f32>,
-    ctx: Vec<f32>,
-    tmp: Vec<f32>,
+    /// Single aliased arena holding non-overlapping lifetimes:
+    /// - attention phase: `q [0..ma]`, `k [ma..2*ma]`, `v [2*ma..3*ma]`, `ctx [3*ma..4*ma]`
+    /// - projection/FFN phases: `tmp [0..mh]`, `inter [0..mi]`
+    work: Vec<f32>,
     x2: Vec<f32>,
-    inter: Vec<f32>,
     qa: Vec<u8>,
     row_sums: Vec<i32>,
     row_q: Vec<QParams>,
@@ -375,13 +373,9 @@ pub fn run_u8_encoder_pass(
     let mi = m * intermediate_size;
     let max_kp = pad_k(hidden_size.max(max_attn_dim).max(intermediate_size));
 
-    bufs.q.resize(ma, 0.0);
-    bufs.k.resize(ma, 0.0);
-    bufs.v.resize(ma, 0.0);
-    bufs.ctx.resize(ma, 0.0);
-    bufs.tmp.resize(mh, 0.0);
+    let work_len = (4 * ma).max(mi).max(mh);
+    bufs.work.resize(work_len, 0.0);
     bufs.x2.resize(mh, 0.0);
-    bufs.inter.resize(mi, 0.0);
     bufs.qa.resize(m * max_kp, 0);
     bufs.row_sums.resize(m, 0);
     bufs.row_q.resize(
@@ -405,15 +399,34 @@ pub fn run_u8_encoder_pass(
     };
     bufs.attn_scratch.resize(scratch_len * threads, 0.0);
 
+    let wp = bufs.work.as_mut_ptr();
+    // SAFETY: `bufs.work` has length `>= max(4 * ma, mi, mh)` and stays alive for the
+    // duration of `team.run`. The views have non-overlapping lifetimes separated by
+    // `t.sync()` barriers:
+    //   - `q`, `k`, `v`, `ctx` are disjoint `[0..ma]`, `[ma..2*ma]`, `[2*ma..3*ma]`, `[3*ma..4*ma]`.
+    //   - `tmp` (`[0..mh]`) is only written after `ctx` is quantized into `qa` (so `q/k/v/ctx` are dead)
+    //     or after `inter` is quantized into `qa` (so `inter` is dead).
+    //   - `inter` (`[0..mi]`) is only written after `add_layer_norm` has finished reading `tmp`.
+    let (q_sh, k_sh, v_sh, ctx_sh, tmp_sh, inter_sh) = unsafe {
+        (
+            Shared::from_raw(wp, ma),
+            Shared::from_raw(wp.add(ma), ma),
+            Shared::from_raw(wp.add(2 * ma), ma),
+            Shared::from_raw(wp.add(3 * ma), ma),
+            Shared::from_raw(wp, mh),
+            Shared::from_raw(wp, mi),
+        )
+    };
+
     let shared = Bufs {
         x: Shared::new(x),
-        q: Shared::new(&mut bufs.q[..ma]),
-        k: Shared::new(&mut bufs.k[..ma]),
-        v: Shared::new(&mut bufs.v[..ma]),
-        ctx: Shared::new(&mut bufs.ctx[..ma]),
-        tmp: Shared::new(&mut bufs.tmp[..mh]),
+        q: q_sh,
+        k: k_sh,
+        v: v_sh,
+        ctx: ctx_sh,
+        tmp: tmp_sh,
         x2: Shared::new(&mut bufs.x2[..mh]),
-        inter: Shared::new(&mut bufs.inter[..mi]),
+        inter: inter_sh,
         qb: QBufs {
             qa: Shared::new(&mut bufs.qa[..m * max_kp]),
             row_sums: Shared::new(&mut bufs.row_sums[..m]),
