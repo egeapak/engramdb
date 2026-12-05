@@ -213,9 +213,38 @@ impl PackedWeights {
             for jb in 0..num_jb {
                 let jb_base = p_base + jb * k_groups * sub_cols * group;
                 let col_base = p * PANEL + jb * sub_cols;
+                let full_cols = col_base + sub_cols <= n;
                 for kg in 0..k_groups {
                     let kg_base = jb_base + kg * sub_cols * group;
                     let row_base = kg * group;
+                    #[cfg(target_arch = "x86_64")]
+                    if group == 4 && full_cols && row_base + 4 <= k {
+                        // SAFETY: SSE2 is baseline on x86_64; `col_base + sub_cols <= n`
+                        // and `row_base + 4 <= k`, and `sub_cols` is a multiple of 8.
+                        unsafe {
+                            use std::arch::x86_64::*;
+                            let v80 = _mm_set1_epi8(if flip { -128i8 } else { 0 });
+                            let wp = w.as_ptr();
+                            let dp = data.as_mut_ptr().add(kg_base);
+                            let mut sc = 0usize;
+                            while sc < sub_cols {
+                                let c = col_base + sc;
+                                let r0 = _mm_loadl_epi64(wp.add(row_base * n + c) as *const _);
+                                let r1 = _mm_loadl_epi64(wp.add((row_base + 1) * n + c) as *const _);
+                                let r2 = _mm_loadl_epi64(wp.add((row_base + 2) * n + c) as *const _);
+                                let r3 = _mm_loadl_epi64(wp.add((row_base + 3) * n + c) as *const _);
+                                let t01 = _mm_unpacklo_epi8(r0, r1);
+                                let t23 = _mm_unpacklo_epi8(r2, r3);
+                                let lo = _mm_xor_si128(_mm_unpacklo_epi16(t01, t23), v80);
+                                let hi = _mm_xor_si128(_mm_unpackhi_epi16(t01, t23), v80);
+                                _mm_storeu_si128(dp.add(sc * 4) as *mut _, lo);
+                                _mm_storeu_si128(dp.add(sc * 4 + 16) as *mut _, hi);
+                                sc += 8;
+                            }
+                        }
+                        continue;
+                    }
+                    let _ = full_cols;
                     for sc in 0..sub_cols {
                         let col = col_base + sc;
                         let dst_base = kg_base + sc * group;
@@ -263,7 +292,15 @@ impl PackedWeights {
         if k > 0 {
             for (c, row) in w_nt.chunks_exact(k).enumerate() {
                 let mut sum = 0i32;
-                for &v in row {
+                let mut chunks = row.chunks_exact(16);
+                for ch in &mut chunks {
+                    let mut s = 0u32;
+                    for &v in ch {
+                        s += u32::from(v);
+                    }
+                    sum += s as i32;
+                }
+                for &v in chunks.remainder() {
                     sum += i32::from(v);
                 }
                 col_sums[c] = sum;
@@ -275,6 +312,7 @@ impl PackedWeights {
         let k_groups = pk / group;
         let num_jb = PANEL / sub_cols;
         let flip = isa_flips_sign(isa);
+        let flip_u32 = if flip { 0x8080_8080u32 } else { 0u32 };
         let mut aligned = Self::alloc_aligned(panels * pk * PANEL);
         let data = Self::as_bytes_mut(&mut aligned);
         for p in 0..panels {
@@ -288,7 +326,11 @@ impl PackedWeights {
                     for sc in 0..sub_cols {
                         let col = col_base + sc;
                         let dst_base = kg_base + sc * group;
-                        if col < n && row_base + group <= k {
+                        if group == 4 && col < n && row_base + 4 <= k {
+                            let src = &w_nt[col * k + row_base..col * k + row_base + 4];
+                            let word = u32::from_ne_bytes([src[0], src[1], src[2], src[3]]) ^ flip_u32;
+                            data[dst_base..dst_base + 4].copy_from_slice(&word.to_ne_bytes());
+                        } else if col < n && row_base + group <= k {
                             let src = &w_nt[col * k + row_base..col * k + row_base + group];
                             for kk in 0..group {
                                 let v = src[kk];
