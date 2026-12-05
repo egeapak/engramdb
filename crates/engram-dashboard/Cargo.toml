@@ -41,6 +41,8 @@ anyhow.workspace = true
 sha2.workspace = true
 # The 0600 launch file `open_browser` hands the browser (already in the tree).
 tempfile.workspace = true
+# Portable SIMD for bit-exact f64 layout kernels (already in the tree through engramdb).
+fearless_simd = "1.2.0"
 
 # `O_NOFOLLOW` / `O_NONBLOCK` and `geteuid` for the layout cache's files
 # (already in the tree through engram-storage).
