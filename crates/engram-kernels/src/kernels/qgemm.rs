@@ -412,6 +412,48 @@ impl PackedWeights {
         &Self::as_bytes(&self.data)[p * len..(p + 1) * len]
     }
 
+    /// Unpacks the packed layout back into a row-major transposed `[n, k]`
+    /// `u8` weight matrix (`out[col * k + row]`), reversing any ISA sign flip.
+    pub fn unpack_nt(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.n * self.k];
+        if self.n == 0 || self.k == 0 {
+            return out;
+        }
+        let (group, pk) = panel_group(self.isa, self.k);
+        let sub_cols = panel_sub_cols(self.isa);
+        let k_groups = pk / group;
+        let num_jb = PANEL / sub_cols;
+        let flip = isa_flips_sign(self.isa);
+        let data = Self::as_bytes(&self.data);
+        let panels = self.panels();
+        for p in 0..panels {
+            let p_base = p * pk * PANEL;
+            for jb in 0..num_jb {
+                let jb_base = p_base + jb * k_groups * sub_cols * group;
+                let col_base = p * PANEL + jb * sub_cols;
+                for kg in 0..k_groups {
+                    let kg_base = jb_base + kg * sub_cols * group;
+                    let row_base = kg * group;
+                    for sc in 0..sub_cols {
+                        let col = col_base + sc;
+                        if col >= self.n {
+                            continue;
+                        }
+                        let src_base = kg_base + sc * group;
+                        for kk in 0..group {
+                            let row = row_base + kk;
+                            if row < self.k {
+                                let v = data[src_base + kk];
+                                out[col * self.k + row] = if flip { v ^ 0x80 } else { v };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Resident bytes of the packed weights.
     pub fn bytes(&self) -> usize {
         self.data.len() * 64
