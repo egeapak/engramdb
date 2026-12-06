@@ -7,19 +7,19 @@ use super::TitleGenerator;
 use anyhow::Result;
 use async_trait::async_trait;
 
-/// Stop words for English RAKE extraction.
+/// Stop words for English RAKE extraction (sorted for binary search).
 ///
 /// A minimal set covering the most common English stop words.
 const STOP_WORDS: &[&str] = &[
-    "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with", "by",
-    "from", "is", "it", "as", "be", "was", "were", "been", "are", "this", "that", "these", "those",
-    "i", "we", "you", "he", "she", "they", "me", "us", "him", "her", "them", "my", "our", "your",
-    "his", "its", "their", "what", "which", "who", "whom", "when", "where", "why", "how", "all",
-    "each", "every", "both", "few", "more", "most", "other", "some", "such", "no", "not", "only",
-    "same", "so", "than", "too", "very", "can", "will", "just", "should", "now", "do", "did",
-    "does", "done", "had", "has", "have", "if", "then", "else", "about", "up", "out", "into",
-    "over", "after", "before", "between", "under", "above", "through", "during", "would", "could",
-    "may", "might", "must", "shall", "also", "any", "here", "there",
+    "a", "about", "above", "after", "all", "also", "an", "and", "any", "are", "as", "at", "be",
+    "been", "before", "between", "both", "but", "by", "can", "could", "did", "do", "does", "done",
+    "during", "each", "else", "every", "few", "for", "from", "had", "has", "have", "he", "her",
+    "here", "him", "his", "how", "i", "if", "in", "into", "is", "it", "its", "just", "may", "me",
+    "might", "more", "most", "must", "my", "no", "not", "now", "of", "on", "only", "or", "other",
+    "our", "out", "over", "same", "shall", "she", "should", "so", "some", "such", "than", "that",
+    "the", "their", "them", "then", "there", "these", "they", "this", "those", "through", "to",
+    "too", "under", "up", "us", "very", "was", "we", "were", "what", "when", "where", "which",
+    "who", "whom", "why", "will", "with", "would", "you", "your",
 ];
 
 /// Title generator based on keyword extraction (RAKE algorithm).
@@ -53,8 +53,6 @@ fn extract_keywords(text: &str, max_phrases: usize) -> Vec<String> {
         return Vec::new();
     }
 
-    let stop_set: std::collections::HashSet<&str> = STOP_WORDS.iter().copied().collect();
-
     // Tokenize: lowercase, keep only alphanumeric words
     let words: Vec<&str> = text
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
@@ -67,10 +65,9 @@ fn extract_keywords(text: &str, max_phrases: usize) -> Vec<String> {
 
     for word in &words {
         let lower = word.to_lowercase();
-        if stop_set.contains(lower.as_str()) || lower.chars().count() <= 1 {
+        if STOP_WORDS.binary_search(&lower.as_str()).is_ok() || lower.chars().count() <= 1 {
             if !current.is_empty() {
-                phrases.push(current.clone());
-                current.clear();
+                phrases.push(std::mem::take(&mut current));
             }
         } else {
             current.push(lower);

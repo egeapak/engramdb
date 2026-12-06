@@ -771,7 +771,7 @@ jobs:
           # (`engram_burn::kernels::math::tier`: AVX-512, AVX2 or the
           # baseline, so the sse4.2 and sse2 legs run the same burn copy).
           # Its unit tests need no model.
-          cargo nextest run -p engram-kernels -p engram-burn --lib --locked
+          cargo nextest run -p engram-kernels -p engram-burn -p engram-infer -p engram-dashboard --lib --locked
 
       - name: Upload the JUnit report
         # `if: always()`: the report matters most when a test failed or was

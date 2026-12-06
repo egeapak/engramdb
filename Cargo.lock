@@ -4231,7 +4231,6 @@ dependencies = [
 name = "engramdb"
 version = "0.10.0"
 dependencies = [
- "aho-corasick",
  "anyhow",
  "arrow-array",
  "arrow-schema",

@@ -194,11 +194,7 @@ fn sha256_bytes_and_hex(bytes: &[u8]) -> ([u8; 32], String) {
     let digest = Sha256::digest(bytes);
     let mut raw = [0u8; 32];
     raw.copy_from_slice(&digest);
-    let mut hex = String::with_capacity(64);
-    for b in raw {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
+    let hex = engram_types::hex::lower_hex(&raw);
     (raw, hex)
 }
 

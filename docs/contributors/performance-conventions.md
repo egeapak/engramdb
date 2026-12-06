@@ -497,7 +497,7 @@ again unless the stated condition has changed.
 | A separate `PARALLEL_SCORE_MIN` for one-shot hook processes | No gain at 1,000 rows. The pool wins at 10,000 rows. | Never at these sizes. |
 | A 1024-dimension embedding model | 7.8× on the query path, 10× on disk. Embedding was never the bottleneck. | See embedding-dimension-eval.md. |
 | `M_ARENA_MAX` in the daemon | Did not help. `fix_mmap_threshold` did. | Never. |
-| `[profile.release.package.*] opt-level` | Discarded under fat LTO (link-time optimization). | Never with fat LTO. |
+| `[profile.release.package.*] opt-level` | Discarded under fat LTO (link-time optimization); workspace currently uses `lto = "thin"`, where per-package `opt-level` overrides take effect. | Only under `lto = "thin"` (or `false`), never with fat LTO. |
 | `-C target-cpu=native` | Under 10% gain, and the binary cannot ship as a prebuilt artifact. | Never for release builds. |
 | `std::simd` | Nightly only. The repository is stable only. | When it is stable. |
 | Parallel scoring in `keyword_search_stems` | A few hundred µs at 5,000 memories, below the surrounding I/O. | Never. |
