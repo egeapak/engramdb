@@ -386,7 +386,22 @@ where
             // treat it as a clean close rather than feeding junk to serde.
             return Ok(None);
         }
-        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+        if let Some(pos) = memchr::memchr(b'\n', chunk) {
+            if buf.is_empty() {
+                if pos > max {
+                    return Err(too_big());
+                }
+                let line = &chunk[..pos];
+                let res = if line.iter().all(|b| b.is_ascii_whitespace()) {
+                    Ok(None)
+                } else {
+                    serde_json::from_slice(line)
+                        .map(Some)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                };
+                r.consume(pos + 1);
+                return res;
+            }
             buf.extend_from_slice(&chunk[..pos]);
             r.consume(pos + 1);
             break;

@@ -49,6 +49,10 @@ pub fn decay_factor(created_at: DateTime<Utc>, now: DateTime<Utc>, decay: &Optio
         return 1.0;
     };
 
+    if decay_config.strategy == DecayStrategy::None {
+        return 1.0;
+    }
+
     // Clamp the floor into [0, 1] at the point of use. `Decay.floor` is plain
     // serde data parsed from on-disk memory files with no validation, so a
     // corrupt or hostile file can carry e.g. `floor = 5.0` (which would pin
@@ -92,7 +96,7 @@ pub fn decay_factor(created_at: DateTime<Utc>, now: DateTime<Utc>, decay: &Optio
                     return floor;
                 }
                 let exponent = age_secs / half_life_secs;
-                let factor = 0.5_f64.powf(exponent);
+                let factor = (-exponent).exp2();
                 factor.max(floor).min(1.0)
             } else {
                 // No half-life specified, no decay

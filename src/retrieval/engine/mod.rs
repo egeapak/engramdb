@@ -1466,19 +1466,6 @@ impl RetrievalEngine {
         // scan. It covers exactly the memories being scored (the entries in
         // filtered_entries), which is all `embedded_ids` is consulted for. The migration keeps the column authoritative (a reindex rebuilds
         // it), so there is no half-migrated mis-scoring window.
-        let embedded_ids: Option<std::collections::HashSet<String>> =
-            if semantic_scores_map.is_some() {
-                Some(
-                    filtered_entries
-                        .iter()
-                        .filter(|e| e.has_embedding)
-                        .map(|e| e.id.clone())
-                        .collect(),
-                )
-            } else {
-                None
-            };
-
         // Step 5: Run keyword search whenever query text is present. Keyword
         // scores power both the "keyword_only" mode and the filter-mode
         // sufficiency check, so we compute them even when embeddings are live.
@@ -1522,12 +1509,7 @@ impl RetrievalEngine {
                 .as_ref()
                 .and_then(|m| m.get(&entry.id))
                 .copied()
-                .or_else(|| {
-                    embedded_ids
-                        .as_ref()
-                        .is_some_and(|ids| ids.contains(&entry.id))
-                        .then_some(0.0)
-                });
+                .or_else(|| (semantic_scores_map.is_some() && entry.has_embedding).then_some(0.0));
             let kw_score = keyword_map.get(&entry.id).copied();
 
             // Build scoring context. In rank mode the user-supplied path and

@@ -97,13 +97,32 @@ pub struct SearchFilters {
 ///
 /// # Returns
 /// Filtered list of index entries
+#[inline]
+fn memory_type_bit(t: MemoryType) -> u8 {
+    match t {
+        MemoryType::Decision => 1 << 0,
+        MemoryType::Convention => 1 << 1,
+        MemoryType::Hazard => 1 << 2,
+        MemoryType::Context => 1 << 3,
+        MemoryType::Intent => 1 << 4,
+        MemoryType::Relationship => 1 << 5,
+        MemoryType::Debug => 1 << 6,
+        MemoryType::Preference => 1 << 7,
+    }
+}
+
 pub fn apply_index_filters<T: Filterable>(entries: Vec<T>, filters: &SearchFilters) -> Vec<T> {
+    let type_mask: Option<u8> = filters.types.as_ref().map(|types| {
+        types
+            .iter()
+            .fold(0u8, |mask, &t| mask | memory_type_bit(t))
+    });
     entries
         .into_iter()
         .filter(|entry| {
             // Filter by type
-            if let Some(ref types) = filters.types {
-                if !types.contains(&entry.type_()) {
+            if let Some(mask) = type_mask {
+                if (mask & memory_type_bit(entry.type_())) == 0 {
                     return false;
                 }
             }
