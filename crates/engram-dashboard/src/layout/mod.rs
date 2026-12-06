@@ -85,7 +85,11 @@ pub struct Rect {
 }
 
 /// JS string order (`a < b`): UTF-16 code units.
+#[inline]
 pub fn js_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a.as_bytes().cmp(b.as_bytes());
+    }
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
@@ -123,6 +127,24 @@ fn is_js_space(c: u16) -> bool {
     )
 }
 
+#[inline]
+fn is_ascii_js_space(b: u8) -> bool {
+    matches!(b, 0x09..=0x0d | 0x20)
+}
+
+#[inline]
+fn trim_ascii(s: &[u8]) -> &[u8] {
+    let start = s
+        .iter()
+        .position(|&b| !is_ascii_js_space(b))
+        .unwrap_or(s.len());
+    let end = s
+        .iter()
+        .rposition(|&b| !is_ascii_js_space(b))
+        .map_or(start, |e| e + 1);
+    &s[start..end.max(start)]
+}
+
 fn trim(s: &[u16]) -> &[u16] {
     let start = s.iter().position(|&c| !is_js_space(c)).unwrap_or(s.len());
     let end = s
@@ -136,7 +158,78 @@ fn trim(s: &[u16]) -> &[u16] {
 /// 24 units at most plus an ellipsis): all a layout reads of a label is its
 /// width, and this keeps it the width of the text the page draws.
 pub fn short_label_len(summary: &str) -> usize {
+    if summary.is_ascii() {
+        return short_label_len_ascii(summary.as_bytes());
+    }
     short_label(summary).len()
+}
+
+fn short_label_len_ascii(summary: &[u8]) -> usize {
+    const MAX: usize = 24;
+    let mut t = trim_ascii(summary);
+    let cut = (0..t.len()).find(|&i| {
+        let c = t[i];
+        let next_space = t.get(i + 1).is_some_and(|&n| is_ascii_js_space(n));
+        matches!(c, b':' | b';' | b'(')
+            || ((c == b'.' || c == b',') && next_space)
+            || (c == b' ' && t.get(i + 1) == Some(&b'-') && t.get(i + 2) == Some(&b' '))
+    });
+    if let Some(cut) = cut {
+        if cut > 8 {
+            t = trim_ascii(&t[..cut]);
+        }
+    }
+    if t.len() <= MAX {
+        return t.len();
+    }
+    // t.slice(0, max).split(/\s+/), drop the last word, join with ' '.
+    let head = &t[..MAX];
+    let mut out = [0u8; MAX];
+    let mut out_len = 0usize;
+    let mut words_count = 0usize;
+    let mut last_word_start = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < head.len() {
+        if is_ascii_js_space(head[i]) {
+            let word = &head[start..i];
+            if words_count > 0 {
+                out[out_len] = b' ';
+                out_len += 1;
+            }
+            last_word_start = out_len;
+            out[out_len..out_len + word.len()].copy_from_slice(word);
+            out_len += word.len();
+            words_count += 1;
+            while i < head.len() && is_ascii_js_space(head[i]) {
+                i += 1;
+            }
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    // Trailing word (possibly empty): kept only if it is the sole word.
+    if words_count == 0 {
+        let word = &head[start..];
+        out[..word.len()].copy_from_slice(word);
+        out_len = word.len();
+    } else {
+        // The trailing word was the last word, so dropping it leaves the
+        // preceding words intact — except we already didn't push it!
+        // Note: if `words_count >= 1`, `words` had `words_count + 1 > 1`
+        // entries before `pop()`, so `words[..words_count]` is exactly what
+        // is already in `out[..out_len]`.
+        let _ = last_word_start;
+    }
+    while out_len > 0
+        && (matches!(out[out_len - 1], b',' | b'.' | b':' | b';')
+            || is_ascii_js_space(out[out_len - 1]))
+    {
+        out_len -= 1;
+    }
+    // +1 for '…' (U+2026, 1 UTF-16 code unit)
+    out_len + 1
 }
 
 fn short_label(summary: &str) -> Vec<u16> {
@@ -215,8 +308,9 @@ pub fn sub_key(scope: &str, top_scope: &str) -> String {
 
 /// `toLocaleString('en-US')` of a count: its UTF-16 length (digits plus a
 /// comma per three).
+#[inline]
 pub fn fmt_len(n: usize) -> usize {
-    let digits = n.to_string().len();
+    let digits = if n == 0 { 1 } else { n.ilog10() as usize + 1 };
     digits + (digits - 1) / 3
 }
 
@@ -1002,32 +1096,92 @@ impl LayoutInput {
 /// Standard base64 with padding (what `atob` reads).
 pub fn base64(bytes: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for c in bytes.chunks(3) {
-        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
-        let v = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        out.push(A[(v >> 18) as usize & 63] as char);
-        out.push(A[(v >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 {
-            A[(v >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if c.len() > 2 {
-            A[v as usize & 63] as char
-        } else {
-            '='
-        });
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut chunks = bytes.chunks_exact(3);
+    for c in &mut chunks {
+        let v = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+        out.extend_from_slice(&[
+            A[(v >> 18) as usize & 63],
+            A[(v >> 12) as usize & 63],
+            A[(v >> 6) as usize & 63],
+            A[v as usize & 63],
+        ]);
     }
-    out
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let b0 = rem[0];
+        let b1 = if rem.len() > 1 { rem[1] } else { 0 };
+        let v = (u32::from(b0) << 16) | (u32::from(b1) << 8);
+        out.extend_from_slice(&[
+            A[(v >> 18) as usize & 63],
+            A[(v >> 12) as usize & 63],
+            if rem.len() > 1 {
+                A[(v >> 6) as usize & 63]
+            } else {
+                b'='
+            },
+            b'=',
+        ]);
+    }
+    // Every byte in `A` and `b'='` is ASCII, so `out` is always valid UTF-8.
+    String::from_utf8(out).expect("base64 alphabet is ASCII")
 }
 
 fn f64s(vals: impl IntoIterator<Item = f64>) -> String {
-    let mut bytes = Vec::new();
-    for v in vals {
-        bytes.extend_from_slice(&v.to_le_bytes());
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let iter = vals.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut out = Vec::with_capacity((lower * 8).div_ceil(3) * 4);
+    let mut buf = [0u8; 24];
+    let mut filled = 0usize;
+    let encode_block = |out: &mut Vec<u8>, block: &[u8]| {
+        for c in block.chunks_exact(3) {
+            let v = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+            out.extend_from_slice(&[
+                A[(v >> 18) as usize & 63],
+                A[(v >> 12) as usize & 63],
+                A[(v >> 6) as usize & 63],
+                A[v as usize & 63],
+            ]);
+        }
+    };
+    for v in iter {
+        buf[filled..filled + 8].copy_from_slice(&v.to_le_bytes());
+        filled += 8;
+        if filled == 24 {
+            encode_block(&mut out, &buf);
+            filled = 0;
+        }
     }
-    base64(&bytes)
+    if filled > 0 {
+        let mut chunks = buf[..filled].chunks_exact(3);
+        for c in &mut chunks {
+            let v = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+            out.extend_from_slice(&[
+                A[(v >> 18) as usize & 63],
+                A[(v >> 12) as usize & 63],
+                A[(v >> 6) as usize & 63],
+                A[v as usize & 63],
+            ]);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let b0 = rem[0];
+            let b1 = if rem.len() > 1 { rem[1] } else { 0 };
+            let v = (u32::from(b0) << 16) | (u32::from(b1) << 8);
+            out.extend_from_slice(&[
+                A[(v >> 18) as usize & 63],
+                A[(v >> 12) as usize & 63],
+                if rem.len() > 1 {
+                    A[(v >> 6) as usize & 63]
+                } else {
+                    b'='
+                },
+                b'=',
+            ]);
+        }
+    }
+    String::from_utf8(out).expect("base64 alphabet is ASCII")
 }
 
 /// scope-force's output for the page (module docs, "Encoding"): arrays

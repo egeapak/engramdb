@@ -190,15 +190,20 @@ impl From<&UsageCounts> for UsageCols {
     }
 }
 
-/// The first segment of a memory's first logical scope: its top scope, the
-/// unit the dashboard colours and groups by. `None` for a memory with no
-/// logical scope.
-pub(crate) fn top_scope_of(logical: &[String]) -> Option<String> {
+/// Borrowed form of [`top_scope_of`]: avoids allocating a `String` on every
+/// row when only a lookup or comparison is needed.
+pub(crate) fn top_scope_str(logical: &[String]) -> Option<&str> {
     logical
         .first()
         .and_then(|l| l.split('.').next())
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+}
+
+/// The first segment of a memory's first logical scope: its top scope, the
+/// unit the dashboard colours and groups by. `None` for a memory with no
+/// logical scope.
+pub(crate) fn top_scope_of(logical: &[String]) -> Option<String> {
+    top_scope_str(logical).map(str::to_string)
 }
 
 /// Each top scope's colour slot: its rank in the whole store (invalidated
@@ -211,17 +216,17 @@ pub(crate) fn top_scope_of(logical: &[String]) -> Option<String> {
 /// and the detail page all call this over the same rows, so one scope has
 /// one colour on every page. A slot can move when scope sizes change rank.
 pub(crate) fn color_slots(all: &[IndexFilterable]) -> HashMap<String, u32> {
-    let mut n: HashMap<String, usize> = HashMap::new();
+    let mut n: HashMap<&str, usize> = HashMap::new();
     for e in all {
-        if let Some(l) = top_scope_of(&e.logical) {
+        if let Some(l) = top_scope_str(&e.logical) {
             *n.entry(l).or_insert(0) += 1;
         }
     }
-    let mut v: Vec<(String, usize)> = n.into_iter().collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut v: Vec<(&str, usize)> = n.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     v.into_iter()
         .enumerate()
-        .map(|(i, (l, _))| (l, i as u32))
+        .map(|(i, (l, _))| (l.to_string(), i as u32))
         .collect()
 }
 
