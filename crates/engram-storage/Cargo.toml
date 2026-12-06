@@ -42,6 +42,9 @@ dirs.workspace = true
 # per-file transforms, and both were measurably the dominant cost of `reindex`
 # (see `benches/parallel_simd.rs`).
 rayon.workspace = true
+# Already in the dependency tree via regex/arrow-json; promoted for SIMD byte/UTF-8 scanning.
+memchr = "2"
+simdutf8 = "0.1"
 
 tokio.workspace = true
 futures-util.workspace = true
