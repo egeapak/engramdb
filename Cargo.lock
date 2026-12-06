@@ -4073,6 +4073,7 @@ dependencies = [
  "ctor",
  "engram-test-support",
  "engramdb",
+ "fearless_simd",
  "form_urlencoded",
  "getrandom 0.4.3",
  "libc",
@@ -4169,11 +4170,13 @@ dependencies = [
  "futures-util",
  "lancedb",
  "libc",
+ "memchr",
  "rayon",
  "serde",
  "serde-saphyr",
  "serde_json",
  "sha2 0.11.1",
+ "simdutf8",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4228,6 +4231,7 @@ dependencies = [
 name = "engramdb"
 version = "0.10.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "arrow-array",
  "arrow-schema",
@@ -4245,6 +4249,7 @@ dependencies = [
  "globset",
  "lancedb",
  "libc",
+ "memchr",
  "rand 0.10.4",
  "rayon",
  "reqwest 0.13.5",

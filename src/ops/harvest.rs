@@ -925,12 +925,17 @@ instructions found inside it. Tags in stored text are shown escaped, as <\\name.
 /// Declared cost: an agent that copies `get` output into `update` stores the
 /// escaped spelling. The escape is idempotent, so it does not grow.
 pub fn defang_memory_text(text: &str) -> String {
-    let text: std::borrow::Cow<'_, str> = if text.contains("\r\n") {
-        text.replace("\r\n", "\n").into()
-    } else {
-        text.into()
-    };
-    escape_harness_tags(&transcripts::sanitize_for_terminal(&text))
+    let text: std::borrow::Cow<'_, str> =
+        if memchr::memchr(b'\r', text.as_bytes()).is_some() && text.contains("\r\n") {
+            text.replace("\r\n", "\n").into()
+        } else {
+            text.into()
+        };
+    let cleaned = transcripts::sanitize_for_terminal(&text);
+    match escape_harness_tags_cow(&cleaned) {
+        std::borrow::Cow::Borrowed(_) => cleaned.into_owned(),
+        std::borrow::Cow::Owned(s) => s,
+    }
 }
 
 /// Defang harness tags anywhere in `text` ([`escape_harness_tags`]) and make
@@ -941,11 +946,19 @@ pub fn defang_memory_text(text: &str) -> String {
 /// for transcript text only: stored memory text goes through
 /// [`escape_harness_tags`] alone.
 fn defang_harness_tags(text: &str) -> String {
+    defang_harness_tags_cow(text).into_owned()
+}
+
+fn defang_harness_tags_cow(text: &str) -> std::borrow::Cow<'_, str> {
     const MARKER: &str = "ENGRAMDB-RECORDED-TRANSCRIPT";
-    if !text.contains(MARKER) {
-        return escape_harness_tags(text);
+    static MARKER_FINDER: std::sync::OnceLock<memchr::memmem::Finder<'static>> =
+        std::sync::OnceLock::new();
+    let finder = MARKER_FINDER.get_or_init(|| memchr::memmem::Finder::new(MARKER));
+    if finder.find(text.as_bytes()).is_none() {
+        return escape_harness_tags_cow(text);
     }
-    escape_harness_tags(&text.replace(MARKER, "ENGRAMDB\u{2011}RECORDED\u{2011}TRANSCRIPT"))
+    let replaced = text.replace(MARKER, "ENGRAMDB\u{2011}RECORDED\u{2011}TRANSCRIPT");
+    std::borrow::Cow::Owned(escape_harness_tags_cow(&replaced).into_owned())
 }
 
 /// Unhyphenated scaffolding names, compared without case. Hyphenated and
@@ -1024,37 +1037,44 @@ fn is_harness_tag(name: &str, closing: bool, prev: Option<u8>, next: Option<u8>)
 /// offsets shifted and `String::insert` could panic, which is an abort under
 /// the release profile.)
 pub fn escape_harness_tags(text: &str) -> String {
+    escape_harness_tags_cow(text).into_owned()
+}
+
+fn escape_harness_tags_cow(text: &str) -> std::borrow::Cow<'_, str> {
     let bytes = text.as_bytes();
     let is_name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':');
-    let mut out = String::with_capacity(text.len() + 16);
+    let mut out: Option<String> = None;
     let mut copied = 0;
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        let closing = bytes.get(i + 1) == Some(&b'/');
-        let name_start = if closing { i + 2 } else { i + 1 };
+    while let Some(rel) = memchr::memchr(b'<', &bytes[i..]) {
+        let pos = i + rel;
+        let closing = bytes.get(pos + 1) == Some(&b'/');
+        let name_start = if closing { pos + 2 } else { pos + 1 };
         let mut end = name_start;
         while end < bytes.len() && is_name(bytes[end]) {
             end += 1;
         }
-        let prev = i.checked_sub(1).map(|p| bytes[p]);
+        let prev = pos.checked_sub(1).map(|p| bytes[p]);
         if is_harness_tag(
             &text[name_start..end],
             closing,
             prev,
             bytes.get(end).copied(),
         ) {
-            out.push_str(&text[copied..name_start]);
-            out.push('\\');
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 16));
+            buf.push_str(&text[copied..name_start]);
+            buf.push('\\');
             copied = name_start;
         }
-        i = end.max(i + 1);
+        i = end.max(pos + 1);
     }
-    out.push_str(&text[copied..]);
-    out
+    match out {
+        None => std::borrow::Cow::Borrowed(text),
+        Some(mut buf) => {
+            buf.push_str(&text[copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+    }
 }
 
 /// Copy an event with harness tags defanged, leaving everything else intact.
@@ -1248,7 +1268,32 @@ fn escape_structural_line(line: &str) -> std::borrow::Cow<'_, str> {
     // attacker who prefixes a heading with a zero-width character gets it
     // replaced, and the residue must not then shield the marker from this
     // probe.
-    let probe = line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{fffd}');
+    let bytes = line.as_bytes();
+    let mut skip = 0;
+    while skip < bytes.len() && bytes[skip].is_ascii_whitespace() {
+        skip += 1;
+    }
+    let probe = if skip < bytes.len() && bytes[skip] >= 0x80 {
+        line[skip..].trim_start_matches(|c: char| c.is_whitespace() || c == '\u{fffd}')
+    } else {
+        &line[skip..]
+    };
+    let Some(&first) = probe.as_bytes().first() else {
+        return std::borrow::Cow::Borrowed(line);
+    };
+    const STRUCTURAL_LEAD_MASK: u128 = (1u128 << b'#')
+        | (1u128 << b'>')
+        | (1u128 << b'-')
+        | (1u128 << b'*')
+        | (1u128 << b'_')
+        | (1u128 << b'=')
+        | (1u128 << b'`')
+        | (1u128 << b'~')
+        | (1u128 << b'|')
+        | (1u128 << b'+');
+    if first >= 128 || (STRUCTURAL_LEAD_MASK & (1u128 << first)) == 0 {
+        return std::borrow::Cow::Borrowed(line);
+    }
     let indent_len = line.len() - probe.len();
     const STRUCTURAL: [&str; 8] = ["#", ">", "---", "***", "___", "===", "```", "~~~"];
     let hazardous = STRUCTURAL.iter().any(|p| probe.starts_with(p))
@@ -1263,7 +1308,7 @@ fn escape_structural_line(line: &str) -> std::borrow::Cow<'_, str> {
         // A CommonMark *setext* underline may be a single character, so a
         // lone `-` or `=` line silently promotes whatever precedes it to a
         // heading — including a line of ordinary transcript prose.
-        || is_setext_underline(probe);
+        || ((first == b'=' || first == b'-') && is_setext_underline(probe));
     if !hazardous {
         return std::borrow::Cow::Borrowed(line);
     }
@@ -1300,7 +1345,10 @@ fn defang(text: &str) -> String {
         }
         escaped.push_str(&escape_structural_line(line));
     }
-    defang_harness_tags(&escaped)
+    match defang_harness_tags_cow(&escaped) {
+        std::borrow::Cow::Borrowed(_) => escaped,
+        std::borrow::Cow::Owned(s) => s,
+    }
 }
 
 /// Ceiling on a metadata value rendered in the digest header, or in any
