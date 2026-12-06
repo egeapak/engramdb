@@ -2,17 +2,228 @@
 //! they share.
 
 use super::*;
+use std::borrow::Cow;
+
+fn deserialize_opt_cow<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptStrVisitor;
+    impl<'de> serde::de::Visitor<'de> for OptStrVisitor {
+        type Value = Option<Cow<'de, str>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_borrowed_str<E: serde::de::Error>(
+            self,
+            v: &'de str,
+        ) -> std::result::Result<Self::Value, E> {
+            Ok(Some(Cow::Borrowed(v)))
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v.to_owned())))
+        }
+        fn visit_string<E: serde::de::Error>(
+            self,
+            v: String,
+        ) -> std::result::Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v)))
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(OptStrVisitor)
+}
+
+fn deserialize_opt_map<'de, T, D>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    struct OptMapVisitor<T>(std::marker::PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for OptMapVisitor<T> {
+        type Value = Option<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    deserializer.deserialize_any(OptMapVisitor(std::marker::PhantomData))
+}
+
+#[derive(Default, serde::Deserialize)]
+struct HookToolInput<'a> {
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    file_path: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    command: Option<Cow<'a, str>>,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct HookToolResponse<'a> {
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    stdout: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    stderr: Option<Cow<'a, str>>,
+}
+
+/// Single-pass typed view over a hook event JSON payload.
+///
+/// Unknown fields (including large `tool_input.content` payloads on `Write`)
+/// are skipped in-place with zero allocation, and unescaped strings borrow
+/// directly from `input`.
+#[derive(Default, serde::Deserialize)]
+pub(super) struct HookEvent<'a> {
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    session_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    agent_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    hook_event_name: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    tool_name: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    prompt: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    transcript_path: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_map")]
+    tool_input: Option<HookToolInput<'a>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_map")]
+    tool_response: Option<HookToolResponse<'a>>,
+}
+
+impl<'a> HookEvent<'a> {
+    pub(super) fn parse(input: &'a str) -> Option<Self> {
+        serde_json::from_str::<Self>(input).ok()
+    }
+
+    pub(super) fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref().filter(|s| !s.is_empty())
+    }
+
+    pub(super) fn context_id(&self) -> Option<Cow<'_, str>> {
+        let session = self.session_id()?;
+        match self.agent_id.as_deref().filter(|a| !a.is_empty()) {
+            Some(agent) => Some(Cow::Owned(format!("{session}_{agent}"))),
+            None => Some(Cow::Borrowed(session)),
+        }
+    }
+
+    pub(super) fn file_path(&self) -> Option<&str> {
+        self.tool_input.as_ref()?.file_path.as_deref()
+    }
+
+    pub(super) fn command(&self) -> Option<&str> {
+        self.tool_input.as_ref()?.command.as_deref()
+    }
+
+    pub(super) fn tool_name(&self) -> Option<&str> {
+        self.tool_name.as_deref()
+    }
+
+    pub(super) fn hook_event_name(&self) -> Option<&str> {
+        self.hook_event_name.as_deref()
+    }
+
+    pub(super) fn prompt(&self) -> Option<&str> {
+        self.prompt.as_deref().filter(|s| !s.trim().is_empty())
+    }
+
+    pub(super) fn transcript_path(&self) -> Option<&str> {
+        self.transcript_path.as_deref().filter(|s| !s.is_empty())
+    }
+
+    pub(super) fn stdout(&self) -> &str {
+        self.tool_response
+            .as_ref()
+            .and_then(|r| r.stdout.as_deref())
+            .unwrap_or("")
+    }
+
+    pub(super) fn stderr(&self) -> &str {
+        self.tool_response
+            .as_ref()
+            .and_then(|r| r.stderr.as_deref())
+            .unwrap_or("")
+    }
+}
 
 /// Extract file_path from hook input JSON.
 ///
 /// Returns `None` if the JSON is invalid or has no `tool_input.file_path`.
+#[cfg(test)]
 pub(super) fn extract_file_path(input: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(input).ok()?;
-    value
-        .get("tool_input")
-        .and_then(|ti| ti.get("file_path"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+    HookEvent::parse(input)?
+        .file_path()
+        .map(str::to_owned)
 }
 
 /// Suppress task-scoped memories from hook injection (§8.3): entries with
@@ -51,9 +262,9 @@ pub(super) fn suppress_task_scoped(
 /// hook-taught "declare task_current to surface yours" flow would be a
 /// no-op under the default plugin install. `None` when the event carries no
 /// session id or nothing fresh is mapped.
-fn session_task_for(input: &str, dir: &Path) -> Option<String> {
-    let session_id = extract_session_id(input)?;
-    engramdb::storage::task_state::current_task_or_recent(dir, &session_id)
+fn session_task_for_event(event: Option<&HookEvent<'_>>, dir: &Path) -> Option<String> {
+    let session_id = event?.session_id()?;
+    engramdb::storage::task_state::current_task_or_recent(dir, session_id)
 }
 
 /// UserPromptSubmit injects this many memories, from a pool of up to
@@ -114,12 +325,14 @@ pub(super) async fn process_hook_input_in(
     store: MemoryStore,
     usage: &UsageSink<'_>,
 ) -> Result<Option<String>> {
-    let file_path = match extract_file_path(input) {
-        Some(fp) => fp,
-        None => return Ok(None),
+    let Some(event) = HookEvent::parse(input) else {
+        return Ok(None);
+    };
+    let Some(file_path) = event.file_path() else {
+        return Ok(None);
     };
 
-    let relative_path = relativize_path(&file_path, dir);
+    let relative_path = relativize_path(file_path, dir);
 
     if let Some(id) = memory_file_id(&relative_path) {
         let note = format!("{MEMORY_FILE_NOTE_PREFIX} (id: {id}). {MEMORY_FILE_NOTE}");
@@ -133,7 +346,7 @@ pub(super) async fn process_hook_input_in(
     // Read once: the engine skips loading these (they keep their place in
     // the pool, so the pool is what it would be without them), and the same
     // set drops them below.
-    let seen = already_shown(input, dir);
+    let seen = already_shown_for_event(Some(&event), dir);
 
     let query = RetrievalQuery {
         mode: RetrievalMode::Rank,
@@ -178,7 +391,7 @@ pub(super) async fn process_hook_input_in(
     // own conventions. Declared loss: in a directory with 5+ scoped memories,
     // ancestor-scoped ones are not re-injected on each edit; SessionStart and
     // `query` still surface them.
-    let current_task = session_task_for(input, dir);
+    let current_task = session_task_for_event(Some(&event), dir);
     let memories = suppress_task_scoped(result.memories, current_task.as_deref());
     // The engine already left these out; kept as the authority.
     let mut memories = drop_seen(memories, &seen);
@@ -206,12 +419,12 @@ pub(super) async fn process_hook_input_in(
         class_order.as_deref(),
         engine.config().hooks.preview_chars,
     );
-    let shown = record_shown(&memories, &context, input, dir);
-    record_injected(
+    let shown = record_shown_for_event(&memories, &context, Some(&event), dir);
+    record_injected_for_event(
         &engine,
         &memories,
         &shown,
-        input,
+        Some(&event),
         Surface::HookPreTool,
         usage,
     );
@@ -334,7 +547,8 @@ pub(super) async fn process_session_start_in(
 
     // Always emit the reflection nudge, even when the store has no memories
     // yet — the agent should still be reminded to capture durable learnings.
-    let current_task = session_task_for(input, dir);
+    let event = HookEvent::parse(input);
+    let current_task = session_task_for_event(event.as_ref(), dir);
     let before = result.memories.len();
     let memories = suppress_task_scoped(result.memories, current_task.as_deref());
     let suppressed = before - memories.len();
@@ -366,13 +580,13 @@ pub(super) async fn process_session_start_in(
     }
     // A new, cleared or compacted context holds nothing the earlier hooks
     // injected: start the record over from what this injection shows.
-    forget_shown(input, dir);
-    let shown = record_shown(&memories, &context, input, dir);
-    record_injected(
+    forget_shown_for_event(event.as_ref(), dir);
+    let shown = record_shown_for_event(&memories, &context, event.as_ref(), dir);
+    record_injected_for_event(
         &engine,
         &memories,
         &shown,
-        input,
+        event.as_ref(),
         Surface::HookSessionStart,
         usage,
     );
@@ -386,12 +600,9 @@ pub(super) async fn process_session_start_in(
 
 /// Extract the `session_id` field every hook event carries.
 pub(super) fn extract_session_id(input: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(input).ok()?;
-    value
-        .get("session_id")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .filter(|s| !s.is_empty())
+    HookEvent::parse(input)?
+        .session_id()
+        .map(str::to_owned)
 }
 
 /// The id a per-conversation record is kept under: the session id, plus the
@@ -399,30 +610,16 @@ pub(super) fn extract_session_id(input: &str) -> Option<String> {
 /// gives a subagent's events the parent's `session_id`, but the subagent's
 /// context holds none of what the parent was shown, so the two must not
 /// share a record.
+#[cfg(test)]
 pub(super) fn extract_context_id(input: &str) -> Option<String> {
-    let session_id = extract_session_id(input)?;
-    let agent_id = serde_json::from_str::<serde_json::Value>(input)
-        .ok()?
-        .get("agent_id")
-        .and_then(|v| v.as_str())
-        .filter(|a| !a.is_empty())
-        .map(str::to_string);
-    Some(match agent_id {
-        Some(agent) => format!("{session_id}_{agent}"),
-        None => session_id,
-    })
-}
-
-/// Drop the memories this session's hooks already injected: the
-/// conversation still holds them, and a repeat is re-read on every later
-/// turn for nothing (see `engramdb::storage::hook_seen`).
-fn drop_already_shown(memories: Vec<ScoredMemory>, input: &str, dir: &Path) -> Vec<ScoredMemory> {
-    drop_seen(memories, &already_shown(input, dir))
+    HookEvent::parse(input)?
+        .context_id()
+        .map(Cow::into_owned)
 }
 
 /// The ids this session's hooks already injected (empty without a session).
-fn already_shown(input: &str, dir: &Path) -> HashSet<String> {
-    match extract_context_id(input) {
+fn already_shown_for_event(event: Option<&HookEvent<'_>>, dir: &Path) -> HashSet<String> {
+    match event.and_then(HookEvent::context_id) {
         Some(session_id) => engramdb::storage::hook_seen::seen_ids(dir, &session_id),
         None => HashSet::new(),
     }
@@ -441,13 +638,23 @@ fn drop_seen(memories: Vec<ScoredMemory>, seen: &HashSet<String>) -> Vec<ScoredM
 /// Record the memories `context` actually rendered (an entry the budget left
 /// out was not shown, so a later hook may still show it), and return their
 /// ids.
-fn record_shown(memories: &[ScoredMemory], context: &str, input: &str, dir: &Path) -> Vec<String> {
-    let ids: Vec<String> = memories
-        .iter()
-        .filter(|sm| context.contains(&format!("id: {}", sm.memory.id)))
-        .map(|sm| sm.memory.id.clone())
-        .collect();
-    let Some(session_id) = extract_context_id(input) else {
+fn record_shown_for_event(
+    memories: &[ScoredMemory],
+    context: &str,
+    event: Option<&HookEvent<'_>>,
+    dir: &Path,
+) -> Vec<String> {
+    let mut needle = String::with_capacity(48);
+    let mut ids = Vec::with_capacity(memories.len());
+    for sm in memories {
+        needle.clear();
+        needle.push_str("id: ");
+        needle.push_str(&sm.memory.id);
+        if context.contains(needle.as_str()) {
+            ids.push(sm.memory.id.clone());
+        }
+    }
+    let Some(session_id) = event.and_then(HookEvent::context_id) else {
         return ids;
     };
     if let Err(e) = engramdb::storage::hook_seen::mark_seen(dir, &session_id, &ids) {
@@ -466,15 +673,15 @@ pub enum UsageSink<'a> {
 }
 
 /// Record `injected` for the memories a hook rendered (`shown`, from
-/// [`record_shown`]): only what fit the budget, never the candidate pool.
+/// [`record_shown_for_event`]): only what fit the budget, never the candidate pool.
 /// Hooks record no other read signal — a `returned` per hook would count the
 /// whole pool on every Read or Edit. `rank` is the position in what was
 /// shown. Gated on `[stats].enabled`.
-fn record_injected(
+fn record_injected_for_event(
     engine: &engramdb::retrieval::engine::RetrievalEngine,
     memories: &[ScoredMemory],
     shown: &[String],
-    input: &str,
+    event: Option<&HookEvent<'_>>,
     surface: Surface,
     usage: &UsageSink<'_>,
 ) {
@@ -482,7 +689,7 @@ fn record_injected(
         return;
     }
     let store = engine.store();
-    let session = extract_session_id(input);
+    let session = event.and_then(HookEvent::session_id);
     let events: Vec<engramdb::ops::usage::MemoryEvent> = memories
         .iter()
         .filter(|sm| shown.contains(&sm.memory.id))
@@ -494,7 +701,7 @@ fn record_injected(
                 engramdb::ops::UsageKind::Injected,
                 surface,
             )
-            .with_session(session.as_deref())
+            .with_session(session)
             .with_rank(i + 1, sm.score)
         })
         .collect();
@@ -507,22 +714,24 @@ fn record_injected(
 }
 
 /// Forget what this session's hooks injected: its context was reset.
-pub(super) fn forget_shown(input: &str, dir: &Path) {
-    if let Some(session_id) = extract_context_id(input) {
+fn forget_shown_for_event(event: Option<&HookEvent<'_>>, dir: &Path) {
+    if let Some(session_id) = event.and_then(HookEvent::context_id) {
         if let Err(e) = engramdb::storage::hook_seen::clear_seen(dir, &session_id) {
             tracing::debug!("hook record clear failed (non-fatal): {e}");
         }
     }
 }
 
+/// Forget what this session's hooks injected: its context was reset.
+pub(super) fn forget_shown(input: &str, dir: &Path) {
+    let event = HookEvent::parse(input);
+    forget_shown_for_event(event.as_ref(), dir);
+}
+
 /// Extract the submitted prompt text from a UserPromptSubmit event.
+#[cfg(test)]
 pub(super) fn extract_prompt(input: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(input).ok()?;
-    value
-        .get("prompt")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .filter(|s| !s.trim().is_empty())
+    HookEvent::parse(input)?.prompt().map(str::to_owned)
 }
 
 /// Where the UserPromptSubmit hook gets an embedding model for the situation
@@ -629,13 +838,13 @@ pub(super) async fn prompt_situation(
 /// the transcript the event names, starting at a word boundary. `None` when
 /// disabled (`0`), when the event has no transcript, or when the transcript
 /// holds no assistant text near its end.
-fn previous_message_tail(input: &str, max_chars: usize) -> Option<String> {
+fn previous_message_tail(event: &HookEvent<'_>, max_chars: usize) -> Option<String> {
     use engramdb::storage::transcripts::{last_assistant_text, LAST_ASSISTANT_TAIL_BYTES};
     if max_chars == 0 {
         return None;
     }
-    let path = extract_transcript_path(input)?;
-    let text = last_assistant_text(Path::new(&path), LAST_ASSISTANT_TAIL_BYTES)?;
+    let path = event.transcript_path()?;
+    let text = last_assistant_text(Path::new(path), LAST_ASSISTANT_TAIL_BYTES)?;
     Some(text_tail(&text, max_chars).to_string())
 }
 
@@ -693,10 +902,13 @@ pub(super) async fn process_user_prompt_submit_in(
     stores: &StoreSource<'_>,
     usage: &UsageSink<'_>,
 ) -> Result<Option<String>> {
-    let prompt = match extract_prompt(input) {
-        Some(p) => p,
-        None => return Ok(None),
+    let Some(event) = HookEvent::parse(input) else {
+        return Ok(None);
     };
+    let Some(prompt_str) = event.prompt() else {
+        return Ok(None);
+    };
+    let prompt = prompt_str.to_owned();
 
     let store = match stores.open(dir).await {
         Ok(s) => s,
@@ -709,7 +921,7 @@ pub(super) async fn process_user_prompt_submit_in(
     let engine = engramdb::ops::build_engine_without_providers(store, &config_path).await;
 
     let situation = prompt_situation(&prompt, engine.config(), model).await;
-    let previous = previous_message_tail(input, engine.config().hooks.previous_message_chars);
+    let previous = previous_message_tail(&event, engine.config().hooks.previous_message_chars);
     let query = RetrievalQuery {
         mode: RetrievalMode::Filter,
         query: Some(prompt),
@@ -725,15 +937,15 @@ pub(super) async fn process_user_prompt_submit_in(
         ..Default::default()
     };
 
-    let current_task = session_task_for(input, dir);
+    let current_task = session_task_for_event(Some(&event), dir);
+    let seen = already_shown_for_event(Some(&event), dir);
     // Task-scoped and already-shown memories are dropped from each result set
     // before the slots are counted, so a prompt whose matches were all shown
     // earlier in the session still gets the previous message's matches.
     let visible = |memories: Vec<ScoredMemory>| {
-        drop_already_shown(
+        drop_seen(
             suppress_task_scoped(memories, current_task.as_deref()),
-            input,
-            dir,
+            &seen,
         )
     };
     let mut memories = match engramdb::ops::query_memories(&engine, &query).await {
@@ -777,12 +989,12 @@ pub(super) async fn process_user_prompt_submit_in(
         class_order.as_deref(),
         engine.config().hooks.preview_chars,
     );
-    let shown = record_shown(&memories, &context, input, dir);
-    record_injected(
+    let shown = record_shown_for_event(&memories, &context, Some(&event), dir);
+    record_injected_for_event(
         &engine,
         &memories,
         &shown,
-        input,
+        Some(&event),
         Surface::HookPrompt,
         usage,
     );
@@ -805,28 +1017,28 @@ pub(super) async fn process_post_tool_use_in(
     dir: &Path,
     stores: &StoreSource<'_>,
 ) -> Result<Option<String>> {
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(input) {
-        if value.get("tool_name").and_then(|v| v.as_str()) == Some("Bash") {
-            return Ok(process_bash_retry(&value, dir));
-        }
-        // An edit between a failed command and its next success means the fix
-        // was a code change (the normal red-green loop), not an undocumented
-        // cause worth saving: settle the pending failures.
-        if let Some(context_id) = extract_context_id(input) {
-            if let Err(e) = engramdb::storage::bash_retry::settle_pending(dir, &context_id) {
-                tracing::debug!("retry record settle failed (non-fatal): {e}");
-            }
+    let Some(event) = HookEvent::parse(input) else {
+        return Ok(None);
+    };
+    if event.tool_name() == Some("Bash") {
+        return Ok(process_bash_retry_event(&event, dir));
+    }
+    // An edit between a failed command and its next success means the fix
+    // was a code change (the normal red-green loop), not an undocumented
+    // cause worth saving: settle the pending failures.
+    if let Some(context_id) = event.context_id() {
+        if let Err(e) = engramdb::storage::bash_retry::settle_pending(dir, &context_id) {
+            tracing::debug!("retry record settle failed (non-fatal): {e}");
         }
     }
-    let file_path = match extract_file_path(input) {
-        Some(fp) => fp,
-        None => return Ok(None),
+    let Some(file_path) = event.file_path() else {
+        return Ok(None);
     };
-    if let Some(name) = auto_memory_note_name(input, &file_path, dir) {
+    if let Some(name) = auto_memory_note_name(&event, file_path, dir) {
         let context = format!("{AUTO_MEMORY_NOTE_PREFIX} ({name}). {AUTO_MEMORY_NOTE}");
         return Ok(Some(build_hook_response("PostToolUse", &context)?));
     }
-    let relative_path = relativize_path(&file_path, dir);
+    let relative_path = relativize_path(file_path, dir);
     if relative_path.is_empty() {
         return Ok(None);
     }
@@ -898,7 +1110,10 @@ async fn session_end(
     registry: &dyn RegistryBackend,
     stores: &StoreSource<'_>,
 ) -> Result<()> {
-    let Some(session_id) = extract_session_id(input) else {
+    let Some(event) = HookEvent::parse(input) else {
+        return Ok(());
+    };
+    let Some(session_id) = event.session_id() else {
         return Ok(());
     };
 
@@ -918,13 +1133,13 @@ async fn session_end(
         return Ok(());
     }
 
-    forget_shown(input, dir);
+    forget_shown_for_event(Some(&event), dir);
     engramdb::storage::hook_seen::prune_stale(dir);
-    if let Err(e) = engramdb::storage::bash_retry::clear(dir, &session_id) {
+    if let Err(e) = engramdb::storage::bash_retry::clear(dir, session_id) {
         tracing::debug!("SessionEnd retry record clear failed (non-fatal): {e}");
     }
     engramdb::storage::bash_retry::prune_stale(dir);
-    let ended_task = match engramdb::storage::task_state::clear_session_task(dir, &session_id) {
+    let ended_task = match engramdb::storage::task_state::clear_session_task(dir, session_id) {
         Ok(t) => t,
         Err(e) => {
             tracing::debug!("SessionEnd mapping clear failed (non-fatal): {e}");
@@ -955,8 +1170,8 @@ async fn session_end(
     // happened. Bounded by `archive_max_transcript_bytes` as well.
     engramdb::ops::archive_session_end(
         dir,
-        &session_id,
-        extract_transcript_path(input).map(std::path::PathBuf::from),
+        session_id,
+        event.transcript_path().map(std::path::PathBuf::from),
         registry,
     )
     .await;
@@ -978,25 +1193,15 @@ it in EngramDB so every session and teammate gets it; keep auto-memory for perso
 /// memory-tool-use eval measured that in 16 of 24 Sonnet runs. Only a
 /// project with an EngramDB store gets the note, the index file itself is
 /// skipped, and paths are compared canonicalized, never textually.
-fn auto_memory_note_name(input: &str, file_path: &str, dir: &Path) -> Option<String> {
+fn auto_memory_note_name(event: &HookEvent<'_>, file_path: &str, dir: &Path) -> Option<String> {
     if !dir.join(".engramdb").is_dir() {
         return None;
     }
-    let transcript = extract_transcript_path(input)?;
-    let memory_dir = std::fs::canonicalize(Path::new(&transcript).parent()?.join("memory")).ok()?;
+    let transcript = event.transcript_path()?;
+    let memory_dir = std::fs::canonicalize(Path::new(transcript).parent()?.join("memory")).ok()?;
     let file = std::fs::canonicalize(file_path).ok()?;
     let name = file.file_name()?.to_str()?.to_string();
     (file.starts_with(&memory_dir) && name.ends_with(".md") && name != "MEMORY.md").then_some(name)
-}
-
-/// Extract `transcript_path`, which every hook event carries.
-fn extract_transcript_path(input: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(input).ok()?;
-    value
-        .get("transcript_path")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .filter(|s| !s.is_empty())
 }
 
 /// Static PreCompact reminder (§8.5.4): context loss is a memory system's

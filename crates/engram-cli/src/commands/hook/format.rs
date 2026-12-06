@@ -27,11 +27,12 @@ fn source_marker(m: &engramdb::types::Memory) -> String {
 /// millisecond timestamp, so two memories created in one millisecond share it.
 fn id_marker(m: &engramdb::types::Memory) -> Option<&str> {
     let id = m.id.as_str();
-    let safe = !id.is_empty()
-        && id.len() <= 64
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let bytes = id.as_bytes();
+    let safe = !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     safe.then_some(id)
 }
 

@@ -207,55 +207,46 @@ pub(super) fn command_keys(command: &str) -> Vec<String> {
 /// Whether a Bash result that Claude Code reported as a success actually
 /// failed: only for a pipeline (whose exit status is the last stage's) with
 /// unmistakable failure output.
-fn masked_failure(command: &str, value: &serde_json::Value) -> bool {
+fn masked_failure_streams(command: &str, stdout: &str, stderr: &str) -> bool {
     if !command.contains('|') {
         return false;
     }
-    let response = value.get("tool_response");
-    let text = |field: &str| {
-        response
-            .and_then(|r| r.get(field))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-    };
-    let output = format!("{}\n{}", text("stdout"), text("stderr"));
     MASKED_FAILURE_SIGNS
         .iter()
-        .any(|sign| output.contains(sign))
+        .any(|sign| stdout.contains(sign) || stderr.contains(sign))
 }
 
 /// The Bash half of the PostToolUse hook (and all of PostToolUseFailure):
 /// record a failed command, and when a later run of the same command
 /// succeeds, prompt once to save what it took. Returns the hook response, if
 /// any. Every error is swallowed: this is advice, never a blocker.
-pub(super) fn process_bash_retry(value: &serde_json::Value, dir: &Path) -> Option<String> {
+pub(super) fn process_bash_retry_event(event: &HookEvent<'_>, dir: &Path) -> Option<String> {
     // This writes state, so it bails for a directory that was never `init`ed,
     // like SessionEnd (the plugin registers hooks machine-wide).
     let project_dir = engramdb::storage::paths::project_dir(dir);
     if !project_dir.join("manifest.toml").exists() && !project_dir.join("memories").is_dir() {
         return None;
     }
-    let session_id = &extract_context_id(&value.to_string())?;
-    let command = value.get("tool_input")?.get("command")?.as_str()?;
+    let session_id = event.context_id()?;
+    let command = event.command()?;
     let keys = command_keys(command);
     if keys.is_empty() {
         return None;
     }
-    let failed = value.get("hook_event_name").and_then(|v| v.as_str())
-        == Some("PostToolUseFailure")
-        || masked_failure(command, value);
+    let failed = event.hook_event_name() == Some("PostToolUseFailure")
+        || masked_failure_streams(command, event.stdout(), event.stderr());
     if failed {
-        if let Err(e) = engramdb::storage::bash_retry::record_failure(dir, session_id, &keys) {
+        if let Err(e) = engramdb::storage::bash_retry::record_failure(dir, &session_id, &keys) {
             tracing::debug!("retry record write failed (non-fatal): {e}");
         }
         return None;
     }
-    let pending = engramdb::storage::bash_retry::pending_failures(dir, session_id);
+    let pending = engramdb::storage::bash_retry::pending_failures(dir, &session_id);
     let fixed: Vec<String> = keys.into_iter().filter(|k| pending.contains(k)).collect();
     if fixed.is_empty() {
         return None;
     }
-    if let Err(e) = engramdb::storage::bash_retry::mark_prompted(dir, session_id, &fixed) {
+    if let Err(e) = engramdb::storage::bash_retry::mark_prompted(dir, &session_id, &fixed) {
         // Without the record the prompt would repeat on every later success.
         tracing::debug!("retry record write failed, not prompting: {e}");
         return None;
@@ -270,4 +261,11 @@ pub(super) fn process_bash_retry(value: &serde_json::Value, dir: &Path) -> Optio
         &format!("{RETRY_NOTE_PREFIX} {names} {RETRY_NOTE}"),
     )
     .ok()
+}
+
+#[cfg(test)]
+pub(super) fn process_bash_retry(value: &serde_json::Value, dir: &Path) -> Option<String> {
+    let raw = value.to_string();
+    let event = HookEvent::parse(&raw)?;
+    process_bash_retry_event(&event, dir)
 }
