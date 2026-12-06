@@ -92,8 +92,6 @@ pub fn pack(rad: &[f64], aff: Option<&[f64]>, aspect: f64, pad: f64) -> Vec<f64>
     if m <= 1 {
         return out;
     }
-    let gx = aspect;
-    let gy = 1.0 / aspect;
     if m > PACK_MAX {
         let mut c = 1.0f64;
         let mut sn = 0.0f64;
@@ -112,9 +110,41 @@ pub fn pack(rad: &[f64], aff: Option<&[f64]>, aspect: f64, pad: f64) -> Vec<f64>
         }
         return out;
     }
+    dispatch!(Level::new(), simd => pack_kernel(simd, rad, aff, aspect, pad, &mut out));
+    out
+}
+
+#[inline(always)]
+fn pack_kernel<S: Simd>(
+    simd: S,
+    rad: &[f64],
+    aff: Option<&[f64]>,
+    aspect: f64,
+    pad: f64,
+    out: &mut [f64],
+) {
+    let m = rad.len();
+    let gx = aspect;
+    let gy = 1.0 / aspect;
+    let ws = S::f64s::LEN;
+
     let mut placed = vec![false; m];
     let mut to_placed = vec![0.0f64; m];
-    let mut order: Vec<usize> = vec![0];
+    let mut order: Vec<usize> = Vec::with_capacity(m);
+    // Placed discs stored in `order` order as contiguous SoA for SIMD collision checks.
+    let mut ox: Vec<f64> = Vec::with_capacity(m);
+    let mut oy: Vec<f64> = Vec::with_capacity(m);
+    let mut orad: Vec<f64> = Vec::with_capacity(m);
+    let mut min_d2: Vec<f64> = Vec::with_capacity(m);
+    let mut nz_pos: Vec<usize> = Vec::with_capacity(m);
+    let mut nz_w: Vec<f64> = Vec::with_capacity(m);
+    let mut anchors: Vec<usize> = Vec::with_capacity(36);
+    let mut rel: Vec<usize> = Vec::with_capacity(m);
+
+    order.push(0);
+    ox.push(0.0);
+    oy.push(0.0);
+    orad.push(rad[0]);
     placed[0] = true;
     if let Some(aff) = aff {
         for (j, tp) in to_placed.iter_mut().enumerate() {
@@ -129,24 +159,40 @@ pub fn pack(rad: &[f64], aff: Option<&[f64]>, aspect: f64, pad: f64) -> Vec<f64>
             }
         }
         let j = j.expect("an unplaced disc");
+        let n_ord = order.len();
         let mut total = 0.0f64;
+        nz_pos.clear();
+        nz_w.clear();
         if let Some(aff) = aff {
-            for &q in &order {
-                total += aff[j * m + q];
+            let row = j * m;
+            for (k, &q) in order.iter().enumerate() {
+                let w = aff[row + q];
+                total += w;
+                if w != 0.0 {
+                    nz_pos.push(k);
+                    nz_w.push(w);
+                }
             }
         }
+        min_d2.clear();
+        for k in 0..n_ord {
+            let min = orad[k] + rad[j] + pad - 1e-6;
+            min_d2.push(min * min);
+        }
+
         let mut best = f64::INFINITY;
         let mut bx = 0.0;
         let mut by = 0.0;
-        let mut anchors: Vec<usize> = order.clone();
-        if order.len() > 36 {
-            anchors = order[order.len() - 24..].to_vec();
+        anchors.clear();
+        if n_ord > 36 {
+            anchors.extend_from_slice(&order[n_ord - 24..]);
             if let Some(aff) = aff {
-                let mut rel: Vec<usize> = order[..order.len() - 24]
-                    .iter()
-                    .copied()
-                    .filter(|&q| aff[j * m + q] > 0.0)
-                    .collect();
+                rel.clear();
+                for &q in &order[..n_ord - 24] {
+                    if aff[j * m + q] > 0.0 {
+                        rel.push(q);
+                    }
+                }
                 rel.sort_by(|&p, &q| {
                     let d = aff[j * m + q] - aff[j * m + p];
                     if d != 0.0 && !d.is_nan() {
@@ -155,34 +201,54 @@ pub fn pack(rad: &[f64], aff: Option<&[f64]>, aspect: f64, pad: f64) -> Vec<f64>
                         p.cmp(&q)
                     }
                 });
-                anchors.extend(rel.into_iter().take(12));
+                anchors.extend(rel.iter().copied().take(12));
             }
+        } else {
+            anchors.extend_from_slice(&order);
         }
         for &p in &anchors {
             let reach = rad[p] + rad[j] + pad;
+            let px = out[2 * p];
+            let py = out[2 * p + 1];
             for &(dx, dy) in &DIRS {
-                let cx = out[2 * p] + dx * reach;
-                let cy = out[2 * p + 1] + dy * reach;
+                let cx = px + dx * reach;
+                let cy = py + dy * reach;
+                let v_cx = S::f64s::splat(simd, cx);
+                let v_cy = S::f64s::splat(simd, cy);
                 let mut ok = true;
-                let mut cost = 0.0f64;
-                for &q in &order {
-                    let ex = cx - out[2 * q];
-                    let ey = cy - out[2 * q + 1];
+                let mut k = 0;
+                while k + ws <= n_ord {
+                    let ex = v_cx - S::f64s::from_slice(simd, &ox[k..k + ws]);
+                    let ey = v_cy - S::f64s::from_slice(simd, &oy[k..k + ws]);
                     let d2 = ex * ex + ey * ey;
-                    let min = rad[q] + rad[j] + pad - 1e-6;
-                    if d2 < min * min {
+                    let md2 = S::f64s::from_slice(simd, &min_d2[k..k + ws]);
+                    if d2.simd_lt(md2).any_true() {
                         ok = false;
                         break;
                     }
-                    if total > 0.0 {
-                        let w = aff.expect("total > 0 needs affinities")[j * m + q];
-                        if w != 0.0 {
-                            cost += (w / total) * d2.sqrt();
+                    k += ws;
+                }
+                if ok {
+                    while k < n_ord {
+                        let ex = cx - ox[k];
+                        let ey = cy - oy[k];
+                        if ex * ex + ey * ey < min_d2[k] {
+                            ok = false;
+                            break;
                         }
+                        k += 1;
                     }
                 }
                 if !ok {
                     continue;
+                }
+                let mut cost = 0.0f64;
+                if total > 0.0 {
+                    for (&pos, &w) in nz_pos.iter().zip(&nz_w) {
+                        let ex = cx - ox[pos];
+                        let ey = cy - oy[pos];
+                        cost += (w / total) * (ex * ex + ey * ey).sqrt();
+                    }
                 }
                 cost += (cx * cx * gx + cy * cy * gy).sqrt();
                 if cost < best - 1e-9 {
@@ -196,13 +262,15 @@ pub fn pack(rad: &[f64], aff: Option<&[f64]>, aspect: f64, pad: f64) -> Vec<f64>
         out[2 * j + 1] = by;
         placed[j] = true;
         order.push(j);
+        ox.push(bx);
+        oy.push(by);
+        orad.push(rad[j]);
         if let Some(aff) = aff {
             for (q, tp) in to_placed.iter_mut().enumerate() {
                 *tp += aff[q * m + j];
             }
         }
     }
-    out
 }
 
 fn sunflower(ids: &[usize], x: &mut [f64], y: &mut [f64], cx: f64, cy: f64, sp: f64) {
@@ -652,6 +720,8 @@ fn separate(x: &mut [f64], y: &mut [f64], r: &[f64], gap: f64) {
     let cell = max_r * 2.0 + gap;
     let mut cell_of = vec![0usize; n];
     let mut items = vec![0usize; n];
+    let mut start: Vec<usize> = Vec::new();
+    let mut fill: Vec<usize> = Vec::new();
     for _pass in 0..30 {
         let (mut x0, mut y0) = (f64::INFINITY, f64::INFINITY);
         let (mut x1, mut y1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -671,20 +741,26 @@ fn separate(x: &mut [f64], y: &mut [f64], r: &[f64], gap: f64) {
         }
         let gw = (GRID_MAX * 4).min(((x1 - x0) / cell).floor() as usize + 1);
         let gh = (GRID_MAX * 4).min(((y1 - y0) / cell).floor() as usize + 1);
-        let mut start = vec![0usize; gw * gh + 1];
+        let cells = gw * gh;
+        if start.len() < cells + 1 {
+            start.resize(cells + 1, 0);
+            fill.resize(cells, 0);
+        }
+        start[..=cells].fill(0);
         for i in 0..n {
             let c = (gh - 1).min(((y[i] - y0) / cell).floor() as usize) * gw
                 + (gw - 1).min(((x[i] - x0) / cell).floor() as usize);
             cell_of[i] = c;
             start[c + 1] += 1;
         }
-        for c in 0..gw * gh {
+        for c in 0..cells {
             start[c + 1] += start[c];
+            fill[c] = start[c];
         }
-        let mut fill = start[..gw * gh].to_vec();
         for i in 0..n {
-            items[fill[cell_of[i]]] = i;
-            fill[cell_of[i]] += 1;
+            let c = cell_of[i];
+            items[fill[c]] = i;
+            fill[c] += 1;
         }
         let mut moved = 0usize;
         for i in 0..n {
@@ -708,8 +784,12 @@ fn separate(x: &mut [f64], y: &mut [f64], r: &[f64], gap: f64) {
                         }
                         let mut dx = x[j] - x[i];
                         let mut dy = y[j] - y[i];
-                        let mut d = (dx * dx + dy * dy).sqrt();
                         let min = r[i] + r[j] + gap;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 > min * min * (1.0 + 1e-12) {
+                            continue;
+                        }
+                        let mut d = d2.sqrt();
                         if d >= min {
                             continue;
                         }
@@ -801,38 +881,45 @@ fn place_scope_names(
     let hits = |b: &Rect, o: &Rect| {
         b.x0 < o.x1 + 6.0 && o.x0 - 6.0 < b.x1 && b.y0 < o.y1 + 4.0 && o.y0 - 4.0 < b.y1
     };
-    let span = |b: &Rect| {
+    let mut taken: HashMap<u64, Vec<Rect>> = HashMap::new();
+    let take = |taken: &mut HashMap<u64, Vec<Rect>>, b: Rect| {
         let cx0 = ((b.x0 - 6.0) / cell).floor();
         let cx1 = ((b.x1 + 6.0) / cell).floor();
         let cy0 = ((b.y0 - 4.0) / cell).floor();
         let cy1 = ((b.y1 + 4.0) / cell).floor();
-        let mut keys = Vec::new();
         let mut cx = cx0;
         while cx <= cx1 {
             let mut cy = cy0;
             while cy <= cy1 {
-                keys.push(fkey(cx * 65536.0 + cy));
+                taken.entry(fkey(cx * 65536.0 + cy)).or_default().push(b);
                 cy += 1.0;
             }
             cx += 1.0;
-        }
-        keys
-    };
-    let mut taken: HashMap<u64, Vec<Rect>> = HashMap::new();
-    let take = |taken: &mut HashMap<u64, Vec<Rect>>, b: Rect| {
-        for key in span(&b) {
-            taken.entry(key).or_default().push(b);
         }
     };
     for b in avoid {
         take(&mut taken, *b);
     }
     let on_name = |taken: &HashMap<u64, Vec<Rect>>, b: &Rect| {
-        span(b).into_iter().any(|key| {
-            taken
-                .get(&key)
-                .is_some_and(|list| list.iter().any(|o| hits(b, o)))
-        })
+        let cx0 = ((b.x0 - 6.0) / cell).floor();
+        let cx1 = ((b.x1 + 6.0) / cell).floor();
+        let cy0 = ((b.y0 - 4.0) / cell).floor();
+        let cy1 = ((b.y1 + 4.0) / cell).floor();
+        let mut cx = cx0;
+        while cx <= cx1 {
+            let mut cy = cy0;
+            while cy <= cy1 {
+                if taken
+                    .get(&fkey(cx * 65536.0 + cy))
+                    .is_some_and(|list| list.iter().any(|o| hits(b, o)))
+                {
+                    return true;
+                }
+                cy += 1.0;
+            }
+            cx += 1.0;
+        }
+        false
     };
     for t in tops {
         if t.key.is_empty() {
@@ -917,24 +1004,27 @@ fn place_scope_names(
     Placed { names: out, boxes }
 }
 
-/// `Math.sign`, with NaN read as 0 (a NaN product is never `< 0` either).
-fn sign(v: f64) -> f64 {
-    if v > 0.0 {
-        1.0
-    } else if v < 0.0 {
-        -1.0
-    } else {
-        0.0
-    }
+/// Branchless orientation sign (`+1`, `-1`, or `0` for `0.0`/`NaN`).
+#[inline]
+fn sign_i32(v: f64) -> i32 {
+    i32::from(v > 0.0) - i32::from(v < 0.0)
 }
 
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn crosses(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, dx: f64, dy: f64) -> bool {
-    let o = |px: f64, py: f64, qx: f64, qy: f64, rx: f64, ry: f64| {
-        sign((qx - px) * (ry - py) - (qy - py) * (rx - px))
-    };
-    o(ax, ay, bx, by, cx, cy) * o(ax, ay, bx, by, dx, dy) < 0.0
-        && o(cx, cy, dx, dy, ax, ay) * o(cx, cy, dx, dy, bx, by) < 0.0
+    let abx = bx - ax;
+    let aby = by - ay;
+    let o1 = sign_i32(abx * (cy - ay) - aby * (cx - ax));
+    let o2 = sign_i32(abx * (dy - ay) - aby * (dx - ax));
+    if o1 * o2 >= 0 {
+        return false;
+    }
+    let cdx = dx - cx;
+    let cdy = dy - cy;
+    let o3 = sign_i32(cdx * (ay - cy) - cdy * (ax - cx));
+    let o4 = sign_i32(cdx * (by - cy) - cdy * (bx - cx));
+    o3 * o4 < 0
 }
 
 /// The label nudge's test (`nudgeTest` in the JS; its docs say why).
@@ -955,28 +1045,24 @@ struct NudgeTest {
 }
 
 impl NudgeTest {
-    fn cells_of(&self, ax: f64, ay: f64, bx: f64, by: f64) -> Vec<u64> {
+    fn file(&mut self, k: usize, pos: &[f64]) {
+        let (a, b) = self.segs[k];
+        let (ax, ay, bx, by) = (pos[2 * a], pos[2 * a + 1], pos[2 * b], pos[2 * b + 1]);
         let cx0 = (ax.min(bx) / self.cell).floor();
         let cx1 = (ax.max(bx) / self.cell).floor();
         let cy0 = (ay.min(by) / self.cell).floor();
         let cy1 = (ay.max(by) / self.cell).floor();
-        let mut out = Vec::new();
         let mut cx = cx0;
         while cx <= cx1 {
             let mut cy = cy0;
             while cy <= cy1 {
-                out.push(fkey(cx * 65536.0 + cy));
+                self.grid
+                    .entry(fkey(cx * 65536.0 + cy))
+                    .or_default()
+                    .push(k);
                 cy += 1.0;
             }
             cx += 1.0;
-        }
-        out
-    }
-
-    fn file(&mut self, k: usize, pos: &[f64]) {
-        let (a, b) = self.segs[k];
-        for key in self.cells_of(pos[2 * a], pos[2 * a + 1], pos[2 * b], pos[2 * b + 1]) {
-            self.grid.entry(key).or_default().push(k);
         }
     }
 
@@ -987,33 +1073,43 @@ impl NudgeTest {
             let jx = pos[2 * j];
             let jy = pos[2 * j + 1];
             self.query += 1;
-            for key in self.cells_of(x, y, jx, jy) {
-                let Some(list) = self.grid.get(&key) else {
-                    continue;
-                };
-                for &k in list {
-                    if self.stamp[k] == self.query {
-                        continue;
+            let cx0 = (x.min(jx) / self.cell).floor();
+            let cx1 = (x.max(jx) / self.cell).floor();
+            let cy0 = (y.min(jy) / self.cell).floor();
+            let cy1 = (y.max(jy) / self.cell).floor();
+            let mut cx = cx0;
+            while cx <= cx1 {
+                let mut cy = cy0;
+                while cy <= cy1 {
+                    let key = fkey(cx * 65536.0 + cy);
+                    if let Some(list) = self.grid.get(&key) {
+                        for &k in list {
+                            if self.stamp[k] == self.query {
+                                continue;
+                            }
+                            self.stamp[k] = self.query;
+                            let (a, b) = self.segs[k];
+                            if a == i || b == i || a == j || b == j {
+                                continue;
+                            }
+                            self.work += 1;
+                            if crosses(
+                                x,
+                                y,
+                                jx,
+                                jy,
+                                pos[2 * a],
+                                pos[2 * a + 1],
+                                pos[2 * b],
+                                pos[2 * b + 1],
+                            ) {
+                                c += 1;
+                            }
+                        }
                     }
-                    self.stamp[k] = self.query;
-                    let (a, b) = self.segs[k];
-                    if a == i || b == i || a == j || b == j {
-                        continue;
-                    }
-                    self.work += 1;
-                    if crosses(
-                        x,
-                        y,
-                        jx,
-                        jy,
-                        pos[2 * a],
-                        pos[2 * a + 1],
-                        pos[2 * b],
-                        pos[2 * b + 1],
-                    ) {
-                        c += 1;
-                    }
+                    cy += 1.0;
                 }
+                cx += 1.0;
             }
         }
         c
