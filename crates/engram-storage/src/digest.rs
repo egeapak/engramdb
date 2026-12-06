@@ -63,25 +63,39 @@ impl FileDigest {
     /// drifted, which is the correct conservative direction.
     pub fn of(bytes: &[u8]) -> Self {
         let len = bytes.len() as u64;
-        let sha256 = match std::str::from_utf8(bytes) {
-            Ok(text) => hex_sha256(normalize_line_endings(text).as_bytes()),
+        let sha256 = match simdutf8::basic::from_utf8(bytes) {
+            Ok(text) => hash_normalized_str(text),
             Err(_) => hex_sha256(bytes),
         };
         Self { sha256, len }
     }
 }
 
-/// Strip CRLF terminators when — and only when — the file is CRLF-terminated as
-/// a whole, mirroring the parser's decision exactly.
-///
-/// Returns a borrowed `Cow` for the overwhelmingly common LF case, so the
-/// normalization costs nothing on the platform that does not need it.
-fn normalize_line_endings(text: &str) -> std::borrow::Cow<'_, str> {
-    if crate::memory_file::is_crlf_terminated(text) {
-        std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
-    } else {
-        std::borrow::Cow::Borrowed(text)
+/// Stream-hash `text`, stripping CRLF terminators when — and only when — the
+/// file is CRLF-terminated as a whole, mirroring the parser's decision without
+/// allocating a normalized copy.
+fn hash_normalized_str(text: &str) -> String {
+    if !crate::memory_file::is_crlf_terminated(text) {
+        return hex_sha256(text.as_bytes());
     }
+    let mut hasher = Sha256::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = memchr::memchr(b'\n', &bytes[start..]) {
+        let nl = start + rel;
+        let line_end = if nl > start && bytes[nl - 1] == b'\r' {
+            nl - 1
+        } else {
+            nl
+        };
+        hasher.update(&bytes[start..line_end]);
+        hasher.update(b"\n");
+        start = nl + 1;
+    }
+    if start < bytes.len() {
+        hasher.update(&bytes[start..]);
+    }
+    engram_types::hex::lower_hex(&hasher.finalize())
 }
 
 /// Lowercase hex of a SHA-256.

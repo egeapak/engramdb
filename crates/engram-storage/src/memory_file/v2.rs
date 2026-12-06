@@ -170,7 +170,7 @@ impl MemoryWriter for V2Writer {
 // Implementation
 // ---------------------------------------------------------------------------
 
-fn parse_v2(
+pub(super) fn parse_v2(
     frontmatter: &str,
     body: &str,
     fallback_created: &dyn Fn() -> Option<chrono::DateTime<Utc>>,
@@ -604,7 +604,48 @@ fn extract_bold_field(body: &str, field: &str) -> Option<String> {
 /// content merely *mentions* the marker, where an error would make an
 /// ordinary old file unreadable.
 fn parse_hidden_meta(body: &str) -> Result<HiddenMeta> {
-    let lines: Vec<&str> = body.lines().collect();
+    let bytes = body.as_bytes();
+    // Walk lines backward using SIMD `memrchr(b'\n')` to find both the last
+    // `## Provenance` heading and the last `<!-- engramdb` opening marker
+    // without allocating a `Vec<&str>` of every line in the file.
+    let mut last_prov_start: Option<usize> = None;
+    let mut last_open: Option<(usize, usize)> = None; // (line_start, next_line_start)
+    let mut end = bytes.len();
+    if end > 0 && bytes[end - 1] == b'\n' {
+        end -= 1;
+    }
+    let mut pos = end;
+    while pos > 0 || (end == 0 && last_prov_start.is_none() && last_open.is_none()) {
+        let (line_start, next_pos) = match memchr::memrchr(b'\n', &bytes[..pos]) {
+            Some(nl) => (nl + 1, nl),
+            None => (0, 0),
+        };
+        let line_end = if pos > line_start && bytes[pos - 1] == b'\r' {
+            pos - 1
+        } else {
+            pos
+        };
+        let line = &body[line_start..line_end];
+        let trimmed = line.trim_end();
+        if last_open.is_none() && trimmed == HIDDEN_META_START {
+            let after_open = if pos < bytes.len() && bytes[pos] == b'\n' {
+                pos + 1
+            } else {
+                bytes.len()
+            };
+            last_open = Some((line_start, after_open));
+        }
+        if last_prov_start.is_none() && trimmed == "## Provenance" {
+            last_prov_start = Some(line_start);
+        }
+        if last_prov_start.is_some() && last_open.is_some() {
+            break;
+        }
+        if line_start == 0 {
+            break;
+        }
+        pos = next_pos;
+    }
 
     // Conflict markers in the trailer. Everything after the last
     // `## Provenance` heading is writer-emitted single-line fields plus the
@@ -614,42 +655,54 @@ fn parse_hidden_meta(body: &str) -> Result<HiddenMeta> {
     // Without a provenance section (a hand-written file), only the block
     // itself is checked: a setext heading underline (`=======`) in content is
     // ordinary markdown.
-    let trailer_start = lines
-        .iter()
-        .rposition(|l| l.trim_end() == "## Provenance")
-        .or_else(|| {
-            lines
-                .iter()
-                .rposition(|l| l.trim_end() == HIDDEN_META_START)
-        })
-        .unwrap_or(lines.len());
-    if let Some(marker) = lines[trailer_start..]
-        .iter()
-        .find(|l| is_conflict_marker(l))
-    {
-        return Err(StorageError::InvalidFormat(format!(
-            "unresolved merge conflict in the engramdb metadata block (line {:?}); \
-             resolve it in the file, then run `engramdb reindex`",
-            marker.trim_end()
-        )));
+    let trailer_start = last_prov_start
+        .or(last_open.map(|(s, _)| s))
+        .unwrap_or(body.len());
+    for line in body[trailer_start..].lines() {
+        if is_conflict_marker(line) {
+            return Err(StorageError::InvalidFormat(format!(
+                "unresolved merge conflict in the engramdb metadata block (line {:?}); \
+                 resolve it in the file, then run `engramdb reindex`",
+                line.trim_end()
+            )));
+        }
     }
 
-    if let Some(start) = lines
-        .iter()
-        .rposition(|line| line.trim_end() == HIDDEN_META_START)
-    {
-        let Some(len) = lines[start + 1..]
-            .iter()
-            .position(|line| line.trim_end() == HIDDEN_META_END)
-        else {
+    if let Some((_, after_open)) = last_open {
+        let mut cursor = after_open;
+        let mut close_start: Option<usize> = None;
+        while cursor < bytes.len() {
+            let next_nl = memchr::memchr(b'\n', &bytes[cursor..]).map(|o| cursor + o);
+            let raw_end = next_nl.unwrap_or(bytes.len());
+            let line_end = if raw_end > cursor && bytes[raw_end - 1] == b'\r' {
+                raw_end - 1
+            } else {
+                raw_end
+            };
+            if body[cursor..line_end].trim_end() == HIDDEN_META_END {
+                close_start = Some(cursor);
+                break;
+            }
+            cursor = match next_nl {
+                Some(nl) => nl + 1,
+                None => bytes.len(),
+            };
+        }
+        let Some(close_start) = close_start else {
             return Err(StorageError::InvalidFormat(
                 "the engramdb metadata block (`<!-- engramdb`) is never closed by `-->`; \
                  fix the file by hand, then run `engramdb reindex`"
                     .to_string(),
             ));
         };
-        let yaml_content = lines[start + 1..start + 1 + len].join("\n");
-        let yaml_content = yaml_content.trim();
+        let raw_yaml = &body[after_open..close_start];
+        let yaml_owned;
+        let yaml_content = if memchr::memchr(b'\r', raw_yaml.as_bytes()).is_some() {
+            yaml_owned = raw_yaml.replace("\r\n", "\n");
+            yaml_owned.trim()
+        } else {
+            raw_yaml.trim()
+        };
         if yaml_content.is_empty() {
             return Ok(HiddenMeta::default());
         }

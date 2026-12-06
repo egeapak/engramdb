@@ -102,7 +102,11 @@ pub fn escape_body_text_into(out: &mut String, text: &str) {
         }
         first = false;
         let line = raw.strip_suffix('\r').unwrap_or(raw);
-        if is_structural_line(line.trim_start_matches('\\')) {
+        if matches!(
+            line.as_bytes().first(),
+            Some(b'#' | b'<' | b'-' | b'>' | b'\\')
+        ) && is_structural_line(line.trim_start_matches('\\'))
+        {
             out.push('\\');
         }
         out.push_str(raw);
@@ -118,7 +122,7 @@ pub fn escape_body_text_into(out: &mut String, text: &str) {
 ///
 /// Borrows the value when it is already one line, which is nearly always.
 pub fn sanitize_single_line(value: &str) -> Cow<'_, str> {
-    if !value.contains(['\n', '\r']) {
+    if memchr::memchr2(b'\n', b'\r', value.as_bytes()).is_none() {
         return Cow::Borrowed(value);
     }
     Cow::Owned(
@@ -137,7 +141,7 @@ pub fn sanitize_single_line(value: &str) -> Cow<'_, str> {
 /// writer and parser (write→parse→write must be a fixed point).
 pub fn sanitize_list_item(item: &str) -> Cow<'_, str> {
     let line = sanitize_single_line(item);
-    if line.contains('`') {
+    if memchr::memchr(b'`', line.as_bytes()).is_some() {
         Cow::Owned(line.replace('`', ""))
     } else {
         line
