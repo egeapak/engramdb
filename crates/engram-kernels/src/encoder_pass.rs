@@ -55,13 +55,15 @@ pub struct U8LayerRef<'a> {
 /// allocations once warmed up).
 #[derive(Debug, Default)]
 pub struct PassBuffers {
-    q: Vec<f32>,
-    k: Vec<f32>,
-    v: Vec<f32>,
-    ctx: Vec<f32>,
-    tmp: Vec<f32>,
+    /// One area for Q, K, V and the attention context, then the
+    /// feed-forward's intermediate activations, then the multiply outputs
+    /// that feed each residual norm (`tmp`). Their lives do not overlap (the
+    /// context and the intermediate activations are dead once quantized,
+    /// and Q, K and V once attention is done), so sharing the area halves a
+    /// pass's working set, which is what keeps a packed batch of several
+    /// sequences as fast per token as one sequence alone.
+    work: Vec<f32>,
     x2: Vec<f32>,
-    inter: Vec<f32>,
     qa: Vec<u8>,
     row_sums: Vec<i32>,
     row_q: Vec<QParams>,
@@ -391,13 +393,10 @@ pub fn run_u8_encoder_pass(
     let mi = m * intermediate_size;
     let max_kp = pad_k(hidden_size.max(max_attn_dim).max(intermediate_size));
 
-    bufs.q.resize(ma, 0.0);
-    bufs.k.resize(ma, 0.0);
-    bufs.v.resize(ma, 0.0);
-    bufs.ctx.resize(ma, 0.0);
-    bufs.tmp.resize(mh, 0.0);
+    // Q, K, V and ctx at offsets 0, ma, 2ma, 3ma; `inter` and `tmp` at 0.
+    let work_len = (4 * ma).max(mi).max(mh);
+    bufs.work.resize(work_len, 0.0);
     bufs.x2.resize(mh, 0.0);
-    bufs.inter.resize(mi, 0.0);
     bufs.qa.resize(m * max_kp, 0);
     bufs.row_sums.resize(m, 0);
     bufs.row_q.resize(
@@ -421,15 +420,30 @@ pub fn run_u8_encoder_pass(
     };
     bufs.attn_scratch.resize(scratch_len * threads, 0.0);
 
+    let w = bufs.work.as_mut_ptr();
+    // SAFETY: every view lies inside `work` (`work_len` covers `4 * ma`,
+    // `mi` and `mh`), which outlives the pass. Views that alias are never
+    // live at once: a step writes one view only after the barrier that ends
+    // the last read of the views it overlaps (see `PassBuffers::work`).
+    let (q, k, v, ctx, inter, tmp) = unsafe {
+        (
+            Shared::from_raw(w, ma),
+            Shared::from_raw(w.add(ma), ma),
+            Shared::from_raw(w.add(2 * ma), ma),
+            Shared::from_raw(w.add(3 * ma), ma),
+            Shared::from_raw(w, mi),
+            Shared::from_raw(w, mh),
+        )
+    };
     let shared = Bufs {
         x: Shared::new(x),
-        q: Shared::new(&mut bufs.q[..ma]),
-        k: Shared::new(&mut bufs.k[..ma]),
-        v: Shared::new(&mut bufs.v[..ma]),
-        ctx: Shared::new(&mut bufs.ctx[..ma]),
-        tmp: Shared::new(&mut bufs.tmp[..mh]),
+        q,
+        k,
+        v,
+        ctx,
+        tmp,
         x2: Shared::new(&mut bufs.x2[..mh]),
-        inter: Shared::new(&mut bufs.inter[..mi]),
+        inter,
         qb: QBufs {
             qa: Shared::new(&mut bufs.qa[..m * max_kp]),
             row_sums: Shared::new(&mut bufs.row_sums[..m]),
