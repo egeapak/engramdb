@@ -36,6 +36,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use fearless_simd::{dispatch, prelude::*, Level};
+
 use super::labels::{self, place_labels, LabelNode, Options};
 use super::{js_cmp, js_round, ForceInput, Rect};
 
@@ -66,8 +68,10 @@ const DIR16: [(u64, u64); 16] = [
 ];
 
 /// `Math.hypot(a, b)` as V8 computes it: scaled by the larger magnitude,
-/// Kahan-summed, `sqrt` times the scale (not `f64::hypot`, which rounds
-/// differently).
+/// `sqrt` times the scale (not `f64::hypot`, which rounds differently).
+/// For two terms, V8's Kahan compensation is identically 0.0 and
+/// `max / max == 1.0`, so `(1.0 + (min / max)^2).sqrt() * max` is bit-exact.
+#[inline]
 pub fn hypot(a: f64, b: f64) -> f64 {
     let (x, y) = (a.abs(), b.abs());
     if x == f64::INFINITY || y == f64::INFINITY {
@@ -76,20 +80,12 @@ pub fn hypot(a: f64, b: f64) -> f64 {
     if x.is_nan() || y.is_nan() {
         return f64::NAN;
     }
-    let max = x.max(y);
+    let (min, max) = if x < y { (x, y) } else { (y, x) };
     if max == 0.0 {
         return 0.0;
     }
-    let mut sum = 0.0f64;
-    let mut comp = 0.0f64;
-    for v in [x, y] {
-        let n = v / max;
-        let s = n * n - comp;
-        let p = sum + s;
-        comp = (p - sum) - s;
-        sum = p;
-    }
-    sum.sqrt() * max
+    let r = min / max;
+    (1.0 + r * r).sqrt() * max
 }
 
 /// FNV-1a over UTF-16 code units (32-bit).
@@ -245,6 +241,17 @@ fn cell_of(v: f64, cell: f64) -> i64 {
 
 /// Step 2: the force simulation.
 fn simulate(input: &ForceInput, lines: &[Line], px: &mut [f64], py: &mut [f64]) {
+    dispatch!(Level::new(), simd => simulate_kernel(simd, input, lines, px, py));
+}
+
+#[inline(always)]
+fn simulate_kernel<S: Simd>(
+    simd: S,
+    input: &ForceInput,
+    lines: &[Line],
+    px: &mut [f64],
+    py: &mut [f64],
+) {
     let n = input.nodes.len();
     let iters = if n <= 150 {
         260
@@ -255,12 +262,25 @@ fn simulate(input: &ForceInput, lines: &[Line], px: &mut [f64], py: &mut [f64]) 
     };
     let r_reach = GRID * 1.9;
     let cell = r_reach;
+    // Strict upper bound on `ddx² + ddy²` for any pair with `hypot(ddx, ddy) < r_reach`,
+    // allowing >1e-12 slack for floating-point rounding so no in-range pair is ever skipped.
+    let r_reach_sq_guard = r_reach * r_reach * (1.0 + 1e-12);
+    let w = S::f64s::LEN;
+    let v_guard = S::f64s::splat(simd, r_reach_sq_guard);
+
     let mut line_of = vec![0usize; n];
     for (li, l) in lines.iter().enumerate() {
         for &i in &l.members {
             line_of[i] = li;
         }
     }
+    let valid_edges: Vec<(usize, usize)> = input
+        .edges
+        .iter()
+        .filter(|e| e.s >= 0 && e.t >= 0 && e.t != e.s)
+        .map(|e| (e.s as usize, e.t as usize))
+        .collect();
+
     let mut dx = vec![0.0f64; n];
     let mut dy = vec![0.0f64; n];
     let spring = |px: &[f64],
@@ -281,72 +301,216 @@ fn simulate(input: &ForceInput, lines: &[Line], px: &mut [f64], py: &mut [f64]) 
         dx[b] -= (ddx / d) * f;
         dy[b] -= (ddy / d) * f;
     };
-    // One bucket map for every iteration: each pass keeps the cells the last
-    // one used (and their vectors' capacity) and empties them, instead of
-    // allocating a map and a vector per occupied cell per iteration. A bucket
-    // still lists its members in ascending index order, so the force sums run
-    // in the same order and the layout is bit-identical.
+
+    // Column-major flat CSR grid reused across iterations (fallback to HashMap
+    // only if coordinates span > 262,144 cells). Within each cell, members are
+    // stored in ascending index order so advancing `cell_pos[cc]` skips all
+    // `j <= i` in amortized O(n) total while visiting every `(ox, oy, j)` in
+    // the exact same order as the HashMap.
+    const MAX_FLAT_CELLS: usize = 262_144;
+    let mut cx_buf = vec![0i64; n];
+    let mut cy_buf = vec![0i64; n];
+    let mut cell_idx = vec![0usize; n];
+    let mut start: Vec<usize> = Vec::new();
+    let mut fill: Vec<usize> = Vec::new();
+    let mut cell_pos: Vec<usize> = Vec::new();
+    let mut items = vec![0usize; n];
+    let mut bx = vec![0.0f64; n];
+    let mut by = vec![0.0f64; n];
     let mut buckets: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+
     for it in 0..iters {
         let temp = GRID * (0.6 - (0.58 * it as f64) / iters as f64);
         dx.fill(0.0);
         dy.fill(0.0);
-        buckets.retain(|_, b| !b.is_empty());
-        for b in buckets.values_mut() {
-            b.clear();
-        }
-        for i in 0..n {
-            buckets
-                .entry((cell_of(px[i], cell), cell_of(py[i], cell)))
-                .or_default()
-                .push(i);
-        }
+
+        let (mut cx_min, mut cx_max) = (i64::MAX, i64::MIN);
+        let (mut cy_min, mut cy_max) = (i64::MAX, i64::MIN);
         for i in 0..n {
             let cx = cell_of(px[i], cell);
             let cy = cell_of(py[i], cell);
-            for ox in -1..=1 {
-                for oy in -1..=1 {
-                    let Some(b) = buckets.get(&(cx + ox, cy + oy)) else {
-                        continue;
-                    };
-                    for &j in b {
-                        if j <= i {
+            cx_buf[i] = cx;
+            cy_buf[i] = cy;
+            if cx < cx_min {
+                cx_min = cx;
+            }
+            if cx > cx_max {
+                cx_max = cx;
+            }
+            if cy < cy_min {
+                cy_min = cy;
+            }
+            if cy > cy_max {
+                cy_max = cy;
+            }
+        }
+
+        let gw_opt = cx_max
+            .checked_sub(cx_min)
+            .and_then(|d| usize::try_from(d).ok())
+            .and_then(|d| d.checked_add(1));
+        let gh_opt = cy_max
+            .checked_sub(cy_min)
+            .and_then(|d| usize::try_from(d).ok())
+            .and_then(|d| d.checked_add(1));
+        let flat_dims = gw_opt
+            .zip(gh_opt)
+            .filter(|&(gw, gh)| gw.checked_mul(gh).is_some_and(|c| c <= MAX_FLAT_CELLS));
+
+        if let Some((gw, gh)) = flat_dims {
+            let cells = gw * gh;
+            if start.len() < cells + 1 {
+                start.resize(cells + 1, 0);
+                fill.resize(cells, 0);
+                cell_pos.resize(cells, 0);
+            }
+            start[..=cells].fill(0);
+            for i in 0..n {
+                let c = (cx_buf[i] - cx_min) as usize * gh + (cy_buf[i] - cy_min) as usize;
+                cell_idx[i] = c;
+                start[c + 1] += 1;
+            }
+            for c in 0..cells {
+                start[c + 1] += start[c];
+                fill[c] = start[c];
+                cell_pos[c] = start[c];
+            }
+            for i in 0..n {
+                let c = cell_idx[i];
+                let pos = fill[c];
+                items[pos] = i;
+                bx[pos] = px[i];
+                by[pos] = py[i];
+                fill[c] = pos + 1;
+            }
+            for i in 0..n {
+                let xi = px[i];
+                let yi = py[i];
+                let v_xi = S::f64s::splat(simd, xi);
+                let v_yi = S::f64s::splat(simd, yi);
+                let cx = (cx_buf[i] - cx_min) as usize;
+                let cy = (cy_buf[i] - cy_min) as usize;
+                let x0 = cx.saturating_sub(1);
+                let x1 = (cx + 1).min(gw - 1);
+                let y0 = cy.saturating_sub(1);
+                let y1 = (cy + 1).min(gh - 1);
+                for rx in x0..=x1 {
+                    let col_base = rx * gh;
+                    for ry in y0..=y1 {
+                        let cc = col_base + ry;
+                        let end = start[cc + 1];
+                        let mut pos = cell_pos[cc];
+                        while pos < end && items[pos] <= i {
+                            pos += 1;
+                        }
+                        cell_pos[cc] = pos;
+                        while pos + w <= end {
+                            let ddx_v = v_xi - S::f64s::from_slice(simd, &bx[pos..pos + w]);
+                            let ddy_v = v_yi - S::f64s::from_slice(simd, &by[pos..pos + w]);
+                            if (ddx_v * ddx_v + ddy_v * ddy_v)
+                                .simd_le(v_guard)
+                                .any_true()
+                            {
+                                for qq in pos..pos + w {
+                                    let j = items[qq];
+                                    let mut ddx = xi - bx[qq];
+                                    let mut ddy = yi - by[qq];
+                                    if ddx * ddx + ddy * ddy > r_reach_sq_guard {
+                                        continue;
+                                    }
+                                    let mut d = hypot(ddx, ddy);
+                                    if d >= r_reach {
+                                        continue;
+                                    }
+                                    if d < 0.01 {
+                                        let (c, s) = DIR16[(i * 7 + j * 13) % 16];
+                                        ddx = f64::from_bits(c);
+                                        ddy = f64::from_bits(s);
+                                        d = 1.0;
+                                    }
+                                    let f = ((r_reach - d) / r_reach) * 0.5;
+                                    dx[i] += (ddx / d) * f * GRID * 0.5;
+                                    dy[i] += (ddy / d) * f * GRID * 0.5;
+                                    dx[j] -= (ddx / d) * f * GRID * 0.5;
+                                    dy[j] -= (ddy / d) * f * GRID * 0.5;
+                                }
+                            }
+                            pos += w;
+                        }
+                        for qq in pos..end {
+                            let j = items[qq];
+                            let mut ddx = xi - bx[qq];
+                            let mut ddy = yi - by[qq];
+                            if ddx * ddx + ddy * ddy > r_reach_sq_guard {
+                                continue;
+                            }
+                            let mut d = hypot(ddx, ddy);
+                            if d >= r_reach {
+                                continue;
+                            }
+                            if d < 0.01 {
+                                let (c, s) = DIR16[(i * 7 + j * 13) % 16];
+                                ddx = f64::from_bits(c);
+                                ddy = f64::from_bits(s);
+                                d = 1.0;
+                            }
+                            let f = ((r_reach - d) / r_reach) * 0.5;
+                            dx[i] += (ddx / d) * f * GRID * 0.5;
+                            dy[i] += (ddy / d) * f * GRID * 0.5;
+                            dx[j] -= (ddx / d) * f * GRID * 0.5;
+                            dy[j] -= (ddy / d) * f * GRID * 0.5;
+                        }
+                    }
+                }
+            }
+        } else {
+            buckets.retain(|_, b| !b.is_empty());
+            for b in buckets.values_mut() {
+                b.clear();
+            }
+            for i in 0..n {
+                buckets.entry((cx_buf[i], cy_buf[i])).or_default().push(i);
+            }
+            for i in 0..n {
+                let cx = cx_buf[i];
+                let cy = cy_buf[i];
+                for ox in -1..=1 {
+                    for oy in -1..=1 {
+                        let Some(b) = buckets.get(&(cx + ox, cy + oy)) else {
                             continue;
+                        };
+                        for &j in b {
+                            if j <= i {
+                                continue;
+                            }
+                            let mut ddx = px[i] - px[j];
+                            let mut ddy = py[i] - py[j];
+                            if ddx * ddx + ddy * ddy > r_reach_sq_guard {
+                                continue;
+                            }
+                            let mut d = hypot(ddx, ddy);
+                            if d >= r_reach {
+                                continue;
+                            }
+                            if d < 0.01 {
+                                let (c, s) = DIR16[(i * 7 + j * 13) % 16];
+                                ddx = f64::from_bits(c);
+                                ddy = f64::from_bits(s);
+                                d = 1.0;
+                            }
+                            let f = ((r_reach - d) / r_reach) * 0.5;
+                            dx[i] += (ddx / d) * f * GRID * 0.5;
+                            dy[i] += (ddy / d) * f * GRID * 0.5;
+                            dx[j] -= (ddx / d) * f * GRID * 0.5;
+                            dy[j] -= (ddy / d) * f * GRID * 0.5;
                         }
-                        let mut ddx = px[i] - px[j];
-                        let mut ddy = py[i] - py[j];
-                        let mut d = hypot(ddx, ddy);
-                        if d >= r_reach {
-                            continue;
-                        }
-                        if d < 0.01 {
-                            let (c, s) = DIR16[(i * 7 + j * 13) % 16];
-                            ddx = f64::from_bits(c);
-                            ddy = f64::from_bits(s);
-                            d = 1.0;
-                        }
-                        let f = ((r_reach - d) / r_reach) * 0.5;
-                        dx[i] += (ddx / d) * f * GRID * 0.5;
-                        dy[i] += (ddy / d) * f * GRID * 0.5;
-                        dx[j] -= (ddx / d) * f * GRID * 0.5;
-                        dy[j] -= (ddy / d) * f * GRID * 0.5;
                     }
                 }
             }
         }
-        for e in &input.edges {
-            if e.s >= 0 && e.t >= 0 && e.t != e.s {
-                spring(
-                    px,
-                    py,
-                    &mut dx,
-                    &mut dy,
-                    e.s as usize,
-                    e.t as usize,
-                    GRID * 2.2,
-                    0.03,
-                );
-            }
+
+        for &(a, b) in &valid_edges {
+            spring(px, py, &mut dx, &mut dy, a, b, GRID * 2.2, 0.03);
         }
         for l in lines {
             for k in 1..l.members.len() {
@@ -374,8 +538,89 @@ fn simulate(input: &ForceInput, lines: &[Line], px: &mut [f64], py: &mut [f64]) 
     }
 }
 
+/// Dense `Vec<u64>` occupancy bitmap for snapped grid points, with a `HashSet`
+/// overflow for any coordinates outside the padded bounding box.
+struct TakenGrid {
+    min_x: i64,
+    min_y: i64,
+    w: usize,
+    h: usize,
+    bits: Vec<u64>,
+    overflow: HashSet<(i64, i64)>,
+}
+
+impl TakenGrid {
+    fn new(min_x: i64, max_x: i64, min_y: i64, max_y: i64) -> Self {
+        const PAD: i64 = 64;
+        const MAX_BITS: usize = 4 * 1024 * 1024;
+        let bx0 = min_x.saturating_sub(PAD);
+        let by0 = min_y.saturating_sub(PAD);
+        let w_opt = max_x
+            .saturating_add(PAD)
+            .checked_sub(bx0)
+            .and_then(|d| usize::try_from(d).ok())
+            .and_then(|d| d.checked_add(1));
+        let h_opt = max_y
+            .saturating_add(PAD)
+            .checked_sub(by0)
+            .and_then(|d| usize::try_from(d).ok())
+            .and_then(|d| d.checked_add(1));
+        if let Some((w, h)) = w_opt
+            .zip(h_opt)
+            .filter(|&(w, h)| w.checked_mul(h).is_some_and(|n| n <= MAX_BITS))
+        {
+            Self {
+                min_x: bx0,
+                min_y: by0,
+                w,
+                h,
+                bits: vec![0u64; (w * h).div_ceil(64)],
+                overflow: HashSet::new(),
+            }
+        } else {
+            Self {
+                min_x: 0,
+                min_y: 0,
+                w: 0,
+                h: 0,
+                bits: Vec::new(),
+                overflow: HashSet::new(),
+            }
+        }
+    }
+
+    #[inline]
+    fn bit_index(&self, gx: i64, gy: i64) -> Option<usize> {
+        let dx = gx.checked_sub(self.min_x)?;
+        let dy = gy.checked_sub(self.min_y)?;
+        if dx >= 0 && dy >= 0 && (dx as usize) < self.w && (dy as usize) < self.h {
+            Some(dx as usize * self.h + dy as usize)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn contains(&self, gx: i64, gy: i64) -> bool {
+        if let Some(idx) = self.bit_index(gx, gy) {
+            (self.bits[idx >> 6] >> (idx & 63)) & 1 != 0
+        } else {
+            self.overflow.contains(&(gx, gy))
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, gx: i64, gy: i64) {
+        if let Some(idx) = self.bit_index(gx, gy) {
+            self.bits[idx >> 6] |= 1u64 << (idx & 63);
+        } else {
+            self.overflow.insert((gx, gy));
+        }
+    }
+}
+
 /// Step 3: every memory claims the nearest free point of the GX × GY grid.
-fn snap(input: &ForceInput, px: &mut [f64], py: &mut [f64], aspect: f64) -> HashSet<(i64, i64)> {
+fn snap(input: &ForceInput, px: &mut [f64], py: &mut [f64], aspect: f64) -> TakenGrid {
     let nodes = &input.nodes;
     let n = nodes.len();
     let (mut x0, mut x1) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -401,10 +646,18 @@ fn snap(input: &ForceInput, px: &mut [f64], py: &mut [f64], aspect: f64) -> Hash
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| js_cmp(&nodes[a].id, &nodes[b].id))
     });
-    let mut taken: HashSet<(i64, i64)> = HashSet::new();
     let k = 1.0 / (GRID * 1.15);
     let kx = if n > 2 { k / q.sqrt() } else { k };
     let ky = if n > 2 { k * q.sqrt() } else { k };
+    let mut taken = if n > 0 {
+        let gxmin = js_round(x0 * kx) as i64;
+        let gxmax = js_round(x1 * kx) as i64;
+        let gymin = js_round(y0 * ky) as i64;
+        let gymax = js_round(y1 * ky) as i64;
+        TakenGrid::new(gxmin.min(gxmax), gxmin.max(gxmax), gymin.min(gymax), gymin.max(gymax))
+    } else {
+        TakenGrid::new(0, 0, 0, 0)
+    };
     for &i in &order {
         let fx = px[i] * kx;
         let fy = py[i] * ky;
@@ -414,30 +667,41 @@ fn snap(input: &ForceInput, px: &mut [f64], py: &mut [f64], aspect: f64) -> Hash
         let mut ring = 0i64;
         while ring < 400 && best.is_none() {
             let mut bd = f64::INFINITY;
-            for ox in -ring..=ring {
+            let mut test = |ox: i64, oy: i64| {
+                let gx = gx0 + ox;
+                let gy = gy0 + oy;
+                if taken.contains(gx, gy) {
+                    return;
+                }
+                let ex = gx as f64 - fx;
+                let ey = gy as f64 - fy;
+                let d = ex * ex + ey * ey;
+                if d < bd {
+                    bd = d;
+                    best = Some((gx, gy));
+                }
+            };
+            if ring == 0 {
+                test(0, 0);
+            } else {
+                // Exact same lexicographic `(ox, oy)` order as `-ring..=ring`
+                // while touching only the 8*ring perimeter points.
                 for oy in -ring..=ring {
-                    if ox.abs().max(oy.abs()) != ring {
-                        continue;
-                    }
-                    let gx = gx0 + ox;
-                    let gy = gy0 + oy;
-                    if taken.contains(&(gx, gy)) {
-                        continue;
-                    }
-                    let ex = gx as f64 - fx;
-                    let ey = gy as f64 - fy;
-                    let d = ex * ex + ey * ey;
-                    if d < bd {
-                        bd = d;
-                        best = Some((gx, gy));
-                    }
+                    test(-ring, oy);
+                }
+                for ox in (-ring + 1)..ring {
+                    test(ox, -ring);
+                    test(ox, ring);
+                }
+                for oy in -ring..=ring {
+                    test(ring, oy);
                 }
             }
             ring += 1;
         }
         // 400 rings always hold a free point for a store's memories.
         let (gx, gy) = best.unwrap_or((gx0, gy0));
-        taken.insert((gx, gy));
+        taken.insert(gx, gy);
         px[i] = gx as f64 * GX;
         py[i] = gy as f64 * GY;
     }
@@ -446,6 +710,9 @@ fn snap(input: &ForceInput, px: &mut [f64], py: &mut [f64], aspect: f64) -> Hash
 
 /// Step 4: order each group's memories as a path from one end.
 fn order_lines(lines: &mut [Line], px: &[f64], py: &[f64]) {
+    let mut lidx: Vec<usize> = Vec::new();
+    let mut lx: Vec<f64> = Vec::new();
+    let mut ly: Vec<f64> = Vec::new();
     for l in lines {
         let m = &l.members;
         if m.len() < 3 {
@@ -469,27 +736,40 @@ fn order_lines(lines: &mut [Line], px: &[f64], py: &[f64]) {
                 start = i;
             }
         }
-        // A JS Set: insertion order, deletions kept out.
-        let mut left: Vec<usize> = m.iter().copied().filter(|&i| i != start).collect();
-        let mut path = vec![start];
-        let mut cur = start;
-        while !left.is_empty() {
+        // A JS Set: insertion order, deletions kept out; SoA avoids indirect gathers.
+        lidx.clear();
+        lx.clear();
+        ly.clear();
+        for &i in m {
+            if i != start {
+                lidx.push(i);
+                lx.push(px[i]);
+                ly.push(py[i]);
+            }
+        }
+        let mut path = Vec::with_capacity(m.len());
+        path.push(start);
+        let mut cur_x = px[start];
+        let mut cur_y = py[start];
+        while !lidx.is_empty() {
             let mut best: i64 = -1;
             let mut at = 0usize;
             let mut bd = f64::INFINITY;
-            for (p, &j) in left.iter().enumerate() {
-                let ex = px[j] - px[cur];
-                let ey = py[j] - py[cur];
+            for p in 0..lidx.len() {
+                let ex = lx[p] - cur_x;
+                let ey = ly[p] - cur_y;
                 let d = ex * ex + ey * ey;
-                if d < bd - 1e-9 || ((d - bd).abs() <= 1e-9 && (j as i64) < best) {
+                let j = lidx[p] as i64;
+                if d < bd - 1e-9 || ((d - bd).abs() <= 1e-9 && j < best) {
                     bd = d;
-                    best = j as i64;
+                    best = j;
                     at = p;
                 }
             }
-            let j = left.remove(at);
+            let j = lidx.remove(at);
+            cur_x = lx.remove(at);
+            cur_y = ly.remove(at);
             path.push(j);
-            cur = j;
         }
         l.members = path;
     }
@@ -574,8 +854,8 @@ const DIRS: [[f64; 2]; 8] = [
 
 /// The grid point `(gx, gy)` is taken (a non-integral coordinate names no
 /// grid point, as the JS string key did not).
-fn is_taken(taken: &HashSet<(i64, i64)>, gx: f64, gy: f64) -> bool {
-    gx.fract() == 0.0 && gy.fract() == 0.0 && taken.contains(&(gx as i64, gy as i64))
+fn is_taken(taken: &TakenGrid, gx: f64, gy: f64) -> bool {
+    gx.fract() == 0.0 && gy.fract() == 0.0 && taken.contains(gx as i64, gy as i64)
 }
 
 /// The whole layout.
