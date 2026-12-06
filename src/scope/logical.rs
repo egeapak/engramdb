@@ -72,6 +72,33 @@ fn calculate_scope_bonus(memory_scope: &str, current_scope: &str) -> f64 {
     }
 }
 
+#[inline]
+fn count_dots(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&b| b == b'.').count()
+}
+
+#[inline]
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let min_len = a.len().min(b.len());
+    let mut i = 0;
+    while i + 8 <= min_len {
+        let wa = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap());
+        let wb = u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
+        let diff = wa ^ wb;
+        if diff != 0 {
+            #[cfg(target_endian = "little")]
+            return i + (diff.trailing_zeros() >> 3) as usize;
+            #[cfg(target_endian = "big")]
+            return i + (diff.leading_zeros() >> 3) as usize;
+        }
+        i += 8;
+    }
+    while i < min_len && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
 /// Returns `Some(n)` iff `ancestor` is a strict ancestor of `descendant`,
 /// where `n` is the number of segments `descendant` sits below `ancestor`.
 ///
@@ -84,16 +111,13 @@ fn calculate_scope_bonus(memory_scope: &str, current_scope: &str) -> f64 {
 /// - `ancestor_distance("a.b", "a.b")` → `None`
 /// - `ancestor_distance("auth", "authentication")` → `None`
 fn ancestor_distance(ancestor: &str, descendant: &str) -> Option<usize> {
-    if ancestor.is_empty() || descendant.is_empty() {
+    let ab = ancestor.as_bytes();
+    let db = descendant.as_bytes();
+    if ab.is_empty() || db.len() <= ab.len() {
         return None;
     }
-    let asegs: Vec<&str> = ancestor.split('.').collect();
-    let dsegs: Vec<&str> = descendant.split('.').collect();
-    if asegs.len() >= dsegs.len() {
-        return None;
-    }
-    if asegs.iter().zip(dsegs.iter()).all(|(a, d)| a == d) {
-        Some(dsegs.len() - asegs.len())
+    if db[ab.len()] == b'.' && db.starts_with(ab) {
+        Some(1 + count_dots(&db[ab.len() + 1..]))
     } else {
         None
     }
@@ -110,29 +134,26 @@ fn ancestor_distance(ancestor: &str, descendant: &str) -> Option<usize> {
 /// - `lca_distance("a.b.c", "a.b.c")` → `Some((0, 0))` (exact)
 /// - `lca_distance("x.y", "a.b")` → `None`
 fn lca_distance(a: &str, b: &str) -> Option<(usize, usize)> {
-    if a.is_empty() || b.is_empty() {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.is_empty() || bb.is_empty() {
         return None;
     }
-    if a == b {
+    let lcp = common_prefix_len(ab, bb);
+    if lcp == ab.len() && lcp == bb.len() {
         return Some((0, 0));
     }
-    if let Some(d) = ancestor_distance(a, b) {
-        return Some((0, d));
+    if lcp == ab.len() && bb[lcp] == b'.' {
+        return Some((0, 1 + count_dots(&bb[lcp + 1..])));
     }
-    if let Some(d) = ancestor_distance(b, a) {
-        return Some((d, 0));
+    if lcp == bb.len() && ab[lcp] == b'.' {
+        return Some((1 + count_dots(&ab[lcp + 1..]), 0));
     }
-    let asegs: Vec<&str> = a.split('.').collect();
-    let bsegs: Vec<&str> = b.split('.').collect();
-    let common = asegs
-        .iter()
-        .zip(bsegs.iter())
-        .take_while(|(x, y)| x == y)
-        .count();
-    if common == 0 {
-        return None;
-    }
-    Some((asegs.len() - common, bsegs.len() - common))
+    let last_dot = memchr::memrchr(b'.', &ab[..lcp])?;
+    Some((
+        1 + count_dots(&ab[last_dot + 1..]),
+        1 + count_dots(&bb[last_dot + 1..]),
+    ))
 }
 
 /// Returns `true` when two dot-notation scopes lie on the same ancestor

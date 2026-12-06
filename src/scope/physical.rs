@@ -64,22 +64,20 @@ static CACHE: MatcherCache = OnceLock::new();
 /// below into a write under the same mutex. Real pattern vocabularies are
 /// small and stable, so the cap is only ever reached under adversarial input
 /// — where evicting the wrong entry costs a recompile, not correctness.
-fn cached_matcher(pattern: &str) -> Option<Arc<GlobMatcher>> {
-    let compile = || {
-        Glob::new(pattern)
-            .ok()
-            .map(|g| Arc::new(g.compile_matcher()))
-    };
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let Ok(mut guard) = cache.lock() else {
-        // Poisoned lock: fall back to a one-off compile.
-        return compile();
-    };
-    // Fast path first: `entry()` would allocate an owned key on EVERY call
-    // (hit or miss), and this runs per pattern per index entry per query.
-    if let Some(cached) = guard.get(pattern) {
-        return cached.clone();
-    }
+#[cold]
+#[inline(never)]
+fn compile_glob(pattern: &str) -> Option<Arc<GlobMatcher>> {
+    Glob::new(pattern)
+        .ok()
+        .map(|g| Arc::new(g.compile_matcher()))
+}
+
+#[cold]
+#[inline(never)]
+fn cached_matcher_miss(
+    guard: &mut HashMap<String, Option<Arc<GlobMatcher>>>,
+    pattern: &str,
+) -> Option<Arc<GlobMatcher>> {
     // Miss: make room before inserting so the map never exceeds the cap.
     if guard.len() >= MAX_CACHED_MATCHERS {
         if let Some(victim) = guard.keys().next().cloned() {
@@ -88,8 +86,32 @@ fn cached_matcher(pattern: &str) -> Option<Arc<GlobMatcher>> {
     }
     guard
         .entry(pattern.to_string())
-        .or_insert_with(compile)
+        .or_insert_with(|| compile_glob(pattern))
         .clone()
+}
+
+fn cached_matcher(pattern: &str) -> Option<Arc<GlobMatcher>> {
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = cache.lock() else {
+        // Poisoned lock: fall back to a one-off compile.
+        return compile_glob(pattern);
+    };
+    // Fast path first: `entry()` would allocate an owned key on EVERY call
+    // (hit or miss), and this runs per pattern per index entry per query.
+    if let Some(cached) = guard.get(pattern) {
+        return cached.clone();
+    }
+    cached_matcher_miss(&mut guard, pattern)
+}
+
+const GLOB_META_MASK: u128 = (1u128 << b'*') | (1u128 << b'?') | (1u128 << b'[') | (1u128 << b'{');
+const NEEDS_MATCHER_MASK: u128 = GLOB_META_MASK | (1u128 << b'\\') | (1u128 << b'}');
+
+#[inline]
+fn has_ascii_mask(s: &str, mask: u128) -> bool {
+    s.as_bytes()
+        .iter()
+        .any(|&b| b < 128 && (mask & (1u128 << b)) != 0)
 }
 
 /// Whether `pattern` has to go through globset to be matched. A pattern with
@@ -101,8 +123,9 @@ fn cached_matcher(pattern: &str) -> Option<Arc<GlobMatcher>> {
 /// globset (`a\b` matches `ab`), and globset refuses a stray `}` as an
 /// unopened alternation, so such a pattern matches nothing — keeping it on
 /// the matcher keeps that answer.
+#[inline]
 fn needs_matcher(pattern: &str) -> bool {
-    is_glob_pattern(pattern) || pattern.contains(['\\', '}'])
+    has_ascii_mask(pattern, NEEDS_MATCHER_MASK)
 }
 
 /// Number of entries currently held by the matcher cache. Test-only hook for
@@ -123,8 +146,9 @@ fn cached_matcher_len() -> usize {
 /// like `src/{api,db}/**` passed the hard `matches()` filter (globset
 /// handles it) but scored as a literal path — proximity 0.0 — so the memory
 /// was silently dropped by the relevance threshold despite matching.
+#[inline]
 fn is_glob_pattern(pattern: &str) -> bool {
-    pattern.contains(['*', '?', '[', '{'])
+    has_ascii_mask(pattern, GLOB_META_MASK)
 }
 
 /// Checks if a file path matches any of the given patterns.
