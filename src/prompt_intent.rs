@@ -470,16 +470,17 @@ impl PrototypeClassifier {
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    crate::ops::compress::dot_unit(a, b) as f32
 }
 
 /// Scale to unit length so a dot product is a cosine. A zero vector stays
 /// zero (it then scores 0 against everything rather than NaN).
 fn normalized(mut v: Vec<f32>) -> Vec<f32> {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let norm = (crate::ops::compress::dot_unit(&v, &v) as f32).sqrt();
     if norm > 0.0 && norm.is_finite() {
+        let inv = 1.0 / norm;
         for x in &mut v {
-            *x /= norm;
+            *x *= inv;
         }
     }
     v
