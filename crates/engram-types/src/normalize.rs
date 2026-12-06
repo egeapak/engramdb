@@ -55,6 +55,7 @@ pub const NORMALIZER_STAMP: &str = "snowball-en+stop-v1";
 /// domain-specific noise words ("memory", "store", "config") — those are
 /// corpus-dependent and belong to IDF, which learns them. Over-trimming here
 /// would be unrecoverable, since a removed term cannot be scored at all.
+#[cfg(test)]
 const STOPWORDS: &[&str] = &[
     "a", "about", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "did", "do",
     "does", "for", "from", "had", "has", "have", "he", "her", "his", "how", "i", "if", "in",
@@ -64,17 +65,12 @@ const STOPWORDS: &[&str] = &[
     "where", "which", "while", "who", "why", "will", "with", "would", "you", "your",
 ];
 
-fn stopwords() -> &'static HashSet<&'static str> {
-    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
-    SET.get_or_init(|| STOPWORDS.iter().copied().collect())
-}
-
 fn stemmer() -> &'static Stemmer {
     static STEMMER: OnceLock<Stemmer> = OnceLock::new();
     STEMMER.get_or_init(|| Stemmer::create(Algorithm::English))
 }
 
-/// Split text into lowercase alphanumeric runs.
+/// Split text into lowercase alphanumeric runs (Unicode fallback).
 ///
 /// Borrows from `lowered`, so the caller keeps the lowercased buffer alive
 /// rather than allocating a `String` per token.
@@ -85,8 +81,139 @@ fn split_tokens(lowered: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Whether a raw (already lowercased) token is a stopword.
+///
+/// Every entry in `STOPWORDS` is 1..=6 ASCII lowercase bytes, so a length
+/// guard plus `match` compiles to direct integer comparisons with zero hashing.
+#[inline]
 fn is_stopword(token: &str) -> bool {
-    stopwords().contains(token)
+    if token.len() > 6 {
+        return false;
+    }
+    matches!(
+        token,
+        "a" | "about"
+            | "an"
+            | "and"
+            | "are"
+            | "as"
+            | "at"
+            | "be"
+            | "been"
+            | "but"
+            | "by"
+            | "can"
+            | "did"
+            | "do"
+            | "does"
+            | "for"
+            | "from"
+            | "had"
+            | "has"
+            | "have"
+            | "he"
+            | "her"
+            | "his"
+            | "how"
+            | "i"
+            | "if"
+            | "in"
+            | "into"
+            | "is"
+            | "it"
+            | "its"
+            | "me"
+            | "my"
+            | "no"
+            | "not"
+            | "of"
+            | "on"
+            | "or"
+            | "our"
+            | "out"
+            | "over"
+            | "she"
+            | "should"
+            | "so"
+            | "some"
+            | "such"
+            | "than"
+            | "that"
+            | "the"
+            | "their"
+            | "them"
+            | "then"
+            | "there"
+            | "these"
+            | "they"
+            | "this"
+            | "those"
+            | "to"
+            | "too"
+            | "up"
+            | "us"
+            | "was"
+            | "we"
+            | "were"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "while"
+            | "who"
+            | "why"
+            | "will"
+            | "with"
+            | "would"
+            | "you"
+            | "your"
+    )
+}
+
+/// Iterate lowercased alphanumeric tokens of `text` without heap-allocating a
+/// full lowercased copy when `text` is pure ASCII.
+#[inline]
+fn for_each_token(text: &str, mut f: impl FnMut(&str)) {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        let mut stack = [0u8; 64];
+        while i < len {
+            while i < len && !bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let start = i;
+            let mut has_upper = false;
+            while i < len && bytes[i].is_ascii_alphanumeric() {
+                has_upper |= bytes[i].is_ascii_uppercase();
+                i += 1;
+            }
+            if start < i {
+                if !has_upper {
+                    f(&text[start..i]);
+                } else {
+                    let tok_len = i - start;
+                    if tok_len <= stack.len() {
+                        for (dst, &src) in stack[..tok_len].iter_mut().zip(&bytes[start..i]) {
+                            *dst = src.to_ascii_lowercase();
+                        }
+                        // All bytes are ASCII, so UTF-8 validation is guaranteed.
+                        if let Ok(tok) = std::str::from_utf8(&stack[..tok_len]) {
+                            f(tok);
+                        }
+                    } else {
+                        let lowered = text[start..i].to_ascii_lowercase();
+                        f(&lowered);
+                    }
+                }
+            }
+        }
+    } else {
+        let lowered = text.to_lowercase();
+        for token in split_tokens(&lowered) {
+            f(token);
+        }
+    }
 }
 
 /// Run the full pipeline over `text`, returning deduplicated stems.
@@ -105,18 +232,12 @@ pub fn normalize(text: &str) -> Vec<String> {
 trait StemString: for<'a> From<&'a str> + Clone + Eq + Hash + Borrow<str> {}
 impl<S: for<'a> From<&'a str> + Clone + Eq + Hash + Borrow<str>> StemString for S {}
 
-/// [`normalize`], building each stem directly as `S`.
-///
-/// A repeated stem is found by `&str` lookup, so it allocates nothing. A new
-/// one is built once from the stemmer's output, never via a `String` first.
-fn normalize_as<S: StemString>(text: &str) -> Vec<S> {
-    let lowered = text.to_lowercase();
+/// Append deduplicated stems from `text` into `out`, tracking membership in `seen`.
+fn normalize_into_unique<S: StemString>(text: &str, seen: &mut HashSet<S>, out: &mut Vec<S>) {
     let stem = stemmer();
-    let mut seen: HashSet<S> = HashSet::new();
-    let mut out = Vec::new();
-    for token in split_tokens(&lowered) {
+    for_each_token(text, |token| {
         if is_stopword(token) {
-            continue;
+            return;
         }
         let stemmed = stem.stem(token);
         if !seen.contains(stemmed.as_ref()) {
@@ -124,7 +245,17 @@ fn normalize_as<S: StemString>(text: &str) -> Vec<S> {
             seen.insert(s.clone());
             out.push(s);
         }
-    }
+    });
+}
+
+/// [`normalize`], building each stem directly as `S`.
+///
+/// A repeated stem is found by `&str` lookup, so it allocates nothing. A new
+/// one is built once from the stemmer's output, never via a `String` first.
+fn normalize_as<S: StemString>(text: &str) -> Vec<S> {
+    let mut seen: HashSet<S> = HashSet::new();
+    let mut out = Vec::new();
+    normalize_into_unique(text, &mut seen, &mut out);
     out
 }
 
@@ -152,13 +283,12 @@ pub fn normalize_counts(text: &str) -> (HashMap<String, u32>, usize) {
 /// [`normalize_counts`], building each stem directly as `S`. A repeated stem
 /// only bumps its count, with no allocation.
 fn normalize_counts_as<S: StemString>(text: &str) -> (HashMap<S, u32>, usize) {
-    let lowered = text.to_lowercase();
     let stem = stemmer();
     let mut counts: HashMap<S, u32> = HashMap::new();
     let mut total = 0usize;
-    for token in split_tokens(&lowered) {
+    for_each_token(text, |token| {
         if is_stopword(token) {
-            continue;
+            return;
         }
         total += 1;
         let stemmed = stem.stem(token);
@@ -167,7 +297,7 @@ fn normalize_counts_as<S: StemString>(text: &str) -> (HashMap<S, u32>, usize) {
         } else {
             counts.insert(S::from(stemmed.as_ref()), 1);
         }
-    }
+    });
     (counts, total)
 }
 
@@ -209,12 +339,10 @@ impl KeywordStems {
         // afterwards copied every stem and rebuilt the content map.
         let (content, content_len) = normalize_counts_as::<CompactString>(content);
         let mut tag_stems: Vec<CompactString> = Vec::new();
-        let mut seen: HashSet<CompactString> = HashSet::new();
-        for tag in tags {
-            for stem in normalize_as::<CompactString>(tag) {
-                if seen.insert(stem.clone()) {
-                    tag_stems.push(stem);
-                }
+        if !tags.is_empty() {
+            let mut seen: HashSet<CompactString> = HashSet::new();
+            for tag in tags {
+                normalize_into_unique(tag, &mut seen, &mut tag_stems);
             }
         }
         Self {
