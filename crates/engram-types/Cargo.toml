@@ -27,3 +27,6 @@ rust-stemmers = "1"
 # Inline (no heap) storage for the short stems in `KeywordStems`, which a text
 # query parses once per candidate row. Already in the dependency tree.
 compact_str = { version = "0.10", features = ["serde"] }
+# Fast non-cryptographic hasher for `KeywordStems::content` (already in the
+# workspace dependency tree via `serde_json`/`datafusion`).
+foldhash = "0.2"

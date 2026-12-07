@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 
 use crate::types::{
-    Decay, EngramConfig, Epistemic, LinkKind, Memory, ProvenanceSource, ScoringWeights, Situation,
+    EngramConfig, Epistemic, LinkKind, Memory, ProvenanceSource, ScoringWeights, Situation,
     Status, MAX_SUPPORTS_BOOST, MAX_USAGE_WEIGHT,
 };
 
@@ -17,7 +17,7 @@ use super::trust::trust_weight_from_config;
 #[derive(Debug, Clone, Copy)]
 pub struct ScoreTarget<'a> {
     pub created_at: DateTime<Utc>,
-    pub decay: &'a Option<Decay>,
+    pub decay: crate::types::CompactDecay,
     pub criticality: f64,
     pub physical: &'a [String],
     pub logical: &'a [String],
@@ -36,7 +36,7 @@ impl<'a> From<&'a Memory> for ScoreTarget<'a> {
     fn from(m: &'a Memory) -> Self {
         Self {
             created_at: m.created_at,
-            decay: &m.decay,
+            decay: crate::types::CompactDecay::from_decay(m.decay.as_ref()),
             criticality: m.criticality,
             physical: &m.physical,
             logical: &m.logical,
@@ -516,7 +516,7 @@ fn composite_score_inner(
         Epistemic::Fact => target.verified_at.unwrap_or(target.created_at),
         _ => target.created_at,
     };
-    let decay_factor_value = super::decay::decay_factor(decay_anchor, now, target.decay);
+    let decay_factor_value = super::decay::decay_factor_compact(decay_anchor, now, target.decay);
 
     // Calculate relevance: when ignoring decay, use criticality directly.
     // (Otherwise `criticality * decay_factor`, i.e. `effective_relevance`.)
@@ -2151,7 +2151,7 @@ mod epistemic_tests {
 
         let target = ScoreTarget {
             created_at: memory.created_at,
-            decay: &memory.decay,
+            decay: crate::types::CompactDecay::from_decay(memory.decay.as_ref()),
             criticality: memory.criticality,
             physical: &memory.physical,
             logical: &memory.logical,

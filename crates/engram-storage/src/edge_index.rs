@@ -806,7 +806,7 @@ mod tests {
         let mut a = mem("a");
         a.links.push(Link::new(
             "x",
-            LinkKind::Other("refutes_v2".into()),
+            LinkKind::Other(Box::new("refutes_v2".into())),
             LinkOrigin::Agent,
         ));
         a.links
@@ -819,7 +819,7 @@ mod tests {
         assert_eq!(all.len(), 3);
         assert!(all
             .iter()
-            .any(|r| r.kind == LinkKind::Other("refutes_v2".into())));
+            .any(|r| r.kind == LinkKind::Other(Box::new("refutes_v2".into()))));
 
         // Rewriting `a` without the related_to link drops only a's row.
         a.links.truncate(1);

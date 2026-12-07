@@ -47,7 +47,8 @@ macro_rules! open_enum {
             $( $(#[$vmeta])* $variant, )+
             /// A value this binary does not know (written by a newer one).
             /// Preserved verbatim on rewrite and otherwise inert.
-            Other(String),
+            /// Boxed so known variants keep the enum to 16 bytes instead of 24.
+            Other(Box<String>),
         }
 
         impl $name {
@@ -67,7 +68,7 @@ macro_rules! open_enum {
             pub fn parse_lenient(s: &str) -> Self {
                 match s {
                     $( $text => $name::$variant, )+
-                    other => $name::Other(other.to_string()),
+                    other => $name::Other(Box::new(other.to_string())),
                 }
             }
 
@@ -105,8 +106,26 @@ macro_rules! open_enum {
 
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                let s = String::deserialize(d)?;
-                Ok(Self::parse_lenient(&s))
+                struct OpenEnumVisitor;
+                impl<'de> serde::de::Visitor<'de> for OpenEnumVisitor {
+                    type Value = $name;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str(stringify!($name))
+                    }
+                    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok($name::parse_lenient(v))
+                    }
+                    fn visit_string<E: serde::de::Error>(
+                        self,
+                        v: String,
+                    ) -> Result<Self::Value, E> {
+                        Ok(match v.as_str() {
+                            $( $text => $name::$variant, )+
+                            _ => $name::Other(Box::new(v)),
+                        })
+                    }
+                }
+                d.deserialize_str(OpenEnumVisitor)
             }
         }
     };
@@ -248,9 +267,9 @@ mod tests {
     fn unknown_values_round_trip_verbatim() {
         let json = r#"{"to":"x","kind":"refutes_v2","origin":"crowd","status":"disputed"}"#;
         let link: Link = serde_json::from_str(json).unwrap();
-        assert_eq!(link.kind, LinkKind::Other("refutes_v2".into()));
-        assert_eq!(link.origin, LinkOrigin::Other("crowd".into()));
-        assert_eq!(link.status, LinkStatus::Other("disputed".into()));
+        assert_eq!(link.kind, LinkKind::Other(Box::new("refutes_v2".into())));
+        assert_eq!(link.origin, LinkOrigin::Other(Box::new("crowd".into())));
+        assert_eq!(link.status, LinkStatus::Other(Box::new("disputed".into())));
         let back = serde_json::to_value(&link).unwrap();
         assert_eq!(back["kind"], "refutes_v2");
         assert_eq!(back["origin"], "crowd");
@@ -271,7 +290,7 @@ mod tests {
     fn parse_known_refuses_typos() {
         assert_eq!(LinkKind::parse_known("supports"), Some(LinkKind::Supports));
         assert_eq!(LinkKind::parse_known("suports"), None);
-        assert!(!LinkKind::Other("x".into()).is_symmetric());
+        assert!(!LinkKind::Other(Box::new("x".into())).is_symmetric());
         assert!(LinkKind::Contradicts.is_symmetric());
         assert!(!LinkKind::Supersedes.is_symmetric());
     }

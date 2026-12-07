@@ -4219,6 +4219,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "compact_str 0.10.0",
+ "foldhash 0.2.0",
  "rust-stemmers",
  "serde",
  "serde_json",

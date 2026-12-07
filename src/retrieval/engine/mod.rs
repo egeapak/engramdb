@@ -2330,7 +2330,7 @@ fn keyword_scores(
 fn score_target(e: &crate::storage::IndexForFiltering) -> ScoreTarget<'_> {
     ScoreTarget {
         created_at: e.created_at,
-        decay: &e.decay,
+        decay: e.decay,
         criticality: e.criticality,
         physical: &e.physical,
         logical: &e.logical,

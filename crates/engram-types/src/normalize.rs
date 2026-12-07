@@ -233,7 +233,11 @@ trait StemString: for<'a> From<&'a str> + Clone + Eq + Hash + Borrow<str> {}
 impl<S: for<'a> From<&'a str> + Clone + Eq + Hash + Borrow<str>> StemString for S {}
 
 /// Append deduplicated stems from `text` into `out`, tracking membership in `seen`.
-fn normalize_into_unique<S: StemString>(text: &str, seen: &mut HashSet<S>, out: &mut Vec<S>) {
+fn normalize_into_unique<S: StemString, H: std::hash::BuildHasher>(
+    text: &str,
+    seen: &mut HashSet<S, H>,
+    out: &mut Vec<S>,
+) {
     let stem = stemmer();
     for_each_token(text, |token| {
         if is_stopword(token) {
@@ -253,7 +257,7 @@ fn normalize_into_unique<S: StemString>(text: &str, seen: &mut HashSet<S>, out: 
 /// A repeated stem is found by `&str` lookup, so it allocates nothing. A new
 /// one is built once from the stemmer's output, never via a `String` first.
 fn normalize_as<S: StemString>(text: &str) -> Vec<S> {
-    let mut seen: HashSet<S> = HashSet::new();
+    let mut seen: HashSet<S, foldhash::fast::RandomState> = HashSet::default();
     let mut out = Vec::new();
     normalize_into_unique(text, &mut seen, &mut out);
     out
@@ -277,14 +281,16 @@ pub fn normalize_set(text: &str) -> HashSet<String> {
 /// removal — the count of terms that could have matched, which is the right
 /// denominator for a density comparison.
 pub fn normalize_counts(text: &str) -> (HashMap<String, u32>, usize) {
-    normalize_counts_as(text)
+    normalize_counts_with_hasher(text)
 }
 
-/// [`normalize_counts`], building each stem directly as `S`. A repeated stem
-/// only bumps its count, with no allocation.
-fn normalize_counts_as<S: StemString>(text: &str) -> (HashMap<S, u32>, usize) {
+/// [`normalize_counts`], building each stem directly as `S` with hasher `H`.
+/// A repeated stem only bumps its count, with no allocation.
+fn normalize_counts_with_hasher<S: StemString, H: std::hash::BuildHasher + Default>(
+    text: &str,
+) -> (HashMap<S, u32, H>, usize) {
     let stem = stemmer();
-    let mut counts: HashMap<S, u32> = HashMap::new();
+    let mut counts: HashMap<S, u32, H> = HashMap::default();
     let mut total = 0usize;
     for_each_token(text, |token| {
         if is_stopword(token) {
@@ -324,9 +330,9 @@ pub struct KeywordStems {
     /// Distinct stems across all tags.
     #[serde(default, rename = "t")]
     pub tags: Vec<CompactString>,
-    /// Content stems with occurrence counts.
+    /// Content stems with occurrence counts (fast randomized foldhash hasher).
     #[serde(default, rename = "c")]
-    pub content: HashMap<CompactString, u32>,
+    pub content: HashMap<CompactString, u32, foldhash::fast::RandomState>,
     /// Scoreable content tokens, post-stopword and pre-deduplication.
     #[serde(default, rename = "n")]
     pub content_len: usize,
@@ -337,10 +343,11 @@ impl KeywordStems {
     pub fn compute(summary: &str, tags: &[String], content: &str) -> Self {
         // Built as `CompactString` from the start: converting `String` stems
         // afterwards copied every stem and rebuilt the content map.
-        let (content, content_len) = normalize_counts_as::<CompactString>(content);
+        let (content, content_len) =
+            normalize_counts_with_hasher::<CompactString, foldhash::fast::RandomState>(content);
         let mut tag_stems: Vec<CompactString> = Vec::new();
         if !tags.is_empty() {
-            let mut seen: HashSet<CompactString> = HashSet::new();
+            let mut seen: HashSet<CompactString, foldhash::fast::RandomState> = HashSet::default();
             for tag in tags {
                 normalize_into_unique(tag, &mut seen, &mut tag_stems);
             }

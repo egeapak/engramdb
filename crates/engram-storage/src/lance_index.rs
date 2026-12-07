@@ -200,7 +200,7 @@ pub struct IndexForFiltering {
     // R2/R3 scoring-from-projection fields (schema v0.2.0). Together with the
     // fields above these are exactly what `composite_score` reads, so the
     // no-query Rank path can score without loading the `.md` file.
-    pub decay: Option<Decay>,
+    pub decay: engram_types::CompactDecay,
     pub created_at: DateTime<Utc>,
     pub provenance_source: ProvenanceSource,
     pub status: Status,
@@ -3358,14 +3358,14 @@ fn batch_to_for_filtering(batch: &RecordBatch) -> Result<Vec<IndexForFiltering>>
         // entry point of EVERY retrieval — so one corrupt memory file would
         // take down every query on the store with an error naming no
         // memory. Score the row as undecayed instead and say which one.
-        let decay: Option<Decay> = if decays.is_null(i) {
-            None
+        let decay = if decays.is_null(i) {
+            engram_types::CompactDecay::None
         } else {
-            match serde_json::from_str(decays.value(i)) {
-                Ok(d) => Some(d),
+            match serde_json::from_str::<Decay>(decays.value(i)) {
+                Ok(d) => engram_types::CompactDecay::from_decay(Some(&d)),
                 Err(e) => {
                     warn_bad_decay_json(ids.value(i), &e);
-                    None
+                    engram_types::CompactDecay::None
                 }
             }
         };
