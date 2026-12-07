@@ -80,6 +80,7 @@ pub struct OverviewOutput {
 type Spot = (f64, f64, f64, f64, &'static str);
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn discs_clear<S: Simd>(
     simd: S,
     px: &[f64],
@@ -392,8 +393,7 @@ pub fn layout(input: &OverviewInput) -> OverviewOutput {
 
     // Labels, biggest scope first: the first free side of above, below,
     // right, left; then the name alone; then forced above (or below).
-    let labels =
-        dispatch!(Level::new(), simd => place_overview_labels(simd, nodes, &order, &px, &py, &r, &r2, w_box, h_box));
+    let labels = dispatch!(Level::new(), simd => place_overview_labels(simd, nodes, &order, &px, &py, &r, &r2, w_box, h_box));
     OverviewOutput {
         pos,
         r,

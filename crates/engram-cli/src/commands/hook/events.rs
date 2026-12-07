@@ -221,9 +221,7 @@ impl<'a> HookEvent<'a> {
 /// Returns `None` if the JSON is invalid or has no `tool_input.file_path`.
 #[cfg(test)]
 pub(super) fn extract_file_path(input: &str) -> Option<String> {
-    HookEvent::parse(input)?
-        .file_path()
-        .map(str::to_owned)
+    HookEvent::parse(input)?.file_path().map(str::to_owned)
 }
 
 /// Suppress task-scoped memories from hook injection (§8.3): entries with
@@ -600,9 +598,7 @@ pub(super) async fn process_session_start_in(
 
 /// Extract the `session_id` field every hook event carries.
 pub(super) fn extract_session_id(input: &str) -> Option<String> {
-    HookEvent::parse(input)?
-        .session_id()
-        .map(str::to_owned)
+    HookEvent::parse(input)?.session_id().map(str::to_owned)
 }
 
 /// The id a per-conversation record is kept under: the session id, plus the
@@ -612,9 +608,7 @@ pub(super) fn extract_session_id(input: &str) -> Option<String> {
 /// share a record.
 #[cfg(test)]
 pub(super) fn extract_context_id(input: &str) -> Option<String> {
-    HookEvent::parse(input)?
-        .context_id()
-        .map(Cow::into_owned)
+    HookEvent::parse(input)?.context_id().map(Cow::into_owned)
 }
 
 /// The ids this session's hooks already injected (empty without a session).

@@ -1,8 +1,10 @@
 use chrono::{DateTime, Utc};
 
+#[cfg(test)]
+use crate::types::Decay;
 use crate::types::{
-    EngramConfig, Epistemic, LinkKind, Memory, ProvenanceSource, ScoringWeights, Situation,
-    Status, MAX_SUPPORTS_BOOST, MAX_USAGE_WEIGHT,
+    EngramConfig, Epistemic, LinkKind, Memory, ProvenanceSource, ScoringWeights, Situation, Status,
+    MAX_SUPPORTS_BOOST, MAX_USAGE_WEIGHT,
 };
 
 use super::trust::trust_weight_from_config;

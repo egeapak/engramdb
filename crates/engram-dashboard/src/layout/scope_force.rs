@@ -755,8 +755,8 @@ fn separate(x: &mut [f64], y: &mut [f64], r: &[f64], gap: f64) {
         }
         for c in 0..cells {
             start[c + 1] += start[c];
-            fill[c] = start[c];
         }
+        fill[..cells].copy_from_slice(&start[..cells]);
         for i in 0..n {
             let c = cell_of[i];
             items[fill[c]] = i;

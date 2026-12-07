@@ -357,3 +357,19 @@ The cloud sandbox is a shared host: run each comparison at least twice, and
 prefer the interleaved `ab` mode for tail latencies. With a pause under
 about 100 ms, ONNX Runtime's threads are still spinning when the other
 engine starts, which makes `ab` unfair to whichever engine runs second.
+
+
+## Intrinsics & Kernel Audit (2026-12)
+
+Interleaved A/B results on `engram-kernels` and `engram-infer` (`00_base → Phase 1`,
+zero `unsafe` in `engram-infer`, 100% bit-identical):
+
+- **Kept:**
+  - `Linear::U8::forward` → explicit SIMD `math::quantize_rows_fast` (AVX-512 / AVX2 / NEON) + branchless `exp` clamp (`quantize_rows_fast`: **−14.7%**).
+  - `qgemm`: 64B `Align64` + contiguous sub-panels (`8`/`16`/`64`), `MaybeUninit` AMX tile, 4×16 NEON (`qgemm Avx2`: **−6.9%**, `infer query`: **−20.0%**, `infer doc`: **−8.3%**).
+  - `PackedWeights::pack`: SSE2 4×8 byte transpose + fast `pack_nt` (**−83.0%, 5.88×**).
+  - T5: multiversioned 4-row LM-head SIMD, `head_general_safe`/`single_query_attention`, fused `Epilogue::Relu`, 3-pass `add_layer_norm`, delegated norms (`t5_encode`: **−34.5%**, `t5_generate`: **−30.2%**, `t5_lm_head`: **−32.1%**).
+  - Memory: drop duplicate `weight_nt`/`col_sums` via `PackedWeights::unpack_nt` (**−30.0 MiB RSS**) + alias `PassBuffers` into one `work` arena (**−15.0 MiB RSS**); `infer_bench` Peak RSS `121.6 → 74.8 MiB` (**−38.5%, −45.7 MiB**).
+- **Reverted (Rule Zero):**
+  - `SpinBarrier` cache-line padding: in noise on 2 HT vCPUs (shared L1d); revisit on ≥4 physical cores.
+  - `_mm_prefetch(w + 256)` in `x86::avx2` QGEMM K-loop: **+0.4% warm regression** once sub-panels became contiguous.

@@ -49,21 +49,12 @@ use serde::{Deserialize, Serialize};
 /// still parse, they just silently mean something else.
 pub const NORMALIZER_STAMP: &str = "snowball-en+stop-v1";
 
-/// English function words carrying no retrieval signal.
-///
-/// Kept intentionally small and generic. This is not the place for
-/// domain-specific noise words ("memory", "store", "config") — those are
-/// corpus-dependent and belong to IDF, which learns them. Over-trimming here
-/// would be unrecoverable, since a removed term cannot be scored at all.
-#[cfg(test)]
-const STOPWORDS: &[&str] = &[
-    "a", "about", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "did", "do",
-    "does", "for", "from", "had", "has", "have", "he", "her", "his", "how", "i", "if", "in",
-    "into", "is", "it", "its", "me", "my", "no", "not", "of", "on", "or", "our", "out", "over",
-    "she", "should", "so", "some", "such", "than", "that", "the", "their", "them", "then", "there",
-    "these", "they", "this", "those", "to", "too", "up", "us", "was", "we", "were", "what", "when",
-    "where", "which", "while", "who", "why", "will", "with", "would", "you", "your",
-];
+// English function words carrying no retrieval signal (see `is_stopword`).
+//
+// Kept intentionally small and generic. This is not the place for
+// domain-specific noise words ("memory", "store", "config") — those are
+// corpus-dependent and belong to IDF, which learns them. Over-trimming here
+// would be unrecoverable, since a removed term cannot be scored at all.
 
 fn stemmer() -> &'static Stemmer {
     static STEMMER: OnceLock<Stemmer> = OnceLock::new();

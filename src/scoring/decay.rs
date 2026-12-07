@@ -22,6 +22,8 @@
 
 use chrono::{DateTime, Utc};
 
+#[cfg(test)]
+use crate::types::DecayStrategy;
 use crate::types::{Decay, Memory};
 
 /// Calculate the decay factor for a memory based on its age and decay configuration.

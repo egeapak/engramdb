@@ -642,10 +642,7 @@ pub(crate) async fn project_graph(
         if e.dst_store.is_some() {
             return None;
         }
-        Some((
-            *top_of.get(e.src.as_str())?,
-            *top_of.get(e.dst.as_str())?,
-        ))
+        Some((*top_of.get(e.src.as_str())?, *top_of.get(e.dst.as_str())?))
     };
     let mut pairs: BTreeMap<(String, String, bool), Tally> = BTreeMap::new();
     for e in &graph.edges {

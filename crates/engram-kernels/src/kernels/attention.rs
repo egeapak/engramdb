@@ -288,15 +288,22 @@ pub fn general_scratch_len(d: usize, nk: usize) -> usize {
 
 /// Safe bounds-checked wrapper around [`head_general`] for `#![forbid(unsafe_code)]` callers.
 pub fn head_general_safe(a: &Head<'_>, scratch: &mut [f32], out: &mut [f32]) {
-    if a.nq == 0 || a.nk == 0 || a.d == 0 {
+    if a.nq == 0 || a.d == 0 {
+        return;
+    }
+    let min_out = (a.nq - 1) * a.out_stride + a.off + a.d;
+    assert!(out.len() >= min_out, "head_general_safe: out too small");
+    if a.nk == 0 {
+        for q in 0..a.nq {
+            let row = q * a.out_stride + a.off;
+            out[row..row + a.d].fill(0.0);
+        }
         return;
     }
     assert!(
         scratch.len() >= general_scratch_len(a.d, a.nk),
         "head_general_safe: scratch too small"
     );
-    let min_out = (a.nq - 1) * a.out_stride + a.off + a.d;
-    assert!(out.len() >= min_out, "head_general_safe: out too small");
     let min_q = (a.nq - 1) * a.q_stride + a.off + a.d;
     assert!(a.q.len() >= min_q, "head_general_safe: q too small");
     let min_kv = (a.nk - 1) * a.kv_stride + a.off + a.d;

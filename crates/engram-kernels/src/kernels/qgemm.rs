@@ -230,9 +230,12 @@ impl PackedWeights {
                             while sc < sub_cols {
                                 let c = col_base + sc;
                                 let r0 = _mm_loadl_epi64(wp.add(row_base * n + c) as *const _);
-                                let r1 = _mm_loadl_epi64(wp.add((row_base + 1) * n + c) as *const _);
-                                let r2 = _mm_loadl_epi64(wp.add((row_base + 2) * n + c) as *const _);
-                                let r3 = _mm_loadl_epi64(wp.add((row_base + 3) * n + c) as *const _);
+                                let r1 =
+                                    _mm_loadl_epi64(wp.add((row_base + 1) * n + c) as *const _);
+                                let r2 =
+                                    _mm_loadl_epi64(wp.add((row_base + 2) * n + c) as *const _);
+                                let r3 =
+                                    _mm_loadl_epi64(wp.add((row_base + 3) * n + c) as *const _);
                                 let t01 = _mm_unpacklo_epi8(r0, r1);
                                 let t23 = _mm_unpacklo_epi8(r2, r3);
                                 let lo = _mm_xor_si128(_mm_unpacklo_epi16(t01, t23), v80);
@@ -328,7 +331,8 @@ impl PackedWeights {
                         let dst_base = kg_base + sc * group;
                         if group == 4 && col < n && row_base + 4 <= k {
                             let src = &w_nt[col * k + row_base..col * k + row_base + 4];
-                            let word = u32::from_ne_bytes([src[0], src[1], src[2], src[3]]) ^ flip_u32;
+                            let word =
+                                u32::from_ne_bytes([src[0], src[1], src[2], src[3]]) ^ flip_u32;
                             data[dst_base..dst_base + 4].copy_from_slice(&word.to_ne_bytes());
                         } else if col < n && row_base + group <= k {
                             let src = &w_nt[col * k + row_base..col * k + row_base + group];
@@ -1105,6 +1109,7 @@ mod amx {
         let kp = w.k_padded();
         let steps = kp / K_STEP;
         #[repr(align(64))]
+        #[allow(dead_code)]
         struct AlignTile([[i32; PANEL]; BLOCK_ROWS]);
         // 32 rows × 64 columns of i32 sums (64B-aligned for `tilestored`,
         // uninitialized to avoid an 8 KiB memset LLVM cannot elide across `asm!`).
@@ -1134,8 +1139,8 @@ mod amx {
                     block_1x2(a0, kp, b, steps, cdst);
                 }
             }
-            let c_rows = &(*c.as_ptr()).0;
-            for (r, acc) in c_rows.iter().enumerate().take(rows) {
+            let c_rows = std::slice::from_raw_parts(c.as_ptr() as *const [i32; PANEL], rows);
+            for (r, acc) in c_rows.iter().enumerate() {
                 corr.apply(m + r, col0, acc, out);
             }
             m += rows;

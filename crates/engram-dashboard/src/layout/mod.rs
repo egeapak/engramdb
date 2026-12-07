@@ -1097,8 +1097,8 @@ impl LayoutInput {
 pub fn base64(bytes: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut chunks = bytes.chunks_exact(3);
-    for c in &mut chunks {
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for c in chunks {
         let v = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
         out.extend_from_slice(&[
             A[(v >> 18) as usize & 63],
@@ -1107,7 +1107,6 @@ pub fn base64(bytes: &[u8]) -> String {
             A[v as usize & 63],
         ]);
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let b0 = rem[0];
         let b1 = if rem.len() > 1 { rem[1] } else { 0 };
@@ -1135,7 +1134,8 @@ fn f64s(vals: impl IntoIterator<Item = f64>) -> String {
     let mut buf = [0u8; 24];
     let mut filled = 0usize;
     let encode_block = |out: &mut Vec<u8>, block: &[u8]| {
-        for c in block.chunks_exact(3) {
+        let (chunks, _) = block.as_chunks::<3>();
+        for c in chunks {
             let v = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
             out.extend_from_slice(&[
                 A[(v >> 18) as usize & 63],
@@ -1154,8 +1154,8 @@ fn f64s(vals: impl IntoIterator<Item = f64>) -> String {
         }
     }
     if filled > 0 {
-        let mut chunks = buf[..filled].chunks_exact(3);
-        for c in &mut chunks {
+        let (chunks, rem) = buf[..filled].as_chunks::<3>();
+        for c in chunks {
             let v = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
             out.extend_from_slice(&[
                 A[(v >> 18) as usize & 63],
@@ -1164,7 +1164,6 @@ fn f64s(vals: impl IntoIterator<Item = f64>) -> String {
                 A[v as usize & 63],
             ]);
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             let b0 = rem[0];
             let b1 = if rem.len() > 1 { rem[1] } else { 0 };

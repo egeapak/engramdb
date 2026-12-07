@@ -112,11 +112,10 @@ fn memory_type_bit(t: MemoryType) -> u8 {
 }
 
 pub fn apply_index_filters<T: Filterable>(entries: Vec<T>, filters: &SearchFilters) -> Vec<T> {
-    let type_mask: Option<u8> = filters.types.as_ref().map(|types| {
-        types
-            .iter()
-            .fold(0u8, |mask, &t| mask | memory_type_bit(t))
-    });
+    let type_mask: Option<u8> = filters
+        .types
+        .as_ref()
+        .map(|types| types.iter().fold(0u8, |mask, &t| mask | memory_type_bit(t)));
     entries
         .into_iter()
         .filter(|entry| {

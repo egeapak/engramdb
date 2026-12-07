@@ -1270,7 +1270,7 @@ fn escape_structural_line(line: &str) -> std::borrow::Cow<'_, str> {
     // probe.
     let bytes = line.as_bytes();
     let mut skip = 0;
-    while skip < bytes.len() && bytes[skip].is_ascii_whitespace() {
+    while skip < bytes.len() && (bytes[skip].is_ascii_whitespace() || bytes[skip] == 0x0b) {
         skip += 1;
     }
     let probe = if skip < bytes.len() && bytes[skip] >= 0x80 {

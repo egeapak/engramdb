@@ -198,10 +198,10 @@ fn main() {
             .map(|i| (((i * 29 + seed * 43) % 97) as f32 - 48.0) / 120.0)
             .collect()
     };
-    let mk_lin = |i: usize, o: usize, s: usize| {
-        Linear::new_f32(i, o, det(i * o, s), None).quantize_u8()
-    };
-    let shared = EmbeddingTable::new_f32(t5_cfg.d_model, det(8192 * t5_cfg.d_model, 1)).quantize_u8();
+    let mk_lin =
+        |i: usize, o: usize, s: usize| Linear::new_f32(i, o, det(i * o, s), None).quantize_u8();
+    let shared =
+        EmbeddingTable::new_f32(t5_cfg.d_model, det(8192 * t5_cfg.d_model, 1)).quantize_u8();
     let enc_layers = (0..t5_cfg.num_enc_layers)
         .map(|l| engram_infer::T5EncoderLayer {
             attn_norm: vec![1.0; t5_cfg.d_model],

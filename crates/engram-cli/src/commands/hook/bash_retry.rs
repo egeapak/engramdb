@@ -262,10 +262,3 @@ pub(super) fn process_bash_retry_event(event: &HookEvent<'_>, dir: &Path) -> Opt
     )
     .ok()
 }
-
-#[cfg(test)]
-pub(super) fn process_bash_retry(value: &serde_json::Value, dir: &Path) -> Option<String> {
-    let raw = value.to_string();
-    let event = HookEvent::parse(&raw)?;
-    process_bash_retry_event(&event, dir)
-}

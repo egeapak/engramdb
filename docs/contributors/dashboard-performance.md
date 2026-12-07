@@ -673,3 +673,15 @@ NODE_PATH=$(npm root -g) node bench/browser/checks.mjs --stores /tmp/dash-bench 
 
 Close other heavy work first: a parallel `cargo build` doubles every
 browser figure. Compare runs on one machine only.
+
+
+## Layout SIMD & SoA Audit (2026-12)
+
+Zero `unsafe`, 100% SHA-256 bit-identical (`the_fixture_layouts_match_their_pinned_digests`
+unchanged), measured via 3-round interleaved A/B:
+
+- `scope_force.rs`: cell-ordered SoA + bit-exact `fearless_simd` `S::f64s` in `near_field`/`far_field`, SIMD `pack()` (**−76.0%, 4.17×**), hoisted `separate()`, branchless `crosses()`.
+- `overview.rs`: SoA boxes/discs + `0..own`/`own+1..m` split + `fearless_simd` `any_true` (`overview_1k`: **−73.7%, 3.80×**; `overview_5k`: **−68.1%, 3.13×**).
+- `grid.rs`: 1-div bit-exact `hypot`, column-major CSR grid, `fearless_simd` fast-reject, `TakenGrid` `Vec<u64>` bitmap + perimeter walk, SoA `order_lines` (`grid_1k`: **−63.1%, 2.71×**).
+- `layout/mod.rs` & `labels.rs`: ASCII `js_cmp`/`short_label_len` (**−79.6%**), `ilog10` `fmt_len`, streaming `base64` (**−52.0%**) / `f64s` (`encode_force_1k`: **−24.9%**), `f64::INFINITY` dead-rect sentinel (−20% RAM), stack `spots_at`.
+- **Cumulative `layout-1k` (`alloc_profile ab`):** allocs `13,905 → 5,520` (**−60.3%**), KiB/op `4,562.6 → 1,990.6` (**−56.4%**), peak heap `411 → 395 KiB` (**−3.9%**), CPU `210.1 → 120.9 ms` (**−42.5%**), wall **−42.7%**.

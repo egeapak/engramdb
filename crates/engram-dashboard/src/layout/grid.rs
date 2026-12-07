@@ -372,9 +372,9 @@ fn simulate_kernel<S: Simd>(
             }
             for c in 0..cells {
                 start[c + 1] += start[c];
-                fill[c] = start[c];
-                cell_pos[c] = start[c];
             }
+            fill[..cells].copy_from_slice(&start[..cells]);
+            cell_pos[..cells].copy_from_slice(&start[..cells]);
             for i in 0..n {
                 let c = cell_idx[i];
                 let pos = fill[c];
@@ -407,10 +407,7 @@ fn simulate_kernel<S: Simd>(
                         while pos + w <= end {
                             let ddx_v = v_xi - S::f64s::from_slice(simd, &bx[pos..pos + w]);
                             let ddy_v = v_yi - S::f64s::from_slice(simd, &by[pos..pos + w]);
-                            if (ddx_v * ddx_v + ddy_v * ddy_v)
-                                .simd_le(v_guard)
-                                .any_true()
-                            {
+                            if (ddx_v * ddx_v + ddy_v * ddy_v).simd_le(v_guard).any_true() {
                                 for qq in pos..pos + w {
                                     let j = items[qq];
                                     let mut ddx = xi - bx[qq];
@@ -654,7 +651,12 @@ fn snap(input: &ForceInput, px: &mut [f64], py: &mut [f64], aspect: f64) -> Take
         let gxmax = js_round(x1 * kx) as i64;
         let gymin = js_round(y0 * ky) as i64;
         let gymax = js_round(y1 * ky) as i64;
-        TakenGrid::new(gxmin.min(gxmax), gxmin.max(gxmax), gymin.min(gymax), gymin.max(gymax))
+        TakenGrid::new(
+            gxmin.min(gxmax),
+            gxmin.max(gxmax),
+            gymin.min(gymax),
+            gymin.max(gymax),
+        )
     } else {
         TakenGrid::new(0, 0, 0, 0)
     };

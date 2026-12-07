@@ -238,8 +238,7 @@ pub fn sanitize_for_terminal(text: &str) -> std::borrow::Cow<'_, str> {
     let bytes = text.as_bytes();
     let mut first_suspect = bytes.len();
     let mut offset = 0usize;
-    let chunks = bytes.chunks_exact(32);
-    let rem = chunks.remainder();
+    let (chunks, rem) = bytes.as_chunks::<32>();
     for chunk in chunks {
         let mut all_clean = true;
         for &b in chunk {

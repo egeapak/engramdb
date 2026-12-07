@@ -565,14 +565,20 @@ pub fn quantize_rows_fast(
     out: &mut [u8],
     row_sums: &mut [i32],
 ) {
+    assert!(kp >= k, "quantize_rows_fast: kp ({kp}) < k ({k})");
+    if k == 0 {
+        out.fill(0);
+        row_sums.fill(0);
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         match tier() {
-            // SAFETY: `tier()` verified avx512f/bw/dq/vl.
+            // SAFETY: `tier()` verified avx512f/bw/dq/vl and `kp >= k`.
             Tier::Avx512 => unsafe {
                 quantize_rows_avx512(x, k, kp, scale, zp, out, row_sums);
             },
-            // SAFETY: `tier()` verified avx2.
+            // SAFETY: `tier()` verified avx2 and `kp >= k`.
             Tier::Avx2(_) => unsafe {
                 quantize_rows_avx2(x, k, kp, scale, zp, out, row_sums);
             },
@@ -581,7 +587,7 @@ pub fn quantize_rows_fast(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: NEON is mandatory on aarch64.
+        // SAFETY: NEON is mandatory on aarch64 and `kp >= k`.
         unsafe {
             quantize_rows_neon(x, k, kp, scale, zp, out, row_sums);
         }
@@ -589,6 +595,16 @@ pub fn quantize_rows_fast(
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         quantize_rows_scalar(x, k, kp, scale, zp, out, row_sums);
+    }
+}
+
+/// Clamp `v` to `[lo, hi]`, mapping `NaN` to `lo` (matching x86 `_mm*_max_ps(v, lo)`).
+#[inline(always)]
+fn clamp_nan_to_lo(v: f32, lo: f32, hi: f32) -> f32 {
+    if v >= lo {
+        v.min(hi)
+    } else {
+        lo
     }
 }
 
@@ -613,7 +629,7 @@ fn quantize_rows_scalar(
     {
         let mut acc = 0i32;
         for (d, &v) in dst[..k].iter_mut().zip(src) {
-            let r = (v / scale).clamp(lo, hi) + MAGIC;
+            let r = clamp_nan_to_lo(v / scale, lo, hi) + MAGIC;
             let q = r.to_bits() as i32 + zpi;
             *d = q as u8;
             acc += q;
@@ -666,7 +682,7 @@ unsafe fn quantize_rows_avx512(
         }
         let mut acc = _mm512_reduce_add_epi32(vsum);
         while i < k {
-            let r = (src[i] / scale).clamp(lo, hi) + MAGIC;
+            let r = clamp_nan_to_lo(src[i] / scale, lo, hi) + MAGIC;
             let q = r.to_bits() as i32 + zpi_magic;
             dst[i] = q as u8;
             acc += q;
@@ -721,10 +737,7 @@ unsafe fn quantize_rows_avx2(
             );
             let q1 = _mm256_add_epi32(
                 _mm256_cvtps_epi32(_mm256_min_ps(
-                    _mm256_max_ps(
-                        _mm256_div_ps(_mm256_loadu_ps(sp.add(i + 8)), v_scale),
-                        v_lo,
-                    ),
+                    _mm256_max_ps(_mm256_div_ps(_mm256_loadu_ps(sp.add(i + 8)), v_scale), v_lo),
                     v_hi,
                 )),
                 v_zp,
@@ -763,7 +776,7 @@ unsafe fn quantize_rows_avx2(
         let sum1 = _mm_add_epi64(sum2, _mm_unpackhi_epi64(sum2, sum2));
         let mut acc = _mm_cvtsi128_si64(sum1) as i32;
         while i < k {
-            let r = (src[i] / scale).clamp(lo, hi) + MAGIC;
+            let r = clamp_nan_to_lo(src[i] / scale, lo, hi) + MAGIC;
             let q = r.to_bits() as i32 + zpi_magic;
             dst[i] = q as u8;
             acc += q;
@@ -806,29 +819,29 @@ unsafe fn quantize_rows_neon(
         let dp = dst.as_mut_ptr();
         while i + 16 <= k {
             let q0 = vaddq_s32(
-                vcvtnq_s32_f32(vminq_f32(
-                    vmaxq_f32(vdivq_f32(vld1q_f32(sp.add(i)), v_scale), v_lo),
+                vcvtnq_s32_f32(vminnmq_f32(
+                    vmaxnmq_f32(vdivq_f32(vld1q_f32(sp.add(i)), v_scale), v_lo),
                     v_hi,
                 )),
                 v_zp,
             );
             let q1 = vaddq_s32(
-                vcvtnq_s32_f32(vminq_f32(
-                    vmaxq_f32(vdivq_f32(vld1q_f32(sp.add(i + 4)), v_scale), v_lo),
+                vcvtnq_s32_f32(vminnmq_f32(
+                    vmaxnmq_f32(vdivq_f32(vld1q_f32(sp.add(i + 4)), v_scale), v_lo),
                     v_hi,
                 )),
                 v_zp,
             );
             let q2 = vaddq_s32(
-                vcvtnq_s32_f32(vminq_f32(
-                    vmaxq_f32(vdivq_f32(vld1q_f32(sp.add(i + 8)), v_scale), v_lo),
+                vcvtnq_s32_f32(vminnmq_f32(
+                    vmaxnmq_f32(vdivq_f32(vld1q_f32(sp.add(i + 8)), v_scale), v_lo),
                     v_hi,
                 )),
                 v_zp,
             );
             let q3 = vaddq_s32(
-                vcvtnq_s32_f32(vminq_f32(
-                    vmaxq_f32(vdivq_f32(vld1q_f32(sp.add(i + 12)), v_scale), v_lo),
+                vcvtnq_s32_f32(vminnmq_f32(
+                    vmaxnmq_f32(vdivq_f32(vld1q_f32(sp.add(i + 12)), v_scale), v_lo),
                     v_hi,
                 )),
                 v_zp,
@@ -842,7 +855,7 @@ unsafe fn quantize_rows_neon(
         }
         let mut acc = vaddvq_u32(vsum) as i32;
         while i < k {
-            let r = (src[i] / scale).clamp(lo, hi) + MAGIC;
+            let r = clamp_nan_to_lo(src[i] / scale, lo, hi) + MAGIC;
             let q = r.to_bits() as i32 + zpi_magic;
             dst[i] = q as u8;
             acc += q;
@@ -1047,7 +1060,7 @@ multiversion! {
     /// Returns `(best_idx, best_score)` for `argmax_r (rows[r] · y)` over `f32` rows.
     pub fn argmax_f32_rows(rows: &[f32], d: usize, y: &[f32]) -> (usize, f32) {
         assert_eq!(y.len(), d);
-        let n_rows = if d == 0 { 0 } else { rows.len() / d };
+        let n_rows = rows.len().checked_div(d).unwrap_or(0);
         assert_eq!(rows.len(), n_rows * d);
         let mut best_idx = 0usize;
         let mut best_val = f32::NEG_INFINITY;
