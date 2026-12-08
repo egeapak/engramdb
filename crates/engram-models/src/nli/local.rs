@@ -169,8 +169,10 @@ fn softmax3(logits: [f32; 3]) -> [f32; 3] {
     let e0 = (logits[0] - max_val).exp();
     let e1 = (logits[1] - max_val).exp();
     let e2 = (logits[2] - max_val).exp();
-    let inv_sum = 1.0 / (e0 + e1 + e2);
-    [e0 * inv_sum, e1 * inv_sum, e2 * inv_sum]
+    // Divide, as `softmax` does: multiplying by `1 / sum` rounds differently,
+    // and a probability is compared against a threshold.
+    let sum = e0 + e1 + e2;
+    [e0 / sum, e1 / sum, e2 / sum]
 }
 
 /// Compute softmax over a slice of logits.

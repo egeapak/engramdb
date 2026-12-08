@@ -2714,18 +2714,19 @@ fn mean_direction(vectors: &[Vec<f32>]) -> Option<Vec<f32>> {
     let dims = first.len();
     for v in vectors.iter().filter(|v| v.len() == dims) {
         // Each chunk counts once whatever its own norm.
-        let n = (crate::ops::compress::dot_unit(v, v) as f32).sqrt();
+        // Sequential sums and divisions, not SIMD sums: the result is the
+        // search vector for link proposals, which must not depend on the
+        // machine's SIMD width.
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
         if n > 0.0 && n.is_finite() {
-            let inv = 1.0 / n;
             for (m, x) in mean.iter_mut().zip(v) {
-                *m += x * inv;
+                *m += x / n;
             }
         }
     }
-    let n = (crate::ops::compress::dot_unit(&mean, &mean) as f32).sqrt();
+    let n = mean.iter().map(|x| x * x).sum::<f32>().sqrt();
     if n > 0.0 && n.is_finite() {
-        let inv = 1.0 / n;
-        mean.iter_mut().for_each(|x| *x *= inv);
+        mean.iter_mut().for_each(|x| *x /= n);
         Some(mean)
     } else {
         None

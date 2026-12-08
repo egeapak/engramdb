@@ -59,6 +59,14 @@ impl std::str::FromStr for Epistemic {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // Non-ASCII input is lowercased first, as before (KELVIN SIGN is `k`).
+        let lowered;
+        let s = if s.is_ascii() {
+            s
+        } else {
+            lowered = s.to_lowercase();
+            lowered.as_str()
+        };
         if s.eq_ignore_ascii_case("fact") {
             Ok(Epistemic::Fact)
         } else if s.eq_ignore_ascii_case("observation") {
@@ -105,6 +113,14 @@ impl std::str::FromStr for Generality {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // Non-ASCII input is lowercased first, as before (KELVIN SIGN is `k`).
+        let lowered;
+        let s = if s.is_ascii() {
+            s
+        } else {
+            lowered = s.to_lowercase();
+            lowered.as_str()
+        };
         if s.eq_ignore_ascii_case("project") {
             Ok(Generality::Project)
         } else if s.eq_ignore_ascii_case("task") {

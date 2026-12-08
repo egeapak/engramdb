@@ -1510,13 +1510,13 @@ pub fn similar_pairs(vectors: &[Vec<Vec<f32>>], similarity: f64) -> Vec<(usize, 
         let c_start = chunk_spans.len();
         for v in chunks {
             let f_start = flat_data.len();
-            let norm_sq = dot_unit(v, v);
-            let norm = (norm_sq as f32).sqrt();
-            if norm > 0.0 && norm.is_finite() {
-                let inv = 1.0 / norm;
-                flat_data.extend(v.iter().map(|&x| x * inv));
+            // Exactly `l2_normalized`: divide (a multiply by `1 / norm`
+            // rounds differently) and keep a zero or non-finite vector as is.
+            let norm = (dot_unit(v, v) as f32).sqrt();
+            if norm == 0.0 || !norm.is_finite() {
+                flat_data.extend_from_slice(v);
             } else {
-                flat_data.extend(std::iter::repeat_n(0.0f32, v.len()));
+                flat_data.extend(v.iter().map(|&x| x / norm));
             }
             chunk_spans.push((f_start, flat_data.len()));
         }
@@ -1567,12 +1567,15 @@ fn similar_pairs_row<S: Simd>(
         let mut matched = false;
         'chunk_pair: for &(bs, be) in &chunk_spans[cj_start..cj_end] {
             let b = &flat_data[bs..be];
-            if b.is_empty() {
-                continue;
-            }
             for &(as_, ae) in &chunk_spans[ci_start..ci_end] {
                 let a = &flat_data[as_..ae];
-                if a.len() == b.len() && dot_unit_kernel(simd, a, b) >= similarity {
+                // `dot_unit` scores mismatched or empty vectors 0.0.
+                let score = if a.len() == b.len() && !a.is_empty() {
+                    dot_unit_kernel(simd, a, b)
+                } else {
+                    0.0
+                };
+                if score >= similarity {
                     matched = true;
                     break 'chunk_pair;
                 }

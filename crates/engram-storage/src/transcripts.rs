@@ -835,12 +835,20 @@ fn is_synthetic_prompt(text: &str) -> bool {
             }
             started = true;
         }
-        if !c.is_ascii() {
-            break;
+        // Lowercase with Unicode rules, as the scan this replaced did: a few
+        // non-ASCII letters lowercase to ASCII (KELVIN SIGN U+212A is `k`), so
+        // `<user-prompt-submit-hoo\u{212A}>` must still match. Any non-ASCII
+        // output cannot match an ASCII marker, so the scan stops there.
+        let mut full = false;
+        for l in c.to_lowercase() {
+            if !l.is_ascii() || len == prefix.len() {
+                full = true;
+                break;
+            }
+            prefix[len] = l as u8;
+            len += 1;
         }
-        prefix[len] = (c as u8).to_ascii_lowercase();
-        len += 1;
-        if len == prefix.len() {
+        if full || len == prefix.len() {
             break;
         }
     }
@@ -1279,6 +1287,16 @@ mod tests {
         assert!(!is_synthetic_prompt(
             "why does hook.rs emit <system-reminder> twice?"
         ));
+    }
+
+    #[test]
+    fn scaffolding_tags_are_matched_after_unicode_lowercasing() {
+        // KELVIN SIGN lowercases to an ASCII `k`, so it spells the tag.
+        assert!(is_synthetic_prompt(
+            "<USER-PROMPT-SUBMIT-HOO\u{212a}>x</user-prompt-submit-hook>"
+        ));
+        assert!(is_synthetic_prompt("  \u{200d}<SYSTEM-REMINDER>x"));
+        assert!(!is_synthetic_prompt("<system-r\u{e9}minder>x"));
     }
 
     #[test]
