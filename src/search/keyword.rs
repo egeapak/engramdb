@@ -79,20 +79,28 @@ pub fn keyword_search_stems<S: Borrow<KeywordStems>>(
         return vec![];
     }
 
+    if query_tokens.len() <= 64 {
+        return keyword_search_stems_bitmask(&query_tokens, stems);
+    }
+
     let weights = idf_weights(&query_tokens, stems);
 
     // Average content length over the candidate set, the baseline the density
     // factor normalizes against. Empty contents are excluded so a store full
     // of summary-only memories does not drag the reference to zero.
-    let non_empty: Vec<usize> = stems
-        .iter()
-        .map(|s| Borrow::<KeywordStems>::borrow(s).content_len)
-        .filter(|l| *l > 0)
-        .collect();
-    let avg_content_len = if non_empty.is_empty() {
+    let mut content_len_sum = 0usize;
+    let mut non_empty_count = 0usize;
+    for s in stems {
+        let len = Borrow::<KeywordStems>::borrow(s).content_len;
+        if len > 0 {
+            content_len_sum += len;
+            non_empty_count += 1;
+        }
+    }
+    let avg_content_len = if non_empty_count == 0 {
         0.0
     } else {
-        non_empty.iter().sum::<usize>() as f64 / non_empty.len() as f64
+        content_len_sum as f64 / non_empty_count as f64
     };
 
     let mut results: Vec<(usize, f64)> = stems
@@ -116,6 +124,111 @@ pub fn keyword_search_stems<S: Borrow<KeywordStems>>(
     // Sort by score descending
     results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
+    results
+}
+
+struct DocHit {
+    idx: usize,
+    summary_mask: u64,
+    tag_mask: u64,
+    content_mask: u64,
+    content_len: usize,
+    tf_start: u32,
+}
+
+fn keyword_search_stems_bitmask<S: Borrow<KeywordStems>>(
+    query_tokens: &[String],
+    stems: &[S],
+) -> Vec<(usize, f64)> {
+    let n_terms = query_tokens.len();
+    let mut dfs = [0usize; 64];
+    let mut content_len_sum = 0usize;
+    let mut non_empty_count = 0usize;
+    let mut hits: Vec<DocHit> = Vec::new();
+    let mut content_tfs: Vec<u32> = Vec::new();
+
+    for (idx, doc_ref) in stems.iter().enumerate() {
+        let doc = Borrow::<KeywordStems>::borrow(doc_ref);
+        if doc.content_len > 0 {
+            content_len_sum += doc.content_len;
+            non_empty_count += 1;
+        }
+        let mut summary_mask = 0u64;
+        let mut tag_mask = 0u64;
+        let mut content_mask = 0u64;
+        let tf_start = content_tfs.len() as u32;
+
+        for (t, token) in query_tokens.iter().enumerate() {
+            let bit = 1u64 << t;
+            let in_s = doc.in_summary(token);
+            let in_g = doc.in_tags(token);
+            let tf = doc.content_freq(token);
+            if in_s || in_g || tf > 0 {
+                dfs[t] += 1;
+                if in_s {
+                    summary_mask |= bit;
+                }
+                if in_g {
+                    tag_mask |= bit;
+                }
+                if tf > 0 {
+                    content_mask |= bit;
+                    content_tfs.push(tf);
+                }
+            }
+        }
+
+        if (summary_mask | tag_mask | content_mask) != 0 {
+            hits.push(DocHit {
+                idx,
+                summary_mask,
+                tag_mask,
+                content_mask,
+                content_len: doc.content_len,
+                tf_start,
+            });
+        }
+    }
+
+    if hits.is_empty() {
+        return vec![];
+    }
+
+    let weights = idf_weights_from_df(&dfs[..n_terms], stems.len());
+    let avg_content_len = if non_empty_count == 0 {
+        0.0
+    } else {
+        content_len_sum as f64 / non_empty_count as f64
+    };
+
+    let mut results: Vec<(usize, f64)> = Vec::with_capacity(hits.len());
+    for hit in &hits {
+        let mut weighted_matches = 0.0;
+        let mut any_mask = hit.summary_mask | hit.tag_mask | hit.content_mask;
+        let mut tf_cursor = hit.tf_start as usize;
+        while any_mask != 0 {
+            let t = any_mask.trailing_zeros() as usize;
+            let bit = 1u64 << t;
+            any_mask &= any_mask - 1;
+            let weight = weights[t];
+            if (hit.summary_mask & bit) != 0 {
+                weighted_matches += 3.0 * weight;
+            }
+            if (hit.tag_mask & bit) != 0 {
+                weighted_matches += 2.0 * weight;
+            }
+            if (hit.content_mask & bit) != 0 {
+                let tf = content_tfs[tf_cursor];
+                tf_cursor += 1;
+                weighted_matches += content_density(tf, hit.content_len, avg_content_len) * weight;
+            }
+        }
+        if weighted_matches > 0.0 {
+            results.push((hit.idx, weighted_matches));
+        }
+    }
+
+    results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     results
 }
 
@@ -222,23 +335,37 @@ fn content_density(tf: u32, len: usize, avg_len: f64) -> f64 {
 ///
 /// [`normalize`]: crate::search::normalize
 fn idf_weights<S: Borrow<KeywordStems>>(query_tokens: &[String], stems: &[S]) -> Vec<f64> {
-    let n_terms = query_tokens.len();
+    const MIN_DOCS_FOR_IDF: usize = 8;
+    if stems.len() < MIN_DOCS_FOR_IDF {
+        return vec![1.0; query_tokens.len()];
+    }
+    let dfs: Vec<usize> = query_tokens
+        .iter()
+        .map(|term| {
+            stems
+                .iter()
+                .filter(|d| Borrow::<KeywordStems>::borrow(*d).contains(term))
+                .count()
+        })
+        .collect();
+    idf_weights_from_df(&dfs, stems.len())
+}
+
+fn idf_weights_from_df(dfs: &[usize], total_docs: usize) -> Vec<f64> {
+    let n_terms = dfs.len();
     let uniform = vec![1.0; n_terms];
 
     // With too few documents the frequencies are noise, not signal.
     const MIN_DOCS_FOR_IDF: usize = 8;
-    if stems.len() < MIN_DOCS_FOR_IDF {
+    if total_docs < MIN_DOCS_FOR_IDF {
         return uniform;
     }
 
-    let n_docs = stems.len() as f64;
-    let raw: Vec<f64> = query_tokens
+    let n_docs = total_docs as f64;
+    let raw: Vec<f64> = dfs
         .iter()
-        .map(|term| {
-            let df = stems
-                .iter()
-                .filter(|d| Borrow::<KeywordStems>::borrow(*d).contains(term))
-                .count() as f64;
+        .map(|&df| {
+            let df = df as f64;
             // BM25's IDF with the +0.5 smoothing, which stays positive even
             // for a term present in every document.
             (1.0 + (n_docs - df + 0.5) / (df + 0.5)).ln()

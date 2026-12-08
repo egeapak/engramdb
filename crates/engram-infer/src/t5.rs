@@ -12,8 +12,7 @@ use crate::convert::ConvertError;
 use crate::format::{DType, EngwHeader, EngwReader, EngwWriter, FormatError, ModelKind};
 use crate::heads::{t5_relative_position_bias, t5_relative_position_bucket};
 use crate::kernels::{
-    self, dot_f32, dot_u8_i32, dynamic_quant_params, quantize_u8, rms_norm_in_place,
-    softmax_in_place, Epilogue, MAX_U8_DOT_K,
+    self, dynamic_quant_params, quantize_u8, rms_norm_in_place, Epilogue, MAX_U8_DOT_K,
 };
 use crate::onnx_reader::{OnnxDType, OnnxGraph, OnnxTensor};
 use crate::transformer::{
@@ -234,9 +233,7 @@ impl T5Model {
         for layer in &self.enc_layers {
             // 1. Pre-RMSNorm + unscaled multi-head self-attention + residual.
             normed.copy_from_slice(&hidden);
-            for t in 0..seq {
-                rms_norm_in_place(&mut normed[t * d..(t + 1) * d], &layer.attn_norm, eps);
-            }
+            rms_norm_in_place(&mut normed, &layer.attn_norm, eps);
             layer
                 .q
                 .forward(&normed, seq, Epilogue::None, &mut scratch, &mut q);
@@ -267,9 +264,7 @@ impl T5Model {
 
             // 2. Pre-RMSNorm + ReLU FFN + residual.
             normed.copy_from_slice(&hidden);
-            for t in 0..seq {
-                rms_norm_in_place(&mut normed[t * d..(t + 1) * d], &layer.ffn_norm, eps);
-            }
+            rms_norm_in_place(&mut normed, &layer.ffn_norm, eps);
             layer
                 .wi
                 .forward(&normed, seq, Epilogue::Relu, &mut scratch, &mut ffn_mid);
@@ -280,9 +275,7 @@ impl T5Model {
         }
 
         // Final encoder RMSNorm.
-        for t in 0..seq {
-            rms_norm_in_place(&mut hidden[t * d..(t + 1) * d], &self.enc_final_norm, eps);
-        }
+        rms_norm_in_place(&mut hidden, &self.enc_final_norm, eps);
         hidden
     }
 
@@ -451,62 +444,99 @@ impl T5Model {
         generated
     }
 
-    /// Computes `argmax_v (shared_embeddings[v] · h)` using SIMD `dot_u8_i32`
-    /// (for u8 embeddings) or `dot_f32` (for f32 embeddings), parallelized across
+    /// Computes `argmax_v (shared_embeddings[v] · h)` using tiled SIMD kernels
+    /// (`argmax_u8_rows` / `argmax_f32_rows`), parallelized across coarse
     /// vocabulary chunks.
     pub fn lm_head_argmax(&self, h: &[f32]) -> usize {
+        const CHUNK: usize = 512;
         match &self.shared_embeddings {
             EmbeddingTable::F32 { dim, data } => {
                 let d = *dim;
                 let vocab = data.len() / d;
+                if vocab == 0 {
+                    return 0;
+                }
                 #[cfg(feature = "parallel")]
                 {
-                    (0..vocab)
+                    let n_chunks = vocab.div_ceil(CHUNK);
+                    (0..n_chunks)
                         .into_par_iter()
-                        .map(|v| (v, dot_f32(h, &data[v * d..(v + 1) * d])))
+                        .map(|ci| {
+                            let start = ci * CHUNK;
+                            let end = (start + CHUNK).min(vocab);
+                            let (local_idx, score) = engram_kernels::kernels::math::argmax_f32_rows(
+                                &data[start * d..end * d],
+                                d,
+                                h,
+                            );
+                            (start + local_idx, score)
+                        })
                         .reduce(
                             || (0, f32::NEG_INFINITY),
-                            |a, b| if b.1 > a.1 { b } else { a },
+                            |a, b| {
+                                if b.1 > a.1 || (b.1 == a.1 && b.0 < a.0) {
+                                    b
+                                } else {
+                                    a
+                                }
+                            },
                         )
                         .0
                 }
                 #[cfg(not(feature = "parallel"))]
                 {
-                    (0..vocab)
-                        .map(|v| (v, dot_f32(h, &data[v * d..(v + 1) * d])))
-                        .fold((0, f32::NEG_INFINITY), |a, b| if b.1 > a.1 { b } else { a })
-                        .0
+                    engram_kernels::kernels::math::argmax_f32_rows(data, d, h).0
                 }
             }
             EmbeddingTable::U8 { dim, data, .. } => {
                 let d = *dim;
                 let vocab = data.len() / d;
+                if vocab == 0 {
+                    return 0;
+                }
                 let qp_h = dynamic_quant_params(h);
                 let mut h_u8 = vec![0u8; d];
                 let _sum_h = quantize_u8(h, qp_h, &mut h_u8);
                 let zp_h = i32::from(qp_h.zero_point);
                 #[cfg(feature = "parallel")]
                 {
-                    (0..vocab)
+                    let n_chunks = vocab.div_ceil(CHUNK);
+                    (0..n_chunks)
                         .into_par_iter()
-                        .map(|v| {
-                            let dot = dot_u8_i32(&h_u8, &data[v * d..(v + 1) * d]);
-                            let score = dot - zp_h * self.shared_row_sums[v];
-                            (v, score)
+                        .map(|ci| {
+                            let start = ci * CHUNK;
+                            let end = (start + CHUNK).min(vocab);
+                            let (local_idx, score) = engram_kernels::kernels::math::argmax_u8_rows(
+                                &data[start * d..end * d],
+                                &self.shared_row_sums[start..end],
+                                d,
+                                &h_u8,
+                                zp_h,
+                            );
+                            (start + local_idx, score)
                         })
-                        .reduce(|| (0, i32::MIN), |a, b| if b.1 > a.1 { b } else { a })
+                        .reduce(
+                            || (0, i32::MIN),
+                            |a, b| {
+                                if b.1 > a.1 || (b.1 == a.1 && b.0 < a.0) {
+                                    b
+                                } else {
+                                    a
+                                }
+                            },
+                        )
                         .0
                 }
                 #[cfg(not(feature = "parallel"))]
                 {
-                    (0..vocab)
-                        .map(|v| {
-                            let dot = dot_u8_i32(&h_u8, &data[v * d..(v + 1) * d]);
-                            let score = dot - zp_h * self.shared_row_sums[v];
-                            (v, score)
-                        })
-                        .fold((0, i32::MIN), |a, b| if b.1 > a.1 { b } else { a })
-                        .0
+                    engram_kernels::kernels::math::argmax_u8_rows(
+                        data,
+                        &self.shared_row_sums,
+                        d,
+                        &h_u8,
+                        zp_h,
+                    )
+                    .0
                 }
             }
         }
@@ -784,43 +814,39 @@ fn t5_full_attention(
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) {
+    use engram_kernels::kernels::attention::{general_scratch_len, head_general_safe, Head};
+
     let attn_d = heads * head_dim;
     out.fill(0.0);
-    let run_head = |h: usize| -> Vec<f32> {
-        let h_off = h * head_dim;
-        let mut scores = vec![0.0f32; kv_len];
-        let mut h_out = vec![0.0f32; q_len * head_dim];
-        for i in 0..q_len {
-            let q_row = &q[i * attn_d + h_off..i * attn_d + h_off + head_dim];
-            let b_base = h * q_len * kv_len + i * kv_len;
-            for j in 0..kv_len {
-                let k_row = &k[j * attn_d + h_off..j * attn_d + h_off + head_dim];
-                let mut s = dot_f32(q_row, k_row);
-                if let Some(b) = bias {
-                    s += b[b_base + j];
-                }
-                scores[j] = s;
-            }
-            softmax_in_place(&mut scores);
-            let out_row = &mut h_out[i * head_dim..(i + 1) * head_dim];
-            for (j, &p) in scores.iter().enumerate() {
-                let v_row = &v[j * attn_d + h_off..j * attn_d + h_off + head_dim];
-                kernels::axpy_f32(out_row, p, v_row);
-            }
-        }
-        h_out
-    };
-    #[cfg(feature = "parallel")]
-    let head_outs: Vec<Vec<f32>> = (0..heads).into_par_iter().map(run_head).collect();
-    #[cfg(not(feature = "parallel"))]
-    let head_outs: Vec<Vec<f32>> = (0..heads).map(run_head).collect();
-
-    for (h, h_out) in head_outs.iter().enumerate() {
-        let h_off = h * head_dim;
-        for i in 0..q_len {
-            out[i * attn_d + h_off..i * attn_d + h_off + head_dim]
-                .copy_from_slice(&h_out[i * head_dim..(i + 1) * head_dim]);
-        }
+    if q_len == 0 || kv_len == 0 || heads == 0 || head_dim == 0 {
+        return;
+    }
+    let scr_len = general_scratch_len(head_dim, kv_len);
+    // Write each head directly into its disjoint column range in `out` (single reusable
+    // scratch buffer, zero intermediate `h_out` copies).
+    let mut scratch = vec![0.0f32; scr_len];
+    for h in 0..heads {
+        let h_bias = bias.map(|b| {
+            let start = h * q_len * kv_len;
+            &b[start..start + q_len * kv_len]
+        });
+        let a = Head {
+            q,
+            q_stride: attn_d,
+            k,
+            v,
+            kv_stride: attn_d,
+            off: h * head_dim,
+            d: head_dim,
+            nq: q_len,
+            nk: kv_len,
+            div: 1.0,
+            bias: h_bias,
+            alibi: None,
+            causal: None,
+            out_stride: attn_d,
+        };
+        head_general_safe(&a, &mut scratch, out);
     }
 }
 
@@ -837,8 +863,6 @@ fn t5_single_query_attention(
     scores: &mut Vec<f32>,
     out: &mut [f32],
 ) {
-    let attn_d = heads * head_dim;
-    out.fill(0.0);
     scores.resize(kv_len, 0.0);
     // Relative position buckets depend only on (j, step), not on head index.
     let buckets: Vec<usize> = if let Some((step, num_buckets, max_dist, _)) = causal_rel_bias {
@@ -856,24 +880,9 @@ fn t5_single_query_attention(
         Vec::new()
     };
     let rb = causal_rel_bias.map(|(_, _, _, r)| r);
-    for h in 0..heads {
-        let h_off = h * head_dim;
-        let q_row = &q[h_off..h_off + head_dim];
-        for (j, slot) in scores.iter_mut().enumerate() {
-            let k_row = &k[j * attn_d + h_off..j * attn_d + h_off + head_dim];
-            let mut s = dot_f32(q_row, k_row);
-            if let Some(rb_slice) = rb {
-                s += rb_slice[buckets[j] * heads + h];
-            }
-            *slot = s;
-        }
-        softmax_in_place(scores);
-        let out_slice = &mut out[h_off..h_off + head_dim];
-        for (j, &p) in scores.iter().enumerate() {
-            let v_row = &v[j * attn_d + h_off..j * attn_d + h_off + head_dim];
-            kernels::axpy_f32(out_slice, p, v_row);
-        }
-    }
+    engram_kernels::kernels::attention::single_query_attention(
+        q, k, v, kv_len, heads, head_dim, &buckets, rb, scores, out,
+    );
 }
 
 fn write_embedding(w: &mut EngwWriter, name: &str, emb: &EmbeddingTable) {

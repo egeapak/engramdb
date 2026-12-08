@@ -912,3 +912,15 @@ not show up. If a future path parallelizes something long, route it through
    attributed an AVX-512 result to frequency licensing; the real cause was
    per-element overhead, and the wrong explanation would have sent the next
    reader after a non-existent problem.
+
+
+## Intrinsics Audit Additions (2026-12)
+
+- **Kept:**
+  - `src/ops/compress.rs::similar_pairs`: flattened `flat_data` slab + hoisted `Level::new()` / `dispatch!` outside the inner loop (**−4.2%** on `similar_pairs_200x3`); `prompt_intent.rs` and `retrieval::engine::mean_direction` reuse `dot_unit`.
+  - `src/search/keyword.rs::keyword_search_stems`: single-pass `u64` bitmask + `TZCNT`/`BLSR` (`trailing_zeros` / `mask &= mask - 1`) for `<= 64` terms (**−29.3%**, 1.41× faster, 100% bit-exact).
+  - `src/scope/logical.rs`: zero-alloc SWAR `u64::trailing_zeros` + `memrchr(b'.')` `lca_distance`/`ancestor_distance`.
+  - `src/ops/harvest.rs`, `engram-storage/src/{transcripts,memory_file,sql,digest}.rs`: `memchr`/`memrchr`/`memmem`, `simdutf8`, and 128-bit ASCII bitmasks (**−91.7%** `defang`, **−47.6%** `transcript-digest`).
+  - `.github/workflows/ci.yml`: `simd-levels` extended to `-p engram-infer -p engram-dashboard`.
+- **Reverted (Rule Zero):**
+  - `src/prompt_intent.rs::keyword_situation` static `aho-corasick` with `ascii_case_insensitive(true)`: **+34.8% regression** (`0.762 → 1.027 ms`) on short 40–60 B prompts because case-insensitive mode disables fast Teddy SIMD.

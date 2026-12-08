@@ -37,7 +37,7 @@ pub use config::{
     DEFAULT_NLI_MODEL_REPO, DEFAULT_RERANK_MODEL, DEFAULT_SUMMARY_MAX_CHARS, MAX_EXPAND_LINKS,
     MAX_SUPPORTS_BOOST, MAX_USAGE_WEIGHT,
 };
-pub use decay::{Decay, DecayStrategy};
+pub use decay::{CompactDecay, Decay, DecayStrategy};
 pub use env::in_process_override;
 pub use epistemic::{Epistemic, Generality, Situation, Validity};
 pub use link::{Link, LinkKind, LinkOrigin, LinkStatus};

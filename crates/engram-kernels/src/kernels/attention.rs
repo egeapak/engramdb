@@ -286,6 +286,149 @@ pub fn general_scratch_len(d: usize, nk: usize) -> usize {
     d * np + ROWS * np
 }
 
+/// Safe bounds-checked wrapper around [`head_general`] for `#![forbid(unsafe_code)]` callers.
+pub fn head_general_safe(a: &Head<'_>, scratch: &mut [f32], out: &mut [f32]) {
+    if a.nq == 0 || a.d == 0 {
+        return;
+    }
+    let min_out = (a.nq - 1) * a.out_stride + a.off + a.d;
+    assert!(out.len() >= min_out, "head_general_safe: out too small");
+    if a.nk == 0 {
+        for q in 0..a.nq {
+            let row = q * a.out_stride + a.off;
+            out[row..row + a.d].fill(0.0);
+        }
+        return;
+    }
+    assert!(
+        scratch.len() >= general_scratch_len(a.d, a.nk),
+        "head_general_safe: scratch too small"
+    );
+    let min_q = (a.nq - 1) * a.q_stride + a.off + a.d;
+    assert!(a.q.len() >= min_q, "head_general_safe: q too small");
+    let min_kv = (a.nk - 1) * a.kv_stride + a.off + a.d;
+    assert!(
+        a.k.len() >= min_kv && a.v.len() >= min_kv,
+        "head_general_safe: k/v too small"
+    );
+    if let Some(b) = a.bias {
+        assert!(b.len() >= a.nq * a.nk, "head_general_safe: bias too small");
+    }
+    // SAFETY: bounds for `q`, `k`, `v`, `bias`, `scratch`, and `out` were checked above.
+    unsafe { head_general(a, scratch, out.as_mut_ptr()) }
+}
+
+multiversion! {
+    /// Multiversioned single-query multi-head unscaled attention (T5 decoder self/cross attention).
+    ///
+    /// Computes all `heads` in one target-feature dispatch with 4-key unrolled dot products
+    /// and vectorized softmax + value accumulation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn single_query_attention(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        kv_len: usize,
+        heads: usize,
+        head_dim: usize,
+        buckets: &[usize],
+        rel_bias: Option<&[f32]>,
+        scores: &mut [f32],
+        out: &mut [f32],
+    ) {
+        let attn_d = heads * head_dim;
+        assert_eq!(q.len(), attn_d);
+        assert_eq!(out.len(), attn_d);
+        assert!(scores.len() >= kv_len);
+        assert!(k.len() >= kv_len * attn_d && v.len() >= kv_len * attn_d);
+        out.fill(0.0);
+        if kv_len == 0 || head_dim == 0 {
+            return;
+        }
+        let sc = &mut scores[..kv_len];
+        for h in 0..heads {
+            let h_off = h * head_dim;
+            let q_row = &q[h_off..h_off + head_dim];
+            let mut j = 0usize;
+            while j + 4 <= kv_len {
+                let k0 = &k[j * attn_d + h_off..j * attn_d + h_off + head_dim];
+                let k1 = &k[(j + 1) * attn_d + h_off..(j + 1) * attn_d + h_off + head_dim];
+                let k2 = &k[(j + 2) * attn_d + h_off..(j + 2) * attn_d + h_off + head_dim];
+                let k3 = &k[(j + 3) * attn_d + h_off..(j + 3) * attn_d + h_off + head_dim];
+                let (mut a0, mut a1, mut a2, mut a3) = ([0f32; 8], [0f32; 8], [0f32; 8], [0f32; 8]);
+                let mut qc = q_row.chunks_exact(8);
+                let mut c0 = k0.chunks_exact(8);
+                let mut c1 = k1.chunks_exact(8);
+                let mut c2 = k2.chunks_exact(8);
+                let mut c3 = k3.chunks_exact(8);
+                for ((((qv, b0), b1), b2), b3) in (&mut qc)
+                    .zip(&mut c0)
+                    .zip(&mut c1)
+                    .zip(&mut c2)
+                    .zip(&mut c3)
+                {
+                    for i in 0..8 {
+                        let qx = qv[i];
+                        a0[i] = fma::<FMA>(qx, b0[i], a0[i]);
+                        a1[i] = fma::<FMA>(qx, b1[i], a1[i]);
+                        a2[i] = fma::<FMA>(qx, b2[i], a2[i]);
+                        a3[i] = fma::<FMA>(qx, b3[i], a3[i]);
+                    }
+                }
+                let mut s0 = a0.iter().sum::<f32>();
+                let mut s1 = a1.iter().sum::<f32>();
+                let mut s2 = a2.iter().sum::<f32>();
+                let mut s3 = a3.iter().sum::<f32>();
+                for (i, &qx) in qc.remainder().iter().enumerate() {
+                    s0 = fma::<FMA>(qx, c0.remainder()[i], s0);
+                    s1 = fma::<FMA>(qx, c1.remainder()[i], s1);
+                    s2 = fma::<FMA>(qx, c2.remainder()[i], s2);
+                    s3 = fma::<FMA>(qx, c3.remainder()[i], s3);
+                }
+                if let Some(rb) = rel_bias {
+                    s0 += rb[buckets[j] * heads + h];
+                    s1 += rb[buckets[j + 1] * heads + h];
+                    s2 += rb[buckets[j + 2] * heads + h];
+                    s3 += rb[buckets[j + 3] * heads + h];
+                }
+                sc[j] = s0;
+                sc[j + 1] = s1;
+                sc[j + 2] = s2;
+                sc[j + 3] = s3;
+                j += 4;
+            }
+            while j < kv_len {
+                let k0 = &k[j * attn_d + h_off..j * attn_d + h_off + head_dim];
+                let mut a0 = [0f32; 8];
+                let mut qc = q_row.chunks_exact(8);
+                let mut c0 = k0.chunks_exact(8);
+                for (qv, b0) in (&mut qc).zip(&mut c0) {
+                    for i in 0..8 {
+                        a0[i] = fma::<FMA>(qv[i], b0[i], a0[i]);
+                    }
+                }
+                let mut s0 = a0.iter().sum::<f32>();
+                for (&qx, &kx) in qc.remainder().iter().zip(c0.remainder()) {
+                    s0 = fma::<FMA>(qx, kx, s0);
+                }
+                if let Some(rb) = rel_bias {
+                    s0 += rb[buckets[j] * heads + h];
+                }
+                sc[j] = s0;
+                j += 1;
+            }
+            softmax_row::<FMA>(sc);
+            let out_slice = &mut out[h_off..h_off + head_dim];
+            for (jj, &p) in sc.iter().enumerate() {
+                let v_row = &v[jj * attn_d + h_off..jj * attn_d + h_off + head_dim];
+                for (o, &vv) in out_slice.iter_mut().zip(v_row) {
+                    *o = fma::<FMA>(p, vv, *o);
+                }
+            }
+        }
+    }
+}
+
 /// `out[r][l] = Σ_c rows[r][c] · m[c · stride + j0 + l]` for 4 rows and 32
 /// columns, the sum over `c` in order (each output one chain of `fma`s, as
 /// a plain loop would compute it), with the tile in registers.
@@ -385,7 +528,7 @@ unsafe fn head_general_tiled<const F: bool, const N: usize>(
             }
             if let Some(slope) = a.alibi {
                 for (j, s) in sc.iter_mut().enumerate() {
-                    *s += slope * i.abs_diff(j) as f32;
+                    *s += slope * (i as i32 - j as i32).abs() as f32;
                 }
             }
             softmax_row::<F>(sc);
@@ -451,7 +594,7 @@ unsafe fn head_general_plain<const F: bool>(a: &Head<'_>, scratch: &mut [f32], o
         }
         if let Some(slope) = a.alibi {
             for (j, s) in sc.iter_mut().enumerate() {
-                *s += slope * i.abs_diff(j) as f32;
+                *s += slope * (i as i32 - j as i32).abs() as f32;
             }
         }
         softmax_row::<F>(sc);

@@ -75,6 +75,64 @@ mod lazy_delta {
     }
 }
 
+/// Compact 24-byte representation of `Option<Decay>` for hot index projections
+/// (`IndexForFiltering`) and scoring targets (`ScoreTarget`).
+///
+/// `Option<Decay>` is 64 bytes because it holds both `Option<chrono::Duration>`
+/// fields (`half_life` and `ttl`, 24 bytes each) simultaneously even though no
+/// strategy uses more than one, and `decay_factor` only reads whole seconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum CompactDecay {
+    #[default]
+    None,
+    Linear {
+        ttl_secs: i64,
+        floor: f64,
+    },
+    Exponential {
+        half_life_secs: i64,
+        floor: f64,
+    },
+    Step {
+        ttl_secs: i64,
+        floor: f64,
+    },
+}
+
+impl CompactDecay {
+    /// Convert an `Option<&Decay>` into its compact scoring form.
+    #[inline]
+    pub fn from_decay(decay: Option<&Decay>) -> Self {
+        let Some(d) = decay else {
+            return Self::None;
+        };
+        match d.strategy {
+            DecayStrategy::None => Self::None,
+            DecayStrategy::Linear => match d.ttl {
+                Some(ttl) => Self::Linear {
+                    ttl_secs: ttl.num_seconds(),
+                    floor: d.floor,
+                },
+                None => Self::None,
+            },
+            DecayStrategy::Exponential => match d.half_life {
+                Some(hl) => Self::Exponential {
+                    half_life_secs: hl.num_seconds(),
+                    floor: d.floor,
+                },
+                None => Self::None,
+            },
+            DecayStrategy::Step => match d.ttl {
+                Some(ttl) => Self::Step {
+                    ttl_secs: ttl.num_seconds(),
+                    floor: d.floor,
+                },
+                None => Self::None,
+            },
+        }
+    }
+}
+
 impl Decay {
     /// Create a new Decay with the specified strategy
     pub fn new(strategy: DecayStrategy) -> Self {

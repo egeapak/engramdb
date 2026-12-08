@@ -59,13 +59,25 @@ impl std::str::FromStr for Epistemic {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "fact" => Ok(Epistemic::Fact),
-            "observation" => Ok(Epistemic::Observation),
-            "decision" => Ok(Epistemic::Decision),
-            other => Err(format!(
-                "invalid epistemic class '{other}' (expected: fact, observation, decision)"
-            )),
+        // Non-ASCII input is lowercased first, as before (KELVIN SIGN is `k`).
+        let lowered;
+        let s = if s.is_ascii() {
+            s
+        } else {
+            lowered = s.to_lowercase();
+            lowered.as_str()
+        };
+        if s.eq_ignore_ascii_case("fact") {
+            Ok(Epistemic::Fact)
+        } else if s.eq_ignore_ascii_case("observation") {
+            Ok(Epistemic::Observation)
+        } else if s.eq_ignore_ascii_case("decision") {
+            Ok(Epistemic::Decision)
+        } else {
+            Err(format!(
+                "invalid epistemic class '{}' (expected: fact, observation, decision)",
+                s.to_lowercase()
+            ))
         }
     }
 }
@@ -101,12 +113,23 @@ impl std::str::FromStr for Generality {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "project" => Ok(Generality::Project),
-            "task" => Ok(Generality::Task),
-            other => Err(format!(
-                "invalid generality '{other}' (expected: project, task)"
-            )),
+        // Non-ASCII input is lowercased first, as before (KELVIN SIGN is `k`).
+        let lowered;
+        let s = if s.is_ascii() {
+            s
+        } else {
+            lowered = s.to_lowercase();
+            lowered.as_str()
+        };
+        if s.eq_ignore_ascii_case("project") {
+            Ok(Generality::Project)
+        } else if s.eq_ignore_ascii_case("task") {
+            Ok(Generality::Task)
+        } else {
+            Err(format!(
+                "invalid generality '{}' (expected: project, task)",
+                s.to_lowercase()
+            ))
         }
     }
 }

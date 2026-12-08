@@ -147,12 +147,32 @@ impl LocalNliProvider {
 
 /// Probabilities from one pair's logits.
 fn to_result(logits: &[f32]) -> NliResult {
+    if logits.len() == 3 {
+        let probs = softmax3([logits[0], logits[1], logits[2]]);
+        return NliResult::from_probs(
+            probs[IDX_ENTAILMENT],
+            probs[IDX_NEUTRAL],
+            probs[IDX_CONTRADICTION],
+        );
+    }
     let probs = softmax(logits);
     NliResult::from_probs(
         probs[IDX_ENTAILMENT],
         probs[IDX_NEUTRAL],
         probs[IDX_CONTRADICTION],
     )
+}
+
+#[inline]
+fn softmax3(logits: [f32; 3]) -> [f32; 3] {
+    let max_val = logits[0].max(logits[1]).max(logits[2]);
+    let e0 = (logits[0] - max_val).exp();
+    let e1 = (logits[1] - max_val).exp();
+    let e2 = (logits[2] - max_val).exp();
+    // Divide, as `softmax` does: multiplying by `1 / sum` rounds differently,
+    // and a probability is compared against a threshold.
+    let sum = e0 + e1 + e2;
+    [e0 / sum, e1 / sum, e2 / sum]
 }
 
 /// Compute softmax over a slice of logits.

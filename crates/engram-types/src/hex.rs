@@ -8,12 +8,13 @@
 /// per byte that replaced `{:x}` allocated a `String` per byte.
 pub fn lower_hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(DIGITS[usize::from(b >> 4)] as char);
-        out.push(DIGITS[usize::from(b & 0x0f)] as char);
+    let mut out = vec![0u8; bytes.len() * 2];
+    let (chunks, _) = out.as_chunks_mut::<2>();
+    for (dst, &b) in chunks.iter_mut().zip(bytes) {
+        dst[0] = DIGITS[usize::from(b >> 4)];
+        dst[1] = DIGITS[usize::from(b & 0x0f)];
     }
-    out
+    String::from_utf8(out).expect("hex digits are ASCII")
 }
 
 #[cfg(test)]

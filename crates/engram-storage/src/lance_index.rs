@@ -200,7 +200,7 @@ pub struct IndexForFiltering {
     // R2/R3 scoring-from-projection fields (schema v0.2.0). Together with the
     // fields above these are exactly what `composite_score` reads, so the
     // no-query Rank path can score without loading the `.md` file.
-    pub decay: Option<Decay>,
+    pub decay: engram_types::CompactDecay,
     pub created_at: DateTime<Utc>,
     pub provenance_source: ProvenanceSource,
     pub status: Status,
@@ -2710,9 +2710,9 @@ impl LanceIndex {
         let mut visibilities = Vec::with_capacity(n);
         let mut criticalities = Vec::with_capacity(n);
         let mut confidences = Vec::with_capacity(n);
-        let mut physicals = Vec::with_capacity(n);
-        let mut logicals = Vec::with_capacity(n);
-        let mut tags = Vec::with_capacity(n);
+        let mut physicals: Vec<std::borrow::Cow<'static, str>> = Vec::with_capacity(n);
+        let mut logicals: Vec<std::borrow::Cow<'static, str>> = Vec::with_capacity(n);
+        let mut tags: Vec<std::borrow::Cow<'static, str>> = Vec::with_capacity(n);
         let mut created_ats = Vec::with_capacity(n);
         let mut updated_ats = Vec::with_capacity(n);
         let mut expires_ats: Vec<Option<String>> = Vec::with_capacity(n);
@@ -2725,9 +2725,9 @@ impl LanceIndex {
         let mut origin_tasks: Vec<Option<&str>> = Vec::with_capacity(n);
         let mut valid_froms: Vec<Option<String>> = Vec::with_capacity(n);
         let mut invalidated_ats: Vec<Option<String>> = Vec::with_capacity(n);
-        let mut watch_paths_col = Vec::with_capacity(n);
+        let mut watch_paths_col: Vec<std::borrow::Cow<'static, str>> = Vec::with_capacity(n);
         let mut audiences: Vec<Option<String>> = Vec::with_capacity(n);
-        let mut source_sessions_col = Vec::with_capacity(n);
+        let mut source_sessions_col: Vec<std::borrow::Cow<'static, str>> = Vec::with_capacity(n);
         let mut content_sha256s: Vec<Option<&str>> = Vec::with_capacity(n);
         let mut content_lens: Vec<Option<u64>> = Vec::with_capacity(n);
 
@@ -2742,13 +2742,18 @@ impl LanceIndex {
             visibilities.push(entry.visibility.as_str());
             criticalities.push(entry.criticality);
             confidences.push(entry.confidence);
-            physicals.push(
-                serde_json::to_string(&entry.physical).context("Failed to serialize physical")?,
-            );
-            logicals.push(
-                serde_json::to_string(&entry.logical).context("Failed to serialize logical")?,
-            );
-            tags.push(serde_json::to_string(&entry.tags).context("Failed to serialize tags")?);
+            physicals.push(serialize_str_vec_json(
+                &entry.physical,
+                "Failed to serialize physical",
+            )?);
+            logicals.push(serialize_str_vec_json(
+                &entry.logical,
+                "Failed to serialize logical",
+            )?);
+            tags.push(serialize_str_vec_json(
+                &entry.tags,
+                "Failed to serialize tags",
+            )?);
             created_ats.push(entry.created_at.to_rfc3339());
             updated_ats.push(entry.updated_at.to_rfc3339());
             expires_ats.push(entry.expires_at.map(|dt| dt.to_rfc3339()));
@@ -2767,18 +2772,18 @@ impl LanceIndex {
             origin_tasks.push(entry.origin_task.as_deref());
             valid_froms.push(entry.valid_from.map(|dt| dt.to_rfc3339()));
             invalidated_ats.push(entry.invalidated_at.map(|dt| dt.to_rfc3339()));
-            watch_paths_col.push(
-                serde_json::to_string(&entry.watch_paths)
-                    .context("Failed to serialize watch_paths")?,
-            );
+            watch_paths_col.push(serialize_str_vec_json(
+                &entry.watch_paths,
+                "Failed to serialize watch_paths",
+            )?);
             audiences.push(match &entry.audience {
                 Some(a) => Some(serde_json::to_string(a).context("Failed to serialize audience")?),
                 None => None,
             });
-            source_sessions_col.push(
-                serde_json::to_string(&entry.source_sessions)
-                    .context("Failed to serialize source_sessions")?,
-            );
+            source_sessions_col.push(serialize_str_vec_json(
+                &entry.source_sessions,
+                "Failed to serialize source_sessions",
+            )?);
             content_sha256s.push(entry.content_sha256.as_deref());
             content_lens.push(entry.content_len);
         }
@@ -2794,9 +2799,15 @@ impl LanceIndex {
                 Arc::new(StringArray::from(visibilities)) as ArrayRef,
                 Arc::new(Float64Array::from(criticalities)) as ArrayRef,
                 Arc::new(Float64Array::from(confidences)) as ArrayRef,
-                Arc::new(StringArray::from(physicals)) as ArrayRef,
-                Arc::new(StringArray::from(logicals)) as ArrayRef,
-                Arc::new(StringArray::from(tags)) as ArrayRef,
+                Arc::new(StringArray::from_iter_values(
+                    physicals.iter().map(std::borrow::Cow::as_ref),
+                )) as ArrayRef,
+                Arc::new(StringArray::from_iter_values(
+                    logicals.iter().map(std::borrow::Cow::as_ref),
+                )) as ArrayRef,
+                Arc::new(StringArray::from_iter_values(
+                    tags.iter().map(std::borrow::Cow::as_ref),
+                )) as ArrayRef,
                 Arc::new(StringArray::from(created_ats)) as ArrayRef,
                 Arc::new(StringArray::from(updated_ats)) as ArrayRef,
                 Arc::new(StringArray::from(expires_ats)) as ArrayRef,
@@ -2809,9 +2820,13 @@ impl LanceIndex {
                 Arc::new(StringArray::from(origin_tasks)) as ArrayRef,
                 Arc::new(StringArray::from(valid_froms)) as ArrayRef,
                 Arc::new(StringArray::from(invalidated_ats)) as ArrayRef,
-                Arc::new(StringArray::from(watch_paths_col)) as ArrayRef,
+                Arc::new(StringArray::from_iter_values(
+                    watch_paths_col.iter().map(std::borrow::Cow::as_ref),
+                )) as ArrayRef,
                 Arc::new(StringArray::from(audiences)) as ArrayRef,
-                Arc::new(StringArray::from(source_sessions_col)) as ArrayRef,
+                Arc::new(StringArray::from_iter_values(
+                    source_sessions_col.iter().map(std::borrow::Cow::as_ref),
+                )) as ArrayRef,
                 Arc::new(StringArray::from(content_sha256s)) as ArrayRef,
                 Arc::new(UInt64Array::from(content_lens)) as ArrayRef,
             ],
@@ -2831,6 +2846,150 @@ impl LanceIndex {
 
         Ok(batch)
     }
+}
+
+#[inline]
+fn serialize_str_vec_json(
+    values: &[String],
+    ctx: &'static str,
+) -> Result<std::borrow::Cow<'static, str>> {
+    if values.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed("[]"));
+    }
+    Ok(std::borrow::Cow::Owned(
+        serde_json::to_string(values).context(ctx)?,
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn parse_json_str_vec_slow(raw: &str, ctx: &'static str) -> Result<Vec<String>> {
+    serde_json::from_str(raw).context(ctx)
+}
+
+/// Fast path for JSON string-array columns (`physical`, `logical`, `tags`,
+/// `watch_paths`): avoids `serde_json` for `"[]"` and single-element unescaped
+/// arrays `["..."]`, falling back to `serde_json::from_str` for everything else.
+#[inline]
+fn parse_json_str_vec(raw: &str, ctx: &'static str) -> Result<Vec<String>> {
+    let bytes = raw.as_bytes();
+    if bytes == b"[]" {
+        return Ok(Vec::new());
+    }
+    if bytes.len() >= 4
+        && bytes[0] == b'['
+        && bytes[1] == b'"'
+        && bytes[bytes.len() - 2] == b'"'
+        && bytes[bytes.len() - 1] == b']'
+    {
+        let inner = &bytes[2..bytes.len() - 2];
+        if memchr::memchr2(b'"', b'\\', inner).is_none() && !inner.iter().any(|&b| b < 0x20) {
+            return Ok(vec![raw[2..raw.len() - 2].to_string()]);
+        }
+    }
+    parse_json_str_vec_slow(raw, ctx)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_rfc3339_utc_slow(s: &str, ctx: &'static str) -> Result<DateTime<Utc>> {
+    Ok(chrono::DateTime::parse_from_rfc3339(s)
+        .context(ctx)?
+        .with_timezone(&Utc))
+}
+
+#[inline]
+fn parse_2_digits(b: &[u8]) -> Option<u32> {
+    let d0 = b[0].wrapping_sub(b'0');
+    let d1 = b[1].wrapping_sub(b'0');
+    if d0 < 10 && d1 < 10 {
+        Some(u32::from(d0) * 10 + u32::from(d1))
+    } else {
+        None
+    }
+}
+
+/// Fast path for UTC RFC 3339 timestamps written by `DateTime::to_rfc3339`
+/// (`YYYY-MM-DDTHH:MM:SS[.fffffffff](Z|+00:00)`), falling back to chrono for
+/// non-UTC offsets or unusual forms.
+#[inline]
+fn parse_rfc3339_utc_fast(s: &str, ctx: &'static str) -> Result<DateTime<Utc>> {
+    let b = s.as_bytes();
+    if b.len() >= 20
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && (b[10] == b'T' || b[10] == b't')
+        && b[13] == b':'
+        && b[16] == b':'
+    {
+        if let (Some(y0), Some(y1), Some(mo), Some(d), Some(h), Some(mi), Some(se)) = (
+            parse_2_digits(&b[0..2]),
+            parse_2_digits(&b[2..4]),
+            parse_2_digits(&b[5..7]),
+            parse_2_digits(&b[8..10]),
+            parse_2_digits(&b[11..13]),
+            parse_2_digits(&b[14..16]),
+            parse_2_digits(&b[17..19]),
+        ) {
+            let mut idx = 19usize;
+            let mut nanos = 0u32;
+            let mut frac_ok = true;
+            if idx < b.len() && b[idx] == b'.' {
+                idx += 1;
+                let frac_start = idx;
+                let mut scale = 100_000_000u32;
+                while idx < b.len() {
+                    let dig = b[idx].wrapping_sub(b'0');
+                    if dig >= 10 {
+                        break;
+                    }
+                    if scale > 0 {
+                        nanos += u32::from(dig) * scale;
+                        scale /= 10;
+                    } else {
+                        frac_ok = false;
+                        break;
+                    }
+                    idx += 1;
+                }
+                if idx == frac_start {
+                    frac_ok = false;
+                }
+            }
+            let tail = &b[idx..];
+            if frac_ok && (tail == b"Z" || tail == b"z" || tail == b"+00:00") {
+                let year = (y0 * 100 + y1) as i32;
+                if let Some(dt) = chrono::NaiveDate::from_ymd_opt(year, mo, d)
+                    .and_then(|date| date.and_hms_nano_opt(h, mi, se, nanos))
+                {
+                    return Ok(dt.and_utc());
+                }
+            }
+        }
+    }
+    parse_rfc3339_utc_slow(s, ctx)
+}
+
+#[cold]
+#[inline(never)]
+fn warn_bad_decay_json(id: &str, err: &serde_json::Error) {
+    tracing::warn!(
+        "ignoring unparseable decay JSON for memory {} (scoring it undecayed; \
+         fix the memory file and reindex): {}",
+        id,
+        err
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn warn_bad_audience_json(id: &str, err: &serde_json::Error) {
+    tracing::warn!(
+        "ignoring unparseable audience JSON for memory {} (treating it as \
+         unrestricted; fix the memory file and reindex): {}",
+        id,
+        err
+    );
 }
 
 /// Convert a RecordBatch to a Vec of IndexSummary (7 columns).
@@ -2880,19 +3039,16 @@ fn batch_to_summaries(batch: &RecordBatch) -> Result<Vec<IndexSummary>> {
 
     let mut entries = Vec::with_capacity(batch.num_rows());
     for i in 0..batch.num_rows() {
-        let logical: Vec<String> = serde_json::from_str(logicals.value(i))
-            .context("Failed to parse logical scope JSON")?;
-        let created_at: DateTime<Utc> = chrono::DateTime::parse_from_rfc3339(created_ats.value(i))
-            .context("Failed to parse created_at")?
-            .with_timezone(&Utc);
+        let logical = parse_json_str_vec(logicals.value(i), "Failed to parse logical scope JSON")?;
+        let created_at =
+            parse_rfc3339_utc_fast(created_ats.value(i), "Failed to parse created_at")?;
         let expires_at: Option<DateTime<Utc>> = if expires_ats.is_null(i) {
             None
         } else {
-            Some(
-                chrono::DateTime::parse_from_rfc3339(expires_ats.value(i))
-                    .context("Failed to parse expires_at")?
-                    .with_timezone(&Utc),
-            )
+            Some(parse_rfc3339_utc_fast(
+                expires_ats.value(i),
+                "Failed to parse expires_at",
+            )?)
         };
 
         entries.push(IndexSummary {
@@ -3003,44 +3159,37 @@ fn batch_to_filterable(batch: &RecordBatch) -> Result<Vec<IndexFilterable>> {
 
     let mut entries = Vec::with_capacity(batch.num_rows());
     for i in 0..batch.num_rows() {
-        let physical: Vec<String> = serde_json::from_str(physicals.value(i))
-            .context("Failed to parse physical scope JSON")?;
-        let logical: Vec<String> = serde_json::from_str(logicals.value(i))
-            .context("Failed to parse logical scope JSON")?;
-        let tags: Vec<String> =
-            serde_json::from_str(tags_col.value(i)).context("Failed to parse tags JSON")?;
-        let created_at: DateTime<Utc> = chrono::DateTime::parse_from_rfc3339(created_ats.value(i))
-            .context("Failed to parse created_at")?
-            .with_timezone(&Utc);
-        let updated_at: DateTime<Utc> = chrono::DateTime::parse_from_rfc3339(updated_ats.value(i))
-            .context("Failed to parse updated_at")?
-            .with_timezone(&Utc);
+        let physical =
+            parse_json_str_vec(physicals.value(i), "Failed to parse physical scope JSON")?;
+        let logical = parse_json_str_vec(logicals.value(i), "Failed to parse logical scope JSON")?;
+        let tags = parse_json_str_vec(tags_col.value(i), "Failed to parse tags JSON")?;
+        let created_at =
+            parse_rfc3339_utc_fast(created_ats.value(i), "Failed to parse created_at")?;
+        let updated_at =
+            parse_rfc3339_utc_fast(updated_ats.value(i), "Failed to parse updated_at")?;
         let expires_at: Option<DateTime<Utc>> = if expires_ats.is_null(i) {
             None
         } else {
-            Some(
-                chrono::DateTime::parse_from_rfc3339(expires_ats.value(i))
-                    .context("Failed to parse expires_at")?
-                    .with_timezone(&Utc),
-            )
+            Some(parse_rfc3339_utc_fast(
+                expires_ats.value(i),
+                "Failed to parse expires_at",
+            )?)
         };
         let valid_from: Option<DateTime<Utc>> = if valid_froms.is_null(i) {
             None
         } else {
-            Some(
-                chrono::DateTime::parse_from_rfc3339(valid_froms.value(i))
-                    .context("Failed to parse valid_from")?
-                    .with_timezone(&Utc),
-            )
+            Some(parse_rfc3339_utc_fast(
+                valid_froms.value(i),
+                "Failed to parse valid_from",
+            )?)
         };
         let invalidated_at: Option<DateTime<Utc>> = if invalidated_ats_col.is_null(i) {
             None
         } else {
-            Some(
-                chrono::DateTime::parse_from_rfc3339(invalidated_ats_col.value(i))
-                    .context("Failed to parse invalidated_at")?
-                    .with_timezone(&Utc),
-            )
+            Some(parse_rfc3339_utc_fast(
+                invalidated_ats_col.value(i),
+                "Failed to parse invalidated_at",
+            )?)
         };
 
         entries.push(IndexFilterable {
@@ -3189,20 +3338,17 @@ fn batch_to_for_filtering(batch: &RecordBatch) -> Result<Vec<IndexForFiltering>>
 
     let mut entries = Vec::with_capacity(batch.num_rows());
     for i in 0..batch.num_rows() {
-        let physical: Vec<String> = serde_json::from_str(physicals.value(i))
-            .context("Failed to parse physical scope JSON")?;
-        let logical: Vec<String> = serde_json::from_str(logicals.value(i))
-            .context("Failed to parse logical scope JSON")?;
-        let tags: Vec<String> =
-            serde_json::from_str(tags_col.value(i)).context("Failed to parse tags JSON")?;
+        let physical =
+            parse_json_str_vec(physicals.value(i), "Failed to parse physical scope JSON")?;
+        let logical = parse_json_str_vec(logicals.value(i), "Failed to parse logical scope JSON")?;
+        let tags = parse_json_str_vec(tags_col.value(i), "Failed to parse tags JSON")?;
         let expires_at: Option<DateTime<Utc>> = if expires_ats.is_null(i) {
             None
         } else {
-            Some(
-                chrono::DateTime::parse_from_rfc3339(expires_ats.value(i))
-                    .context("Failed to parse expires_at")?
-                    .with_timezone(&Utc),
-            )
+            Some(parse_rfc3339_utc_fast(
+                expires_ats.value(i),
+                "Failed to parse expires_at",
+            )?)
         };
         // Degrade a bad row, don't brick the store: memory files are
         // untrusted input, and a hand-edited `floor = nan` survives the
@@ -3212,45 +3358,37 @@ fn batch_to_for_filtering(batch: &RecordBatch) -> Result<Vec<IndexForFiltering>>
         // entry point of EVERY retrieval — so one corrupt memory file would
         // take down every query on the store with an error naming no
         // memory. Score the row as undecayed instead and say which one.
-        let decay: Option<Decay> = if decays.is_null(i) {
-            None
+        let decay = if decays.is_null(i) {
+            engram_types::CompactDecay::None
         } else {
-            match serde_json::from_str(decays.value(i)) {
-                Ok(d) => Some(d),
+            match serde_json::from_str::<Decay>(decays.value(i)) {
+                Ok(d) => engram_types::CompactDecay::from_decay(Some(&d)),
                 Err(e) => {
-                    tracing::warn!(
-                        "ignoring unparseable decay JSON for memory {} (scoring it undecayed; \
-                         fix the memory file and reindex): {}",
-                        ids.value(i),
-                        e
-                    );
-                    None
+                    warn_bad_decay_json(ids.value(i), &e);
+                    engram_types::CompactDecay::None
                 }
             }
         };
-        let created_at: DateTime<Utc> = chrono::DateTime::parse_from_rfc3339(created_ats.value(i))
-            .context("Failed to parse created_at")?
-            .with_timezone(&Utc);
+        let created_at =
+            parse_rfc3339_utc_fast(created_ats.value(i), "Failed to parse created_at")?;
         let verified_at: Option<DateTime<Utc>> = if verified_ats.is_null(i) {
             None
         } else {
-            Some(
-                chrono::DateTime::parse_from_rfc3339(verified_ats.value(i))
-                    .context("Failed to parse verified_at")?
-                    .with_timezone(&Utc),
-            )
+            Some(parse_rfc3339_utc_fast(
+                verified_ats.value(i),
+                "Failed to parse verified_at",
+            )?)
         };
         let invalidated_at: Option<DateTime<Utc>> = if invalidated_ats.is_null(i) {
             None
         } else {
-            Some(
-                chrono::DateTime::parse_from_rfc3339(invalidated_ats.value(i))
-                    .context("Failed to parse invalidated_at")?
-                    .with_timezone(&Utc),
-            )
+            Some(parse_rfc3339_utc_fast(
+                invalidated_ats.value(i),
+                "Failed to parse invalidated_at",
+            )?)
         };
-        let watch_paths: Vec<String> = serde_json::from_str(watch_paths_col.value(i))
-            .context("Failed to parse watch_paths JSON")?;
+        let watch_paths =
+            parse_json_str_vec(watch_paths_col.value(i), "Failed to parse watch_paths JSON")?;
         // Nullable JSON; a hand-edited unparseable value degrades to "no
         // audience restriction" rather than bricking every query on the store
         // (mirrors the `decay` degrade-don't-brick handling above).
@@ -3260,12 +3398,7 @@ fn batch_to_for_filtering(batch: &RecordBatch) -> Result<Vec<IndexForFiltering>>
             match serde_json::from_str(audience_col.value(i)) {
                 Ok(a) => Some(a),
                 Err(e) => {
-                    tracing::warn!(
-                        "ignoring unparseable audience JSON for memory {} (treating it as \
-                         unrestricted; fix the memory file and reindex): {}",
-                        ids.value(i),
-                        e
-                    );
+                    warn_bad_audience_json(ids.value(i), &e);
                     None
                 }
             }

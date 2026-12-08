@@ -617,12 +617,16 @@ pub(crate) async fn project_graph(
     // Every memory the status filters admit, with its top scope (`""`:
     // none): what `scopes` and `scope_edges` count, before `top_scope=` and
     // the limit.
-    let mut top_of: HashMap<&str, String> = HashMap::with_capacity(graph.nodes.len());
+    let mut top_of: HashMap<&str, &str> = HashMap::with_capacity(graph.nodes.len());
     let mut totals: BTreeMap<String, (usize, BTreeMap<String, usize>)> = BTreeMap::new();
     for n in &graph.nodes {
         if let Some(e) = rows.get(n.id.as_str()) {
-            let top = top_scope_of(&e.logical).unwrap_or_default();
-            let t = totals.entry(top.clone()).or_default();
+            let top = crate::api::top_scope_str(&e.logical).unwrap_or("");
+            let t = if let Some(t) = totals.get_mut(top) {
+                t
+            } else {
+                totals.entry(top.to_string()).or_default()
+            };
             t.0 += 1;
             if let Some(sub) = sub_scope_of(&e.logical) {
                 *t.1.entry(sub).or_insert(0) += 1;
@@ -638,10 +642,7 @@ pub(crate) async fn project_graph(
         if e.dst_store.is_some() {
             return None;
         }
-        Some((
-            top_of.get(e.src.as_str())?.as_str(),
-            top_of.get(e.dst.as_str())?.as_str(),
-        ))
+        Some((*top_of.get(e.src.as_str())?, *top_of.get(e.dst.as_str())?))
     };
     let mut pairs: BTreeMap<(String, String, bool), Tally> = BTreeMap::new();
     for e in &graph.edges {
@@ -669,9 +670,10 @@ pub(crate) async fn project_graph(
         .iter()
         .filter_map(|n| rows.get(n.id.as_str()).copied())
         .filter(|e| {
-            scopes_wanted
-                .as_ref()
-                .is_none_or(|ls| ls.contains(&top_scope_of(&e.logical).unwrap_or_default()))
+            scopes_wanted.as_ref().is_none_or(|ls| {
+                let top = crate::api::top_scope_str(&e.logical).unwrap_or("");
+                ls.iter().any(|s| s == top)
+            })
         })
         .collect();
     if summary_over.is_some_and(|n| admitted.len() > n) {

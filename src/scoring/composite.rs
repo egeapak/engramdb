@@ -1,8 +1,10 @@
 use chrono::{DateTime, Utc};
 
+#[cfg(test)]
+use crate::types::Decay;
 use crate::types::{
-    Decay, EngramConfig, Epistemic, LinkKind, Memory, ProvenanceSource, ScoringWeights, Situation,
-    Status, MAX_SUPPORTS_BOOST, MAX_USAGE_WEIGHT,
+    EngramConfig, Epistemic, LinkKind, Memory, ProvenanceSource, ScoringWeights, Situation, Status,
+    MAX_SUPPORTS_BOOST, MAX_USAGE_WEIGHT,
 };
 
 use super::trust::trust_weight_from_config;
@@ -17,7 +19,7 @@ use super::trust::trust_weight_from_config;
 #[derive(Debug, Clone, Copy)]
 pub struct ScoreTarget<'a> {
     pub created_at: DateTime<Utc>,
-    pub decay: &'a Option<Decay>,
+    pub decay: crate::types::CompactDecay,
     pub criticality: f64,
     pub physical: &'a [String],
     pub logical: &'a [String],
@@ -36,7 +38,7 @@ impl<'a> From<&'a Memory> for ScoreTarget<'a> {
     fn from(m: &'a Memory) -> Self {
         Self {
             created_at: m.created_at,
-            decay: &m.decay,
+            decay: crate::types::CompactDecay::from_decay(m.decay.as_ref()),
             criticality: m.criticality,
             physical: &m.physical,
             logical: &m.logical,
@@ -516,7 +518,7 @@ fn composite_score_inner(
         Epistemic::Fact => target.verified_at.unwrap_or(target.created_at),
         _ => target.created_at,
     };
-    let decay_factor_value = super::decay::decay_factor(decay_anchor, now, target.decay);
+    let decay_factor_value = super::decay::decay_factor_compact(decay_anchor, now, target.decay);
 
     // Calculate relevance: when ignoring decay, use criticality directly.
     // (Otherwise `criticality * decay_factor`, i.e. `effective_relevance`.)
@@ -609,35 +611,22 @@ fn composite_score_inner(
     // subtracting exactly 0.0 leave the bits unchanged, so a default config
     // scores identically to the formula before these terms existed
     // (`default_config_ranking_is_unchanged_on_graph_fixture`).
-    let scoring = &config.retrieval.scoring;
     let mut supports_mult = None;
     let mut supported_by = Vec::new();
     let mut usage_mult = None;
     let mut contradicts = None;
     let mut contradicted_by = Vec::new();
     if let Some(signals) = context.signals {
-        if !signals.supported_by.is_empty() {
-            let m = supports_multiplier(scoring.supports_boost, signals.supported_by.len());
-            if m > 1.0 {
-                score *= m;
-                supports_mult = Some(m);
-                supported_by = signals.supported_by.clone();
-            }
-        }
-        if let Some(usage) = &signals.usage {
-            let m = usage_multiplier(scoring.usage_weight, usage);
-            if m > 1.0 {
-                score *= m;
-                usage_mult = Some(m);
-            }
-        }
-        if !signals.contradicted_by.is_empty() {
-            let p = knob(scoring.contradicts_penalty, 1.0);
-            if p > 0.0 {
-                contradicts = Some(p);
-                contradicted_by = signals.contradicted_by.clone();
-            }
-        }
+        apply_signals(
+            signals,
+            &config.retrieval.scoring,
+            &mut score,
+            &mut supports_mult,
+            &mut supported_by,
+            &mut usage_mult,
+            &mut contradicts,
+            &mut contradicted_by,
+        );
     }
     let contradicts_penalty = contradicts.unwrap_or(0.0);
 
@@ -730,6 +719,43 @@ fn composite_score_inner(
         supported_by,
         usage_multiplier: usage_mult,
         via: None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn apply_signals(
+    signals: &ScoreSignals,
+    scoring: &crate::types::ScoringConfig,
+    score: &mut f64,
+    supports_mult: &mut Option<f64>,
+    supported_by: &mut Vec<String>,
+    usage_mult: &mut Option<f64>,
+    contradicts: &mut Option<f64>,
+    contradicted_by: &mut Vec<String>,
+) {
+    if !signals.supported_by.is_empty() {
+        let m = supports_multiplier(scoring.supports_boost, signals.supported_by.len());
+        if m > 1.0 {
+            *score *= m;
+            *supports_mult = Some(m);
+            *supported_by = signals.supported_by.clone();
+        }
+    }
+    if let Some(usage) = &signals.usage {
+        let m = usage_multiplier(scoring.usage_weight, usage);
+        if m > 1.0 {
+            *score *= m;
+            *usage_mult = Some(m);
+        }
+    }
+    if !signals.contradicted_by.is_empty() {
+        let p = knob(scoring.contradicts_penalty, 1.0);
+        if p > 0.0 {
+            *contradicts = Some(p);
+            *contradicted_by = signals.contradicted_by.clone();
+        }
     }
 }
 
@@ -2127,7 +2153,7 @@ mod epistemic_tests {
 
         let target = ScoreTarget {
             created_at: memory.created_at,
-            decay: &memory.decay,
+            decay: crate::types::CompactDecay::from_decay(memory.decay.as_ref()),
             criticality: memory.criticality,
             physical: &memory.physical,
             logical: &memory.logical,

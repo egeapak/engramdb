@@ -96,6 +96,7 @@ toml.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 globset = "0.4"
+memchr = "2"
 sha2.workspace = true
 dirs.workspace = true
 rayon.workspace = true

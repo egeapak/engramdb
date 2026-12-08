@@ -107,7 +107,7 @@ pub(super) fn trusted_payload(mut body: serde_json::Value) -> Result<String, Str
 pub(super) fn memory_to_output(m: &engramdb::types::Memory, include_details: bool) -> MemoryOutput {
     MemoryOutput {
         id: m.id.clone(),
-        type_: format!("{:?}", m.type_).to_lowercase(),
+        type_: m.type_.as_str().to_string(),
         summary: m.summary.clone(),
         content: m.content.clone(),
         details: if include_details {
@@ -120,9 +120,9 @@ pub(super) fn memory_to_output(m: &engramdb::types::Memory, include_details: boo
         tags: m.tags.clone(),
         criticality: m.criticality,
         confidence: m.confidence,
-        status: format!("{:?}", m.status).to_lowercase(),
-        visibility: format!("{:?}", m.visibility).to_lowercase(),
-        provenance: format!("{:?}", m.provenance.source).to_lowercase(),
+        status: m.status.as_str().to_string(),
+        visibility: m.visibility.as_str().to_string(),
+        provenance: m.provenance.source.as_str().to_string(),
         epistemic: m.epistemic.as_str().to_string(),
         valid_while: m.valid_while.clone(),
         valid_from: m.valid_from,

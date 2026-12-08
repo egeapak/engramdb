@@ -470,6 +470,8 @@ impl PrototypeClassifier {
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
+    // Kept as a sequential sum: a SIMD sum rounds differently on each SIMD
+    // width, and the classifier compares these scores against thresholds.
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 

@@ -132,6 +132,11 @@ impl Isa {
     }
 }
 
+/// 64-byte aligned block for cache-line-aligned packed weight panels (AVX-512 / AMX / AVX2).
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy)]
+struct Align64([u8; 64]);
+
 /// A `[k, n]` uint8 weight matrix, packed for one [`Isa`].
 #[derive(Debug, Clone)]
 pub struct PackedWeights {
@@ -141,8 +146,8 @@ pub struct PackedWeights {
     pub isa: Isa,
     /// Σ_k w[k][n] per column, for the zero-point correction.
     pub col_sums: Vec<i32>,
-    /// The bytes, in the kernel's layout. Columns are padded to a whole panel.
-    data: Vec<u8>,
+    /// The bytes, in the kernel's layout (64-byte aligned; columns padded to a whole panel).
+    data: Vec<Align64>,
     /// A scale and zero point per output column, when the weight was
     /// quantized per channel (`q` is then unused).
     pub per_col: Option<PerColumn>,
@@ -157,6 +162,23 @@ pub struct PerColumn {
 }
 
 impl PackedWeights {
+    fn alloc_aligned(bytes: usize) -> Vec<Align64> {
+        debug_assert!(bytes.is_multiple_of(64));
+        vec![Align64([0u8; 64]); bytes / 64]
+    }
+
+    #[inline]
+    fn as_bytes(buf: &[Align64]) -> &[u8] {
+        // SAFETY: `Align64` is `#[repr(C, align(64))]` wrapping `[u8; 64]` with no padding.
+        unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len() * 64) }
+    }
+
+    #[inline]
+    fn as_bytes_mut(buf: &mut [Align64]) -> &mut [u8] {
+        // SAFETY: `Align64` is `#[repr(C, align(64))]` wrapping `[u8; 64]` with no padding.
+        unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 64) }
+    }
+
     /// Packs a row-major `[k, n]` matrix (`w[k * n + n]`).
     pub fn pack(w: &[u8], k: usize, n: usize, q: QParams, isa: Isa) -> Self {
         assert_eq!(w.len(), k * n, "weight shape");
@@ -173,29 +195,78 @@ impl PackedWeights {
             }
         }
         let panels = n.div_ceil(PANEL);
-        // Layout: [panel][k / g][PANEL columns][g k values], g = 4 (8 for
-        // `NeonI8mm`).
-        // VNNI reads one 64-byte register per (k group, 16 columns); the other
-        // kernels read the same bytes with their own widening loads.
-        // VNNI multiplies unsigned by signed bytes, so its copy stores
+        // Layout: [panel][jb in 0..PANEL/sub_cols][k / g][sub_cols][g k values].
+        // `sub_cols` matches the micro-kernel's column block (8 for AVX2, 16 for
+        // AVX-VNNI/NEON, 64 for AVX-512/AMX/Scalar) so every K-loop streams
+        // contiguous memory instead of striding over unread cache lines.
+        // VNNI/AMX multiply unsigned by signed bytes, so their copy stores
         // `w ^ 0x80` (= w - 128 as i8) and the epilogue adds back 128·Σa.
-        // `ummla` reads 8 k per column, so its panels group 8 (k padded to
-        // a multiple of 8 with zeros); the layout is otherwise the same.
         let (group, pk) = panel_group(isa, k);
-        let mut data = vec![0u8; panels * pk * PANEL];
+        let sub_cols = panel_sub_cols(isa);
+        let k_groups = pk / group;
+        let num_jb = PANEL / sub_cols;
+        let flip = isa_flips_sign(isa);
+        let mut aligned = Self::alloc_aligned(panels * pk * PANEL);
+        let data = Self::as_bytes_mut(&mut aligned);
         for p in 0..panels {
-            for kg in 0..pk / group {
-                for c in 0..PANEL {
-                    let col = p * PANEL + c;
-                    for kk in 0..group {
-                        let row = kg * group + kk;
-                        let v = if col < n && row < k {
-                            w[row * n + col]
+            let p_base = p * pk * PANEL;
+            for jb in 0..num_jb {
+                let jb_base = p_base + jb * k_groups * sub_cols * group;
+                let col_base = p * PANEL + jb * sub_cols;
+                let full_cols = col_base + sub_cols <= n;
+                for kg in 0..k_groups {
+                    let kg_base = jb_base + kg * sub_cols * group;
+                    let row_base = kg * group;
+                    #[cfg(target_arch = "x86_64")]
+                    if group == 4 && full_cols && row_base + 4 <= k {
+                        // SAFETY: SSE2 is baseline on x86_64; `col_base + sub_cols <= n`
+                        // and `row_base + 4 <= k`, and `sub_cols` is a multiple of 8.
+                        unsafe {
+                            use std::arch::x86_64::*;
+                            let v80 = _mm_set1_epi8(if flip { -128i8 } else { 0 });
+                            let wp = w.as_ptr();
+                            let dp = data.as_mut_ptr().add(kg_base);
+                            let mut sc = 0usize;
+                            while sc < sub_cols {
+                                let c = col_base + sc;
+                                let r0 = _mm_loadl_epi64(wp.add(row_base * n + c) as *const _);
+                                let r1 =
+                                    _mm_loadl_epi64(wp.add((row_base + 1) * n + c) as *const _);
+                                let r2 =
+                                    _mm_loadl_epi64(wp.add((row_base + 2) * n + c) as *const _);
+                                let r3 =
+                                    _mm_loadl_epi64(wp.add((row_base + 3) * n + c) as *const _);
+                                let t01 = _mm_unpacklo_epi8(r0, r1);
+                                let t23 = _mm_unpacklo_epi8(r2, r3);
+                                let lo = _mm_xor_si128(_mm_unpacklo_epi16(t01, t23), v80);
+                                let hi = _mm_xor_si128(_mm_unpackhi_epi16(t01, t23), v80);
+                                _mm_storeu_si128(dp.add(sc * 4) as *mut _, lo);
+                                _mm_storeu_si128(dp.add(sc * 4 + 16) as *mut _, hi);
+                                sc += 8;
+                            }
+                        }
+                        continue;
+                    }
+                    let _ = full_cols;
+                    for sc in 0..sub_cols {
+                        let col = col_base + sc;
+                        let dst_base = kg_base + sc * group;
+                        if col < n && row_base + group <= k {
+                            for kk in 0..group {
+                                let v = w[(row_base + kk) * n + col];
+                                data[dst_base + kk] = if flip { v ^ 0x80 } else { v };
+                            }
                         } else {
-                            0
-                        };
-                        let dst = ((p * (pk / group) + kg) * PANEL + c) * group + kk;
-                        data[dst] = if isa_flips_sign(isa) { v ^ 0x80 } else { v };
+                            for kk in 0..group {
+                                let row = row_base + kk;
+                                let v = if col < n && row < k {
+                                    w[row * n + col]
+                                } else {
+                                    0
+                                };
+                                data[dst_base + kk] = if flip { v ^ 0x80 } else { v };
+                            }
+                        }
                     }
                 }
             }
@@ -206,7 +277,7 @@ impl PackedWeights {
             q,
             isa,
             col_sums,
-            data,
+            data: aligned,
             per_col: None,
         }
     }
@@ -224,7 +295,15 @@ impl PackedWeights {
         if k > 0 {
             for (c, row) in w_nt.chunks_exact(k).enumerate() {
                 let mut sum = 0i32;
-                for &v in row {
+                let mut chunks = row.chunks_exact(16);
+                for ch in &mut chunks {
+                    let mut s = 0u32;
+                    for &v in ch {
+                        s += u32::from(v);
+                    }
+                    sum += s as i32;
+                }
+                for &v in chunks.remainder() {
                     sum += i32::from(v);
                 }
                 col_sums[c] = sum;
@@ -232,21 +311,46 @@ impl PackedWeights {
         }
         let panels = n.div_ceil(PANEL);
         let (group, pk) = panel_group(isa, k);
-        let mut data = vec![0u8; panels * pk * PANEL];
+        let sub_cols = panel_sub_cols(isa);
+        let k_groups = pk / group;
+        let num_jb = PANEL / sub_cols;
         let flip = isa_flips_sign(isa);
+        let flip_u32 = if flip { 0x8080_8080u32 } else { 0u32 };
+        let mut aligned = Self::alloc_aligned(panels * pk * PANEL);
+        let data = Self::as_bytes_mut(&mut aligned);
         for p in 0..panels {
-            for kg in 0..pk / group {
-                for c in 0..PANEL {
-                    let col = p * PANEL + c;
-                    for kk in 0..group {
-                        let row = kg * group + kk;
-                        let v = if col < n && row < k {
-                            w_nt[col * k + row]
+            let p_base = p * pk * PANEL;
+            for jb in 0..num_jb {
+                let jb_base = p_base + jb * k_groups * sub_cols * group;
+                let col_base = p * PANEL + jb * sub_cols;
+                for kg in 0..k_groups {
+                    let kg_base = jb_base + kg * sub_cols * group;
+                    let row_base = kg * group;
+                    for sc in 0..sub_cols {
+                        let col = col_base + sc;
+                        let dst_base = kg_base + sc * group;
+                        if group == 4 && col < n && row_base + 4 <= k {
+                            let src = &w_nt[col * k + row_base..col * k + row_base + 4];
+                            let word =
+                                u32::from_ne_bytes([src[0], src[1], src[2], src[3]]) ^ flip_u32;
+                            data[dst_base..dst_base + 4].copy_from_slice(&word.to_ne_bytes());
+                        } else if col < n && row_base + group <= k {
+                            let src = &w_nt[col * k + row_base..col * k + row_base + group];
+                            for kk in 0..group {
+                                let v = src[kk];
+                                data[dst_base + kk] = if flip { v ^ 0x80 } else { v };
+                            }
                         } else {
-                            0
-                        };
-                        let dst = ((p * (pk / group) + kg) * PANEL + c) * group + kk;
-                        data[dst] = if flip { v ^ 0x80 } else { v };
+                            for kk in 0..group {
+                                let row = row_base + kk;
+                                let v = if col < n && row < k {
+                                    w_nt[col * k + row]
+                                } else {
+                                    0
+                                };
+                                data[dst_base + kk] = if flip { v ^ 0x80 } else { v };
+                            }
+                        }
                     }
                 }
             }
@@ -257,7 +361,7 @@ impl PackedWeights {
             q,
             isa,
             col_sums,
-            data,
+            data: aligned,
             per_col: None,
         }
     }
@@ -309,12 +413,54 @@ impl PackedWeights {
 
     fn panel(&self, p: usize) -> &[u8] {
         let len = panel_group(self.isa, self.k).1 * PANEL;
-        &self.data[p * len..(p + 1) * len]
+        &Self::as_bytes(&self.data)[p * len..(p + 1) * len]
+    }
+
+    /// Unpacks the packed layout back into a row-major transposed `[n, k]`
+    /// `u8` weight matrix (`out[col * k + row]`), reversing any ISA sign flip.
+    pub fn unpack_nt(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.n * self.k];
+        if self.n == 0 || self.k == 0 {
+            return out;
+        }
+        let (group, pk) = panel_group(self.isa, self.k);
+        let sub_cols = panel_sub_cols(self.isa);
+        let k_groups = pk / group;
+        let num_jb = PANEL / sub_cols;
+        let flip = isa_flips_sign(self.isa);
+        let data = Self::as_bytes(&self.data);
+        let panels = self.panels();
+        for p in 0..panels {
+            let p_base = p * pk * PANEL;
+            for jb in 0..num_jb {
+                let jb_base = p_base + jb * k_groups * sub_cols * group;
+                let col_base = p * PANEL + jb * sub_cols;
+                for kg in 0..k_groups {
+                    let kg_base = jb_base + kg * sub_cols * group;
+                    let row_base = kg * group;
+                    for sc in 0..sub_cols {
+                        let col = col_base + sc;
+                        if col >= self.n {
+                            continue;
+                        }
+                        let src_base = kg_base + sc * group;
+                        for kk in 0..group {
+                            let row = row_base + kk;
+                            if row < self.k {
+                                let v = data[src_base + kk];
+                                out[col * self.k + row] = if flip { v ^ 0x80 } else { v };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Resident bytes of the packed weights.
     pub fn bytes(&self) -> usize {
-        self.data.len()
+        self.data.len() * 64
             + self.col_sums.len() * 4
             + self.per_col.as_ref().map_or(0, |p| p.scales.len() * 8)
     }
@@ -328,6 +474,19 @@ fn panel_group(isa: Isa, k: usize) -> (usize, usize) {
     }
     let _ = isa;
     (K_GROUP, pad_k(k))
+}
+
+/// Columns per contiguous sub-panel inside a 64-column panel.
+fn panel_sub_cols(isa: Isa) -> usize {
+    match isa {
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx2 => 8,
+        #[cfg(target_arch = "x86_64")]
+        Isa::AvxVnni => 16,
+        #[cfg(target_arch = "aarch64")]
+        Isa::Neon | Isa::NeonDot | Isa::NeonI8mm => 16,
+        _ => PANEL,
+    }
 }
 
 fn isa_flips_sign(isa: Isa) -> bool {
@@ -566,13 +725,9 @@ impl<'a> Correction<'a> {
                 &pc.scales[cs],
                 bias,
                 self.gelu,
+                self.relu,
                 dst,
             );
-            if self.relu {
-                for v in dst.iter_mut() {
-                    *v = v.max(0.0);
-                }
-            }
             return;
         }
         let rt = self.row_mul * self.row_sums[m] + self.k * za * self.zw;
@@ -593,13 +748,9 @@ impl<'a> Correction<'a> {
             scale,
             bias,
             self.gelu,
+            self.relu,
             dst,
         );
-        if self.relu {
-            for v in dst.iter_mut() {
-                *v = v.max(0.0);
-            }
-        }
     }
 }
 
@@ -664,10 +815,10 @@ mod x86 {
         let ap = rows.as_ptr();
         for kg in 0..kp / K_GROUP {
             let w = wp.add(kg * PANEL * K_GROUP);
-            let w0 = _mm512_loadu_si512(w as *const _);
-            let w1 = _mm512_loadu_si512(w.add(64) as *const _);
-            let w2 = _mm512_loadu_si512(w.add(128) as *const _);
-            let w3 = _mm512_loadu_si512(w.add(192) as *const _);
+            let w0 = _mm512_load_si512(w as *const _);
+            let w1 = _mm512_load_si512(w.add(64) as *const _);
+            let w2 = _mm512_load_si512(w.add(128) as *const _);
+            let w3 = _mm512_load_si512(w.add(192) as *const _);
             for r in 0..R {
                 let a = _mm512_set1_epi32(
                     (ap.add(r * kp + kg * K_GROUP) as *const i32).read_unaligned(),
@@ -713,15 +864,16 @@ mod x86 {
         panel: &[u8],
         tile: &mut [[i32; PANEL]; MR],
     ) {
+        let groups = kp / K_GROUP;
         let wp = panel.as_ptr();
         let ap = rows.as_ptr();
         for jb in 0..4 {
             let mut acc0 = [_mm256_setzero_si256(); R];
             let mut acc1 = [_mm256_setzero_si256(); R];
-            let mut w = wp.add(jb * 64);
-            for kg in 0..kp / K_GROUP {
-                let w0 = _mm256_loadu_si256(w as *const _);
-                let w1 = _mm256_loadu_si256(w.add(32) as *const _);
+            let mut w = wp.add(jb * groups * 64);
+            for kg in 0..groups {
+                let w0 = _mm256_load_si256(w as *const _);
+                let w1 = _mm256_load_si256(w.add(32) as *const _);
                 for r in 0..R {
                     let a = _mm256_set1_epi32(
                         (ap.add(r * kp + kg * K_GROUP) as *const i32).read_unaligned(),
@@ -729,7 +881,7 @@ mod x86 {
                     acc0[r] = _mm256_dpbusd_avx_epi32(acc0[r], a, w0);
                     acc1[r] = _mm256_dpbusd_avx_epi32(acc1[r], a, w1);
                 }
-                w = w.add(PANEL * K_GROUP);
+                w = w.add(64);
             }
             for r in 0..R {
                 let t = tile[r].as_mut_ptr().add(jb * 16);
@@ -780,9 +932,9 @@ mod x86 {
         // end by a horizontal pair add.
         //
         // The rows are widened once per tile, so a row's 4 k values are one
-        // `vpbroadcastq` load. The 64 columns are done two registers (8
-        // columns) at a time, so the accumulators (R × 2) stay in registers:
-        // all 16 at once (R × 16 for 4 rows) spilled on every add.
+        // `vpbroadcastq` load. The 64 columns are packed in 8-column contiguous
+        // sub-panels so each K-loop streams 32 contiguous bytes per step with
+        // R × 2 accumulators staying in registers.
         let groups = kp / K_GROUP;
         WIDE.with(|cell| {
             let mut wide = cell.borrow_mut();
@@ -810,16 +962,16 @@ mod x86 {
             for jb in 0..8 {
                 let mut acc0 = [_mm256_setzero_si256(); R];
                 let mut acc1 = [_mm256_setzero_si256(); R];
-                let mut w = wp.add(jb * 32);
+                let mut w = wp.add(jb * groups * 32);
                 for kg in 0..groups {
-                    let w0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(w as *const _));
-                    let w1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(w.add(16) as *const _));
+                    let w0 = _mm256_cvtepu8_epi16(_mm_load_si128(w as *const _));
+                    let w1 = _mm256_cvtepu8_epi16(_mm_load_si128(w.add(16) as *const _));
                     for r in 0..R {
                         let a = _mm256_set1_epi64x(*(wa.add(r * groups + kg) as *const i64));
                         acc0[r] = _mm256_add_epi32(acc0[r], _mm256_madd_epi16(a, w0));
                         acc1[r] = _mm256_add_epi32(acc1[r], _mm256_madd_epi16(a, w1));
                     }
-                    w = w.add(PANEL * K_GROUP);
+                    w = w.add(32);
                 }
                 for r in 0..R {
                     // lanes: c0a c0b c1a c1b | c2a c2b c3a c3b, same for c4..c7.
@@ -956,8 +1108,12 @@ mod amx {
     ) {
         let kp = w.k_padded();
         let steps = kp / K_STEP;
-        // 32 rows × 64 columns of i32 sums.
-        let mut c = [[0i32; PANEL]; BLOCK_ROWS];
+        #[repr(align(64))]
+        #[allow(dead_code)]
+        struct AlignTile([[i32; PANEL]; BLOCK_ROWS]);
+        // 32 rows × 64 columns of i32 sums (64B-aligned for `tilestored`,
+        // uninitialized to avoid an 8 KiB memset LLVM cannot elide across `asm!`).
+        let mut c = std::mem::MaybeUninit::<AlignTile>::uninit();
         let panel = w.panel(p).as_ptr();
         let col0 = p * PANEL;
         let mut m = m0;
@@ -983,7 +1139,8 @@ mod amx {
                     block_1x2(a0, kp, b, steps, cdst);
                 }
             }
-            for (r, acc) in c.iter().enumerate().take(rows) {
+            let c_rows = std::slice::from_raw_parts(c.as_ptr() as *const [i32; PANEL], rows);
+            for (r, acc) in c_rows.iter().enumerate() {
                 corr.apply(m + r, col0, acc, out);
             }
             m += rows;
@@ -1075,30 +1232,82 @@ mod neon {
     use super::{K_GROUP, MR, PANEL};
     use std::arch::aarch64::*;
 
-    /// NEON: widening `u8 × u8 → u16` multiplies, pairwise-added into `u32`.
+    /// NEON: widening `u8 × u8 → u16` multiplies, pairwise-added into `u32`,
+    /// blocked 4 rows × 16 columns over contiguous 16-column sub-panels.
     pub fn tile(rows: &[u8], kp: usize, mr: usize, panel: &[u8], tile: &mut [[i32; PANEL]; MR]) {
         // SAFETY: NEON is mandatory on aarch64.
         unsafe {
-            for r in 0..mr {
-                let mut acc = [vdupq_n_u32(0); 16];
-                for kg in 0..kp / K_GROUP {
-                    let w = panel.as_ptr().add(kg * PANEL * K_GROUP);
-                    let a4 =
-                        (rows.as_ptr().add(r * kp + kg * K_GROUP) as *const u32).read_unaligned();
+            match mr {
+                4 => neon_base::<4>(rows, kp, panel, tile),
+                3 => neon_base::<3>(rows, kp, panel, tile),
+                2 => neon_base::<2>(rows, kp, panel, tile),
+                _ => neon_base::<1>(rows, kp, panel, tile),
+            }
+        }
+    }
+
+    unsafe fn neon_base<const R: usize>(
+        rows: &[u8],
+        kp: usize,
+        panel: &[u8],
+        tile: &mut [[i32; PANEL]; MR],
+    ) {
+        let groups = kp / K_GROUP;
+        let (ap, wp) = (rows.as_ptr(), panel.as_ptr());
+        for jb in 0..PANEL / 16 {
+            let (mut c0, mut c1, mut c2, mut c3) = (
+                [vdupq_n_u32(0); R],
+                [vdupq_n_u32(0); R],
+                [vdupq_n_u32(0); R],
+                [vdupq_n_u32(0); R],
+            );
+            let mut w = wp.add(jb * groups * 64);
+            for kg in 0..groups {
+                let w0 = vld1q_u8(w);
+                let w1 = vld1q_u8(w.add(16));
+                let w2 = vld1q_u8(w.add(32));
+                let w3 = vld1q_u8(w.add(48));
+                for r in 0..R {
+                    let a4 = (ap.add(r * kp + kg * K_GROUP) as *const u32).read_unaligned();
                     let a = vreinterpretq_u8_u32(vdupq_n_u32(a4));
-                    for j in 0..PANEL * K_GROUP / 16 {
-                        let wv = vld1q_u8(w.add(j * 16));
-                        let lo = vmull_u8(vget_low_u8(a), vget_low_u8(wv));
-                        let hi = vmull_high_u8(a, wv);
-                        // lo: c0(k0..k3) c1(k0..k3) as u16 → pairwise to u32:
-                        // c0(k0+k1) c0(k2+k3) c1(..) c1(..)
-                        let s = vpaddq_u32(vpaddlq_u16(lo), vpaddlq_u16(hi));
-                        acc[j] = vaddq_u32(acc[j], s);
-                    }
+                    let al = vget_low_u8(a);
+                    c0[r] = vaddq_u32(
+                        c0[r],
+                        vpaddq_u32(
+                            vpaddlq_u16(vmull_u8(al, vget_low_u8(w0))),
+                            vpaddlq_u16(vmull_high_u8(a, w0)),
+                        ),
+                    );
+                    c1[r] = vaddq_u32(
+                        c1[r],
+                        vpaddq_u32(
+                            vpaddlq_u16(vmull_u8(al, vget_low_u8(w1))),
+                            vpaddlq_u16(vmull_high_u8(a, w1)),
+                        ),
+                    );
+                    c2[r] = vaddq_u32(
+                        c2[r],
+                        vpaddq_u32(
+                            vpaddlq_u16(vmull_u8(al, vget_low_u8(w2))),
+                            vpaddlq_u16(vmull_high_u8(a, w2)),
+                        ),
+                    );
+                    c3[r] = vaddq_u32(
+                        c3[r],
+                        vpaddq_u32(
+                            vpaddlq_u16(vmull_u8(al, vget_low_u8(w3))),
+                            vpaddlq_u16(vmull_high_u8(a, w3)),
+                        ),
+                    );
                 }
-                for (j, v) in acc.iter().enumerate() {
-                    vst1q_s32(tile[r].as_mut_ptr().add(j * 4), vreinterpretq_s32_u32(*v));
-                }
+                w = w.add(64);
+            }
+            for r in 0..R {
+                let t = tile[r].as_mut_ptr().add(jb * 16);
+                vst1q_s32(t, vreinterpretq_s32_u32(c0[r]));
+                vst1q_s32(t.add(4), vreinterpretq_s32_u32(c1[r]));
+                vst1q_s32(t.add(8), vreinterpretq_s32_u32(c2[r]));
+                vst1q_s32(t.add(12), vreinterpretq_s32_u32(c3[r]));
             }
         }
     }
@@ -1170,11 +1379,11 @@ mod neon {
                 vcreate_u8(u64::from((r.add(g * 8) as *const u32).read_unaligned()))
             }
         };
-        let step = PANEL * 8;
+        let step = 16 * 8;
         for jb in 0..PANEL / 16 {
             let mut lo = [vdupq_n_u32(0); 8];
             let mut hi = [vdupq_n_u32(0); 8];
-            let wb = panel.as_ptr().add(jb * 16 * 8);
+            let wb = panel.as_ptr().add(jb * groups * step);
             for g in 0..groups {
                 let x01 = vcombine_u8(load(r0, g), load(r1, g));
                 let x23 = vcombine_u8(load(r2, g), load(r3, g));
@@ -1210,7 +1419,7 @@ mod neon {
     ) {
         let groups = kp / K_GROUP;
         let (ap, wp) = (rows.as_ptr(), panel.as_ptr());
-        let step = PANEL * K_GROUP;
+        let step = 16 * K_GROUP;
         for jb in 0..PANEL / 16 {
             let (mut c0, mut c1, mut c2, mut c3) = (
                 [vdupq_n_u32(0); R],
@@ -1218,7 +1427,7 @@ mod neon {
                 [vdupq_n_u32(0); R],
                 [vdupq_n_u32(0); R],
             );
-            let wb = wp.add(jb * 64);
+            let wb = wp.add(jb * groups * step);
             macro_rules! lane {
                 ($l:literal, $kg:expr, $av:expr) => {{
                     let w = wb.add(($kg + $l) * step);

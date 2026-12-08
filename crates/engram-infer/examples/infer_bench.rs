@@ -156,4 +156,118 @@ fn main() {
     println!(
         "batch  (16x128 packed):    {batch_packed_ms:7.2} ms   (max_diff vs single={max_diff:.2e})"
     );
+
+    // Standalone Linear::U8::forward (m=192, k=384, n=1536) — exercises quantize + qgemm.
+    let mut scratch = engram_infer::LinearScratch::default();
+    let lin_x: Vec<f32> = (0..192 * 384)
+        .map(|i| (((i * 7919) % 2001) as f32 / 300.0) - 3.3)
+        .collect();
+    let mut lin_out = vec![0.0f32; 192 * 1536];
+    let lin_ms = median_ms(
+        || {
+            enc.layers[0].ffn_up.forward(
+                &lin_x,
+                192,
+                engram_infer::Epilogue::Gelu,
+                &mut scratch,
+                &mut lin_out,
+            );
+        },
+        3,
+        15,
+    );
+    println!("linear_u8_fwd (192x384x1536): {lin_ms:6.2} ms");
+
+    // Synthetic T5-small U8 (6 enc + 6 dec, d=512, heads=8, d_kv=64, d_ff=2048, vocab=32128).
+    let t5_cfg = engram_infer::T5Config {
+        d_model: 512,
+        d_kv: 64,
+        num_heads: 8,
+        d_ff: 2048,
+        num_enc_layers: 2,
+        num_dec_layers: 2,
+        rel_num_buckets: 32,
+        rel_max_distance: 128,
+        norm_eps: 1e-6,
+        pad_token_id: 0,
+        eos_token_id: 1,
+        decoder_start_token_id: 0,
+    };
+    let det = |len: usize, seed: usize| -> Vec<f32> {
+        (0..len)
+            .map(|i| (((i * 29 + seed * 43) % 97) as f32 - 48.0) / 120.0)
+            .collect()
+    };
+    let mk_lin =
+        |i: usize, o: usize, s: usize| Linear::new_f32(i, o, det(i * o, s), None).quantize_u8();
+    let shared =
+        EmbeddingTable::new_f32(t5_cfg.d_model, det(8192 * t5_cfg.d_model, 1)).quantize_u8();
+    let enc_layers = (0..t5_cfg.num_enc_layers)
+        .map(|l| engram_infer::T5EncoderLayer {
+            attn_norm: vec![1.0; t5_cfg.d_model],
+            q: mk_lin(t5_cfg.d_model, t5_cfg.attn_dim(), 10 + l),
+            k: mk_lin(t5_cfg.d_model, t5_cfg.attn_dim(), 20 + l),
+            v: mk_lin(t5_cfg.d_model, t5_cfg.attn_dim(), 30 + l),
+            o: mk_lin(t5_cfg.attn_dim(), t5_cfg.d_model, 40 + l),
+            ffn_norm: vec![1.0; t5_cfg.d_model],
+            wi: mk_lin(t5_cfg.d_model, t5_cfg.d_ff, 50 + l),
+            wo: mk_lin(t5_cfg.d_ff, t5_cfg.d_model, 60 + l),
+        })
+        .collect();
+    let dec_layers = (0..t5_cfg.num_dec_layers)
+        .map(|l| engram_infer::T5DecoderLayer {
+            self_attn_norm: vec![1.0; t5_cfg.d_model],
+            self_q: mk_lin(t5_cfg.d_model, t5_cfg.attn_dim(), 70 + l),
+            self_k: mk_lin(t5_cfg.d_model, t5_cfg.attn_dim(), 80 + l),
+            self_v: mk_lin(t5_cfg.d_model, t5_cfg.attn_dim(), 90 + l),
+            self_o: mk_lin(t5_cfg.attn_dim(), t5_cfg.d_model, 100 + l),
+            cross_attn_norm: vec![1.0; t5_cfg.d_model],
+            cross_q: mk_lin(t5_cfg.d_model, t5_cfg.attn_dim(), 110 + l),
+            cross_k: mk_lin(t5_cfg.d_model, t5_cfg.attn_dim(), 120 + l),
+            cross_v: mk_lin(t5_cfg.d_model, t5_cfg.attn_dim(), 130 + l),
+            cross_o: mk_lin(t5_cfg.attn_dim(), t5_cfg.d_model, 140 + l),
+            ffn_norm: vec![1.0; t5_cfg.d_model],
+            wi: mk_lin(t5_cfg.d_model, t5_cfg.d_ff, 150 + l),
+            wo: mk_lin(t5_cfg.d_ff, t5_cfg.d_model, 160 + l),
+        })
+        .collect();
+    let t5 = engram_infer::T5Model::new(
+        t5_cfg,
+        shared,
+        det(t5_cfg.rel_num_buckets * t5_cfg.num_heads, 2),
+        enc_layers,
+        vec![1.0; t5_cfg.d_model],
+        det(t5_cfg.rel_num_buckets * t5_cfg.num_heads, 3),
+        dec_layers,
+        vec![1.0; t5_cfg.d_model],
+    );
+    let t5_in: Vec<usize> = (0..128).map(|i| ((i * 37 + 17) % 8000) + 2).collect();
+    let t5_enc_ms = median_ms(
+        || {
+            let out = t5.encode(&t5_in);
+            std::hint::black_box(out);
+        },
+        1,
+        5,
+    );
+    let t5_gen_ms = median_ms(
+        || {
+            let out = t5.greedy_decode(&t5_in, 8);
+            std::hint::black_box(out);
+        },
+        1,
+        5,
+    );
+    let h512 = det(t5_cfg.d_model, 99);
+    let t5_lm_ms = median_ms(
+        || {
+            let id = t5.lm_head_argmax(&h512);
+            std::hint::black_box(id);
+        },
+        2,
+        10,
+    );
+    println!("t5_encode (2L, m=128):     {t5_enc_ms:7.2} ms");
+    println!("t5_generate (2L, 8 tok):   {t5_gen_ms:7.2} ms");
+    println!("t5_lm_head (8192x512):     {t5_lm_ms:7.2} ms");
 }

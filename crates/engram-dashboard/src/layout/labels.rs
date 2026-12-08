@@ -84,13 +84,15 @@ pub struct Options<'a> {
 
 struct Grid {
     cells: HashMap<(i64, i64), Vec<usize>>,
-    boxes: Vec<(Rect, bool)>,
+    /// Boxes in insertion order; a dead box has `x0 = f64::INFINITY`, so
+    /// `o.x0 < b.x1` is always false without a separate `bool` (+8 B padding).
+    boxes: Vec<Rect>,
 }
 
 impl Grid {
     fn add(&mut self, b: Rect) -> usize {
         let k = self.boxes.len();
-        self.boxes.push((b, false));
+        self.boxes.push(b);
         for cx in (b.x0 / CELL).floor() as i64..=(b.x1 / CELL).floor() as i64 {
             for cy in (b.y0 / CELL).floor() as i64..=(b.y1 / CELL).floor() as i64 {
                 self.cells.entry((cx, cy)).or_default().push(k);
@@ -104,8 +106,8 @@ impl Grid {
             for cy in (b.y0 / CELL).floor() as i64..=(b.y1 / CELL).floor() as i64 {
                 if let Some(list) = self.cells.get(&(cx, cy)) {
                     for &k in list {
-                        let (o, dead) = &self.boxes[k];
-                        if !dead && b.x0 < o.x1 && o.x0 < b.x1 && b.y0 < o.y1 && o.y0 < b.y1 {
+                        let o = &self.boxes[k];
+                        if b.x0 < o.x1 && o.x0 < b.x1 && b.y0 < o.y1 && o.y0 < b.y1 {
                             return true;
                         }
                     }
@@ -124,9 +126,10 @@ struct Spot {
     b: Rect,
 }
 
-fn spots_at(x: f64, y: f64, r: f64, w: f64, corners: bool) -> Vec<Spot> {
+fn spots_at(x: f64, y: f64, r: f64, w: f64, corners: bool) -> ([Spot; 8], usize) {
     let rect = |x0, y0, x1, y1| Rect { x0, y0, x1, y1 };
-    let mut spots = vec![
+    let c = r * 0.5;
+    let spots = [
         Spot {
             x,
             y: y + r + LABEL_H - 2.0,
@@ -151,37 +154,32 @@ fn spots_at(x: f64, y: f64, r: f64, w: f64, corners: bool) -> Vec<Spot> {
             anchor: Anchor::End,
             b: rect(x - r - 2.0 - w, y - LABEL_H / 2.0, x - r, y + LABEL_H / 2.0),
         },
+        Spot {
+            x: x + c,
+            y: y + r + LABEL_H - 2.0,
+            anchor: Anchor::Start,
+            b: rect(x + c, y + r, x + c + w, y + r + LABEL_H),
+        },
+        Spot {
+            x: x - c,
+            y: y + r + LABEL_H - 2.0,
+            anchor: Anchor::End,
+            b: rect(x - c - w, y + r, x - c, y + r + LABEL_H),
+        },
+        Spot {
+            x: x + c,
+            y: y - r - 4.0,
+            anchor: Anchor::Start,
+            b: rect(x + c, y - r - LABEL_H, x + c + w, y - r),
+        },
+        Spot {
+            x: x - c,
+            y: y - r - 4.0,
+            anchor: Anchor::End,
+            b: rect(x - c - w, y - r - LABEL_H, x - c, y - r),
+        },
     ];
-    if corners {
-        let c = r * 0.5;
-        spots.extend([
-            Spot {
-                x: x + c,
-                y: y + r + LABEL_H - 2.0,
-                anchor: Anchor::Start,
-                b: rect(x + c, y + r, x + c + w, y + r + LABEL_H),
-            },
-            Spot {
-                x: x - c,
-                y: y + r + LABEL_H - 2.0,
-                anchor: Anchor::End,
-                b: rect(x - c - w, y + r, x - c, y + r + LABEL_H),
-            },
-            Spot {
-                x: x + c,
-                y: y - r - 4.0,
-                anchor: Anchor::Start,
-                b: rect(x + c, y - r - LABEL_H, x + c + w, y - r),
-            },
-            Spot {
-                x: x - c,
-                y: y - r - 4.0,
-                anchor: Anchor::End,
-                b: rect(x - c - w, y - r - LABEL_H, x - c, y - r),
-            },
-        ]);
-    }
-    spots
+    (spots, if corners { 8 } else { 4 })
 }
 
 /// Nudge directions and lengths (a fraction of `nudge`), nearest first.
@@ -260,7 +258,8 @@ pub fn place_labels(
         let r = r_of(i) + 4.0;
         let x = pos[2 * i];
         let y = pos[2 * i + 1];
-        let spots = spots_at(x, y, r, w, opts.corners);
+        let (spots_arr, n_spots) = spots_at(x, y, r, w, opts.corners);
+        let spots = &spots_arr[..n_spots];
         let mut free: Option<(usize, Spot)> = None;
         if has_text {
             if let Some(k) = spots.iter().position(|sp| !grid.hits(&sp.b)) {
@@ -270,7 +269,8 @@ pub fn place_labels(
         if free.is_none() && has_text && opts.nudge != 0.0 {
             // Move the memory a little to where one of its spots is free: its
             // own disc stops counting, the moved disc must hit nothing either.
-            grid.boxes[discs[i]].1 = true;
+            let saved_x0 = grid.boxes[discs[i]].x0;
+            grid.boxes[discs[i]].x0 = f64::INFINITY;
             let rd = r_of(i) + 3.0;
             for (ux, uy) in nudges {
                 let nx = x + ux * opts.nudge;
@@ -284,7 +284,8 @@ pub fn place_labels(
                 if grid.hits(&disc) {
                     continue;
                 }
-                let moved_spots = spots_at(nx, ny, r, w, opts.corners);
+                let (moved_arr, n_moved) = spots_at(nx, ny, r, w, opts.corners);
+                let moved_spots = &moved_arr[..n_moved];
                 free = moved_spots
                     .iter()
                     .position(|sp| !grid.hits(&sp.b))
@@ -307,7 +308,7 @@ pub fn place_labels(
                 }
             }
             if free.is_none() {
-                grid.boxes[discs[i]].1 = false;
+                grid.boxes[discs[i]].x0 = saved_x0;
             }
         }
         let placed = free.is_some();

@@ -2249,10 +2249,10 @@ fn test_v2_links_roundtrip_including_unknown_values() {
     // A newer binary's values: must survive this binary's rewrite verbatim.
     let mut future = Link::new(
         "018f2a1b-3c4d-7e5f-8a9b-000000000003",
-        LinkKind::Other("refines".into()),
-        LinkOrigin::Other("crowd".into()),
+        LinkKind::Other(Box::new("refines".into())),
+        LinkOrigin::Other(Box::new("crowd".into())),
     );
-    future.status = LinkStatus::Other("disputed".into());
+    future.status = LinkStatus::Other(Box::new("disputed".into()));
     future.at = Some("2026-11-02T10:00:00Z".parse().unwrap());
     memory.links = vec![known, cross, future];
 

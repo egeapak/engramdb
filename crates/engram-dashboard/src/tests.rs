@@ -3958,7 +3958,7 @@ async fn relations_fold_both_copies_keep_unknown_statuses_and_probe_far_stores()
     // A status this binary does not know.
     let mut m3 = memory(MemoryType::Decision, "From a newer binary", &["hooks"], &[]);
     let mut l = Link::new(m1.id.clone(), LinkKind::Supports, LinkOrigin::Human);
-    l.status = LinkStatus::Other("held".into());
+    l.status = LinkStatus::Other(Box::new("held".into()));
     m3.links.push(l);
     // Into a store that cannot be opened, and into a group store.
     let mut ext = Link::new(

@@ -675,3 +675,27 @@ that both write the same bytes.
 - **The MCP `defang_json`** allocates even when a value is unchanged.
   `defang_memory_text` could return `Cow`. The MCP path is not in the
   harness.
+
+
+## Intrinsics & Layout Audit (2026-12)
+
+Interleaved 3-round `alloc_profile ab` (`00_base → Phase 6`) after zero-alloc
+parsing (`transcripts`, `memory_file`, `lance_index`, `HookEvent<'a>`),
+`foldhash::fast::RandomState` on `KeywordStems::content` (`104 → 96 B`),
+boxed `Other(Box<String>)` + borrowing `serde::de::Visitor` in `open_enum!`
+(`Link`: `168 → 144 B`), and 24-byte `CompactDecay` on `IndexForFiltering`
+(`400 → 352 B`, −12%):
+
+| Scenario | Allocs/op | KiB/op | Peak heap KiB | CPU µs/op |
+|---|---:|---:|---:|---:|
+| `q-rank-5k` | 137315 → 137258 | −1.8% | 21745 → 20961 (**−3.6%**) | 115904 → 98553 (**−15.0%**) |
+| `q-filter-5k` | 137298 → 137215 | −1.8% | 21665 → 20882 (**−3.6%**) | 110594 → 94286 (**−14.7%**) |
+| `q-path-5k` / `hook-pre-5k` | −0.1% / −0.3% | **−6.4%** | 6100 → 5379 (**−11.8%**) | −5.3% / −3.0% |
+| `hook-prompt-1k` | −0.4% | −0.0% | 5082 → 4928 (**−3.0%**) | 29900 → 23979 (**−19.8%**) |
+| `hook-pre-1k` | −1.1% | **−4.3%** | 1665 → 1511 (**−9.2%**) | 15931 → 14847 (**−6.8%**) |
+| `reindex-1k` | 236340 → 218680 (**−7.5%**) | **−3.0%** | 12528 → 12471 | 285306 → 274346 (**−3.8%**) |
+| `memfile-roundtrip` | 76 → 68 (**−9.6%**) | **−5.0%** | 20 → 18 (**−12.3%**) | 65 → 62 (**−4.3%**) |
+| `transcript-digest` | 50738 → 40381 (**−20.4%**) | **−10.5%** | 821 → 821 | 14808 → 7754 (**−47.6%**) |
+| `defang` | 11 → 11 | **−7.2%** | 2 → 2 | 19 → 2 (**−91.7%**) |
+| `daemon-frame` | 116 → 115 | −0.8% | 226 → 226 | 441 → 414 (**−6.3%**) |
+| `layout-1k` | 13905 → 5520 (**−60.3%**) | **−56.4%** | 411 → 395 (**−3.9%**) | 210110 → 120911 (**−42.5%**) |

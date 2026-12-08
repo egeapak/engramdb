@@ -22,7 +22,9 @@
 
 use chrono::{DateTime, Utc};
 
-use crate::types::{Decay, DecayStrategy, Memory};
+#[cfg(test)]
+use crate::types::DecayStrategy;
+use crate::types::{Decay, Memory};
 
 /// Calculate the decay factor for a memory based on its age and decay configuration.
 ///
@@ -45,72 +47,64 @@ use crate::types::{Decay, DecayStrategy, Memory};
 ///   Setting `floor = 1.0` effectively disables decay.
 /// - Step: factor = if age < ttl { 1.0 } else { floor }
 pub fn decay_factor(created_at: DateTime<Utc>, now: DateTime<Utc>, decay: &Option<Decay>) -> f64 {
-    let Some(decay_config) = decay else {
-        return 1.0;
-    };
+    decay_factor_compact(
+        created_at,
+        now,
+        crate::types::CompactDecay::from_decay(decay.as_ref()),
+    )
+}
 
-    // Clamp the floor into [0, 1] at the point of use. `Decay.floor` is plain
-    // serde data parsed from on-disk memory files with no validation, so a
-    // corrupt or hostile file can carry e.g. `floor = 5.0` (which would pin
-    // relevance at criticality * 5 forever) or `floor = NaN` (which would
-    // propagate into every downstream score and breakdown). NaN maps to 0.0
-    // (no floor); clamping here rather than at parse time also covers
-    // programmatically constructed `Decay` values.
-    let floor = if decay_config.floor.is_nan() {
+#[inline]
+fn clamp_floor(floor: f64) -> f64 {
+    if floor.is_nan() {
         0.0
     } else {
-        decay_config.floor.clamp(0.0, 1.0)
-    };
+        floor.clamp(0.0, 1.0)
+    }
+}
 
-    let age = now.signed_duration_since(created_at);
-    let age_secs = age.num_seconds() as f64;
-
-    match decay_config.strategy {
-        DecayStrategy::None => 1.0,
-
-        DecayStrategy::Linear => {
-            if let Some(ttl) = decay_config.ttl {
-                let ttl_secs = ttl.num_seconds() as f64;
-                if age_secs >= ttl_secs {
-                    floor
-                } else {
-                    let factor = 1.0 - (age_secs / ttl_secs);
-                    factor.max(floor).min(1.0)
-                }
+/// Fast path over [`CompactDecay`] used by `ScoreTarget` / `IndexForFiltering`.
+pub fn decay_factor_compact(
+    created_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    decay: crate::types::CompactDecay,
+) -> f64 {
+    use crate::types::CompactDecay;
+    match decay {
+        CompactDecay::None => 1.0,
+        CompactDecay::Linear { ttl_secs, floor } => {
+            let floor = clamp_floor(floor);
+            let age_secs = now.signed_duration_since(created_at).num_seconds() as f64;
+            let ttl_secs = ttl_secs as f64;
+            if age_secs >= ttl_secs {
+                floor
             } else {
-                // No TTL specified, no decay
-                1.0
-            }
-        }
-
-        DecayStrategy::Exponential => {
-            if let Some(half_life) = decay_config.half_life {
-                let half_life_secs = half_life.num_seconds() as f64;
-                if half_life_secs <= 0.0 {
-                    // Zero or negative half-life would cause division by zero (NaN).
-                    // Treat as fully decayed → return floor.
-                    return floor;
-                }
-                let exponent = age_secs / half_life_secs;
-                let factor = 0.5_f64.powf(exponent);
+                let factor = 1.0 - (age_secs / ttl_secs);
                 factor.max(floor).min(1.0)
-            } else {
-                // No half-life specified, no decay
-                1.0
             }
         }
-
-        DecayStrategy::Step => {
-            if let Some(ttl) = decay_config.ttl {
-                let ttl_secs = ttl.num_seconds() as f64;
-                if age_secs < ttl_secs {
-                    1.0
-                } else {
-                    floor
-                }
-            } else {
-                // No TTL specified, no decay
+        CompactDecay::Exponential {
+            half_life_secs,
+            floor,
+        } => {
+            let floor = clamp_floor(floor);
+            let half_life_secs = half_life_secs as f64;
+            if half_life_secs <= 0.0 {
+                return floor;
+            }
+            let age_secs = now.signed_duration_since(created_at).num_seconds() as f64;
+            let exponent = age_secs / half_life_secs;
+            let factor = (-exponent).exp2();
+            factor.max(floor).min(1.0)
+        }
+        CompactDecay::Step { ttl_secs, floor } => {
+            let floor = clamp_floor(floor);
+            let age_secs = now.signed_duration_since(created_at).num_seconds() as f64;
+            let ttl_secs = ttl_secs as f64;
+            if age_secs < ttl_secs {
                 1.0
+            } else {
+                floor
             }
         }
     }

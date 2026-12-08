@@ -8,20 +8,47 @@
 //! quote is doubled rather than assumed absent. This is the one place it is
 //! done; a new predicate builds its literals here.
 
+fn push_sql_str(out: &mut String, s: &str) {
+    out.push('\'');
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = memchr::memchr(b'\'', &bytes[start..]) {
+        let pos = start + rel;
+        out.push_str(&s[start..pos]);
+        out.push_str("''");
+        start = pos + 1;
+    }
+    out.push_str(&s[start..]);
+    out.push('\'');
+}
+
 /// `s` as a SQL string literal: `'…'` with each `'` doubled.
 pub fn sql_str(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    let mut out = String::with_capacity(s.len() + 2);
+    push_sql_str(&mut out, s);
+    out
 }
 
 /// The items of `values` as a comma-separated list of SQL string literals,
 /// for `column IN (…)`. Empty input gives an empty string; the caller decides
 /// what an empty set means (an `IN ()` is not valid SQL).
 pub fn sql_in_list<S: AsRef<str>>(values: &[S]) -> String {
-    values
+    if values.is_empty() {
+        return String::new();
+    }
+    let cap: usize = values
         .iter()
-        .map(|v| sql_str(v.as_ref()))
-        .collect::<Vec<_>>()
-        .join(", ")
+        .map(|v| v.as_ref().len() + 4)
+        .sum::<usize>()
+        .saturating_sub(2);
+    let mut out = String::with_capacity(cap);
+    for (i, v) in values.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        push_sql_str(&mut out, v.as_ref());
+    }
+    out
 }
 
 #[cfg(test)]

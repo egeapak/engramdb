@@ -25,8 +25,6 @@ serde = { workspace = true }
 serde_json.workspace = true
 tokenizers.workspace = true
 rayon.workspace = true
-# Kept for `examples/fearless_gelu.rs`.
-fearless_simd = "1.2.0"
 # Burn's tensor API on its Flex CPU backend, for the fp32 reference path
 # (`fp32-reference`). Burn's own default features pull in training crates;
 # only the tensor API and Flex are needed here.
@@ -35,6 +33,10 @@ burn = { version = "0.22.1", default-features = false, features = ["std", "flex"
 # `burn`'s `flex` feature alone turns them off, which drops Flex's SIMD and
 # threads (measured in `experiments/inference-engines`).
 burn-flex = { version = "0.22.1", optional = true }
+
+[dev-dependencies]
+# Kept for `examples/fearless_gelu.rs`.
+fearless_simd = "1.2.0"
 
 [lints.rust]
 # `fearless_simd`'s `--cfg disable_dispatch_avx512` / `disable_dispatch_avx2`,

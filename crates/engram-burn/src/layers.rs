@@ -77,16 +77,22 @@ impl Table {
         }
     }
 
-    /// The dot product of row `i` (dequantized value by value, as
-    /// `DequantizeLinear` then `MatMul`) with `y`.
-    pub(crate) fn dot_row(&self, i: usize, y: &[f32]) -> f32 {
+    /// Computes `out[k] = dot_row(v0 + k, y)` for `k in 0..out.len()` using
+    /// multiversioned 4-row tiled SIMD kernels.
+    pub(crate) fn dot_rows(&self, v0: usize, y: &[f32], out: &mut [f32]) {
+        let count = out.len();
+        if count == 0 {
+            return;
+        }
         match self {
             Self::Quant { data, dim, q } => {
-                let zp = i32::from(q.zero_point);
-                let (s, row) = (q.scale, &data[i * dim..(i + 1) * dim]);
-                lane_dot(row, y, |v: &u8| (i32::from(*v) - zp) as f32 * s)
+                let slice = &data[v0 * dim..(v0 + count) * dim];
+                crate::kernels::math::dot_u8_rows_f32(slice, *dim, y, q.scale, q.zero_point, out);
             }
-            Self::F32 { data, dim } => lane_dot(&data[i * dim..(i + 1) * dim], y, |v: &f32| *v),
+            Self::F32 { data, dim } => {
+                let slice = &data[v0 * dim..(v0 + count) * dim];
+                crate::kernels::math::dot_f32_rows(slice, *dim, y, out);
+            }
         }
     }
 
@@ -96,21 +102,6 @@ impl Table {
         out.fill(0.0);
         self.add_row(i, out);
     }
-}
-
-/// `Σ value(row[c]) · y[c]` over 16 accumulators, so it vectorizes.
-#[inline]
-pub(crate) fn lane_dot<T>(row: &[T], y: &[f32], value: impl Fn(&T) -> f32) -> f32 {
-    const LANES: usize = 16;
-    let mut acc = [0f32; LANES];
-    let ((rc, rr), (yc, yr)) = (row.as_chunks::<LANES>(), y.as_chunks::<LANES>());
-    for (r, x) in rc.iter().zip(yc) {
-        for ((a, w), &x) in acc.iter_mut().zip(r).zip(x) {
-            *a += value(w) * x;
-        }
-    }
-    let tail: f32 = rr.iter().zip(yr).map(|(w, &x)| value(w) * x).sum();
-    acc.iter().sum::<f32>() + tail
 }
 
 /// A linear layer `y = x · W + b`, `W` stored `[in, out]` as ONNX's `MatMul`

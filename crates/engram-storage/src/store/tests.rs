@@ -476,10 +476,13 @@ async fn nonfinite_decay_floor_degrades_instead_of_failing_the_batch() {
     assert_eq!(entries.len(), 2, "both rows must survive");
     let get = |id: &str| entries.iter().find(|e| e.id == id).unwrap();
     assert!(
-        get("decay-nan").decay.is_none(),
+        matches!(get("decay-nan").decay, engram_types::CompactDecay::None),
         "poisoned decay degrades to undecayed"
     );
-    assert!(get("decay-ok").decay.is_some(), "healthy decay intact");
+    assert!(
+        !matches!(get("decay-ok").decay, engram_types::CompactDecay::None),
+        "healthy decay intact"
+    );
 }
 
 /// `clear_chunks` drops every vector, so it must also reset the
@@ -551,10 +554,7 @@ async fn schema_migration_on_open_backfills_decay_and_has_embedding() {
     let entries = store2.lance_index.list_for_filtering().await.unwrap();
     let decayed = entries.iter().find(|e| e.id == "mig-decayed").unwrap();
     assert!(
-        matches!(
-            decayed.decay.as_ref().map(|d| &d.strategy),
-            Some(engram_types::DecayStrategy::Linear)
-        ),
+        matches!(decayed.decay, engram_types::CompactDecay::Linear { .. }),
         "decay strategy backfilled from the .md file"
     );
     assert!(
@@ -562,7 +562,10 @@ async fn schema_migration_on_open_backfills_decay_and_has_embedding() {
         "embedded memory → has_embedding=true"
     );
     let plain = entries.iter().find(|e| e.id == "mig-plain").unwrap();
-    assert!(plain.decay.is_none(), "decay=None round-trips as null");
+    assert!(
+        matches!(plain.decay, engram_types::CompactDecay::None),
+        "decay=None round-trips as null"
+    );
     assert!(
         !plain.has_embedding,
         "unembedded memory → has_embedding=false"

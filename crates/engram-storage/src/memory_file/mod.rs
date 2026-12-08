@@ -134,7 +134,17 @@ pub fn memory_filename(memory: &Memory) -> String {
 /// and no underscore — the slug separator is the LAST underscore of the
 /// stem, so an id with one of its own could not be told from its slug.
 pub fn is_uuid_shaped(id: &str) -> bool {
-    id.len() == 36 && id.chars().filter(|c| *c == '-').count() == 4 && !id.contains('_')
+    let Ok(bytes): std::result::Result<&[u8; 36], _> = id.as_bytes().try_into() else {
+        return false;
+    };
+    let mut dashes = 0u32;
+    for &b in bytes {
+        if b == b'_' {
+            return false;
+        }
+        dashes += u32::from(b == b'-');
+    }
+    dashes == 4
 }
 
 /// Extract the memory ID (UUID) from a file stem.
@@ -198,13 +208,7 @@ pub trait MemoryWriter {
 // Version detection
 // ===========================================================================
 
-/// Detect the format version of a memory file's raw content.
-///
-/// Returns `None` for legacy (v1) files that lack a version field,
-/// or `Some(n)` for files with an explicit `version: n`.
-pub fn detect_format_version(content: &str) -> Option<u32> {
-    let (frontmatter, _body) = helpers::split_frontmatter(content).ok()?;
-
+fn detect_version_from_frontmatter(frontmatter: &str) -> Option<u32> {
     for line in frontmatter.lines() {
         let line = line.trim();
         if let Some(val) = line.strip_prefix("version:") {
@@ -212,6 +216,15 @@ pub fn detect_format_version(content: &str) -> Option<u32> {
         }
     }
     None
+}
+
+/// Detect the format version of a memory file's raw content.
+///
+/// Returns `None` for legacy (v1) files that lack a version field,
+/// or `Some(n)` for files with an explicit `version: n`.
+pub fn detect_format_version(content: &str) -> Option<u32> {
+    let (frontmatter, _body) = helpers::split_frontmatter(content).ok()?;
+    detect_version_from_frontmatter(frontmatter)
 }
 
 /// Return the appropriate parser for a given format version.
@@ -279,12 +292,11 @@ fn parse_memory_file_with(
     content: &str,
     fallback_created: &dyn Fn() -> Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Memory> {
-    // Validate that frontmatter exists before version detection
-    helpers::split_frontmatter(content)?;
-
-    let version = detect_format_version(content);
-    let parser = parser_for_version(version);
-    parser.parse_with_fallback(content, fallback_created)
+    let (frontmatter, body) = helpers::split_frontmatter(content)?;
+    match detect_version_from_frontmatter(frontmatter) {
+        Some(2) => v2::parse_v2(frontmatter, body, fallback_created),
+        _ => V1Parser.parse_with_fallback(content, fallback_created),
+    }
 }
 
 /// Best-effort recovery of the memory id of a file that does not parse.

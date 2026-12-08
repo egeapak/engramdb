@@ -2520,7 +2520,7 @@ mod tests {
         );
         assert!(link(
             &store,
-            params(&a, LinkKind::Other("x".into()), &a),
+            params(&a, LinkKind::Other(Box::new("x".into())), &a),
             Surface::Cli
         )
         .await

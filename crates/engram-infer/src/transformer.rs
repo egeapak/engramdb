@@ -13,12 +13,13 @@ use crate::kernels::{
     quantize_u8, rms_norm_in_place, Epilogue, QuantParams,
 };
 use engram_kernels::encoder_pass::{run_u8_encoder_pass, PassBuffers, PassNorm, U8LayerRef};
+use engram_kernels::kernels::math::{
+    min_max as kernel_min_max, quantize_rows_fast as kernel_quantize_rows_fast,
+};
 use engram_kernels::kernels::qgemm::{
     pad_k, qgemm as kernel_qgemm, Epilogue as KernelEpilogue, Isa, PackedWeights, QuantizedRows,
 };
-use engram_kernels::kernels::quant::{
-    dynamic_params as kernel_dynamic_params, quantize_rows as kernel_quantize_rows, QParams,
-};
+use engram_kernels::kernels::quant::{params_from_range as kernel_params_from_range, QParams};
 use engram_kernels::team::Team;
 
 #[inline]
@@ -278,9 +279,7 @@ pub enum Linear {
     U8 {
         in_features: usize,
         out_features: usize,
-        weight_nt: Vec<u8>,
         qp: QuantParams,
-        col_sums: Vec<i32>,
         bias: Option<Vec<f32>>,
         packed: PackedWeights,
     },
@@ -333,9 +332,7 @@ impl Linear {
         Self::U8 {
             in_features,
             out_features,
-            weight_nt,
             qp,
-            col_sums,
             bias,
             packed,
         }
@@ -356,9 +353,8 @@ impl Linear {
                 let n = *out_features;
                 let qp = dynamic_quant_params(weight_nt);
                 let mut q = vec![0u8; n * k];
-                let mut col_sums = vec![0i32; n];
                 for c in 0..n {
-                    col_sums[c] = quantize_u8(
+                    let _ = quantize_u8(
                         &weight_nt[c * k..(c + 1) * k],
                         qp,
                         &mut q[c * k..(c + 1) * k],
@@ -368,9 +364,7 @@ impl Linear {
                 Self::U8 {
                     in_features: k,
                     out_features: n,
-                    weight_nt: q,
                     qp,
-                    col_sums,
                     bias: bias.clone(),
                     packed,
                 }
@@ -386,13 +380,11 @@ impl Linear {
                 weight_nt, bias, ..
             } => (weight_nt.clone(), bias.clone()),
             Self::U8 {
-                weight_nt,
-                qp,
-                bias,
-                ..
+                packed, qp, bias, ..
             } => {
                 let zp = i32::from(qp.zero_point);
                 let scale = qp.scale;
+                let weight_nt = packed.unpack_nt();
                 let w = weight_nt
                     .iter()
                     .map(|&q| ((i32::from(q) - zp) as f32) * scale)
@@ -430,18 +422,15 @@ impl Linear {
                 Self::new_f32(k, new_n, w, b)
             }
             Self::U8 {
-                weight_nt,
-                qp,
-                col_sums,
-                bias,
-                ..
+                packed, qp, bias, ..
             } => {
+                let weight_nt = packed.unpack_nt();
                 let mut w = Vec::with_capacity(new_n * k);
                 let mut cs = Vec::with_capacity(new_n);
                 for &r in row_indices {
                     assert!(r < n, "row index {r} out of range 0..{n}");
                     w.extend_from_slice(&weight_nt[r * k..(r + 1) * k]);
-                    cs.push(col_sums[r]);
+                    cs.push(packed.col_sums[r]);
                 }
                 let b = bias
                     .as_ref()
@@ -475,11 +464,9 @@ impl Linear {
                 Self::new_f32(new_k, n, w, bias.clone())
             }
             Self::U8 {
-                weight_nt,
-                qp,
-                bias,
-                ..
+                packed, qp, bias, ..
             } => {
+                let weight_nt = packed.unpack_nt();
                 let mut w = Vec::with_capacity(n * new_k);
                 let mut cs = Vec::with_capacity(n);
                 for r in 0..n {
@@ -517,7 +504,11 @@ impl Linear {
     pub fn weight_bytes(&self) -> usize {
         match self {
             Self::F32 { weight_nt, .. } => weight_nt.len() * std::mem::size_of::<f32>(),
-            Self::U8 { weight_nt, .. } => weight_nt.len(),
+            Self::U8 {
+                in_features,
+                out_features,
+                ..
+            } => in_features * out_features,
         }
     }
 
@@ -569,13 +560,14 @@ impl Linear {
                         },
                     );
                 }
-                let q = kernel_dynamic_params(x);
-                kernel_quantize_rows(
+                let (lo, hi) = kernel_min_max(x);
+                let q = kernel_params_from_range(lo, hi);
+                kernel_quantize_rows_fast(
                     x,
-                    m,
                     k,
                     kp,
-                    q,
+                    q.scale,
+                    q.zero_point,
                     &mut scratch.qa_u8[..need_qa],
                     &mut scratch.row_sums[..m],
                 );
@@ -618,19 +610,22 @@ impl Linear {
             Self::U8 {
                 in_features,
                 out_features,
-                weight_nt,
                 qp,
-                col_sums,
                 bias,
-                ..
+                packed,
             } => {
+                let weight_nt = packed.unpack_nt();
                 w.add_u8(
                     format!("{prefix}.weight"),
                     vec![*out_features, *in_features],
-                    weight_nt,
+                    &weight_nt,
                     Some(*qp),
                 );
-                w.add_i32(format!("{prefix}.col_sums"), vec![*out_features], col_sums);
+                w.add_i32(
+                    format!("{prefix}.col_sums"),
+                    vec![*out_features],
+                    &packed.col_sums,
+                );
                 if let Some(b) = bias {
                     w.add_f32(format!("{prefix}.bias"), vec![*out_features], b);
                 }
@@ -723,9 +718,7 @@ impl Linear {
                 Ok(Self::U8 {
                     in_features: expected_in,
                     out_features: expected_out,
-                    weight_nt: bytes.to_vec(),
                     qp,
-                    col_sums,
                     bias,
                     packed,
                 })
@@ -1337,13 +1330,14 @@ impl Encoder {
             let ma = seq * attn_dim;
             if layer.query.is_u8() && layer.key.is_u8() && layer.value.is_u8() {
                 let kp = pad_k(h);
-                let q = kernel_dynamic_params(&x);
-                kernel_quantize_rows(
+                let (lo, hi) = kernel_min_max(&x);
+                let q = kernel_params_from_range(lo, hi);
+                kernel_quantize_rows_fast(
                     &x,
-                    seq,
                     h,
                     kp,
-                    q,
+                    q.scale,
+                    q.zero_point,
                     &mut ws.linear.qa_u8[..seq * kp],
                     &mut ws.linear.row_sums[..seq],
                 );

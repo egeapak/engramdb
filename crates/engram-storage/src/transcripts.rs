@@ -228,11 +228,57 @@ pub fn sanitize_for_terminal(text: &str) -> std::borrow::Cow<'_, str> {
         }
     }
 
-    if !text.chars().any(|c| is_unsafe(c) || is_invisible(c)) && !text.contains('\r') {
+    #[inline]
+    fn is_clean_ascii_byte(b: u8) -> bool {
+        ((b as i8) >= 0x20 && b != 0x7f) || b == b'\n' || b == b'\t'
+    }
+
+    // Fast path: 32-byte chunked scan auto-vectorizes to AVX2/SSE2/NEON and
+    // returns `Cow::Borrowed` for ordinary ASCII text without UTF-8 decoding.
+    let bytes = text.as_bytes();
+    let mut first_suspect = bytes.len();
+    let mut offset = 0usize;
+    let (chunks, rem) = bytes.as_chunks::<32>();
+    for chunk in chunks {
+        let mut all_clean = true;
+        for &b in chunk {
+            all_clean &= is_clean_ascii_byte(b);
+        }
+        if !all_clean {
+            for (k, &b) in chunk.iter().enumerate() {
+                if !is_clean_ascii_byte(b) {
+                    first_suspect = offset + k;
+                    break;
+                }
+            }
+            break;
+        }
+        offset += 32;
+    }
+    if first_suspect == bytes.len() {
+        for (k, &b) in rem.iter().enumerate() {
+            if !is_clean_ascii_byte(b) {
+                first_suspect = offset + k;
+                break;
+            }
+        }
+    }
+    if first_suspect == bytes.len() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+
+    // `first_suspect` is always a UTF-8 char boundary because every byte before
+    // it was ASCII (< 0x80).
+    let tail = &text[first_suspect..];
+    if !tail
+        .chars()
+        .any(|c| c == '\r' || is_unsafe(c) || is_invisible(c))
+    {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
+    out.push_str(&text[..first_suspect]);
+    let mut chars = tail.chars().peekable();
     while let Some(c) = chars.next() {
         if is_invisible(c) {
             continue;
@@ -260,7 +306,7 @@ pub fn sanitize_for_terminal(text: &str) -> std::borrow::Cow<'_, str> {
 /// extra row of output.
 pub fn sanitize_one_line(text: &str) -> std::borrow::Cow<'_, str> {
     let cleaned = sanitize_for_terminal(text);
-    if !cleaned.contains(['\n', '\t']) {
+    if memchr::memchr2(b'\n', b'\t', cleaned.as_bytes()).is_none() {
         return cleaned;
     }
     let flattened = cleaned
@@ -734,11 +780,15 @@ fn is_synthetic_prompt(text: &str) -> bool {
     // was re-pasted, or content forged to look like it, and neither is human
     // intent worth mining. Both the opening and closing forms count, since
     // `</system-reminder>` does not contain `<system-reminder>`.
-    const TAG_MARKERS: [&str; 4] = [
-        "system-reminder",
-        "command-name",
-        "local-command-stdout",
-        "user-prompt-submit-hook",
+    const TAG_PREFIXES: [&[u8]; 8] = [
+        b"<system-reminder",
+        b"</system-reminder",
+        b"<command-name",
+        b"</command-name",
+        b"<local-command-stdout",
+        b"</local-command-stdout",
+        b"<user-prompt-submit-hook",
+        b"</user-prompt-submit-hook",
     ];
     // Prose markers stay prefix-anchored: these are ordinary enough English
     // that matching them anywhere would silently delete real prompts that
@@ -763,14 +813,47 @@ fn is_synthetic_prompt(text: &str) -> bool {
     // which has never touched a tag. Every consumer of this stream now goes
     // through `ops::harvest::defang_metadata` or the digest's `defang`; a new
     // one that does not re-opens this hole rather than creating a new one.
-    // Strip invisibles first: this runs on *raw* record text, so without it
-    // `<system\u{200d}-reminder>` reads as an ordinary human turn.
-    let cleaned: String = text.chars().filter(|c| !is_invisible_format(*c)).collect();
-    let lowered = cleaned.trim_start().to_lowercase();
-    TAG_MARKERS
-        .iter()
-        .any(|m| lowered.starts_with(&format!("<{m}")) || lowered.starts_with(&format!("</{m}")))
-        || PROSE_MARKERS.iter().any(|m| text.starts_with(m))
+    if PROSE_MARKERS.iter().any(|m| text.starts_with(m)) {
+        return true;
+    }
+
+    // Strip invisibles and leading whitespace on the fly without allocating:
+    // every tag marker is pure ASCII starting with '<' and <= 25 bytes long.
+    let mut prefix = [0u8; 28];
+    let mut len = 0usize;
+    let mut started = false;
+    for c in text.chars() {
+        if is_invisible_format(c) {
+            continue;
+        }
+        if !started {
+            if c.is_whitespace() {
+                continue;
+            }
+            if c != '<' {
+                return false;
+            }
+            started = true;
+        }
+        // Lowercase with Unicode rules, as the scan this replaced did: a few
+        // non-ASCII letters lowercase to ASCII (KELVIN SIGN U+212A is `k`), so
+        // `<user-prompt-submit-hoo\u{212A}>` must still match. Any non-ASCII
+        // output cannot match an ASCII marker, so the scan stops there.
+        let mut full = false;
+        for l in c.to_lowercase() {
+            if !l.is_ascii() || len == prefix.len() {
+                full = true;
+                break;
+            }
+            prefix[len] = l as u8;
+            len += 1;
+        }
+        if full || len == prefix.len() {
+            break;
+        }
+    }
+    let head = &prefix[..len];
+    TAG_PREFIXES.iter().any(|p| head.starts_with(p))
 }
 
 /// Cheap metadata-only scan used by the session listing.
@@ -807,36 +890,73 @@ pub fn last_assistant_text(transcript_path: &Path, tail_bytes: u64) -> Option<St
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::with_capacity((len - start) as usize);
     file.read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    let mut lines: Vec<&str> = text.lines().collect();
-    if start > 0 && !lines.is_empty() {
-        // The first line starts mid-record.
-        lines.remove(0);
-    }
-    lines.iter().rev().find_map(|line| {
-        let record: serde_json::Value = serde_json::from_str(line).ok()?;
+
+    // When `start > 0`, the first line starts mid-record and must be skipped.
+    let slice = if start > 0 {
+        let first_nl = memchr::memchr(b'\n', &buf)?;
+        &buf[first_nl + 1..]
+    } else {
+        &buf[..]
+    };
+
+    let assistant_finder = memchr::memmem::Finder::new(b"\"assistant\"");
+    let mut end = slice.len();
+    while end > 0 {
+        let line_start = match memchr::memrchr(b'\n', &slice[..end]) {
+            Some(pos) => {
+                if pos + 1 == end {
+                    // Trailing newline at end of slice; step before it.
+                    end = pos;
+                    continue;
+                }
+                pos + 1
+            }
+            None => 0,
+        };
+        let mut line = &slice[line_start..end];
+        if line.ends_with(b"\r") {
+            line = &line[..line.len() - 1];
+        }
+        end = line_start.saturating_sub(1);
+        if line.is_empty() {
+            continue;
+        }
+        // SIMD pre-filter: skip lines that cannot be `"role": "assistant"`
+        // unless they contain a JSON escape `\` (which could spell it via `\uXXXX`).
+        if assistant_finder.find(line).is_none() && memchr::memchr(b'\\', line).is_none() {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
         if record
             .get("isSidechain")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            return None;
+            continue;
         }
-        let message = record.get("message")?;
+        let Some(message) = record.get("message") else {
+            continue;
+        };
         if message.get("role").and_then(|v| v.as_str()) != Some("assistant") {
-            return None;
+            continue;
         }
-        let parts: Vec<&str> = message
-            .get("content")?
-            .as_array()?
+        let Some(blocks) = message.get("content").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let parts: Vec<&str> = blocks
             .iter()
             .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
             .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .collect();
-        (!parts.is_empty()).then(|| parts.join("\n"))
-    })
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    None
 }
 
 /// List every transcript that belongs to one of `project_paths`.
@@ -1167,6 +1287,16 @@ mod tests {
         assert!(!is_synthetic_prompt(
             "why does hook.rs emit <system-reminder> twice?"
         ));
+    }
+
+    #[test]
+    fn scaffolding_tags_are_matched_after_unicode_lowercasing() {
+        // KELVIN SIGN lowercases to an ASCII `k`, so it spells the tag.
+        assert!(is_synthetic_prompt(
+            "<USER-PROMPT-SUBMIT-HOO\u{212a}>x</user-prompt-submit-hook>"
+        ));
+        assert!(is_synthetic_prompt("  \u{200d}<SYSTEM-REMINDER>x"));
+        assert!(!is_synthetic_prompt("<system-r\u{e9}minder>x"));
     }
 
     #[test]

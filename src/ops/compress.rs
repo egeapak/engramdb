@@ -1494,33 +1494,98 @@ fn dot_unit_scalar(a: &[f32], b: &[f32]) -> f64 {
 pub fn similar_pairs(vectors: &[Vec<Vec<f32>>], similarity: f64) -> Vec<(usize, usize)> {
     use rayon::prelude::*;
 
-    // Normalize every chunk once. With `k` chunks per memory the inner loop is
-    // k_i * k_j dot products instead of one, so hoisting the norms matters
-    // more here than it did in the single-vector version, not less.
-    let unit: Vec<Vec<Vec<f32>>> = vectors
+    // Normalize every chunk once into a single flat slab so the O(n^2 * k^2)
+    // inner loop walks contiguous memory with zero per-chunk heap chasing.
+    let total_chunks: usize = vectors.iter().map(Vec::len).sum();
+    let total_floats: usize = vectors
         .iter()
-        .map(|chunks| chunks.iter().map(|v| l2_normalized(v)).collect())
-        .collect();
+        .flat_map(|chunks| chunks.iter())
+        .map(Vec::len)
+        .sum();
+    let mut flat_data = Vec::with_capacity(total_floats);
+    let mut chunk_spans: Vec<(usize, usize)> = Vec::with_capacity(total_chunks);
+    let mut mem_chunks: Vec<(usize, usize)> = Vec::with_capacity(vectors.len());
 
-    (0..unit.len())
+    for chunks in vectors {
+        let c_start = chunk_spans.len();
+        for v in chunks {
+            let f_start = flat_data.len();
+            // Exactly `l2_normalized`: divide (a multiply by `1 / norm`
+            // rounds differently) and keep a zero or non-finite vector as is.
+            let norm = (dot_unit(v, v) as f32).sqrt();
+            if norm == 0.0 || !norm.is_finite() {
+                flat_data.extend_from_slice(v);
+            } else {
+                flat_data.extend(v.iter().map(|&x| x / norm));
+            }
+            chunk_spans.push((f_start, flat_data.len()));
+        }
+        mem_chunks.push((c_start, chunk_spans.len()));
+    }
+
+    let level = Level::new();
+    let n = mem_chunks.len();
+
+    (0..n)
         .into_par_iter()
         .map(|i| {
-            if unit[i].is_empty() {
+            let (ci_start, ci_end) = mem_chunks[i];
+            if ci_start == ci_end {
                 return Vec::new();
             }
-            ((i + 1)..unit.len())
-                .filter(|&j| {
-                    unit[j]
-                        .iter()
-                        .any(|b| unit[i].iter().any(|a| dot_unit(a, b) >= similarity))
-                })
-                .map(|j| (i, j))
-                .collect::<Vec<_>>()
+            dispatch!(level, simd => similar_pairs_row(
+                simd,
+                i,
+                ci_start,
+                ci_end,
+                &mem_chunks,
+                &chunk_spans,
+                &flat_data,
+                similarity,
+            ))
         })
         .reduce(Vec::new, |mut acc, mut v| {
             acc.append(&mut v);
             acc
         })
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn similar_pairs_row<S: Simd>(
+    simd: S,
+    i: usize,
+    ci_start: usize,
+    ci_end: usize,
+    mem_chunks: &[(usize, usize)],
+    chunk_spans: &[(usize, usize)],
+    flat_data: &[f32],
+    similarity: f64,
+) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    for (j, &(cj_start, cj_end)) in mem_chunks.iter().enumerate().skip(i + 1) {
+        let mut matched = false;
+        'chunk_pair: for &(bs, be) in &chunk_spans[cj_start..cj_end] {
+            let b = &flat_data[bs..be];
+            for &(as_, ae) in &chunk_spans[ci_start..ci_end] {
+                let a = &flat_data[as_..ae];
+                // `dot_unit` scores mismatched or empty vectors 0.0.
+                let score = if a.len() == b.len() && !a.is_empty() {
+                    dot_unit_kernel(simd, a, b)
+                } else {
+                    0.0
+                };
+                if score >= similarity {
+                    matched = true;
+                    break 'chunk_pair;
+                }
+            }
+        }
+        if matched {
+            pairs.push((i, j));
+        }
+    }
+    pairs
 }
 
 /// §11.4 consolidation pass: find clusters of ≥

@@ -423,9 +423,7 @@ impl T5 {
         let vocab = self.shared.rows();
         let (v0, v1) = t.share(vocab);
         let logits = b.logits.part(v0, v1);
-        for (v, out) in (v0..v1).zip(logits) {
-            *out = self.shared.dot_row(v, y);
-        }
+        self.shared.dot_rows(v0, y, logits);
     }
 
     /// Self-attention from the normed rows in `h` into `tmp` (the output
@@ -504,11 +502,7 @@ impl T5 {
         rms_rows(b, r0, r1, d, norm, eps, 1.0);
         t.sync();
         quantize(t, &b.qb, pack, &b.h, d);
-        gemm(t, &b.qb, m, d, &[job(wi, &b.ff, Epilogue::Plain)]);
-        for v in b.ff.part(r0 * ff, r1 * ff) {
-            *v = v.max(0.0);
-        }
-        t.sync();
+        gemm(t, &b.qb, m, d, &[job(wi, &b.ff, Epilogue::Relu)]);
         quantize(t, &b.qb, pack, &b.ff, ff);
         gemm(t, &b.qb, m, ff, &[job(wo, &b.tmp, Epilogue::Plain)]);
         add_rows(b, r0, r1, d);

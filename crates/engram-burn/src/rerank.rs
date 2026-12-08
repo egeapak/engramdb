@@ -417,13 +417,7 @@ impl CrossEncoder {
             {
                 let g = &b.gated.get()[r0 * 2 * ff..r1 * 2 * ff];
                 let inter = b.inter.part(r0 * ff, r1 * ff);
-                for (row, out) in g.chunks_exact(2 * ff).zip(inter.chunks_exact_mut(ff)) {
-                    out.copy_from_slice(&row[..ff]);
-                    math::gelu(out);
-                    for (o, &gate) in out.iter_mut().zip(&row[ff..]) {
-                        *o *= gate;
-                    }
-                }
+                math::geglu(g, ff, inter);
                 t.sync();
             }
             quantize(t, &b.qb, pack, &b.inter, ff);
