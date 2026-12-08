@@ -1516,11 +1516,29 @@ impl Encoder {
     /// tokens) and returns one L2-normalized mean-pooled embedding per
     /// sequence.
     ///
-    /// For all-U8 encoders, all sequences share one packed `[total_tokens, *]`
-    /// QGEMM per linear layer while keeping dynamic quantization ranges and
-    /// self-attention strictly per-sequence (so each text's vector is
-    /// invariant to batching).
+    /// The sequences are grouped into runs of at most [`MAX_TOKENS_PER_RUN`]
+    /// tokens. For all-U8 encoders, the sequences of a run share one packed
+    /// `[run_tokens, *]` QGEMM per linear layer while keeping dynamic
+    /// quantization ranges and self-attention strictly per-sequence (so each
+    /// text's vector is invariant to batching and to the run split).
     pub fn embed_batch(&self, seqs: &[&[usize]], ws: &mut Workspace) -> Vec<Vec<f32>> {
+        let mut out = Vec::with_capacity(seqs.len());
+        let mut i = 0;
+        while i < seqs.len() {
+            let mut j = i + 1;
+            let mut tokens = seqs[i].len();
+            while j < seqs.len() && tokens + seqs[j].len() <= MAX_TOKENS_PER_RUN {
+                tokens += seqs[j].len();
+                j += 1;
+            }
+            out.extend(self.embed_run(&seqs[i..j], ws));
+            i = j;
+        }
+        out
+    }
+
+    /// One packed pass over `seqs` (see [`Encoder::embed_batch`]).
+    fn embed_run(&self, seqs: &[&[usize]], ws: &mut Workspace) -> Vec<Vec<f32>> {
         if seqs.is_empty() {
             return Vec::new();
         }
@@ -1606,6 +1624,14 @@ impl Encoder {
         out
     }
 }
+
+/// Most tokens [`Encoder::embed_batch`] packs into one pass; longer batches
+/// are split into consecutive runs (a sequence is never split, so a single
+/// longer sequence still runs alone). A bigger pass costs more per token
+/// once its working set leaves the cache: on a 4-vCPU Sapphire Rapids,
+/// 16 documents in one pass took about 1.15x the time of 512-token runs at one
+/// thread. Runs of 256 to 768 tokens all measured within noise.
+pub const MAX_TOKENS_PER_RUN: usize = 512;
 
 fn l2_norm_sq(x: &[f32]) -> f64 {
     x.iter().map(|&v| f64::from(v) * f64::from(v)).sum()
@@ -1949,6 +1975,38 @@ mod tests {
                 batch_1t[i], batch_2t[i],
                 "2-thread Team output must match 1-thread output bit-for-bit (seq {i})"
             );
+        }
+    }
+
+    #[test]
+    fn embed_batch_splits_long_batches_into_runs_without_changing_vectors() {
+        let cfg = EncoderConfig {
+            hidden_size: 64,
+            num_heads: 4,
+            intermediate_size: 128,
+            norm: NormKind::LayerNorm { eps: 1e-12 },
+            activation: Activation::Gelu,
+        };
+        let enc = synthetic_encoder(cfg, 64, 32, 2).quantize_u8();
+        // 60 sequences of 9..=32 tokens: well over MAX_TOKENS_PER_RUN in
+        // total, so the batch runs as several packed passes.
+        let owned: Vec<Vec<usize>> = (0..60)
+            .map(|i| {
+                (0..9 + (i * 7) % 24)
+                    .map(|t| (i * 13 + t * 5) % 64)
+                    .collect()
+            })
+            .collect();
+        let total: usize = owned.iter().map(Vec::len).sum();
+        assert!(total > 2 * MAX_TOKENS_PER_RUN, "test needs several runs");
+        let seqs: Vec<&[usize]> = owned.iter().map(Vec::as_slice).collect();
+
+        let mut ws = Workspace::with_threads(2);
+        let singles: Vec<Vec<f32>> = seqs.iter().map(|s| enc.embed(s, None, &mut ws)).collect();
+        let batch = enc.embed_batch(&seqs, &mut ws);
+        assert_eq!(batch.len(), seqs.len());
+        for (i, (a, b)) in singles.iter().zip(&batch).enumerate() {
+            assert_eq!(a, b, "run-split batch must match the single pass (seq {i})");
         }
     }
 }

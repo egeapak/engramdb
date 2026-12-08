@@ -212,8 +212,8 @@ debug = false
 
 # The local models run on `engram-burn`'s own kernels, so a debug build runs
 # them unoptimized (ONNX Runtime was always an optimized native library).
-# Unoptimized, one MCP test that embeds a 400-line memory took 131 s, and over
-# 300 s under coverage instrumentation. Optimization does not change a vector:
+# Unoptimized, one MCP test that embedded a 400-line memory took 131 s, and over
+# 300 s under coverage instrumentation (that test now uses 80 lines). Optimization does not change a vector:
 # Rust never contracts a multiply and an add into an FMA on its own.
 # `tokenizers` runs before every model call, so it is optimized too.
 [profile.dev.package.engram-burn]

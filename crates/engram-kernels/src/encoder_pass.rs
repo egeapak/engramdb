@@ -55,9 +55,13 @@ pub struct U8LayerRef<'a> {
 /// allocations once warmed up).
 #[derive(Debug, Default)]
 pub struct PassBuffers {
-    /// Single aliased arena holding non-overlapping lifetimes:
-    /// - attention phase: `q [0..ma]`, `k [ma..2*ma]`, `v [2*ma..3*ma]`, `ctx [3*ma..4*ma]`
-    /// - projection/FFN phases: `tmp [0..mh]`, `inter [0..mi]`
+    /// One area for Q, K, V and the attention context, then the
+    /// feed-forward's intermediate activations, then the multiply outputs
+    /// that feed each residual norm (`tmp`). Their lives do not overlap (the
+    /// context and the intermediate activations are dead once quantized,
+    /// and Q, K and V once attention is done), so sharing the area halves a
+    /// pass's working set, which is what keeps a packed batch of several
+    /// sequences as fast per token as one sequence alone.
     work: Vec<f32>,
     x2: Vec<f32>,
     qa: Vec<u8>,
@@ -373,6 +377,7 @@ pub fn run_u8_encoder_pass(
     let mi = m * intermediate_size;
     let max_kp = pad_k(hidden_size.max(max_attn_dim).max(intermediate_size));
 
+    // Q, K, V and ctx at offsets 0, ma, 2ma, 3ma; `inter` and `tmp` at 0.
     let work_len = (4 * ma).max(mi).max(mh);
     bufs.work.resize(work_len, 0.0);
     bufs.x2.resize(mh, 0.0);
@@ -399,34 +404,30 @@ pub fn run_u8_encoder_pass(
     };
     bufs.attn_scratch.resize(scratch_len * threads, 0.0);
 
-    let wp = bufs.work.as_mut_ptr();
-    // SAFETY: `bufs.work` has length `>= max(4 * ma, mi, mh)` and stays alive for the
-    // duration of `team.run`. The views have non-overlapping lifetimes separated by
-    // `t.sync()` barriers:
-    //   - `q`, `k`, `v`, `ctx` are disjoint `[0..ma]`, `[ma..2*ma]`, `[2*ma..3*ma]`, `[3*ma..4*ma]`.
-    //   - `tmp` (`[0..mh]`) is only written after `ctx` is quantized into `qa` (so `q/k/v/ctx` are dead)
-    //     or after `inter` is quantized into `qa` (so `inter` is dead).
-    //   - `inter` (`[0..mi]`) is only written after `add_layer_norm` has finished reading `tmp`.
-    let (q_sh, k_sh, v_sh, ctx_sh, tmp_sh, inter_sh) = unsafe {
+    let w = bufs.work.as_mut_ptr();
+    // SAFETY: every view lies inside `work` (`work_len` covers `4 * ma`,
+    // `mi` and `mh`), which outlives the pass. Views that alias are never
+    // live at once: a step writes one view only after the barrier that ends
+    // the last read of the views it overlaps (see `PassBuffers::work`).
+    let (q, k, v, ctx, inter, tmp) = unsafe {
         (
-            Shared::from_raw(wp, ma),
-            Shared::from_raw(wp.add(ma), ma),
-            Shared::from_raw(wp.add(2 * ma), ma),
-            Shared::from_raw(wp.add(3 * ma), ma),
-            Shared::from_raw(wp, mh),
-            Shared::from_raw(wp, mi),
+            Shared::from_raw(w, ma),
+            Shared::from_raw(w.add(ma), ma),
+            Shared::from_raw(w.add(2 * ma), ma),
+            Shared::from_raw(w.add(3 * ma), ma),
+            Shared::from_raw(w, mi),
+            Shared::from_raw(w, mh),
         )
     };
-
     let shared = Bufs {
         x: Shared::new(x),
-        q: q_sh,
-        k: k_sh,
-        v: v_sh,
-        ctx: ctx_sh,
-        tmp: tmp_sh,
+        q,
+        k,
+        v,
+        ctx,
+        tmp,
         x2: Shared::new(&mut bufs.x2[..mh]),
-        inter: inter_sh,
+        inter,
         qb: QBufs {
             qa: Shared::new(&mut bufs.qa[..m * max_kp]),
             row_sums: Shared::new(&mut bufs.row_sums[..m]),
