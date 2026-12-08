@@ -187,6 +187,41 @@ mod tests {
         assert_eq!(*short.last().unwrap(), gen.model.config().eos_token_id);
     }
 
+    /// The tokens generated for the 60 eval memories, pinned by digest. A
+    /// change to a kernel's rounding (a norm, a dot product) flips greedy
+    /// decoding on some inputs: a SIMD `rms_norm` once changed 10 of these 60
+    /// titles. A performance change must keep this digest; a deliberate
+    /// numerical change updates it and says so.
+    #[test]
+    fn eval_titles_are_pinned() {
+        use sha2::{Digest, Sha256};
+        const PINNED: &str = "f36130f1f7b215f8596cc92a32ff57032940decda57555da727cd42371a87698";
+        let Some(gen) = load() else { return };
+        let data: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/data/embed_eval.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let s = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or("").to_string();
+        let mut hasher = Sha256::new();
+        let mut titles = Vec::new();
+        for m in data["memories"].as_array().unwrap() {
+            let text = format!("{} {}", s(m, "summary"), s(m, "content"));
+            let ids = input_ids(&gen.model, &text).unwrap();
+            let tokens = gen.model.generate(&ids, MAX_OUTPUT_TOKENS).unwrap();
+            for t in &tokens {
+                hasher.update(t.to_le_bytes());
+            }
+            hasher.update(u32::MAX.to_le_bytes());
+            titles.push(gen.model.tokenizer().decode(&tokens, true).unwrap());
+        }
+        let digest = engram_types::hex::lower_hex(&hasher.finalize());
+        assert_eq!(digest, PINNED, "generated titles changed:\n{titles:#?}");
+    }
+
     /// A title is a few words, and the same text always gives the same title.
     #[tokio::test]
     async fn titles_are_short_and_deterministic() {

@@ -513,7 +513,9 @@ impl T5 {
 unsafe fn rms_rows(b: &Bufs, r0: usize, r1: usize, d: usize, w: &[f32], eps: f32, scale: f32) {
     let x = &b.x.get()[r0 * d..r1 * d];
     let h = b.h.part(r0 * d, r1 * d);
-    crate::kernels::math::rms_norm(x, w, eps, scale, h);
+    for (xr, hr) in x.chunks_exact(d).zip(h.chunks_exact_mut(d)) {
+        rms_norm(xr, w, eps, scale, hr);
+    }
 }
 
 /// `x += tmp` for rows `r0..r1` (the residual connection).
@@ -527,7 +529,14 @@ unsafe fn add_rows(b: &Bufs, r0: usize, r1: usize, d: usize) {
 /// T5's layer norm, in the graph's order: `w · (x · (1 / √(mean(x²) + ε)))`,
 /// then times `scale` when it is not 1.
 fn rms_norm(x: &[f32], w: &[f32], eps: f32, scale: f32, out: &mut [f32]) {
-    crate::kernels::math::rms_norm(x, w, eps, scale, out);
+    let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let inv = 1.0 / (ms + eps).sqrt();
+    for ((o, &v), &g) in out.iter_mut().zip(x).zip(w) {
+        *o = g * (v * inv);
+        if scale != 1.0 {
+            *o *= scale;
+        }
+    }
 }
 
 /// T5's relative position bucket for `rel = key − query`, with the graphs'
