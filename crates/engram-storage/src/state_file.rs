@@ -119,6 +119,43 @@ pub(crate) fn append_state_bytes(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// [`append_state_bytes`] that also makes the record durable: the data is
+/// synced before this returns, and so is the directory when the call created
+/// the file. Returns the file's length after the append.
+///
+/// The op log's write-ahead order (§6.5 of the server plan) needs this: an
+/// op must be on disk before the `.md` file it describes changes.
+pub(crate) fn append_state_bytes_durable(path: &Path, contents: &[u8]) -> Result<u64> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let existed = std::fs::symlink_metadata(path).is_ok();
+    let mut file = open_append(path).map_err(|e| {
+        StorageError::Validation(format!(
+            "could not append to {} ({e}); if that path is a symlink, remove it — \
+             state writes deliberately refuse to follow one",
+            path.display()
+        ))
+    })?;
+    if !contents.is_empty() {
+        if ends_mid_line(&mut file).unwrap_or(false) {
+            file.write_all(b"\n")?;
+        }
+        file.write_all(contents)?;
+        file.sync_data()?;
+    }
+    if !existed {
+        sync_parent_dir(path);
+    }
+    Ok(file.metadata()?.len())
+}
+
+/// Sync a directory after files in it were renamed or removed. Best-effort,
+/// like the sync after a replace.
+pub(crate) fn sync_dir(dir: &Path) {
+    sync_parent_dir(&dir.join("x"));
+}
+
 /// Read a state file, refusing to follow a symlink or open a FIFO.
 ///
 /// A missing file is `Ok(None)` — the same "reads as empty" every caller here

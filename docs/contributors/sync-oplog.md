@@ -1,0 +1,247 @@
+# The sync op log
+
+This page describes the per-store op log that replication is built on. It is
+Phase 0.6 of the self-hosted server plan (§6.2–§6.4, §6.8 and §6.11 of that
+plan). In this version the log is storage only: no write path produces ops
+and nothing ships them. Phase 1 adds op production at the store write
+chokepoints and the apply path, and Phase 3 adds the sync loop and the
+server endpoints.
+
+Code:
+
+- `crates/engram-types/src/sync.rs`: `Hlc`, `HlcClock`, `DeviceId`,
+  `StoreKey`, `LinkKey`, `Op`, `OpBody`, `Family`.
+- `crates/engram-storage/src/oplog/mod.rs`: `OpLog` (files, rotation,
+  compaction, re-bootstrap, cursors, device id).
+- `crates/engram-storage/src/oplog/state.rs`: `StoreState`, the fold.
+- `crates/engram-storage/src/oplog/tests.rs`: unit, property and
+  convergence tests.
+- `fuzz/fuzz_targets/sync_op.rs`: the `sync_op` fuzz target.
+
+## Clock
+
+An `Hlc` is `(physical_ms, counter, device)`, ordered as a tuple. Its text
+form is `<ms>:<counter as 4 hex digits>:<device as 16 hex digits>`.
+`Hlc::file_key` is a form that sorts as bytes and has no `:`, for file names.
+
+- `HlcClock::tick(wall_ms)` issues a reading after every reading the clock
+  has issued or observed. A wall clock that goes backwards does not make a
+  reading go backwards. A full counter carries into the next millisecond.
+- `HlcClock::observe(hlc)` takes in a reading from another device, so the
+  next local reading is after it.
+- The log saves the last reading in `oplog/hlc` **before** it writes the ops
+  that use it. A crash between the two leaves the clock ahead, never behind.
+  A missing or unreadable `hlc` file falls back to the largest HLC in the log.
+
+## Op format
+
+One op is one JSON line:
+
+```json
+{"v":1,"id":"0193b2…","hlc":"1765370000123:0004:5f2a9c1e0b7d4a33","dev":"5f2a9c1e0b7d4a33",
+ "store":"p:0123456789abcdef","mem":"0193a1…","op":"set","field":"summary","val":"…"}
+```
+
+| `op` | Payload |
+|---|---|
+| `create` | `fields`: every field as written |
+| `set` | `field`, `val` |
+| `link_put`, `link_propose` | `key` (`to`, `kind`, optional `store`), `attrs` |
+| `link_del` | `key` |
+| `elem_add` | `set` (`supersedes` or `source_sessions`), `elem` |
+| `elem_del` | `set`, `elem`, `tags`: the add op ids the writer had seen |
+| `challenge_add` | `cid`, `challenge` |
+| `challenge_clear` | `cids`: the challenge ids the writer had seen |
+| `delete` | none |
+
+Forward compatibility:
+
+- A kind this binary does not know, or an op with a `v` other than 1, parses
+  as `OpBody::Unknown` and is written back with the same keys and values.
+- A known kind whose payload has an unexpected shape is also kept as
+  `Unknown`, because a newer binary may have changed it.
+- A key this binary does not know on a known kind is kept in `Op::extra`.
+- Only a broken header (`v`, `id`, `hlc`, `store`, or a `dev` that differs
+  from the HLC's device) is a parse error. So is a value nested deeper than
+  `MAX_VALUE_DEPTH` (64): a snapshot wraps each value in a few more levels,
+  and serde_json refuses input deeper than 128, so a deeper op would fold
+  into a snapshot that can never be read back.
+- An HLC after the year 9999 (`MAX_PHYSICAL_MS`) does not parse, and
+  `append_received` refuses an op within a year of that limit
+  (`MAX_RECEIVED_PHYSICAL_MS`), so a clock that observed a far-future
+  reading can still tick. `HlcClock::try_tick` answers `None` rather than
+  issue an unparseable reading. Skew below that is not held back (§6.4: no
+  hold).
+- `append_received` keeps this device's own ops: after a restore from
+  backup, the server can hold own ops the local log lost. An echo of an op
+  already in the log is a duplicate that reads drop.
+- In the fold, an op with keys this binary does not know is folded **and**
+  kept whole in `carried`, so the keys survive a snapshot. A segment line
+  that is a JSON object but not a readable op is kept verbatim in `raw`.
+
+`OpBody::validate` checks an op made on this device before it is written:
+ids are 1 to 256 bytes with no control characters, and `create`/`set` never
+name a field that has its own ops (`links`, `supersedes`, `source_sessions`,
+`challenges`, `id`). Ops received from another replica are not checked.
+
+## The fold
+
+`StoreState` is the replicated state of one store. `StoreState::apply` is
+commutative, associative and idempotent, so the state is a function of the
+**set** of ops. Delivery order and duplicates do not matter, and a snapshot
+can stand in for the ops it folded. `StoreState::merge` joins two states.
+
+| Data | Rule |
+|---|---|
+| Fields, including whole lists | Last writer wins by HLC. An equal HLC is broken by `cmp_values`, an order on JSON values that does not depend on map key order. |
+| Existence | `create` makes a memory exist. The earliest create is kept. |
+| `delete` | Permanent. The memory folds to a marker (id and earliest delete HLC). Every other op for that id, before or after, is ignored. |
+| Link presence | The latest of `link_put` and `link_del`. |
+| Link attributes | Last writer wins per attribute. Only attributes written after the latest delete count. |
+| `link_propose` | Counts only while the key has no put and no delete at all. The latest proposal wins. A rejected edge is never proposed again. |
+| `supersedes`, `source_sessions` | Observed-remove sets. A remove takes only the add tags it saw, so a concurrent add survives. Removed tags are kept, so a re-sent add stays removed. |
+| Challenges | Observed-remove by content id. A cleared id stays cleared; a new challenge has a new id. |
+| Unknown kinds, and ops with unknown keys | Kept verbatim by op id in `carried` (a known op is folded as well). Two different ops with one id keep the larger by `cmp_values`. |
+| JSON lines that are not ops | Kept verbatim in `raw`. |
+
+**The producer's side of the link rule.** Because a proposal stops counting
+once a key has a put or a delete, the first `link_put` on a key that only had
+a proposal must carry every attribute it should keep, not only the changed
+one. Phase 1 writes it that way.
+
+`StoreState::recreate_ops` turns one memory's present state into ops
+(`create`, `link_put` or `link_propose`, `elem_add`, `challenge_add`).
+Re-bootstrap uses it.
+
+## Files
+
+```text
+<data>/projects/<id>/oplog/       0700 (global/oplog, groups/<gid>/oplog alike)
+  lock                            flock held by every call that changes the log
+  hlc                             the last HLC issued or observed
+  cursors.json                    acked_local (HLC), pulled_seq
+  memory/<first>.jsonl            the open segment
+  memory/<min>_<max>_<tag>.jsonl.zst   closed segments
+  telemetry/…                     the same, for usage and hook-stat ops
+  snapshot/<generation>.json.zst  the folded state at the last compaction
+```
+
+- `oplog_dir(&StoreKey)` gives the directory. `<data>/sync/device_id` holds
+  the device id (`load_or_create_device_id`). An unreadable or malformed id
+  file is an error, never replaced.
+- Writers (append, rotation, compaction, re-bootstrap) hold `lock`
+  exclusively. Readers (`fold`, `read_family`, `cursors`, `unacked_local`,
+  `snapshot`) hold it shared: without it a reader could list a segment that
+  a rotation then removes, or read snapshot N while a compaction writes N+1
+  and removes the folded segments, and miss ops without an error.
+- A batch is durable per family: memory and telemetry ops of one batch go to
+  two files. A rotation that fails after the append is logged and retried
+  on the next append; the append itself has succeeded.
+- Every open goes through `state_file` (`O_NOFOLLOW`, `O_NONBLOCK`,
+  regular-file check, unique temps). A refused read is an error, never
+  "empty".
+- Appends are one `write` on an `O_APPEND` handle, then `fsync`
+  (`state_file::append_state_bytes_durable`).
+- A segment's ops are in append order. Received ops keep their own HLCs, so
+  a closed segment is named by the HLC range it holds, plus a random tag so
+  no closed segment replaces another.
+- Usage and hook-stat ops (`Family::Telemetry`) go to their own segments, so
+  the memory fold reads less. Those kinds are routed by name now, although
+  this version does not define them.
+
+## Rotation
+
+When the open segment reaches `OplogOptions::segment_bytes` (4 MiB), its
+bytes are compressed with zstd level 3 into a temp, renamed into place, and
+only then is the plain file removed. The raw bytes are compressed, so a line
+that does not parse is kept as it was. A crash before the removal leaves both
+files; the next append rotates the plain file again. Readers dedupe by op id
+and the fold is idempotent, so the extra copy never changes the state.
+
+## Compaction (`OpLog::compact_at`)
+
+- **Memory segments** whose newest op is older than `keep_ops_days` (30) are
+  folded into a new snapshot and deleted. This happens whether or not every
+  device has synced them. An open segment that old is folded too: a store
+  with few writes may never fill one.
+- **Telemetry segments** that old are deleted without folding. Each replica
+  already holds those events in its own tables.
+- The new snapshot (next generation) is renamed into place before any
+  segment or older snapshot is deleted.
+- **On a device that pushes to a server** (`keep_unacked_local`), its own
+  memory ops after `cursors.json`'s `acked_local` are first copied into
+  carry segments (tag `carry-…`, split at `segment_bytes` so none outgrows the
+  read cap). Without this, compaction would fold away the unsent ops that a
+  re-bootstrap must push. A pass whose only old segments are carry segments
+  whose ops are all still unsent does nothing, instead of writing the same
+  snapshot again. The server, and a device with no remote, leave it off.
+- A snapshot that does not parse back, or is over `MAX_SNAPSHOT_BYTES`, is
+  never written. A snapshot with a newer `v` is refused when read.
+
+## Re-bootstrap (`OpLog::rebootstrap_at`)
+
+A device whose pull cursor is older than the server's oldest kept op gets
+the server's snapshot (`OpLog::snapshot` on the server) and calls
+`rebootstrap_at(now, snapshot, seq)`. It refuses a log opened without
+`keep_unacked_local`, and a snapshot with a newer `v`:
+
+1. The previous fold is computed, and the device's memory ops after
+   `acked_local` are set aside.
+2. The new state is the server snapshot plus those ops.
+3. A memory that exists here, is absent from the new state and is not
+   deleted there cannot come from a correct history. If one is found anyway,
+   it is recreated with fresh ops (`recreate_ops`), never dropped.
+4. The clock observes the snapshot's largest HLC and its `cut`. Local
+   `raw` lines are added to the written snapshot.
+5. Files: the server snapshot is written as the next generation, the kept
+   ops as a new segment, then the old memory segments and snapshots are
+   deleted and `pulled_seq` is set. Telemetry segments are not touched.
+
+The outcome holds `previous`, `state` and `unacked`. The caller (Phase 3)
+runs the external-change scan before, and after it materializes the
+difference, pushes `unacked` and pulls the tail.
+
+## Declared losses
+
+- A crash in the middle of an append can leave a torn last line. Reads skip
+  it and count it (`ReadOutcome::malformed`). The call that wrote it had not
+  returned, so the op was never reported as written.
+- Lines that are not JSON at all (torn writes) in a segment that compaction
+  folds are dropped, with a warning.
+- Telemetry older than the window is deleted, sent or not.
+- Lines kept in `raw` (JSON this binary cannot read as an op) stay on this
+  replica: they are never pushed, so two replicas can differ in `raw`.
+
+## Tests
+
+- `any_order_with_duplicates_folds_equal`: 400 random op sets, each folded in
+  several random orders with duplicates. HLCs come from a small range, so
+  equal HLCs and the tie-break are common.
+- `compaction_at_any_cut_preserves_the_fold`: a prefix folded into a
+  snapshot (through JSON) plus the tail, and a join of two halves, equal the
+  whole fold.
+- `every_device_converges_to_the_server_state`: three devices with skewed
+  clocks and a server, on disk, with small segments. Random writes, pushes,
+  pulls, compactions on every replica and gaps of up to 40 days, so devices
+  fall behind and re-bootstrap. After a settle phase every device's fold
+  equals the server's. The test fails if no case re-bootstraps or compacts.
+- The random op sets include unknown kinds and unknown keys.
+- Review regressions: unknown keys and foreign lines survive compaction, ops
+  sharing an id fold the same in any file order, own echoes change nothing,
+  a far-future op is refused while local writes keep working, carry segments are split and not re-folded, re-bootstrap
+  refuses a newer snapshot and a log without `keep_unacked_local`, a reader
+  thread never sees a partial state during rotation and compaction, and the
+  deepest accepted value folds into a readable snapshot.
+- Single-rule tests: deletes are final, a proposal never changes a decided
+  link, observed-remove sets keep concurrent adds, a list is replaced whole,
+  unknown ops survive a snapshot, a symlinked segment is refused, a torn line
+  is skipped, compaction keeps unacknowledged ops on a device.
+
+## Performance
+
+Nothing calls the log on a hot path yet. One local write will cost one
+`hlc` replace (temp, fsync, rename) and one append with `fsync`, under a lock
+the write already holds. `unacked_local` and `fold` read every kept segment;
+the sync loop (Phase 3) should keep the push position instead of rescanning.
+Phase 5 measures append, fold, compaction and snapshot sizes and sets their
+budgets.
