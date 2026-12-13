@@ -193,10 +193,14 @@ impl EngramDbServer {
     /// session's own is no better: that file is committed, so in a cloned
     /// repository the repository's author wrote it, and a permission a caller
     /// can grant itself is not a permission.
-    async fn security_config(&self) -> engramdb::types::config::SecurityConfig {
+    /// The `[security]` switches in force in this process: the global
+    /// file (and, under `serve --listen`, `ENGRAMDB_SECURITY_*` and flags),
+    /// with the process profile's defaults for unset switches.
+    async fn security_config(&self) -> engramdb::types::config::EffectiveSecurity {
+        let profile = engramdb::storage::config::security_profile();
         engramdb::storage::config::load_global_config_or_default()
             .await
-            .security
+            .effective_security(profile)
     }
 
     /// Where the user sets `[security]`, for refusal messages.

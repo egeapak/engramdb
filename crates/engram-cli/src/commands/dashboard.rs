@@ -1,21 +1,32 @@
 //! `engramdb dashboard`: serve the read-only web dashboard (see the
 //! `engram-dashboard` crate for the security model).
 
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use engram_dashboard::{Dashboard, DashboardOptions};
+use engramdb::types::config::{DashboardConfig, DashboardOverrides, SecurityProfile};
 
 use crate::output::{outln, OutputFormatter};
 
 /// Flags of `engramdb dashboard`.
 pub struct DashboardParams {
-    pub port: Option<u16>,
-    pub bind: IpAddr,
+    /// The `[dashboard]` settings given as flags; they win over
+    /// `ENGRAMDB_DASHBOARD_*` and the global config file.
+    pub flags: DashboardOverrides,
     pub no_open: bool,
     pub assets_dir: Option<PathBuf>,
-    pub allow_writes: bool,
+}
+
+/// The dashboard's settings: flags over `ENGRAMDB_DASHBOARD_*` over the
+/// global config file's `[dashboard]` over the defaults. A bad environment
+/// value is an error.
+pub async fn resolve_dashboard_config(flags: &DashboardOverrides) -> Result<DashboardConfig> {
+    let mut config =
+        engramdb::storage::config::load_global_settings(SecurityProfile::Local).await?;
+    let mut sources = std::mem::take(&mut config.sources);
+    config.dashboard.apply_overrides(flags, &mut sources);
+    Ok(config.dashboard)
 }
 
 pub async fn run_dashboard(
@@ -23,12 +34,13 @@ pub async fn run_dashboard(
     params: DashboardParams,
     formatter: &OutputFormatter,
 ) -> Result<()> {
-    if !engram_dashboard::is_loopback(params.bind) {
+    let settings = resolve_dashboard_config(&params.flags).await?;
+    if !engram_dashboard::is_loopback(settings.bind) {
         formatter.print_warning(&format!(
             "binding {} makes the dashboard reachable from other machines; the URL's \
              token is then the only thing guarding your memories, and the connection \
              is not encrypted",
-            params.bind
+            settings.bind
         ));
     }
     if let Some(assets) = &params.assets_dir {
@@ -41,10 +53,10 @@ pub async fn run_dashboard(
     }
     let dashboard = Dashboard::bind(DashboardOptions {
         dir: dir.to_path_buf(),
-        bind: params.bind,
-        port: params.port,
+        bind: settings.bind,
+        port: settings.port,
         assets_dir: params.assets_dir.clone(),
-        allow_writes: params.allow_writes,
+        allow_writes: settings.allow_writes,
     })
     .await?;
     let url = dashboard.url().to_string();
@@ -73,7 +85,7 @@ pub async fn run_dashboard(
             "address_url": address_url,
             "opened_browser": launch.is_some(),
             "current_project": dashboard.current().map(|c| c.id.clone()),
-            "allow_writes": params.allow_writes,
+            "allow_writes": settings.allow_writes,
         });
         if show_token {
             obj["url"] = serde_json::Value::String(url.clone());
@@ -109,7 +121,7 @@ pub async fn run_dashboard(
         if params.assets_dir.is_some() {
             outln!(formatter, "Serving web files from disk (no caching).");
         }
-        if params.allow_writes {
+        if settings.allow_writes {
             outln!(
                 formatter,
                 "Writes enabled (--allow-writes): proposed relations can be confirmed or \

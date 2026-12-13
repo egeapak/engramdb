@@ -25,6 +25,7 @@ pub mod output;
 pub(crate) mod progress;
 pub mod project_tree;
 pub mod prompter;
+pub mod server_args;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub mod validation;
@@ -951,9 +952,11 @@ pub async fn run(cli: Cli) -> Result<()> {
             threshold,
             global,
         }) => commands::run_compress(&dir, global, scope, threshold, &formatter).await,
-        Command::Serve { transport, port } => {
-            commands::run_serve(&dir, &transport, port, backend, &formatter).await
-        }
+        Command::Serve {
+            transport,
+            port,
+            server,
+        } => commands::run_serve(&dir, &transport, port, &server, backend, &formatter).await,
         Command::Daemon { command } => commands::run_daemon_cmd(command, &formatter).await,
         Command::Dashboard(app::DashboardArgs {
             port,
@@ -965,11 +968,14 @@ pub async fn run(cli: Cli) -> Result<()> {
             commands::run_dashboard(
                 &dir,
                 commands::DashboardParams {
-                    port,
-                    bind,
+                    flags: engramdb::types::config::DashboardOverrides {
+                        port,
+                        bind,
+                        allow_writes,
+                        ..Default::default()
+                    },
                     no_open,
                     assets_dir,
-                    allow_writes,
                 },
                 &formatter,
             )

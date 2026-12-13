@@ -248,6 +248,67 @@ fn serve_unknown_transport_fails() {
     );
 }
 
+/// The network-server flags are refused in a stdio session rather than
+/// ignored.
+#[test]
+fn serve_server_flag_on_stdio_fails() {
+    let f = Fixture::new();
+    f.init();
+    insta::assert_snapshot!(
+        "serve_server_flag_on_stdio_fails",
+        f.run(&[
+            "serve",
+            "--local-daemon",
+            "--allowed-host",
+            "memory.example.com"
+        ])
+    );
+}
+
+/// A boolean server flag takes only the usual spellings (clap's exit 2).
+#[test]
+fn serve_bad_bool_flag_fails() {
+    let f = Fixture::new();
+    f.init();
+    insta::assert_snapshot!(
+        "serve_bad_bool_flag_fails",
+        f.run(&["serve", "--local-daemon=maybe"])
+    );
+}
+
+// =====================================================================
+// global settings — invalid ENGRAMDB_* values
+// =====================================================================
+
+/// `dashboard` resolves its settings strictly: an invalid variable stops it
+/// before anything binds, and the error names the variable and the key.
+#[test]
+fn dashboard_bad_env_value_fails() {
+    let f = Fixture::new();
+    f.init();
+    insta::assert_snapshot!(
+        "dashboard_bad_env_value_fails",
+        f.run_with_env(
+            &["dashboard", "--no-open"],
+            &[
+                ("ENGRAMDB_DASHBOARD_PORT", "seventy"),
+                ("ENGRAMDB_DASHBOARD_BIND", "localhost"),
+            ]
+        )
+    );
+}
+
+/// `doctor` reports an invalid setting variable as a failed check.
+#[test]
+fn doctor_reports_an_invalid_setting_variable() {
+    let f = Fixture::new();
+    f.init();
+    insta::assert_snapshot!(
+        "doctor_invalid_setting_variable",
+        f.run_with_env(&["doctor"], &[("ENGRAMDB_SERVER_DEFAULT_PORT", "99999")])
+    );
+}
+
 // =====================================================================
 // review — the non-interactive outcomes
 // =====================================================================
