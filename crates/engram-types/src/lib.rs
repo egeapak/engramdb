@@ -23,6 +23,7 @@ mod memory;
 pub mod normalize;
 mod project_list_grouping;
 mod provenance;
+pub mod sync;
 mod title_strategy;
 
 // Re-export all public types

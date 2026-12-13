@@ -19,6 +19,7 @@ pub mod hook_seen;
 pub mod lance_index;
 pub mod manifest;
 pub mod memory_file;
+pub mod oplog;
 pub mod paths;
 pub mod project_id;
 pub mod registry;

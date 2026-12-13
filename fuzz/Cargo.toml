@@ -164,3 +164,10 @@ path = "fuzz_targets/daemon_frame.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sync_op"
+path = "fuzz_targets/sync_op.rs"
+test = false
+doc = false
+bench = false
