@@ -29,10 +29,15 @@
 //!   regular-file check, unique `O_EXCL` temps). A refused read is an
 //!   error, never "empty": an empty fold would mean "nothing exists".
 //! - **One lock.** Appends, rotation, compaction and re-bootstrap take the
-//!   log's own `flock`, so two processes never rotate or compact one family
-//!   at once. Reads take no lock: a closed segment appears by rename before
-//!   its plain copy is removed, and the fold is idempotent, so a reader that
-//!   sees both reads some ops twice and folds the same state.
+//!   log's own `flock` exclusively, so two processes never rotate or compact
+//!   one family at once. Reads take it shared: a reader that listed a
+//!   segment a writer then removed would miss its ops without an error, and
+//!   one that read snapshot N before a compaction wrote N+1 and removed the
+//!   folded segments would see neither.
+//! - **A batch is durable per family, not across families.** A batch with
+//!   memory and telemetry ops appends to two files; a crash between them
+//!   keeps the first. A rotation that fails after the append is a warning,
+//!   never a failed append (a retry would write the change twice).
 //! - **Rotation.** When the open segment reaches
 //!   [`OplogOptions::segment_bytes`] it is compressed to a temp, renamed into
 //!   place, and only then removed. A crash in between leaves both; the next
@@ -46,12 +51,21 @@
 //!   whole window loses its unsent telemetry, declared). The new snapshot is
 //!   renamed into place before anything is deleted. On a device that pushes
 //!   to a server ([`OplogOptions::keep_unacked_local`]), its own memory ops
-//!   that the server has not acknowledged are copied into a new segment
-//!   first, so a re-bootstrap can still push them.
+//!   that the server has not acknowledged are copied into new *carry*
+//!   segments first (tag `c…`, split at `segment_bytes`), so a re-bootstrap
+//!   can still push them. A pass whose only old segments are carry segments
+//!   with every op still unsent does nothing.
+//! - **Nothing a newer binary wrote is deleted.** An op with keys this
+//!   binary does not know is kept whole in the snapshot (`carried`), and a
+//!   line that is JSON but not a readable op is kept verbatim (`raw`). A
+//!   snapshot with a newer `v` is refused, never rewritten. Unknown kinds
+//!   stay in `carried` until a binary that knows them folds them, so they
+//!   count against the "bounded log" estimate meanwhile.
 //! - **Re-bootstrap** ([`OpLog::rebootstrap_at`]). A device whose pull
 //!   cursor fell behind the server's oldest kept op replaces its memory log
 //!   with the server's snapshot plus its own unacknowledged ops. A memory it
-//!   holds that neither knows is recreated as new ops, never dropped.
+//!   holds that neither knows is recreated as new ops, never dropped. It
+//!   needs `keep_unacked_local`, and refuses without it.
 //!
 //! # Declared losses
 //!
@@ -59,6 +73,8 @@
 //!   counted ([`ReadOutcome::malformed`]); the op was never reported as
 //!   written, because the call had not returned.
 //! - Telemetry older than the window is deleted unsent (above).
+//! - Lines that are not JSON at all (torn writes) in a segment that
+//!   compaction folds are dropped, with a warning.
 //!
 //! All calls are blocking file IO. From async code, run them on the blocking
 //! pool.
@@ -76,7 +92,7 @@ use crate::state_file;
 use engram_types::sync::{DeviceId, Family, Hlc, HlcClock, Op, OpBody, OpId, StoreKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -195,7 +211,11 @@ pub struct ReadOutcome {
     /// In file order (closed segments by name, then the open one),
     /// duplicates by id removed.
     pub ops: Vec<Op>,
+    /// Lines that are not JSON objects (a torn write).
     pub malformed: usize,
+    /// Lines that are JSON objects but not ops this binary parses (a newer
+    /// format). Kept verbatim in the fold's `raw`.
+    pub foreign: Vec<String>,
 }
 
 /// What one compaction did.
@@ -303,6 +323,48 @@ impl OpLog {
         Ok(LockGuard(file))
     }
 
+    /// The shared lock every read takes. Readers do not race a rotation,
+    /// a compaction or a re-bootstrap: a reader that listed a segment which
+    /// a writer then removed would miss its ops without an error, and one
+    /// that read snapshot N before a compaction wrote N+1 and deleted the
+    /// segments would see neither.
+    fn lock_shared(&self) -> Result<LockGuard> {
+        let file = state_file::open_lock_file(&self.dir.join("lock"))?;
+        file.lock_shared()?;
+        Ok(LockGuard(file))
+    }
+
+    /// Every kept op of one family (not the snapshot).
+    pub fn read_family(&self, family: Family) -> Result<ReadOutcome> {
+        let _g = self.lock_shared()?;
+        self.read_family_inner(family)
+    }
+
+    /// The newest snapshot and its generation, if there is one.
+    pub fn read_snapshot(&self) -> Result<Option<(u64, Snapshot)>> {
+        let _g = self.lock_shared()?;
+        self.read_snapshot_inner()
+    }
+
+    /// The store's state: the snapshot plus every kept memory op.
+    pub fn fold(&self) -> Result<StoreState> {
+        let _g = self.lock_shared()?;
+        self.fold_inner()
+    }
+
+    /// Sync progress of this device.
+    pub fn cursors(&self) -> Result<Cursors> {
+        let _g = self.lock_shared()?;
+        self.cursors_inner()
+    }
+
+    /// This device's ops the server has not acknowledged, both families, in
+    /// HLC order.
+    pub fn unacked_local(&self) -> Result<Vec<Op>> {
+        let _g = self.lock_shared()?;
+        self.unacked_local_inner()
+    }
+
     // -- clock -------------------------------------------------------------
 
     /// The clock, resumed from the `hlc` file. A missing or unreadable file
@@ -318,9 +380,9 @@ impl OpLog {
     }
 
     fn max_hlc_in_log(&self) -> Result<Option<Hlc>> {
-        let mut max = self.read_snapshot()?.and_then(|(_, s)| s.cut);
+        let mut max = self.read_snapshot_inner()?.and_then(|(_, s)| s.cut);
         for family in Family::ALL {
-            for op in self.read_family(family)?.ops {
+            for op in self.read_family_inner(family)?.ops {
                 if max.is_none_or(|m| op.hlc > m) {
                     max = Some(op.hlc);
                 }
@@ -380,16 +442,24 @@ impl OpLog {
                 op.id, op.store, self.store
             )));
         }
+        // This device's own ops come back from the server as echoes. They
+        // are already here; appending them would also make them look like
+        // unsent local work.
+        let ops: Vec<Op> = ops
+            .iter()
+            .filter(|op| op.device() != self.device)
+            .cloned()
+            .collect();
         if ops.is_empty() {
             return Ok(());
         }
         let _g = self.lock()?;
         let mut clock = self.load_clock_locked()?;
-        for op in ops {
+        for op in &ops {
             clock.observe(&op.hlc);
         }
         self.save_clock_locked(&clock)?;
-        self.write_ops_locked(ops)
+        self.write_ops_locked(&ops)
     }
 
     fn write_ops_locked(&self, ops: &[Op]) -> Result<()> {
@@ -409,8 +479,16 @@ impl OpLog {
                 None => dir.join(format!("{}.jsonl", first.file_key())),
             };
             let len = state_file::append_state_bytes_durable(&path, &buf)?;
+            // The ops are durable now. A failed rotation must not report the
+            // append as failed (the caller would retry and write the change
+            // twice under new ids); the next append tries again.
             if len >= self.opts.segment_bytes {
-                rotate(&path)?;
+                if let Err(e) = rotate(&path) {
+                    tracing::warn!(
+                        "{}: rotation failed, retried on the next append: {e}",
+                        path.display()
+                    );
+                }
             }
         }
         Ok(())
@@ -419,15 +497,25 @@ impl OpLog {
     // -- reads -------------------------------------------------------------
 
     /// Every kept op of one family (not the snapshot).
-    pub fn read_family(&self, family: Family) -> Result<ReadOutcome> {
+    fn read_family_inner(&self, family: Family) -> Result<ReadOutcome> {
         let listing = list_family(&self.family_dir(family))?;
         let mut out = ReadOutcome::default();
-        let mut seen: HashSet<OpId> = HashSet::new();
+        // Duplicates are dropped only when they are the same op: two
+        // different ops that share an id (a forged or broken peer) are both
+        // kept, so the fold does not depend on which file listed first.
+        let mut seen: HashMap<OpId, Vec<usize>> = HashMap::new();
         let mut take = |bytes: &[u8], out: &mut ReadOutcome| {
-            let (ops, bad) = parse_lines(bytes);
-            out.malformed += bad;
-            out.ops
-                .extend(ops.into_iter().filter(|op| seen.insert(op.id)));
+            let parsed = parse_lines(bytes);
+            out.malformed += parsed.malformed;
+            out.foreign.extend(parsed.foreign);
+            for op in parsed.ops {
+                let at = seen.entry(op.id).or_default();
+                if at.iter().any(|i| out.ops[*i] == op) {
+                    continue;
+                }
+                at.push(out.ops.len());
+                out.ops.push(op);
+            }
         };
         for seg in &listing.closed {
             let bytes = read_zst(&seg.path, MAX_SEGMENT_BYTES)?;
@@ -449,7 +537,7 @@ impl OpLog {
     }
 
     /// The newest snapshot and its generation, if there is one.
-    pub fn read_snapshot(&self) -> Result<Option<(u64, Snapshot)>> {
+    fn read_snapshot_inner(&self) -> Result<Option<(u64, Snapshot)>> {
         let Some((generation, path)) = list_snapshots(&self.snapshot_dir())?.pop() else {
             return Ok(None);
         };
@@ -457,6 +545,7 @@ impl OpLog {
         let snap: Snapshot = serde_json::from_slice(&bytes).map_err(|e| {
             StorageError::InvalidFormat(format!("snapshot {}: {e}", path.display()))
         })?;
+        check_snapshot_version(&snap)?;
         if snap.store != self.store {
             return Err(StorageError::InvalidFormat(format!(
                 "snapshot {} is for store {}, not {}",
@@ -469,18 +558,21 @@ impl OpLog {
     }
 
     /// The store's state: the snapshot plus every kept memory op.
-    pub fn fold(&self) -> Result<StoreState> {
+    fn fold_inner(&self) -> Result<StoreState> {
         let mut state = self
             .read_snapshot()?
             .map(|(_, s)| s.state)
             .unwrap_or_default();
-        state.apply_all(&self.read_family(Family::Memory)?.ops);
+        let read = self.read_family_inner(Family::Memory)?;
+        state.apply_all(&read.ops);
+        state.raw.extend(read.foreign);
         Ok(state)
     }
 
     /// The current state as a snapshot (what the server sends a device).
     pub fn snapshot(&self) -> Result<Snapshot> {
-        let state = self.fold()?;
+        let _g = self.lock_shared()?;
+        let state = self.fold_inner()?;
         Ok(Snapshot {
             v: SNAPSHOT_FORMAT_VERSION,
             store: self.store.clone(),
@@ -496,7 +588,7 @@ impl OpLog {
         self.dir.join("cursors.json")
     }
 
-    pub fn cursors(&self) -> Result<Cursors> {
+    fn cursors_inner(&self) -> Result<Cursors> {
         match state_file::read_state_file(&self.cursors_path())? {
             None => Ok(Cursors::default()),
             Some(text) => serde_json::from_str(&text).map_err(|e| {
@@ -513,7 +605,7 @@ impl OpLog {
     /// `through`. Never moves the mark backwards.
     pub fn mark_acked(&self, through: Hlc) -> Result<()> {
         let _g = self.lock()?;
-        let mut c = self.cursors()?;
+        let mut c = self.cursors_inner()?;
         if c.acked_local.is_none_or(|a| through > a) {
             c.acked_local = Some(through);
             self.write_cursors_locked(&c)?;
@@ -524,19 +616,19 @@ impl OpLog {
     /// Record the last server sequence pulled.
     pub fn set_pulled_seq(&self, seq: u64) -> Result<()> {
         let _g = self.lock()?;
-        let mut c = self.cursors()?;
+        let mut c = self.cursors_inner()?;
         c.pulled_seq = Some(seq);
         self.write_cursors_locked(&c)
     }
 
     /// This device's ops the server has not acknowledged, both families, in
     /// HLC order.
-    pub fn unacked_local(&self) -> Result<Vec<Op>> {
-        let acked = self.cursors()?.acked_local;
+    fn unacked_local_inner(&self) -> Result<Vec<Op>> {
+        let acked = self.cursors_inner()?.acked_local;
         let mut out = Vec::new();
         for family in Family::ALL {
             out.extend(
-                self.read_family(family)?
+                self.read_family_inner(family)?
                     .ops
                     .into_iter()
                     .filter(|op| op.device() == self.device && Some(op.hlc) > acked),
@@ -579,37 +671,58 @@ impl OpLog {
         if old.is_empty() {
             return Ok(report);
         }
-        let previous = self.read_snapshot()?;
+        let acked = self.cursors_inner()?.acked_local;
+        let unacked_here = |op: &Op| op.device() == self.device && Some(op.hlc) > acked;
+        // Carry segments hold ops that are already in the snapshot. Folding
+        // them again changes nothing, so while every one of their ops is
+        // still unsent, skip the rewrite instead of writing an identical
+        // snapshot on every pass.
+        if self.opts.keep_unacked_local && old.iter().all(|p| is_carry(p)) {
+            let mut all_unsent = true;
+            for path in &old {
+                if !parse_lines(&read_segment(path)?)
+                    .ops
+                    .iter()
+                    .all(unacked_here)
+                {
+                    all_unsent = false;
+                    break;
+                }
+            }
+            if all_unsent {
+                return Ok(report);
+            }
+        }
+        let previous = self.read_snapshot_inner()?;
         let generation = previous.as_ref().map_or(1, |(g, _)| g + 1);
         let (mut state, mut cut) = match previous {
             Some((_, s)) => (s.state, s.cut),
             None => (StoreState::default(), None),
         };
-        let acked = self.cursors()?.acked_local;
         let mut carry = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen: HashMap<OpId, Vec<Op>> = HashMap::new();
         for path in &old {
-            let bytes = read_segment(path)?;
-            let (ops, bad) = parse_lines(&bytes);
-            if bad > 0 {
+            let parsed = parse_lines(&read_segment(path)?);
+            if parsed.malformed > 0 {
                 tracing::warn!(
-                    "{}: {bad} op line(s) did not parse and are dropped by compaction",
-                    path.display()
+                    "{}: {} line(s) are not JSON (a torn write) and are dropped by compaction",
+                    path.display(),
+                    parsed.malformed
                 );
             }
-            for op in ops {
-                if !seen.insert(op.id) {
+            state.raw.extend(parsed.foreign);
+            for op in parsed.ops {
+                let same_id = seen.entry(op.id).or_default();
+                if same_id.contains(&op) {
                     continue;
                 }
+                same_id.push(op.clone());
                 report.folded_ops += 1;
                 if cut.is_none_or(|c| op.hlc > c) {
                     cut = Some(op.hlc);
                 }
                 state.apply(&op);
-                if self.opts.keep_unacked_local
-                    && op.device() == self.device
-                    && Some(op.hlc) > acked
-                {
+                if self.opts.keep_unacked_local && unacked_here(&op) {
                     carry.push(op);
                 }
             }
@@ -623,7 +736,7 @@ impl OpLog {
         };
         self.write_snapshot_locked(generation, &snap)?;
         if !carry.is_empty() {
-            write_closed(&mdir, &ops_to_bytes(&carry)?, &carry)?;
+            write_carry(&mdir, &carry, self.opts.segment_bytes)?;
             report.carried_unacked = carry.len();
         }
         for path in &old {
@@ -640,6 +753,18 @@ impl OpLog {
         let dir = self.snapshot_dir();
         std::fs::create_dir_all(&dir)?;
         let json = serde_json::to_vec(snap)?;
+        // Never commit a snapshot that cannot be read back: from then on
+        // every fold, compaction and re-bootstrap of the store would fail.
+        if let Err(e) = serde_json::from_slice::<Snapshot>(&json) {
+            return Err(StorageError::InvalidFormat(format!(
+                "refusing to write a snapshot that does not parse back: {e}"
+            )));
+        }
+        if json.len() as u64 > MAX_SNAPSHOT_BYTES {
+            return Err(StorageError::InvalidFormat(format!(
+                "refusing to write a snapshot over {MAX_SNAPSHOT_BYTES} bytes"
+            )));
+        }
         let packed = zstd::bulk::compress(&json, ZSTD_LEVEL)?;
         state_file::replace_state_file_if(
             &dir.join(format!("{generation:020}.json.zst")),
@@ -692,14 +817,28 @@ impl OpLog {
                 server.store, self.store
             )));
         }
+        check_snapshot_version(&server)?;
+        // Without it, compaction may already have folded unsent edits into
+        // the local snapshot, where nothing can find them to push again.
+        if !self.opts.keep_unacked_local {
+            return Err(StorageError::Validation(
+                "re-bootstrap needs a log opened with keep_unacked_local (a device that pushes)"
+                    .into(),
+            ));
+        }
+        let mut server = server;
         let _g = self.lock()?;
-        let snapshot = self.read_snapshot()?;
+        let snapshot = self.read_snapshot_inner()?;
         let generation = snapshot.as_ref().map_or(1, |(g, _)| g + 1);
         let mut previous = snapshot.map(|(_, s)| s.state).unwrap_or_default();
-        let memory_ops = self.read_family(Family::Memory)?.ops;
+        let read = self.read_family_inner(Family::Memory)?;
+        let memory_ops = read.ops;
         previous.apply_all(&memory_ops);
+        previous.raw.extend(read.foreign);
+        // Lines this binary cannot read are kept, not deleted with the log.
+        server.state.raw.extend(previous.raw.iter().cloned());
 
-        let acked = self.cursors()?.acked_local;
+        let acked = self.cursors_inner()?.acked_local;
         let mut unacked: Vec<Op> = memory_ops
             .into_iter()
             .filter(|op| op.device() == self.device && Some(op.hlc) > acked)
@@ -710,7 +849,7 @@ impl OpLog {
         state.apply_all(&unacked);
 
         let mut clock = self.load_clock_locked()?;
-        if let Some(h) = server.state.max_hlc() {
+        for h in [server.state.max_hlc(), server.cut].into_iter().flatten() {
             clock.observe(&h);
         }
         let mut recreated = Vec::new();
@@ -737,14 +876,14 @@ impl OpLog {
         let old = list_family(&mdir)?;
         self.write_snapshot_locked(generation, &server)?;
         if !unacked.is_empty() {
-            write_closed(&mdir, &ops_to_bytes(&unacked)?, &unacked)?;
+            write_carry(&mdir, &unacked, self.opts.segment_bytes)?;
         }
         for path in old.open.iter().chain(old.closed.iter().map(|c| &c.path)) {
             remove_file(path)?;
         }
         state_file::sync_dir(&mdir);
         self.remove_snapshots_before_locked(generation)?;
-        let mut c = self.cursors()?;
+        let mut c = self.cursors_inner()?;
         c.pulled_seq = Some(pulled_seq);
         self.write_cursors_locked(&c)?;
 
@@ -755,6 +894,19 @@ impl OpLog {
             recreated,
         })
     }
+}
+
+/// A snapshot in a newer format may hold state this binary would drop on
+/// the next rewrite, so it is refused rather than read.
+fn check_snapshot_version(snap: &Snapshot) -> Result<()> {
+    if snap.v > SNAPSHOT_FORMAT_VERSION {
+        return Err(StorageError::InvalidFormat(format!(
+            "snapshot format {} is newer than this binary reads ({SNAPSHOT_FORMAT_VERSION}); \
+             upgrade engramdb",
+            snap.v
+        )));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -824,7 +976,7 @@ fn old_segments(dir: &Path, cutoff_ms: u64) -> Result<Vec<PathBuf>> {
         let Some(bytes) = state_file::read_state_bytes(&path)? else {
             continue;
         };
-        let (ops, _) = parse_lines(&bytes);
+        let ops = parse_lines(&bytes).ops;
         if ops.iter().all(|op| op.hlc.physical_ms < cutoff_ms) {
             out.push(path);
         }
@@ -860,34 +1012,68 @@ fn read_zst(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Parse JSON lines. Blank lines are skipped; lines that do not parse are
-/// counted.
-fn parse_lines(bytes: &[u8]) -> (Vec<Op>, usize) {
-    let mut ops = Vec::new();
-    let mut bad = 0;
+#[derive(Default)]
+struct Parsed {
+    ops: Vec<Op>,
+    malformed: usize,
+    foreign: Vec<String>,
+}
+
+/// Parse JSON lines. Blank lines are skipped. A line that is a JSON object
+/// but not an op is `foreign`; anything else that does not parse is counted
+/// as `malformed`.
+fn parse_lines(bytes: &[u8]) -> Parsed {
+    let mut out = Parsed::default();
     for line in bytes.split(|b| *b == b'\n') {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         match serde_json::from_slice::<Op>(line) {
-            Ok(op) => ops.push(op),
-            Err(_) => bad += 1,
+            Ok(op) => out.ops.push(op),
+            Err(_) => match std::str::from_utf8(line) {
+                Ok(text) if serde_json::from_str::<Map<String, Value>>(text).is_ok() => {
+                    out.foreign.push(text.trim().to_string())
+                }
+                _ => out.malformed += 1,
+            },
         }
     }
-    (ops, bad)
-}
-
-fn ops_to_bytes(ops: &[Op]) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    for op in ops {
-        serde_json::to_writer(&mut buf, op)?;
-        buf.push(b'\n');
-    }
-    Ok(buf)
+    out
 }
 
 /// Write `bytes` (the lines of `ops`) as a new closed segment.
+/// Is this a segment of carried ops (tag `c…`)?
+fn is_carry(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".jsonl.zst"))
+        .and_then(|stem| stem.rsplit('_').next())
+        .is_some_and(|tag| tag.starts_with('c'))
+}
+
+/// Write carried ops as closed segments of at most about `segment_bytes`
+/// each, so no segment outgrows the read cap however many ops a device has
+/// not sent.
+fn write_carry(dir: &Path, ops: &[Op], segment_bytes: u64) -> Result<()> {
+    let mut start = 0;
+    let mut buf = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        serde_json::to_writer(&mut buf, op)?;
+        buf.push(b'\n');
+        if buf.len() as u64 >= segment_bytes || i + 1 == ops.len() {
+            write_closed_tagged(dir, &buf, &ops[start..=i], "c")?;
+            buf.clear();
+            start = i + 1;
+        }
+    }
+    Ok(())
+}
+
 fn write_closed(dir: &Path, bytes: &[u8], ops: &[Op]) -> Result<PathBuf> {
+    write_closed_tagged(dir, bytes, ops, "")
+}
+
+fn write_closed_tagged(dir: &Path, bytes: &[u8], ops: &[Op], prefix: &str) -> Result<PathBuf> {
     let min = ops.iter().map(|op| op.hlc).min();
     let max = ops.iter().map(|op| op.hlc).max();
     let (Some(min), Some(max)) = (min, max) else {
@@ -895,17 +1081,23 @@ fn write_closed(dir: &Path, bytes: &[u8], ops: &[Op]) -> Result<PathBuf> {
             "a closed segment needs ops".into(),
         ));
     };
-    write_closed_named(dir, bytes, min, max)
+    write_closed_named(dir, bytes, min, max, prefix)
 }
 
-fn write_closed_named(dir: &Path, bytes: &[u8], min: Hlc, max: Hlc) -> Result<PathBuf> {
+fn write_closed_named(
+    dir: &Path,
+    bytes: &[u8],
+    min: Hlc,
+    max: Hlc,
+    prefix: &str,
+) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let mut encoder = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL)?;
     encoder.write_all(bytes)?;
     let packed = encoder.finish()?;
     let tag = uuid::Uuid::now_v7().as_u128() as u32;
     let path = dir.join(format!(
-        "{}_{}_{tag:08x}.jsonl.zst",
+        "{}_{}_{prefix}{tag:08x}.jsonl.zst",
         min.file_key(),
         max.file_key()
     ));
@@ -916,7 +1108,7 @@ fn write_closed_named(dir: &Path, bytes: &[u8], min: Hlc, max: Hlc) -> Result<Pa
 /// Close the open segment at `path`: compress it into place, then remove it.
 fn rotate(path: &Path) -> Result<()> {
     let bytes = state_file::read_state_bytes(path)?.unwrap_or_default();
-    let (ops, _) = parse_lines(&bytes);
+    let ops = parse_lines(&bytes).ops;
     let dir = path.parent().unwrap_or(Path::new("."));
     if ops.is_empty() {
         // Nothing parses (it is all torn lines): keep the bytes anyway, named
@@ -926,7 +1118,7 @@ fn rotate(path: &Path) -> Result<()> {
             .and_then(|s| s.to_str())
             .and_then(Hlc::from_file_key)
             .unwrap_or_default();
-        write_closed_named(dir, &bytes, first, first)?;
+        write_closed_named(dir, &bytes, first, first, "")?;
     } else {
         // The raw bytes, not a re-serialization: lines are kept exactly as
         // written, unparseable ones included.

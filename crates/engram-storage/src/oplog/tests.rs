@@ -1,6 +1,7 @@
 use super::*;
 use engram_types::sync::LinkKey;
 use serde_json::json;
+use std::collections::HashSet;
 use tempfile::TempDir;
 
 const DAY: u64 = MS_PER_DAY;
@@ -157,9 +158,22 @@ fn op_set(g: &mut Gen, n: usize) -> Vec<Op> {
                 .collect()
         };
         let pick_cids = |_: &str| CIDS[..2].iter().map(|c| c.to_string()).collect();
-        let b = body(g, &pick_tags, &pick_cids);
+        let b = if g.chance(4) {
+            // A kind from a newer binary.
+            let mut fields = Map::new();
+            fields.insert("op".into(), json!("ledger"));
+            fields.insert("line".into(), value(g));
+            OpBody::Unknown { fields }
+        } else {
+            body(g, &pick_tags, &pick_cids)
+        };
         let hlc = Hlc::new(T0 + g.below(6), g.below(2) as u16, dev(g.below(3) as u8));
-        ops.push(Op::new(hlc, store(), b));
+        let mut op = Op::new(hlc, store(), b);
+        if g.chance(5) && !matches!(op.body, OpBody::Unknown { .. }) {
+            // A key a newer binary added to a known kind.
+            op.extra.insert("future".into(), value(g));
+        }
+        ops.push(op);
     }
     ops
 }
@@ -986,4 +1000,183 @@ fn every_device_converges_to_the_server_state() {
     // The generated histories must actually exercise the hard paths.
     assert!(total_rebootstraps > 0, "no case needed a re-bootstrap");
     assert!(total_compactions > 0, "no case compacted the server");
+}
+
+// ---------------------------------------------------------------------------
+// Review fixes
+// ---------------------------------------------------------------------------
+
+fn device_opts() -> OplogOptions {
+    OplogOptions {
+        keep_unacked_local: true,
+        ..small()
+    }
+}
+
+#[test]
+fn unknown_keys_and_foreign_lines_survive_compaction() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, small());
+    let mut op = Op::new(
+        Hlc::new(T0, 0, dev(2)),
+        store(),
+        set_op("m", "summary", json!("x")),
+    );
+    op.extra.insert("future".into(), json!({"keep": true}));
+    log.append_received(std::slice::from_ref(&op)).unwrap();
+    // A line in a header format this binary cannot read.
+    let foreign = r#"{"v":3,"id":"x","hlc":"new-format","store":"p:0123456789abcdef"}"#;
+    let plain = names(&log.dir().join("memory")).pop().unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(log.dir().join("memory").join(plain))
+        .unwrap();
+    writeln!(f, "{foreign}").unwrap();
+    drop(f);
+    let before = log.fold().unwrap();
+    assert!(before.raw.contains(foreign));
+    assert_eq!(before.carried[&op.id], op);
+    log.compact_at(T0 + 100 * DAY).unwrap();
+    assert!(log.read_family(Family::Memory).unwrap().ops.is_empty());
+    assert_eq!(log.fold().unwrap(), before);
+}
+
+#[test]
+fn different_ops_sharing_an_id_fold_the_same_in_any_file_order() {
+    let a = Op::new(Hlc::new(T0, 0, dev(2)), store(), set_op("m", "f", json!(1)));
+    let mut b = a.clone();
+    b.body = set_op("m", "f", json!(2));
+    b.hlc = Hlc::new(T0 + 1, 0, dev(3));
+    let fold = |first: &Op, second: &Op| {
+        let tmp = TempDir::new().unwrap();
+        let log = open(&tmp.path().join("oplog"), 1, small());
+        log.append_received(std::slice::from_ref(first)).unwrap();
+        log.append_received(std::slice::from_ref(second)).unwrap();
+        assert_eq!(log.read_family(Family::Memory).unwrap().ops.len(), 2);
+        log.fold().unwrap()
+    };
+    assert_eq!(fold(&a, &b), fold(&b, &a));
+}
+
+#[test]
+fn echoes_of_own_ops_are_not_appended_again() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, device_opts());
+    let mine = log
+        .append_local_at(T0, vec![set_op("m", "f", json!(1))])
+        .unwrap();
+    log.append_received(&mine).unwrap();
+    assert_eq!(log.read_family(Family::Memory).unwrap().ops, mine);
+}
+
+#[test]
+fn carried_ops_are_split_and_not_refolded_while_unsent() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, device_opts());
+    let mut mine = Vec::new();
+    for i in 0..80u64 {
+        mine.extend(
+            log.append_local_at(T0 + i, vec![set_op("m", "summary", json!("x".repeat(40)))])
+                .unwrap(),
+        );
+    }
+    let first = log.compact_at(T0 + 100 * DAY).unwrap();
+    assert_eq!(first.carried_unacked, 80);
+    let carry_files = names(&log.dir().join("memory"))
+        .into_iter()
+        .filter(|n| is_carry(Path::new(n)))
+        .count();
+    assert!(carry_files > 1, "carry must be split by segment_bytes");
+    assert_eq!(log.unacked_local().unwrap(), mine);
+    // Nothing changed: the next pass leaves everything alone.
+    assert_eq!(
+        log.compact_at(T0 + 101 * DAY).unwrap(),
+        CompactReport::default()
+    );
+    // Once some are acknowledged, the carry shrinks.
+    log.mark_acked(mine[49].hlc).unwrap();
+    let later = log.compact_at(T0 + 102 * DAY).unwrap();
+    assert_eq!(later.carried_unacked, 30);
+    assert_eq!(log.unacked_local().unwrap(), mine[50..]);
+}
+
+#[test]
+fn rebootstrap_refuses_a_newer_snapshot_and_a_log_that_drops_unsent_ops() {
+    let tmp = TempDir::new().unwrap();
+    let server = open(&tmp.path().join("server"), 9, small());
+    let mut snap = server.snapshot().unwrap();
+    let plain = open(&tmp.path().join("plain"), 1, small());
+    assert!(plain.rebootstrap_at(T0, snap.clone(), 1).is_err());
+    let device = open(&tmp.path().join("device"), 1, device_opts());
+    snap.v = SNAPSHOT_FORMAT_VERSION + 1;
+    assert!(device.rebootstrap_at(T0, snap.clone(), 1).is_err());
+    snap.v = SNAPSHOT_FORMAT_VERSION;
+    assert!(device.rebootstrap_at(T0, snap, 1).is_ok());
+}
+
+#[test]
+fn readers_hold_a_shared_lock_against_rotation_and_compaction() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, small());
+    let mut written = Vec::new();
+    for i in 0..20u64 {
+        written.extend(
+            log.append_local_at(T0 + i, vec![set_op("m", "summary", json!(i))])
+                .unwrap(),
+        );
+    }
+    let expected = log.fold().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = {
+        let log = log.clone();
+        let stop = stop.clone();
+        let expected_live = expected.memories.contains_key("m");
+        std::thread::spawn(move || {
+            let mut reads = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let state = log.fold().unwrap();
+                assert_eq!(state.memories.contains_key("m"), expected_live);
+                reads += 1;
+            }
+            reads
+        })
+    };
+    for i in 20..120u64 {
+        log.append_local_at(T0 + i * DAY, vec![set_op("m", "summary", json!(i))])
+            .unwrap();
+        if i % 10 == 0 {
+            log.compact_at(T0 + i * DAY).unwrap();
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(reader.join().unwrap() > 0);
+}
+
+#[test]
+fn the_deepest_accepted_value_still_folds_into_a_readable_snapshot() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, small());
+    let depth = engram_types::sync::MAX_VALUE_DEPTH;
+    let deep: Value = serde_json::from_str(&("[".repeat(depth) + &"]".repeat(depth))).unwrap();
+    let mut link_attrs = Map::new();
+    link_attrs.insert("note".into(), deep.clone());
+    log.append_local_at(
+        T0,
+        vec![
+            set_op("m", "summary", deep.clone()),
+            OpBody::LinkPut {
+                mem: "m".into(),
+                key: LinkKey {
+                    to: "t".into(),
+                    kind: "supports".into(),
+                    store: None,
+                },
+                attrs: link_attrs,
+            },
+        ],
+    )
+    .unwrap();
+    let before = log.fold().unwrap();
+    log.compact_at(T0 + 100 * DAY).unwrap();
+    assert_eq!(log.fold().unwrap(), before);
 }

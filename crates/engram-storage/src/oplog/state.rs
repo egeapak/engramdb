@@ -15,7 +15,8 @@
 //! | `link_propose` | counts only while the key has no put and no delete at all; the latest proposal wins |
 //! | `supersedes`, `source_sessions` | observed-remove sets: an element is present while one of its add tags is not removed |
 //! | Challenges | observed-remove by content id: a cleared id stays cleared |
-//! | Unknown kinds | carried verbatim by op id |
+//! | Unknown kinds, and ops with unknown keys | carried verbatim by op id (a known op is folded as well) |
+//! | Lines that are JSON but not ops | carried verbatim in `raw` |
 
 use engram_types::sync::{cmp_values, Hlc, LinkKey, Op, OpBody, OpId};
 use serde::{Deserialize, Serialize};
@@ -420,6 +421,11 @@ pub struct StoreState {
     /// Ops of kinds this binary does not know, by id, verbatim.
     #[serde(default, with = "carried_ops")]
     pub carried: BTreeMap<OpId, Op>,
+    /// Lines found in segments that are JSON objects but not ops this
+    /// binary can parse (a newer header format), kept verbatim so a
+    /// compaction does not delete them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub raw: BTreeSet<String>,
 }
 
 impl StoreState {
@@ -428,6 +434,11 @@ impl StoreState {
     pub fn apply(&mut self, op: &Op) {
         if op.family() != engram_types::sync::Family::Memory {
             return;
+        }
+        // An op with keys this binary does not know is also kept whole, so
+        // the keys survive a snapshot; its known part still folds below.
+        if !op.extra.is_empty() {
+            self.carry(op);
         }
         let Some(mem) = op.body.mem() else {
             self.carry(op);
@@ -502,6 +513,7 @@ impl StoreState {
             debug_assert_eq!(*id, op.id);
             self.carry(op);
         }
+        self.raw.extend(other.raw.iter().cloned());
     }
 
     /// Memories that exist (have a `create`) and are not deleted.

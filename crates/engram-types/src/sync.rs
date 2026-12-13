@@ -42,6 +42,16 @@ pub type OpId = uuid::Uuid;
 /// may carry. Generous: memory ids are 36 characters.
 pub const MAX_ID_BYTES: usize = 256;
 
+/// The deepest JSON nesting an op's values may have. A snapshot wraps each
+/// value in a few more levels, and serde_json refuses input deeper than 128,
+/// so an op nested near that limit would fold into a snapshot that can never
+/// be read back. An op deeper than this is refused when it is parsed.
+pub const MAX_VALUE_DEPTH: usize = 64;
+
+/// The largest `physical_ms` an HLC may have: the last millisecond of the
+/// year 9999. Far from overflow, so a clock that observed it can still tick.
+pub const MAX_PHYSICAL_MS: u64 = 253_402_300_799_999;
+
 // ---------------------------------------------------------------------------
 // Device id
 // ---------------------------------------------------------------------------
@@ -56,7 +66,8 @@ impl DeviceId {
     /// and the lowest device in the tie-break.
     pub const ZERO: DeviceId = DeviceId([0; 8]);
 
-    /// A fresh random id: the 62 random bits of a v7 UUID's low half.
+    /// A fresh random id from a v7 UUID's low half (random bits, plus part of
+    /// a counter that uuid reseeds at random).
     pub fn random() -> Self {
         let low = uuid::Uuid::now_v7().as_u128() as u64;
         DeviceId(low.to_be_bytes())
@@ -173,7 +184,7 @@ impl Hlc {
             return None;
         }
         Some(Hlc {
-            physical_ms: physical.parse().ok()?,
+            physical_ms: physical.parse().ok().filter(|p| *p <= MAX_PHYSICAL_MS)?,
             counter: parse_counter(counter)?,
             device: device.parse().ok()?,
         })
@@ -219,8 +230,12 @@ impl FromStr for Hlc {
         {
             return Err(bad());
         }
+        let physical_ms: u64 = physical.parse().map_err(|_| bad())?;
+        if physical_ms > MAX_PHYSICAL_MS {
+            return Err(format!("HLC time is past the year 9999: {s:?}"));
+        }
         Ok(Hlc {
-            physical_ms: physical.parse().map_err(|_| bad())?,
+            physical_ms,
             counter: parse_counter(counter).ok_or_else(bad)?,
             device: device.parse().map_err(|_| bad())?,
         })
@@ -622,7 +637,9 @@ impl Serialize for Op {
         m.serialize_entry("dev", &self.hlc.device)?;
         m.serialize_entry("store", &self.store)?;
         if let OpBody::Unknown { fields } = &self.body {
-            for (k, v) in fields {
+            // `extra` is empty on a parsed unknown op (every key is in
+            // `fields`); written too so an op built in code loses nothing.
+            for (k, v) in fields.iter().chain(&self.extra) {
                 m.serialize_entry(k, v)?;
             }
         } else {
@@ -670,6 +687,11 @@ impl Serialize for Op {
 impl<'de> Deserialize<'de> for Op {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let mut map = Map::<String, Value>::deserialize(d)?;
+        if map.values().any(|v| depth(v) > MAX_VALUE_DEPTH) {
+            return Err(D::Error::custom(format!(
+                "op values are nested deeper than {MAX_VALUE_DEPTH} levels"
+            )));
+        }
         let mut take = |k: &str| map.remove(k);
         let v = match take("v") {
             Some(v) => v
@@ -709,6 +731,27 @@ impl<'de> Deserialize<'de> for Op {
             extra,
         })
     }
+}
+
+/// Nesting depth of a JSON value: a scalar is 0, `[]` is 1, `[[]]` is 2. Iterative, so a deep
+/// value cannot overflow the stack here.
+fn depth(v: &Value) -> usize {
+    let mut max = 0;
+    let mut stack = vec![(v, 0usize)];
+    while let Some((v, d)) = stack.pop() {
+        match v {
+            Value::Array(a) => {
+                max = max.max(d + 1);
+                stack.extend(a.iter().map(|x| (x, d + 1)));
+            }
+            Value::Object(m) => {
+                max = max.max(d + 1);
+                stack.extend(m.values().map(|x| (x, d + 1)));
+            }
+            _ => {}
+        }
+    }
+    max
 }
 
 /// Parse a known body out of `map`; anything off-shape becomes `Unknown`
@@ -1022,6 +1065,24 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Op>(line).is_err(), "{line}");
         }
+    }
+
+    #[test]
+    fn deep_values_and_far_future_clocks_are_refused() {
+        let nested = |n: usize| "[".repeat(n) + &"]".repeat(n);
+        let line = |val: &str| {
+            format!(
+                r#"{{"v":1,"id":"0193b2a0-0000-7000-8000-000000000001","hlc":"5:0000:0000000000000001","store":"global","mem":"m","op":"set","field":"f","val":{val}}}"#
+            )
+        };
+        assert!(serde_json::from_str::<Op>(&line(&nested(MAX_VALUE_DEPTH))).is_ok());
+        assert!(serde_json::from_str::<Op>(&line(&nested(MAX_VALUE_DEPTH + 1))).is_err());
+        assert!(format!("{MAX_PHYSICAL_MS}:0000:0000000000000001")
+            .parse::<Hlc>()
+            .is_ok());
+        assert!(format!("{}:0000:0000000000000001", MAX_PHYSICAL_MS + 1)
+            .parse::<Hlc>()
+            .is_err());
     }
 
     #[test]

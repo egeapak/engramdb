@@ -62,7 +62,16 @@ Forward compatibility:
   `Unknown`, because a newer binary may have changed it.
 - A key this binary does not know on a known kind is kept in `Op::extra`.
 - Only a broken header (`v`, `id`, `hlc`, `store`, or a `dev` that differs
-  from the HLC's device) is a parse error.
+  from the HLC's device) is a parse error. So is a value nested deeper than
+  `MAX_VALUE_DEPTH` (64): a snapshot wraps each value in a few more levels,
+  and serde_json refuses input deeper than 128, so a deeper op would fold
+  into a snapshot that can never be read back.
+- An HLC after the year 9999 (`MAX_PHYSICAL_MS`) is refused, so a clock that
+  observed a far-future reading can still tick. Skew below that is not held
+  back (§6.4: no hold).
+- In the fold, an op with keys this binary does not know is folded **and**
+  kept whole in `carried`, so the keys survive a snapshot. A segment line
+  that is a JSON object but not a readable op is kept verbatim in `raw`.
 
 `OpBody::validate` checks an op made on this device before it is written:
 ids are 1 to 256 bytes with no control characters, and `create`/`set` never
@@ -86,7 +95,8 @@ can stand in for the ops it folded. `StoreState::merge` joins two states.
 | `link_propose` | Counts only while the key has no put and no delete at all. The latest proposal wins. A rejected edge is never proposed again. |
 | `supersedes`, `source_sessions` | Observed-remove sets. A remove takes only the add tags it saw, so a concurrent add survives. Removed tags are kept, so a re-sent add stays removed. |
 | Challenges | Observed-remove by content id. A cleared id stays cleared; a new challenge has a new id. |
-| Unknown kinds | Kept verbatim by op id in `carried`. |
+| Unknown kinds, and ops with unknown keys | Kept verbatim by op id in `carried` (a known op is folded as well). Two different ops with one id keep the larger by `cmp_values`. |
+| JSON lines that are not ops | Kept verbatim in `raw`. |
 
 **The producer's side of the link rule.** Because a proposal stops counting
 once a key has a put or a delete, the first `link_put` on a key that only had
@@ -113,6 +123,14 @@ Re-bootstrap uses it.
 - `oplog_dir(&StoreKey)` gives the directory. `<data>/sync/device_id` holds
   the device id (`load_or_create_device_id`). An unreadable or malformed id
   file is an error, never replaced.
+- Writers (append, rotation, compaction, re-bootstrap) hold `lock`
+  exclusively. Readers (`fold`, `read_family`, `cursors`, `unacked_local`,
+  `snapshot`) hold it shared: without it a reader could list a segment that
+  a rotation then removes, or read snapshot N while a compaction writes N+1
+  and removes the folded segments, and miss ops without an error.
+- A batch is durable per family: memory and telemetry ops of one batch go to
+  two files. A rotation that fails after the append is logged and retried
+  on the next append; the append itself has succeeded.
 - Every open goes through `state_file` (`O_NOFOLLOW`, `O_NONBLOCK`,
   regular-file check, unique temps). A refused read is an error, never
   "empty".
@@ -145,16 +163,21 @@ and the fold is idempotent, so the extra copy never changes the state.
 - The new snapshot (next generation) is renamed into place before any
   segment or older snapshot is deleted.
 - **On a device that pushes to a server** (`keep_unacked_local`), its own
-  memory ops after `cursors.json`'s `acked_local` are first copied into a new
-  segment. Without this, compaction would fold away the unsent ops that a
-  re-bootstrap must push. The server, and a device with no remote, leave it
-  off.
+  memory ops after `cursors.json`'s `acked_local` are first copied into
+  carry segments (tag `c…`, split at `segment_bytes` so none outgrows the
+  read cap). Without this, compaction would fold away the unsent ops that a
+  re-bootstrap must push. A pass whose only old segments are carry segments
+  whose ops are all still unsent does nothing, instead of writing the same
+  snapshot again. The server, and a device with no remote, leave it off.
+- A snapshot that does not parse back, or is over `MAX_SNAPSHOT_BYTES`, is
+  never written. A snapshot with a newer `v` is refused when read.
 
 ## Re-bootstrap (`OpLog::rebootstrap_at`)
 
 A device whose pull cursor is older than the server's oldest kept op gets
 the server's snapshot (`OpLog::snapshot` on the server) and calls
-`rebootstrap_at(now, snapshot, seq)`:
+`rebootstrap_at(now, snapshot, seq)`. It refuses a log opened without
+`keep_unacked_local`, and a snapshot with a newer `v`:
 
 1. The previous fold is computed, and the device's memory ops after
    `acked_local` are set aside.
@@ -162,7 +185,9 @@ the server's snapshot (`OpLog::snapshot` on the server) and calls
 3. A memory that exists here, is absent from the new state and is not
    deleted there cannot come from a correct history. If one is found anyway,
    it is recreated with fresh ops (`recreate_ops`), never dropped.
-4. Files: the server snapshot is written as the next generation, the kept
+4. The clock observes the snapshot's largest HLC and its `cut`. Local
+   `raw` lines are added to the written snapshot.
+5. Files: the server snapshot is written as the next generation, the kept
    ops as a new segment, then the old memory segments and snapshots are
    deleted and `pulled_seq` is set. Telemetry segments are not touched.
 
@@ -175,8 +200,8 @@ difference, pushes `unacked` and pulls the tail.
 - A crash in the middle of an append can leave a torn last line. Reads skip
   it and count it (`ReadOutcome::malformed`). The call that wrote it had not
   returned, so the op was never reported as written.
-- Lines that do not parse in a segment that compaction folds are dropped,
-  with a warning.
+- Lines that are not JSON at all (torn writes) in a segment that compaction
+  folds are dropped, with a warning.
 - Telemetry older than the window is deleted, sent or not.
 
 ## Tests
@@ -192,6 +217,13 @@ difference, pushes `unacked` and pulls the tail.
   pulls, compactions on every replica and gaps of up to 40 days, so devices
   fall behind and re-bootstrap. After a settle phase every device's fold
   equals the server's. The test fails if no case re-bootstraps or compacts.
+- The random op sets include unknown kinds and unknown keys.
+- Review regressions: unknown keys and foreign lines survive compaction, ops
+  sharing an id fold the same in any file order, own echoes are not
+  appended, carry segments are split and not re-folded, re-bootstrap
+  refuses a newer snapshot and a log without `keep_unacked_local`, a reader
+  thread never sees a partial state during rotation and compaction, and the
+  deepest accepted value folds into a readable snapshot.
 - Single-rule tests: deletes are final, a proposal never changes a decided
   link, observed-remove sets keep concurrent adds, a list is replaced whole,
   unknown ops survive a snapshot, a symlinked segment is refused, a torn line
