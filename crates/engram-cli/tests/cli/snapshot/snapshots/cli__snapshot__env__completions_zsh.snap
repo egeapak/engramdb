@@ -1720,6 +1720,7 @@ _arguments "${_arguments_options[@]}" : \
 '--port=[Port to listen on \[default\: 7341, or a free port when taken; 0\: any free port\]]:PORT:_default' \
 '--bind=[Address to listen on. Anything but loopback is reachable from the network]:BIND:_default' \
 '--assets-dir=[Serve the web files from this directory instead of the built-in copy (frontend development)]:DIR:_files' \
+'--public-origin=[The origin a reverse proxy serves the dashboard at, such as https\://dash.example.com (no path). The dashboard then also answers to that host, and the sign-in URL starts with it]:URL:_default' \
 '(--json)--format=[Output format]:FORMAT:((pretty\:"Human-friendly colored output with formatting"
 json\:"JSON output for programmatic parsing"
 plain\:"Plain text output without colors"))' \

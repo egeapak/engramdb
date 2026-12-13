@@ -1324,6 +1324,7 @@ set edit:completion:arg-completer[engramdb] = {|@words|
             cand --port 'Port to listen on [default: 7341, or a free port when taken; 0: any free port]'
             cand --bind 'Address to listen on. Anything but loopback is reachable from the network'
             cand --assets-dir 'Serve the web files from this directory instead of the built-in copy (frontend development)'
+            cand --public-origin 'The origin a reverse proxy serves the dashboard at, such as https://dash.example.com (no path). The dashboard then also answers to that host, and the sign-in URL starts with it'
             cand --format 'Output format'
             cand --dir 'Working directory (default: current directory)'
             cand --embedding-backend 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)'

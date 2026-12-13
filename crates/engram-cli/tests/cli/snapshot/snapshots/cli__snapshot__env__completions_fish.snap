@@ -952,6 +952,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -s h -l help -d
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l port -d 'Port to listen on [default: 7341, or a free port when taken; 0: any free port]' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l bind -d 'Address to listen on. Anything but loopback is reachable from the network' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l assets-dir -d 'Serve the web files from this directory instead of the built-in copy (frontend development)' -r -F
+complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l public-origin -d 'The origin a reverse proxy serves the dashboard at, such as https://dash.example.com (no path). The dashboard then also answers to that host, and the sign-in URL starts with it' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l format -d 'Output format' -r -f -a "pretty\t'Human-friendly colored output with formatting'
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"

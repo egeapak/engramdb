@@ -1529,6 +1529,12 @@ pub struct DashboardArgs {
     /// Allow the dashboard's one write: confirming or rejecting proposed relations between memories
     #[arg(long)]
     pub allow_writes: bool,
+
+    /// The origin a reverse proxy serves the dashboard at, such as
+    /// https://dash.example.com (no path). The dashboard then also answers to
+    /// that host, and the sign-in URL starts with it
+    #[arg(long, value_name = "URL")]
+    pub public_origin: Option<String>,
 }
 
 // Arguments of `engramdb rollback`. A plain comment, not a doc

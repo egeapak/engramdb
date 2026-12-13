@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use engram_dashboard::{Dashboard, DashboardOptions};
+use engram_dashboard::{Dashboard, DashboardOptions, PublicOrigin};
 
 use crate::output::{outln, OutputFormatter};
 
@@ -16,6 +16,8 @@ pub struct DashboardParams {
     pub no_open: bool,
     pub assets_dir: Option<PathBuf>,
     pub allow_writes: bool,
+    /// `--public-origin`, not yet validated.
+    pub public_origin: Option<String>,
 }
 
 pub async fn run_dashboard(
@@ -39,12 +41,19 @@ pub async fn run_dashboard(
             );
         }
     }
+    let public_origin = params
+        .public_origin
+        .as_deref()
+        .map(PublicOrigin::parse)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
     let dashboard = Dashboard::bind(DashboardOptions {
         dir: dir.to_path_buf(),
         bind: params.bind,
         port: params.port,
         assets_dir: params.assets_dir.clone(),
         allow_writes: params.allow_writes,
+        public_origin: public_origin.clone(),
     })
     .await?;
     let url = dashboard.url().to_string();
@@ -74,6 +83,7 @@ pub async fn run_dashboard(
             "opened_browser": launch.is_some(),
             "current_project": dashboard.current().map(|c| c.id.clone()),
             "allow_writes": params.allow_writes,
+            "public_origin": public_origin.as_ref().map(ToString::to_string),
         });
         if show_token {
             obj["url"] = serde_json::Value::String(url.clone());
@@ -92,6 +102,13 @@ pub async fn run_dashboard(
             outln!(
                 formatter,
                 "EngramDB dashboard at {address_url} — opened in your browser"
+            );
+        }
+        if public_origin.is_some() {
+            outln!(
+                formatter,
+                "Listening on {} for the reverse proxy.",
+                dashboard.local_addr()
             );
         }
         match dashboard.current() {

@@ -1429,6 +1429,7 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             [CompletionResult]::new('--port', '--port', [CompletionResultType]::ParameterName, 'Port to listen on [default: 7341, or a free port when taken; 0: any free port]')
             [CompletionResult]::new('--bind', '--bind', [CompletionResultType]::ParameterName, 'Address to listen on. Anything but loopback is reachable from the network')
             [CompletionResult]::new('--assets-dir', '--assets-dir', [CompletionResultType]::ParameterName, 'Serve the web files from this directory instead of the built-in copy (frontend development)')
+            [CompletionResult]::new('--public-origin', '--public-origin', [CompletionResultType]::ParameterName, 'The origin a reverse proxy serves the dashboard at, such as https://dash.example.com (no path). The dashboard then also answers to that host, and the sign-in URL starts with it')
             [CompletionResult]::new('--format', '--format', [CompletionResultType]::ParameterName, 'Output format')
             [CompletionResult]::new('--dir', '--dir', [CompletionResultType]::ParameterName, 'Working directory (default: current directory)')
             [CompletionResult]::new('--embedding-backend', '--embedding-backend', [CompletionResultType]::ParameterName, 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)')

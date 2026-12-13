@@ -56,6 +56,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 
 pub use error::ApiError;
+pub use security::PublicOrigin;
 
 /// The port tried first when `--port` is not given. Fixed so a bookmarked
 /// URL keeps working across runs (the token does not, by design); taken by
@@ -75,6 +76,9 @@ pub struct DashboardOptions {
     /// `Cache-Control: no-store` (frontend development).
     pub assets_dir: Option<PathBuf>,
     pub allow_writes: bool,
+    /// The origin a reverse proxy serves the dashboard at. The Host and
+    /// Origin checks also accept it, and the sign-in URL starts with it.
+    pub public_origin: Option<PublicOrigin>,
 }
 
 impl Default for DashboardOptions {
@@ -85,6 +89,7 @@ impl Default for DashboardOptions {
             port: None,
             assets_dir: None,
             allow_writes: false,
+            public_origin: None,
         }
     }
 }
@@ -184,7 +189,7 @@ impl Dashboard {
             }
         };
         let addr = listener.local_addr()?;
-        let security = security::Security::new(addr)?;
+        let security = security::Security::new(addr)?.with_public_origin(opts.public_origin);
         let url = security.launch_url();
         let current = CurrentProject::resolve(&opts.dir);
         let state = AppState::new(security, opts.assets_dir, opts.allow_writes, current);

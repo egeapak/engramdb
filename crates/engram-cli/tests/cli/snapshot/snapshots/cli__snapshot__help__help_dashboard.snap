@@ -29,6 +29,9 @@ Options:
       --allow-writes
           Allow the dashboard's one write: confirming or rejecting proposed relations between memories
 
+      --public-origin <URL>
+          The origin a reverse proxy serves the dashboard at, such as https://dash.example.com (no path). The dashboard then also answers to that host, and the sign-in URL starts with it
+
       --format <FORMAT>
           Output format
 
