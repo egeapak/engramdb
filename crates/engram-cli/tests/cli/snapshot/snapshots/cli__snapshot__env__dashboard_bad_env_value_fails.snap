@@ -1,0 +1,9 @@
+---
+source: crates/engram-cli/tests/cli/snapshot/env.rs
+expression: "f.run_with_env(&[\"dashboard\", \"--no-open\"],\n&[(\"ENGRAMDB_DASHBOARD_PORT\", \"seventy\"),\n(\"ENGRAMDB_DASHBOARD_BIND\", \"localhost\"),])"
+---
+$ engramdb --no-maintenance --dir [PROJECT] dashboard --no-open
+exit: 1
+--- stdout ---
+--- stderr ---
+Error: Validation error: ENGRAMDB_DASHBOARD_BIND="localhost" is not valid for dashboard.bind: expected an IP address; ENGRAMDB_DASHBOARD_PORT="seventy" is not valid for dashboard.port: expected a whole number from 0 to 65535

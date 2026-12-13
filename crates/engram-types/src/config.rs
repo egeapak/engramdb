@@ -14,6 +14,12 @@ use serde::{Deserialize, Serialize};
 
 pub use super::project_list_grouping::ProjectListGrouping;
 pub use super::title_strategy::TitleStrategy;
+pub use crate::settings::{
+    DaemonConfig, DaemonOverrides, DashboardConfig, DashboardOverrides, EffectiveSecurity,
+    EffectiveSwitch, RemoteConfig, RemoteOverrides, SecurityConfig, SecurityOverrides,
+    SecurityProfile, ServerConfig, ServerOverrides, SettingError, SettingSource, SettingSources,
+    SettingSpec, SharedSync, SyncConfig, SyncOverrides, SyncProjectConfig, TranscriptsFetch,
+};
 
 /// Soft target for a memory's `content` length, in tokens. Not enforced —
 /// longer content is accepted — but the embedding model only encodes the
@@ -1411,6 +1417,27 @@ pub struct EngramConfig {
     #[serde(rename = "security", default, skip_serializing_if = "Option::is_none")]
     pub legacy_security: Option<toml::Table>,
 
+    /// `[server]`, `[remote]`, `[sync]` and `[dashboard]` tables left over
+    /// in a **project** config. These sections come only from the global
+    /// config file, the environment and flags (one server and one sync loop
+    /// serve every project). Kept as raw TOML so nothing reads them as
+    /// settings; the loader warns and `doctor` reports them, see
+    /// [`EngramConfig::legacy_global_keys`].
+    #[serde(rename = "server", default, skip_serializing_if = "Option::is_none")]
+    pub legacy_server: Option<toml::Table>,
+
+    /// See [`Self::legacy_server`].
+    #[serde(rename = "remote", default, skip_serializing_if = "Option::is_none")]
+    pub legacy_remote: Option<toml::Table>,
+
+    /// See [`Self::legacy_server`].
+    #[serde(rename = "sync", default, skip_serializing_if = "Option::is_none")]
+    pub legacy_sync: Option<toml::Table>,
+
+    /// See [`Self::legacy_server`].
+    #[serde(rename = "dashboard", default, skip_serializing_if = "Option::is_none")]
+    pub legacy_dashboard: Option<toml::Table>,
+
     /// Epistemic-class lifecycle settings (verification, demotion,
     /// promotion, consolidation, invalidation retention)
     #[serde(default)]
@@ -2107,103 +2134,73 @@ impl Default for HooksConfig {
     }
 }
 
-/// Shared embedding-daemon settings.
-///
-/// stdio MCP is one process per agent session, so without a daemon every
-/// concurrent session loads its own copy of the embedding (and optional
-/// NLI / reranker) models. When `enabled`, MCP processes delegate all model
-/// inference to a single long-lived daemon over a Unix domain socket, so the
-/// models load exactly once machine-wide. When disabled — or when the daemon
-/// is unreachable — each process falls back to loading the models in-process.
-///
-/// Read **only** from the global config file (`[daemon]` in
-/// `<global_config_dir>/config.toml`, see [`GlobalConfig`]), never from a
-/// project's `.engramdb/config.toml`: one daemon serves every project, so a
-/// per-project value would make the daemon's behavior depend on which project
-/// happened to spawn it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DaemonConfig {
-    /// Master switch. When `true` (default) MCP delegates embedding / NLI /
-    /// rerank to the shared daemon (auto-spawning it if needed). When `false`
-    /// the daemon is never contacted and models load in-process.
-    #[serde(default = "default_daemon_enabled")]
-    pub enabled: bool,
-
-    /// Seconds the daemon stays alive with no active connections before
-    /// exiting. A fresh daemon is auto-spawned on demand by the next MCP
-    /// process, so a low value just trades a one-time respawn for not keeping
-    /// idle model memory resident.
-    #[serde(default = "default_daemon_idle_timeout_secs")]
-    pub idle_timeout_secs: u64,
-
-    /// Override the Unix socket path. When unset the per-user default is
-    /// used. Resolution precedence (highest first): an explicit `--socket`
-    /// CLI flag, the `ENGRAMDB_DAEMON_SOCKET` env var, this config value,
-    /// then the default per-user runtime path.
-    ///
-    /// The socket's parent directory is the daemon's folder: it also holds
-    /// the reclaim lock and `daemon.log`. The daemon creates it with mode
-    /// 0700, and refuses to bind when it exists with another owner or a
-    /// looser mode.
-    #[serde(default)]
-    pub socket_path: Option<String>,
-
-    /// Whether CLI model-needing ops route through the daemon when one is
-    /// reachable. Default `true`. When `false` (or when `enabled = false`),
-    /// the CLI always loads models in-process. Override ladder:
-    /// `--in-process` flag > `ENGRAMDB_IN_PROCESS` env > this config value.
-    #[serde(default = "default_daemon_use_for_cli")]
-    pub use_for_cli: bool,
-}
-
-fn default_daemon_enabled() -> bool {
-    true
-}
-
-fn default_daemon_idle_timeout_secs() -> u64 {
-    900
-}
-
-fn default_daemon_use_for_cli() -> bool {
-    true
-}
-
-impl Default for DaemonConfig {
-    fn default() -> Self {
-        Self {
-            enabled: default_daemon_enabled(),
-            idle_timeout_secs: default_daemon_idle_timeout_secs(),
-            socket_path: None,
-            use_for_cli: default_daemon_use_for_cli(),
-        }
-    }
-}
-
 /// The global, per-user config file: `<global_config_dir>/config.toml`.
 ///
 /// It holds the settings that belong to the user rather than to a project:
 /// `[daemon]` (the daemon is one process shared by every project and session,
-/// so its settings must come from one place) and `[security]` (a permission a
-/// project's own committed config could grant would be no permission). Model
-/// selection (`[embeddings]`, `[nli]`, `[rerank]`, `[title]`) stays per
-/// project, because vectors are stored per project and checked against the
-/// project's manifest fingerprint.
+/// so its settings must come from one place), `[security]` (a permission a
+/// project's own committed config could grant would be no permission), and
+/// the server and sync settings `[server]`, `[remote]`, `[sync]` and
+/// `[dashboard]`. Model selection (`[embeddings]`, `[nli]`, `[rerank]`,
+/// `[title]`) stays per project, because vectors are stored per project and
+/// checked against the project's manifest fingerprint.
+///
+/// Every key here can also be set by an `ENGRAMDB_*` environment variable
+/// ([`GlobalConfig::apply_env`]) and most by a flag (each section's
+/// `apply_overrides`); precedence is flag > env > file > default. See
+/// [`crate::settings`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GlobalConfig {
     /// Shared embedding daemon settings.
     #[serde(default)]
     pub daemon: DaemonConfig,
 
-    /// Security / access-control settings.
+    /// Security / access-control settings. Read them through
+    /// [`GlobalConfig::effective_security`]: an unset switch takes the
+    /// process profile's default.
     #[serde(default)]
     pub security: SecurityConfig,
+
+    /// The network server (`serve --listen`).
+    #[serde(default)]
+    pub server: ServerConfig,
+
+    /// The server this device replicates with.
+    #[serde(default)]
+    pub remote: RemoteConfig,
+
+    /// What this device replicates.
+    #[serde(default)]
+    pub sync: SyncConfig,
+
+    /// `engramdb dashboard`.
+    #[serde(default)]
+    pub dashboard: DashboardConfig,
+
+    /// Where each explicitly set key came from (file, environment, flag),
+    /// by dotted key. Filled by the loader and the layers; never in a file.
+    #[serde(skip)]
+    pub sources: SettingSources,
 }
+
+/// The global-only sections, as `(name, keys)`.
+const GLOBAL_SECTIONS: [(&str, &[SettingSpec]); 6] = [
+    ("daemon", DaemonConfig::SETTINGS),
+    ("security", SecurityConfig::SETTINGS),
+    ("server", ServerConfig::SETTINGS),
+    ("remote", RemoteConfig::SETTINGS),
+    ("sync", SyncConfig::SETTINGS),
+    ("dashboard", DashboardConfig::SETTINGS),
+];
 
 impl GlobalConfig {
     /// Validate every section.
     pub fn validate(&self) -> Result<(), anyhow::Error> {
         self.daemon.validate()?;
-        self.security.validate()
+        self.security.validate()?;
+        self.server.validate()?;
+        self.remote.validate()?;
+        self.sync.validate()
     }
 
     /// Top-level keys of a global config file that this version does not
@@ -2212,9 +2209,141 @@ impl GlobalConfig {
     pub fn unknown_top_level_keys(table: &toml::Table) -> Vec<String> {
         table
             .keys()
-            .filter(|k| !matches!(k.as_str(), "daemon" | "security"))
+            .filter(|k| !Self::SECTIONS.contains(&k.as_str()))
             .cloned()
             .collect()
+    }
+
+    /// The top-level sections the global config file may hold.
+    pub const SECTIONS: [&'static str; 6] = [
+        "daemon",
+        "security",
+        "server",
+        "remote",
+        "sync",
+        "dashboard",
+    ];
+
+    /// Every setting of the global config, with its environment variable
+    /// and flag, section by section.
+    pub fn settings() -> impl Iterator<Item = &'static SettingSpec> {
+        GLOBAL_SECTIONS.iter().flat_map(|(_, specs)| specs.iter())
+    }
+
+    /// Build a config from a parsed file, one section at a time: a section
+    /// that does not deserialize keeps its defaults, and the others still
+    /// apply. Returns the config (with its file sources recorded) and one
+    /// message per section that failed. The fallback of the loaders that
+    /// must never fail on config: before the server sections existed an
+    /// unknown table could not break the file, and one bad
+    /// `[dashboard] bind` must not reset `[security]` and `[daemon]`.
+    pub fn from_table_lenient(table: &toml::Table) -> (Self, Vec<String>) {
+        fn section<T: serde::de::DeserializeOwned + Default>(
+            table: &toml::Table,
+            name: &str,
+            errors: &mut Vec<String>,
+        ) -> T {
+            match table.get(name) {
+                None => T::default(),
+                Some(value) => value.clone().try_into().unwrap_or_else(|e| {
+                    errors.push(format!("[{name}]: {e}"));
+                    T::default()
+                }),
+            }
+        }
+        let mut errors = Vec::new();
+        let mut config = Self {
+            daemon: section(table, "daemon", &mut errors),
+            security: section(table, "security", &mut errors),
+            server: section(table, "server", &mut errors),
+            remote: section(table, "remote", &mut errors),
+            sync: section(table, "sync", &mut errors),
+            dashboard: section(table, "dashboard", &mut errors),
+            sources: SettingSources::new(),
+        };
+        let mut good = table.clone();
+        for e in &errors {
+            if let Some(name) = e.strip_prefix('[').and_then(|r| r.split(']').next()) {
+                good.remove(name);
+            }
+        }
+        config.record_file_sources(&good);
+        (config, errors)
+    }
+
+    /// Record in [`Self::sources`] every key the parsed file `table` sets.
+    pub fn record_file_sources(&mut self, table: &toml::Table) {
+        for (section, specs) in GLOBAL_SECTIONS {
+            let Some(toml::Value::Table(t)) = table.get(section) else {
+                continue;
+            };
+            for spec in specs {
+                let field = &spec.key[section.len() + 1..];
+                if t.contains_key(field) {
+                    self.sources
+                        .insert(spec.key.to_string(), SettingSource::File);
+                }
+            }
+        }
+    }
+
+    /// Apply the environment layer: every `ENGRAMDB_*` variable of
+    /// `[daemon]`, `[server]`, `[remote]`, `[sync]` and `[dashboard]`, and
+    /// of `[security]` only when `profile` is [`SecurityProfile::Server`].
+    /// `lookup` returns a variable's value. Valid variables are applied and
+    /// recorded in [`Self::sources`]; the invalid ones are returned and
+    /// change nothing.
+    pub fn apply_env(
+        &mut self,
+        profile: SecurityProfile,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Vec<SettingError> {
+        let sources = &mut self.sources;
+        let mut errors = self.daemon.apply_env(lookup, sources);
+        errors.extend(self.server.apply_env(lookup, sources));
+        errors.extend(self.remote.apply_env(lookup, sources));
+        errors.extend(self.sync.apply_env(lookup, sources));
+        errors.extend(self.dashboard.apply_env(lookup, sources));
+        if profile == SecurityProfile::Server {
+            errors.extend(self.security.apply_env(lookup, sources));
+        }
+        errors
+    }
+
+    /// The `[security]` switches in force in a process of `profile`.
+    pub fn effective_security(&self, profile: SecurityProfile) -> EffectiveSecurity {
+        self.security.effective(profile, &self.sources)
+    }
+
+    /// Where `key` (dotted) got its value.
+    pub fn source_of(&self, key: &str) -> SettingSource {
+        self.sources
+            .get(key)
+            .copied()
+            .unwrap_or(SettingSource::Default)
+    }
+}
+
+impl EngramConfig {
+    /// The keys of `[server]`, `[remote]`, `[sync]` and `[dashboard]` a
+    /// project config sets, as dotted names (`server.listen`, or the bare
+    /// section name for an empty table). They are ignored: these sections
+    /// come only from the global config file, the environment and flags.
+    pub fn legacy_global_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        for (section, table) in [
+            ("server", &self.legacy_server),
+            ("remote", &self.legacy_remote),
+            ("sync", &self.legacy_sync),
+            ("dashboard", &self.legacy_dashboard),
+        ] {
+            match table {
+                Some(t) if t.is_empty() => keys.push(section.to_string()),
+                Some(t) => keys.extend(t.keys().map(|k| format!("{section}.{k}"))),
+                None => {}
+            }
+        }
+        keys
     }
 }
 
@@ -2266,21 +2395,6 @@ impl EngramConfig {
             .as_ref()
             .map(|t| t.keys().cloned().collect())
             .unwrap_or_default()
-    }
-}
-
-impl DaemonConfig {
-    /// Validate that daemon configuration values are within acceptable ranges.
-    pub fn validate(&self) -> Result<(), anyhow::Error> {
-        if self.idle_timeout_secs < 60 {
-            anyhow::bail!(
-                "daemon.idle_timeout_secs must be >= 60 (got {}): the MCP heartbeat \
-                 pings at most every 30s, so a smaller idle timeout makes the daemon \
-                 idle-reap and respawn between pings",
-                self.idle_timeout_secs
-            );
-        }
-        Ok(())
     }
 }
 
@@ -2349,88 +2463,6 @@ impl Default for MaintenanceConfig {
             compaction_fragment_threshold: default_compaction_fragment_threshold(),
             compaction_min_interval_secs: default_compaction_min_interval_secs(),
         }
-    }
-}
-
-/// Security / access-control settings.
-///
-/// Guards the confused-deputy surface of the MCP server: nearly every tool
-/// accepts an optional `project` override that `resolve_dir` resolves to *any*
-/// project registered in the global registry — not just the session's own
-/// project. An MCP agent operating in project A, if steered (e.g. by injected
-/// memory content) with project B's path/id, could otherwise mutate a
-/// different registered project B on the same machine.
-///
-/// Read **only** from the global config file ([`GlobalConfig::security`]),
-/// never from a project's `.engramdb/config.toml`: that file is committed, so
-/// in a cloned repository it is the repository author's, and a gate the
-/// gated party can open is no gate.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct SecurityConfig {
-    /// Whether MCP mutating tools may write to a *different* registered
-    /// project than the session's own. Default `false`. Unless `true`, MCP mutating
-    /// tools (`create`, `update`, `delete`, `challenge`, `resolve`, `verify`,
-    /// `task_complete`, `compress_apply`, `gc`, `reindex`, `harvest_mark`) are
-    /// rejected when their `project` override resolves to a project id other
-    /// than the session's own. `doctor` is gated too, but only for a call that
-    /// passes `fix: true` — a plain diagnostic read stays open, the flip to
-    /// `needs_review` does not. `harvest_mark` needs
-    /// [`Self::allow_all_projects_harvest`] as well, for the reason recorded
-    /// there. The
-    /// session's own project (`project` omitted) and the shared global store
-    /// (`project = "global"`) are always allowed.
-    ///
-    /// Keep this list in step with the `check_cross_project_write` call sites
-    /// in `engram_mcp::server` and with `docs/users/configuration.md`; the
-    /// three drifted apart once already.
-    #[serde(default)]
-    pub allow_cross_project_writes: bool,
-
-    /// Whether the **MCP** harvest tools may read transcripts beyond the
-    /// session's own project. Default `false`.
-    ///
-    /// Two things, not one, because both widen the same read: setting
-    /// `all_projects` (every Claude Code conversation on the machine) *and*
-    /// naming a different `project` (that one project's raw conversations).
-    /// Cross-project *memory* reads stay ungated — memories are curated.
-    ///
-    /// A read, so the write gate above does not cover it — and unlike every
-    /// other cross-project read, what comes back is raw conversation rather
-    /// than curated memories: shell output, pasted credentials, source from
-    /// an unrelated repo that happens to share the laptop. The harvest tools
-    /// are auto-approved by `engramdb setup`, so without this the *model*
-    /// decides to widen the scope, with no prompt, while reading content an
-    /// attacker may have influenced.
-    ///
-    /// `harvest_mark` rides this too, even though it is a write. It resolves
-    /// a session-id *prefix* against the target's transcripts and ledger and
-    /// names every match in its ambiguity error, so under the write gate
-    /// alone it answered the question `harvest_list` refuses: which sessions
-    /// does that project have?
-    ///
-    /// The CLI's `--all-projects` is deliberately **not** gated: a human
-    /// typing the flag is the request. This only governs an agent asking on
-    /// its own behalf.
-    #[serde(default)]
-    pub allow_all_projects_harvest: bool,
-
-    /// Whether a project's `[nli].model` may name a Hugging Face repository
-    /// that is not one of the built-in NLI models. Default `false`.
-    ///
-    /// A project config is committed, and the model it names is downloaded
-    /// and loaded (in the shared daemon when one is up) as soon as a session
-    /// starts. Without this, opening a cloned repository could make the
-    /// daemon fetch and parse any repository its author chose.
-    #[serde(default)]
-    pub allow_custom_model_repos: bool,
-}
-
-impl SecurityConfig {
-    /// Validate security configuration. There are no numeric bounds, so this
-    /// is trivially `Ok`; it exists to mirror the other sections' `validate`
-    /// pattern and give `GlobalConfig::validate` a uniform call site.
-    pub fn validate(&self) -> Result<(), anyhow::Error> {
-        Ok(())
     }
 }
 
@@ -3352,22 +3384,67 @@ interval_secs = 60
         assert_eq!(c.effective_digest_budget(), usize::MAX, "0 means unlimited");
     }
 
-    /// Every security gate is closed by default, also when the section is
-    /// present but silent about a key.
+    /// Every security gate is closed by default in a local process, also
+    /// when the section is present but silent about a key.
     #[test]
     fn cross_project_writes_default_to_refused() {
-        let default = SecurityConfig::default();
+        let local = SecurityProfile::Local;
+        let default = GlobalConfig::default().effective_security(local);
         assert!(!default.allow_cross_project_writes);
         assert!(!default.allow_all_projects_harvest);
         assert!(!default.allow_custom_model_repos);
 
-        let from_empty: GlobalConfig = toml::from_str("").unwrap();
-        assert!(!from_empty.security.allow_cross_project_writes);
         let partial: GlobalConfig =
             toml::from_str("[security]\nallow_all_projects_harvest = true\n").unwrap();
-        assert!(partial.security.allow_all_projects_harvest);
-        assert!(!partial.security.allow_cross_project_writes);
-        assert!(!partial.security.allow_custom_model_repos);
+        let partial = partial.effective_security(local);
+        assert!(partial.allow_all_projects_harvest);
+        assert!(!partial.allow_cross_project_writes);
+        assert!(!partial.allow_custom_model_repos);
+    }
+
+    /// Under `serve --listen` the access switches default to allow, but an
+    /// explicit `false` still wins, and custom model repos stay off.
+    #[test]
+    fn the_server_profile_allows_access_by_default() {
+        let server = SecurityProfile::Server;
+        let open = GlobalConfig::default().effective_security(server);
+        assert!(open.allow_cross_project_writes);
+        assert!(open.allow_all_projects_harvest);
+        assert!(!open.allow_custom_model_repos);
+        assert!(open
+            .switches()
+            .iter()
+            .all(|s| s.source == SettingSource::Default));
+
+        let table: toml::Table =
+            toml::from_str("[security]\nallow_cross_project_writes = false\n").unwrap();
+        let mut cfg: GlobalConfig = table.clone().try_into().unwrap();
+        cfg.record_file_sources(&table);
+        let eff = cfg.effective_security(server);
+        assert!(!eff.allow_cross_project_writes);
+        assert_eq!(eff.switches()[0].source, SettingSource::File);
+        assert!(eff.allow_all_projects_harvest);
+    }
+
+    /// `ENGRAMDB_SECURITY_*` is honoured only in a `serve --listen` process.
+    #[test]
+    fn security_env_applies_only_in_the_server_profile() {
+        let env = |k: &str| {
+            (k == "ENGRAMDB_SECURITY_ALLOW_CUSTOM_MODEL_REPOS").then(|| "true".to_string())
+        };
+        let mut local = GlobalConfig::default();
+        assert!(local.apply_env(SecurityProfile::Local, &env).is_empty());
+        assert!(
+            !local
+                .effective_security(SecurityProfile::Local)
+                .allow_custom_model_repos
+        );
+
+        let mut server = GlobalConfig::default();
+        assert!(server.apply_env(SecurityProfile::Server, &env).is_empty());
+        let eff = server.effective_security(SecurityProfile::Server);
+        assert!(eff.allow_custom_model_repos);
+        assert_eq!(eff.switches()[2].source, SettingSource::Env);
     }
 
     #[test]
@@ -3376,15 +3453,268 @@ interval_secs = 60
             "[security]\nallow_cross_project_writes = true\nallow_custom_model_repos = true\n",
         )
         .unwrap();
-        assert!(cfg.security.allow_cross_project_writes);
-        assert!(cfg.security.allow_custom_model_repos);
-        assert!(!cfg.security.allow_all_projects_harvest);
+        let eff = cfg.effective_security(SecurityProfile::Local);
+        assert!(eff.allow_cross_project_writes);
+        assert!(eff.allow_custom_model_repos);
+        assert!(!eff.allow_all_projects_harvest);
         assert!(cfg.validate().is_ok());
 
-        let table: toml::Table = toml::from_str("[security]\n[daemon]\n").unwrap();
+        let table: toml::Table =
+            toml::from_str("[security]\n[daemon]\n[server]\n[remote]\n[sync]\n[dashboard]\n")
+                .unwrap();
         assert!(GlobalConfig::unknown_top_level_keys(&table).is_empty());
     }
 
+    /// One test per setting for each precedence step: default < file < env
+    /// < flag. Driven by the `SETTINGS` tables, so a new key is covered as
+    /// soon as it is declared.
+    #[test]
+    fn every_setting_follows_flag_env_file_default() {
+        for spec in GlobalConfig::settings() {
+            let (section, field) = spec.key.split_once('.').unwrap();
+            let profile = SecurityProfile::Server;
+            // Default: nothing set.
+            let cfg = GlobalConfig::default();
+            assert_eq!(
+                cfg.source_of(spec.key),
+                SettingSource::Default,
+                "{}",
+                spec.key
+            );
+
+            // File.
+            let file_value = sample_toml(spec.key, 1);
+            let text = format!("[{section}]\n{field} = {file_value}\n");
+            let table: toml::Table = toml::from_str(&text).unwrap();
+            let mut cfg: GlobalConfig = table.clone().try_into().unwrap();
+            cfg.record_file_sources(&table);
+            assert_eq!(cfg.source_of(spec.key), SettingSource::File, "{}", spec.key);
+            let from_file = field_json(&cfg, spec.key);
+            assert_ne!(
+                from_file,
+                field_json(&GlobalConfig::default(), spec.key),
+                "{}: the file value must differ from the default",
+                spec.key
+            );
+
+            // Env over file.
+            let env_value = sample_env(spec.key);
+            let env = |k: &str| (k == spec.env).then(|| env_value.clone());
+            let errors = cfg.apply_env(profile, &env);
+            assert!(errors.is_empty(), "{}: {errors:?}", spec.key);
+            assert_eq!(cfg.source_of(spec.key), SettingSource::Env, "{}", spec.key);
+            let from_env = field_json(&cfg, spec.key);
+            assert_ne!(
+                from_env, from_file,
+                "{}: env must win over the file",
+                spec.key
+            );
+
+            // Flag over env.
+            let mut sources = std::mem::take(&mut cfg.sources);
+            apply_sample_flag(&mut cfg, spec.key, &mut sources);
+            cfg.sources = sources;
+            assert_eq!(cfg.source_of(spec.key), SettingSource::Flag, "{}", spec.key);
+            assert_ne!(
+                field_json(&cfg, spec.key),
+                from_env,
+                "{}: the flag must win over env",
+                spec.key
+            );
+        }
+    }
+
+    /// One bad section keeps its defaults; the others still apply.
+    #[test]
+    fn a_bad_section_does_not_reset_the_others() {
+        let table: toml::Table = toml::from_str(
+            "[dashboard]\nbind = \"localhost\"\n[security]\nallow_cross_project_writes = true\n[daemon]\nenabled = false\n",
+        )
+        .unwrap();
+        let (cfg, errors) = GlobalConfig::from_table_lenient(&table);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("[dashboard]"), "{errors:?}");
+        assert!(!cfg.daemon.enabled);
+        assert!(
+            cfg.effective_security(SecurityProfile::Local)
+                .allow_cross_project_writes
+        );
+        assert_eq!(cfg.dashboard, DashboardConfig::default());
+        assert_eq!(cfg.source_of("dashboard.bind"), SettingSource::Default);
+        assert_eq!(cfg.source_of("daemon.enabled"), SettingSource::File);
+    }
+
+    /// Every global setting has an environment variable and a row in the
+    /// user docs' reference table naming it.
+    #[test]
+    fn every_setting_is_in_the_docs_table() {
+        let docs = include_str!("../../../docs/users/configuration.md");
+        let mut seen = std::collections::HashSet::new();
+        for spec in GlobalConfig::settings() {
+            assert!(spec.env.starts_with("ENGRAMDB_"), "{}", spec.key);
+            assert!(seen.insert(spec.env), "{} is used twice", spec.env);
+            let row = format!("| `{}` | `{}` |", spec.key, spec.env);
+            assert!(
+                docs.contains(&row),
+                "docs/users/configuration.md lacks the row {row}"
+            );
+        }
+        // And the docs list no key that does not exist.
+        let keys: std::collections::HashSet<_> = GlobalConfig::settings().map(|s| s.key).collect();
+        for line in docs
+            .lines()
+            .filter(|l| l.starts_with("| `") && l.contains("| `ENGRAMDB_"))
+        {
+            let key = line.split('`').nth(1).unwrap();
+            if key.contains('.') {
+                assert!(keys.contains(key), "docs name an unknown setting {key}");
+            }
+        }
+    }
+
+    /// A TOML value for `key` that differs from its default.
+    fn sample_toml(key: &str, variant: u8) -> String {
+        let n = 100_000 + u64::from(variant);
+        match key {
+            "server.listen" | "server.allowed_hosts" | "server.allowed_origins" => {
+                format!("[\"file{variant}\"]")
+            }
+            "daemon.enabled"
+            | "daemon.use_for_cli"
+            | "server.keep_all_transcripts"
+            | "sync.shared"
+            | "sync.personal"
+            | "sync.global"
+            | "sync.groups"
+            | "sync.transcripts"
+            | "sync.usage"
+            | "sync.hook_stats"
+            | "sync.ledger"
+            | "sync.summaries" => "false".into(),
+            "server.local_daemon"
+            | "remote.keep_daemon_for_sync"
+            | "dashboard.allow_writes"
+            | "sync.enabled"
+            | "security.allow_cross_project_writes"
+            | "security.allow_all_projects_harvest"
+            | "security.allow_custom_model_repos" => "true".into(),
+            "server.default_port" | "dashboard.port" => "8001".into(),
+            "sync.keep_ops_days" => "7".into(),
+            "sync.transcripts_fetch" => "\"eager\"".into(),
+            "dashboard.bind" => "\"0.0.0.0\"".into(),
+            "daemon.socket_path"
+            | "remote.url"
+            | "remote.headers_file"
+            | "sync.device_label"
+            | "dashboard.public_origin" => format!("\"file{variant}\""),
+            _ => n.to_string(),
+        }
+    }
+
+    /// An environment value for `key` that differs from [`sample_toml`].
+    fn sample_env(key: &str) -> String {
+        match key {
+            "server.listen" | "server.allowed_hosts" | "server.allowed_origins" => {
+                "env1, env2".into()
+            }
+            "daemon.enabled"
+            | "daemon.use_for_cli"
+            | "server.keep_all_transcripts"
+            | "sync.shared"
+            | "sync.personal"
+            | "sync.global"
+            | "sync.groups"
+            | "sync.transcripts"
+            | "sync.usage"
+            | "sync.hook_stats"
+            | "sync.ledger"
+            | "sync.summaries" => "yes".into(),
+            "server.local_daemon"
+            | "remote.keep_daemon_for_sync"
+            | "dashboard.allow_writes"
+            | "sync.enabled"
+            | "security.allow_cross_project_writes"
+            | "security.allow_all_projects_harvest"
+            | "security.allow_custom_model_repos" => "off".into(),
+            "server.default_port" | "dashboard.port" => "8002".into(),
+            "sync.keep_ops_days" => "8".into(),
+            "sync.transcripts_fetch" => "lazy".into(),
+            "dashboard.bind" => "::1".into(),
+            "daemon.socket_path"
+            | "remote.url"
+            | "remote.headers_file"
+            | "sync.device_label"
+            | "dashboard.public_origin" => "env".into(),
+            _ => "200002".into(),
+        }
+    }
+
+    /// Apply a flag for `key` whose value differs from [`sample_env`].
+    fn apply_sample_flag(cfg: &mut GlobalConfig, key: &str, sources: &mut SettingSources) {
+        let (section, field) = key.split_once('.').unwrap();
+        // The flag layer deserializes from a one-field JSON object: its
+        // fields mirror the config struct's names.
+        let flag_value = match field_json(&GlobalConfig::default(), key) {
+            serde_json::Value::Bool(_) | serde_json::Value::Null
+                if matches!(sample_env(key).as_str(), "yes") =>
+            {
+                serde_json::json!(false)
+            }
+            _ => serde_json::from_str::<serde_json::Value>(&match key {
+                "server.listen" | "server.allowed_hosts" | "server.allowed_origins" => {
+                    "[\"flag\"]".to_string()
+                }
+                "server.local_daemon"
+                | "remote.keep_daemon_for_sync"
+                | "dashboard.allow_writes"
+                | "sync.enabled"
+                | "security.allow_cross_project_writes"
+                | "security.allow_all_projects_harvest"
+                | "security.allow_custom_model_repos" => "true".to_string(),
+                "server.default_port" | "dashboard.port" => "8003".to_string(),
+                "sync.keep_ops_days" => "9".to_string(),
+                "sync.transcripts_fetch" => "\"eager\"".to_string(),
+                "dashboard.bind" => "\"10.0.0.1\"".to_string(),
+                "daemon.socket_path"
+                | "remote.url"
+                | "remote.headers_file"
+                | "sync.device_label"
+                | "dashboard.public_origin" => "\"flag\"".to_string(),
+                _ => "300003".to_string(),
+            })
+            .unwrap(),
+        };
+        macro_rules! flag {
+            ($cfg:expr, $Over:ty) => {{
+                let mut over = serde_json::Map::new();
+                over.insert(field.to_string(), flag_value.clone());
+                let over: $Over = overrides_from_json(&over);
+                $cfg.apply_overrides(&over, sources);
+            }};
+        }
+        match section {
+            "daemon" => flag!(cfg.daemon, DaemonOverrides),
+            "security" => flag!(cfg.security, SecurityOverrides),
+            "server" => flag!(cfg.server, ServerOverrides),
+            "remote" => flag!(cfg.remote, RemoteOverrides),
+            "sync" => flag!(cfg.sync, SyncOverrides),
+            "dashboard" => flag!(cfg.dashboard, DashboardOverrides),
+            other => panic!("unknown section {other}"),
+        }
+    }
+
+    fn overrides_from_json<T: serde::de::DeserializeOwned>(
+        map: &serde_json::Map<String, serde_json::Value>,
+    ) -> T {
+        serde_json::from_value(serde_json::Value::Object(map.clone())).unwrap()
+    }
+
+    /// The value of `key` in `cfg`, as JSON.
+    fn field_json(cfg: &GlobalConfig, key: &str) -> serde_json::Value {
+        let (section, field) = key.split_once('.').unwrap();
+        let all = serde_json::to_value(cfg).unwrap();
+        all[section][field].clone()
+    }
     /// A project config's `[security]` still parses (an old config keeps
     /// loading) but grants nothing: it is kept as a raw table, reported by
     /// key, and never written back out.

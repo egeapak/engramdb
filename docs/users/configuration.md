@@ -2,23 +2,23 @@
 
 EngramDB reads per-project config from `<project>/.engramdb/config.toml`. Each section is optional — omit any section to take its defaults — and a section you write may be partial: every field you leave out keeps its default (`[embeddings].dimensions` defaults to the width of the `provider` you name). One exception remains: a weight sub-table you write (`[retrieval.scoring.with_query]` and its siblings) requires `relevance`, because the weights must sum to 1 and a default for the missing ones would break that sum. The full schema below lists every field.
 
-Two sections are the exception: `[daemon]` and `[security]` are read only from the **global** config file, `<global config dir>/config.toml` (Linux: `~/.config/engramdb/config.toml`; macOS: `~/Library/Application Support/engramdb/config.toml`; `$ENGRAMDB_CONFIG_DIR/config.toml` when that variable is set). The daemon is one process shared by every project, so its settings cannot come from a project. `[security]` decides what a project's agent may do outside that project, and a project config is committed with the repository, so a cloned repository must not be able to grant itself anything. The global file holds only these two sections; a missing file means the defaults. A project config that still has a `[daemon]` or `[security]` section loads, but EngramDB ignores the keys, warns once naming each one, and `engramdb doctor` reports them. A `[security]` key set to `true` in a project config grants nothing. See [daemon.md](./daemon.md#configuration) and [`[security]`](#security) below.
+Six sections are the exception: `[daemon]`, `[security]`, `[server]`, `[remote]`, `[sync]` and `[dashboard]` are read only from the **global** config file, `<global config dir>/config.toml` (Linux: `~/.config/engramdb/config.toml`; macOS: `~/Library/Application Support/engramdb/config.toml`; `$ENGRAMDB_CONFIG_DIR/config.toml` when that variable is set). The daemon is one process shared by every project, so its settings cannot come from a project. `[security]` decides what a project's agent may do outside that project, and a project config is committed with the repository, so a cloned repository must not be able to grant itself anything. `[server]`, `[remote]`, `[sync]` and `[dashboard]` belong to the network server, replication and the dashboard, which serve every project of the user. The global file holds only these six sections; a missing file means the defaults. Every key in them can also be set by an `ENGRAMDB_*` environment variable, and most by a flag: see [Global settings reference](#global-settings-reference). A project config that still has one of these sections loads, but EngramDB ignores the keys, warns once naming each one, and `engramdb doctor` reports them. A `[security]` key set to `true` in a project config grants nothing. See [daemon.md](./daemon.md#configuration) and [`[security]`](#security) below.
 
 ## Override precedence
 
 | Layer | Source |
 |-------|--------|
 | Built-in defaults | `crates/engram-types/src/config.rs` |
-| `config.toml` | `<project>/.engramdb/config.toml` — every section except `[daemon]` and `[security]` |
-| Global `config.toml` | `<global config dir>/config.toml` — `[daemon]` and `[security]` only |
-| Environment | See [Environment variables](#environment-variables) |
+| `config.toml` | `<project>/.engramdb/config.toml` — every section except the six global ones |
+| Global `config.toml` | `<global config dir>/config.toml` — `[daemon]`, `[security]`, `[server]`, `[remote]`, `[sync]` and `[dashboard]` only |
+| Environment | See [Environment variables](#environment-variables) and [Global settings reference](#global-settings-reference) |
 | CLI flag | `--embedding-backend`, `--socket`, etc. |
 
-Higher rows lose to lower rows.
+Higher rows lose to lower rows: a flag wins over an environment variable, which wins over the config file, which wins over the default.
 
 ## Full schema
 
-Every field with its default. All sections go in `<project>/.engramdb/config.toml`, except `[daemon]` and `[security]`, which go in the global config file:
+Every field with its default. All sections go in `<project>/.engramdb/config.toml`, except the six global sections (`[daemon]`, `[security]`, `[server]`, `[remote]`, `[sync]`, `[dashboard]`), which go in the global config file:
 
 ```toml
 [retrieval]
@@ -156,10 +156,58 @@ idle_timeout_secs = 900        # 15 min idle → daemon exits
 use_for_cli = true             # route model-needing CLI commands through a running daemon
 # socket_path = "/run/user/1000/engramdb/daemon.sock"   # optional override; the folder must be yours, mode 0700
 
-[security]                          # GLOBAL config file only
-allow_cross_project_writes = false  # allow MCP tools to write to (or link) a different registered project
-allow_all_projects_harvest = false  # allow MCP harvest tools to read other projects' transcripts
-allow_custom_model_repos = false    # allow [nli].model to name a repository that is not built in
+[security]                          # GLOBAL config file only. Unset = the process mode's default:
+allow_cross_project_writes = false  # allow MCP tools to write to (or link) a different registered project (serve --listen: true)
+allow_all_projects_harvest = false  # allow MCP harvest tools to read other projects' transcripts (serve --listen: true)
+allow_custom_model_repos = false    # allow [nli].model to name a repository that is not built in (every mode: false)
+
+# [server], [remote], [sync] and [dashboard]: GLOBAL config file only.
+[server]                       # the network server, `engramdb serve --listen`
+listen = []                    # addresses: "127.0.0.1:7443", "[::1]:7443", "tailscale0", "tailscale0:7443"
+default_port = 7443            # for an address without a port
+allowed_hosts = []             # host names accepted besides loopback and the bound addresses
+allowed_origins = []           # browser origins let through
+max_body_bytes = 16777216      # 16 MiB, MCP request body
+max_sync_body_bytes = 67108864 # 64 MiB, sync push batch
+max_blob_bytes = 67108864      # 64 MiB, compressed transcript blob
+mcp_session_keep_alive_secs = 1800
+max_concurrent_ingests = 2
+fan_in_max_stores = 1000
+keep_all_transcripts = true
+local_daemon = false           # also bind the daemon socket
+
+[remote]                       # the server this device replicates with
+# url = "https://memory.example.com"   # sync is on when this is set
+# headers_file = "~/.config/engramdb/remote-headers"   # proxy credentials, mode 0600
+pull_interval_secs = 60
+push_debounce_ms = 1000
+request_timeout_secs = 30
+keep_daemon_for_sync = false
+
+[sync]
+# enabled = true               # default: on exactly when [remote] url is set
+keep_ops_days = 30
+segment_bytes = 4194304        # 4 MiB
+# device_label = "work-laptop" # default: the host name
+shared = true                  # per store kind; all default true
+personal = true
+global = true
+groups = true
+transcripts = true
+usage = true
+hook_stats = true
+ledger = true
+summaries = true
+# transcripts_fetch = "lazy"   # "lazy" | "eager"; default lazy on a device, eager on the server
+# [sync.projects."0123456789abcdef"]   # config file only
+# enabled = true
+# shared = "replicate"                 # "replicate" | "git-only"
+
+[dashboard]
+# public_origin = "https://dash.example.com"   # when behind a reverse proxy
+bind = "127.0.0.1"
+# port = 7341                  # default: 7341, or a free port when taken; 0 = any free port
+allow_writes = false
 
 [title]
 strategy = "t5"                # "t5" (default) | "keyword" | "none"
@@ -271,6 +319,8 @@ staleness_max_bytes = 8388608       # 8 MiB budget for the "content" tier's hash
 
   `allow_custom_model_repos` (default **`false`**) lets `[nli].model` name a repository that is not built in (see `[nli]` above).
 
+  **Defaults by mode.** A switch you do not set takes the default of the process mode. In every local process (stdio MCP sessions, CLI runs and the daemon, also on a server host) all three default to `false`. In a `serve --listen` process `allow_cross_project_writes` and `allow_all_projects_harvest` default to `true`, because its `/mcp` endpoint has no own project; `allow_custom_model_repos` stays `false`. A value you set wins in both modes. Only in a `serve --listen` process do the `ENGRAMDB_SECURITY_*` variables and the `serve --allow-*` flags apply; elsewhere `[security]` comes from the global file alone. `engramdb doctor` prints each switch's value in force and where it came from (default, config file, environment, flag).
+
   **Upgrading:** cross-project MCP writes used to be allowed by default and were read from the session's own project config. They now stop until you set `allow_cross_project_writes = true` in the global file. The refusal message names that file.
 
 ## Environment variables
@@ -300,7 +350,63 @@ staleness_max_bytes = 8388608       # 8 MiB budget for the "content" tier's hash
 | `XDG_RUNTIME_DIR` | On Linux, the daemon folder is `$XDG_RUNTIME_DIR/engramdb` when this is set. |
 | `RUST_LOG` | Standard `tracing` filter (e.g. `RUST_LOG=engramdb=debug`). |
 
+Every key of the six global sections also has a variable, `ENGRAMDB_<SECTION>_<KEY>`; they are listed in the [Global settings reference](#global-settings-reference).
+
 Variables read only by benches and examples are not listed.
+
+## Global settings reference
+
+Every key of the global sections, its environment variable and its flag. Precedence: flag > environment variable > global config file > default. Lists in a variable are comma-separated; booleans take `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`; an empty value clears an optional setting, except an optional switch (`[security]`, `sync.enabled`), where it is an error. A variable whose value does not parse is ignored with a warning, `engramdb doctor` reports it as a failure, and `serve --listen` and `dashboard` refuse to start. `[sync.projects."<id>"]` tables are config-file only.
+
+- `ENGRAMDB_SECURITY_*` and the `serve --allow-*` flags apply only in a `serve --listen` process.
+- A daemon that EngramDB starts for you does not inherit `ENGRAMDB_REMOTE_*`, `ENGRAMDB_SYNC_*`, `ENGRAMDB_DAEMON_ENABLED`, `ENGRAMDB_DAEMON_IDLE_TIMEOUT_SECS` or `ENGRAMDB_DAEMON_USE_FOR_CLI`: it reads those settings from the global config file only, because it serves every session and one session's value must not decide them for the others. A daemon you start yourself with `engramdb daemon run` keeps its environment.
+- The `[remote]` and `[sync]` flags belong to commands that later releases add (`remote attach`, `sync`); today these settings come from the file and the environment.
+
+| Key | Environment variable | Flag | Default |
+|-----|----------------------|------|---------|
+| `daemon.enabled` | `ENGRAMDB_DAEMON_ENABLED` | — | `true` |
+| `daemon.idle_timeout_secs` | `ENGRAMDB_DAEMON_IDLE_TIMEOUT_SECS` | `daemon run --idle-timeout` | `900` |
+| `daemon.socket_path` | `ENGRAMDB_DAEMON_SOCKET` | `daemon --socket` | per-user default |
+| `daemon.use_for_cli` | `ENGRAMDB_DAEMON_USE_FOR_CLI` | — (`--in-process` forces in-process) | `true` |
+| `security.allow_cross_project_writes` | `ENGRAMDB_SECURITY_ALLOW_CROSS_PROJECT_WRITES` | `serve --allow-cross-project-writes` | by mode: see [`[security]`](#security) |
+| `security.allow_all_projects_harvest` | `ENGRAMDB_SECURITY_ALLOW_ALL_PROJECTS_HARVEST` | `serve --allow-all-projects-harvest` | by mode: see [`[security]`](#security) |
+| `security.allow_custom_model_repos` | `ENGRAMDB_SECURITY_ALLOW_CUSTOM_MODEL_REPOS` | `serve --allow-custom-model-repos` | by mode: see [`[security]`](#security) |
+| `server.listen` | `ENGRAMDB_SERVER_LISTEN` | `serve --listen` | empty |
+| `server.default_port` | `ENGRAMDB_SERVER_DEFAULT_PORT` | `serve --default-port` | `7443` |
+| `server.allowed_hosts` | `ENGRAMDB_SERVER_ALLOWED_HOSTS` | `serve --allowed-host` | empty |
+| `server.allowed_origins` | `ENGRAMDB_SERVER_ALLOWED_ORIGINS` | `serve --allowed-origin` | empty |
+| `server.max_body_bytes` | `ENGRAMDB_SERVER_MAX_BODY_BYTES` | `serve --max-body-bytes` | 16 MiB |
+| `server.max_sync_body_bytes` | `ENGRAMDB_SERVER_MAX_SYNC_BODY_BYTES` | `serve --max-sync-body-bytes` | 64 MiB |
+| `server.max_blob_bytes` | `ENGRAMDB_SERVER_MAX_BLOB_BYTES` | `serve --max-blob-bytes` | 64 MiB |
+| `server.mcp_session_keep_alive_secs` | `ENGRAMDB_SERVER_MCP_SESSION_KEEP_ALIVE_SECS` | `serve --mcp-session-keep-alive-secs` | `1800` |
+| `server.max_concurrent_ingests` | `ENGRAMDB_SERVER_MAX_CONCURRENT_INGESTS` | `serve --max-concurrent-ingests` | `2` |
+| `server.fan_in_max_stores` | `ENGRAMDB_SERVER_FAN_IN_MAX_STORES` | `serve --fan-in-max-stores` | `1000` |
+| `server.keep_all_transcripts` | `ENGRAMDB_SERVER_KEEP_ALL_TRANSCRIPTS` | `serve --keep-all-transcripts` | `true` |
+| `server.local_daemon` | `ENGRAMDB_SERVER_LOCAL_DAEMON` | `serve --local-daemon` | `false` |
+| `remote.url` | `ENGRAMDB_REMOTE_URL` | `remote attach <url>, sync --url` | unset |
+| `remote.headers_file` | `ENGRAMDB_REMOTE_HEADERS_FILE` | `--headers-file` | unset |
+| `remote.pull_interval_secs` | `ENGRAMDB_REMOTE_PULL_INTERVAL_SECS` | `--pull-interval-secs` | `60` |
+| `remote.push_debounce_ms` | `ENGRAMDB_REMOTE_PUSH_DEBOUNCE_MS` | `--push-debounce-ms` | `1000` |
+| `remote.request_timeout_secs` | `ENGRAMDB_REMOTE_REQUEST_TIMEOUT_SECS` | `--request-timeout-secs` | `30` |
+| `remote.keep_daemon_for_sync` | `ENGRAMDB_REMOTE_KEEP_DAEMON_FOR_SYNC` | `daemon run --keep-for-sync` | `false` |
+| `sync.enabled` | `ENGRAMDB_SYNC_ENABLED` | `--sync / --no-sync` | on when `remote.url` is set |
+| `sync.keep_ops_days` | `ENGRAMDB_SYNC_KEEP_OPS_DAYS` | `--keep-ops-days` | `30` |
+| `sync.segment_bytes` | `ENGRAMDB_SYNC_SEGMENT_BYTES` | `--segment-bytes` | 4 MiB |
+| `sync.device_label` | `ENGRAMDB_SYNC_DEVICE_LABEL` | `--device-label` | host name |
+| `sync.shared` | `ENGRAMDB_SYNC_SHARED` | `--sync-kinds` | `true` |
+| `sync.personal` | `ENGRAMDB_SYNC_PERSONAL` | `--sync-kinds` | `true` |
+| `sync.global` | `ENGRAMDB_SYNC_GLOBAL` | `--sync-kinds` | `true` |
+| `sync.groups` | `ENGRAMDB_SYNC_GROUPS` | `--sync-kinds` | `true` |
+| `sync.transcripts` | `ENGRAMDB_SYNC_TRANSCRIPTS` | `--sync-kinds` | `true` |
+| `sync.usage` | `ENGRAMDB_SYNC_USAGE` | `--sync-kinds` | `true` |
+| `sync.hook_stats` | `ENGRAMDB_SYNC_HOOK_STATS` | `--sync-kinds` | `true` |
+| `sync.ledger` | `ENGRAMDB_SYNC_LEDGER` | `--sync-kinds` | `true` |
+| `sync.summaries` | `ENGRAMDB_SYNC_SUMMARIES` | `--sync-kinds` | `true` |
+| `sync.transcripts_fetch` | `ENGRAMDB_SYNC_TRANSCRIPTS_FETCH` | `--transcripts-fetch` | lazy (server: eager) |
+| `dashboard.public_origin` | `ENGRAMDB_DASHBOARD_PUBLIC_ORIGIN` | `dashboard --public-origin` | unset |
+| `dashboard.bind` | `ENGRAMDB_DASHBOARD_BIND` | `dashboard --bind` | 127.0.0.1 |
+| `dashboard.port` | `ENGRAMDB_DASHBOARD_PORT` | `dashboard --port` | 7341, or a free port |
+| `dashboard.allow_writes` | `ENGRAMDB_DASHBOARD_ALLOW_WRITES` | `dashboard --allow-writes` | `false` |
 
 ## Links and usage in scoring
 

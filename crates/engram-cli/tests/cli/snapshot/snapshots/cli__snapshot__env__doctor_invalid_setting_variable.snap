@@ -1,0 +1,237 @@
+---
+source: crates/engram-cli/tests/cli/snapshot/env.rs
+expression: "f.run_with_env(&[\"doctor\"], &[(\"ENGRAMDB_SERVER_DEFAULT_PORT\", \"99999\")])"
+---
+$ engramdb --no-maintenance --dir [PROJECT] doctor
+exit: 1
+--- stdout ---
+{
+  "sections": [
+    {
+      "name": "Project",
+      "checks": [
+        {
+          "name": "Store initialized",
+          "passed": true,
+          "message": ".engramdb/ exists",
+          "details": [
+            "path: [PROJECT]/.engramdb"
+          ]
+        },
+        {
+          "name": "Store health",
+          "passed": true,
+          "message": "healthy",
+          "details": [
+            "indexed: 0",
+            "on disk: 0"
+          ]
+        },
+        {
+          "name": "Manifest stats",
+          "passed": true,
+          "message": "memory_count 0 matches index"
+        },
+        {
+          "name": "Chunk index integrity",
+          "passed": true,
+          "message": "0 chunk memory_ids, no orphans"
+        },
+        {
+          "name": "Config file",
+          "passed": true,
+          "message": ".engramdb/config.toml valid"
+        },
+        {
+          "name": "MCP server configuration",
+          "passed": true,
+          "message": ".mcp.json not found",
+          "suggestion": "Add engramdb to .mcp.json, or install the Claude Code plugin",
+          "status": "warn"
+        },
+        {
+          "name": "Write lock",
+          "passed": true,
+          "message": "no active writer"
+        },
+        {
+          "name": "Project .gitignore",
+          "passed": true,
+          "message": "no .gitignore file",
+          "status": "info"
+        },
+        {
+          "name": "Project disk usage",
+          "passed": true,
+          "message": "[SIZE]",
+          "details": [
+            "shared: 0 B (0 memories)",
+            "personal: 0 B (0 memories)",
+            "index: [SIZE]"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Projects",
+      "checks": [
+        {
+          "name": "Registered projects",
+          "passed": true,
+          "message": "1 registered",
+          "details": [
+            "registered: 1",
+            "reachable: 1"
+          ]
+        },
+        {
+          "name": "Project hierarchy",
+          "passed": true,
+          "message": "healthy"
+        }
+      ]
+    },
+    {
+      "name": "Global settings & models",
+      "checks": [
+        {
+          "name": "Binary on PATH",
+          "passed": true,
+          "message": "not found",
+          "suggestion": "Install with `brew install engramdb`",
+          "status": "warn"
+        },
+        {
+          "name": "Global gitignore",
+          "passed": true,
+          "message": ".engramdb not in global excludes",
+          "suggestion": "Add .engramdb to [HOME]/config/git/ignore to ignore it in all repositories",
+          "status": "info"
+        },
+        {
+          "name": "Claude Code plugin",
+          "passed": true,
+          "message": "not found",
+          "suggestion": "Install in Claude Code with `/plugin marketplace add egeapak/engramdb`, then `/plugin install engram@engramdb`",
+          "status": "warn"
+        },
+        {
+          "name": "Hook configuration",
+          "passed": true,
+          "message": "not configured",
+          "suggestion": "Install the Claude Code plugin to configure hooks automatically",
+          "status": "warn"
+        },
+        {
+          "name": "Auto-maintenance",
+          "passed": true,
+          "message": "disabled",
+          "status": "info"
+        },
+        {
+          "name": "Global settings",
+          "passed": false,
+          "message": "1 invalid ENGRAMDB_* setting variable(s)",
+          "suggestion": "Fix or unset the variables listed; each one is ignored until it parses",
+          "details": [
+            "security.allow_cross_project_writes = false (default)",
+            "security.allow_all_projects_harvest = false (default)",
+            "security.allow_custom_model_repos = false (default)",
+            "invalid: ENGRAMDB_SERVER_DEFAULT_PORT=\"99999\" is not valid for server.default_port: expected a whole number from 0 to 65535"
+          ]
+        },
+        {
+          "name": "Embedding daemon",
+          "passed": true,
+          "message": "disabled in the global config (models load in-process per MCP)",
+          "details": [
+            "socket: [RUNTIME]/d.sock",
+            "config: [CONFIG]/config.toml (enabled=false, idle_timeout_secs=900)"
+          ],
+          "status": "info"
+        }
+      ],
+      "subsections": [
+        {
+          "name": "Embeddings",
+          "checks": [
+            {
+              "name": "Embedding backend",
+              "passed": true,
+              "message": "auto (model: onnx)"
+            },
+            {
+              "name": "Embedding model identity",
+              "passed": true,
+              "message": "untracked (legacy store); current model onnx/all-MiniLM-L12-v2-u8",
+              "suggestion": "run `engramdb reindex --embeddings-only` to re-embed and stamp the store",
+              "status": "warn"
+            },
+            {
+              "name": "Embedding model cache",
+              "passed": true,
+              "message": "not cached",
+              "suggestion": "Run `engramdb init` to download the embedding model",
+              "status": "warn"
+            },
+            {
+              "name": "Ollama connectivity",
+              "passed": true,
+              "message": "unreachable (not configured as backend)"
+            }
+          ]
+        },
+        {
+          "name": "Models",
+          "checks": [
+            {
+              "name": "Embedding model",
+              "passed": true,
+              "message": "onnx/all-MiniLM-L12-v2-u8 (384d)",
+              "details": [
+                "Local bi-encoder; embeds memories and queries into vectors so search can rank by semantic similarity."
+              ],
+              "status": "info"
+            },
+            {
+              "name": "Title generation",
+              "passed": true,
+              "message": "keyword (RAKE)",
+              "details": [
+                "In-process RAKE keyword extraction; no model is loaded."
+              ],
+              "status": "info"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Stats",
+      "checks": [
+        {
+          "name": "Global disk usage",
+          "passed": true,
+          "message": "[SIZE]",
+          "details": [
+            "projects: [SIZE] (1 registered)",
+            "models: no cached models"
+          ]
+        }
+      ]
+    }
+  ],
+  "all_passed": false,
+  "store_check": {
+    "indexed": 0,
+    "on_disk": 0,
+    "stale_entries": [],
+    "orphaned_files": [],
+    "drifted_entries": [],
+    "undetermined": [],
+    "unparseable": [],
+    "healthy": true
+  }
+}
+--- stderr ---
+Error: environment check found failing checks

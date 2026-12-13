@@ -54,7 +54,7 @@ pub async fn check_daemon() -> EnvironmentCheck {
         ),
     ];
     if let Err(e) = config.validate() {
-        details.push(format!("invalid global [daemon] value: {e}"));
+        details.push(format!("invalid global config value: {e}"));
     }
 
     if !config.daemon.enabled {
