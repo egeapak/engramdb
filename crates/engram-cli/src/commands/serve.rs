@@ -11,10 +11,19 @@ pub async fn run_serve(
     dir: &Path,
     transport: &str,
     port: Option<u16>,
+    server: &crate::server_args::ServeServerArgs,
     embedding_backend: Option<EmbeddingBackend>,
     formatter: &OutputFormatter,
 ) -> Result<()> {
     let dir = dir.to_path_buf();
+
+    if transport == "stdio" && !server.is_empty() {
+        anyhow::bail!(
+            "{} only apply to the network server (`engramdb serve --listen`), not to a \
+             stdio session",
+            server.given().join(", ")
+        );
+    }
 
     match transport {
         "stdio" => {

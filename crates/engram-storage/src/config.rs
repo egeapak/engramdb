@@ -14,10 +14,69 @@
 //! keys are ignored and reported once per path.
 
 use super::error::Result;
+use engram_types::config::{SecurityOverrides, SecurityProfile, SettingError};
 use engram_types::{EngramConfig, GlobalConfig};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+/// The process's [`SecurityProfile`]: `Local` unless `serve --listen` set
+/// `Server` at start.
+static PROFILE: AtomicU8 = AtomicU8::new(0);
+
+/// Set the process's security profile. `serve --listen` calls this with
+/// [`SecurityProfile::Server`] before it loads any config; every other
+/// process keeps the default, [`SecurityProfile::Local`].
+pub fn set_security_profile(profile: SecurityProfile) {
+    let v = match profile {
+        SecurityProfile::Local => 0,
+        SecurityProfile::Server => 1,
+    };
+    PROFILE.store(v, Ordering::SeqCst);
+}
+
+/// The process's security profile (see [`set_security_profile`]).
+pub fn security_profile() -> SecurityProfile {
+    match PROFILE.load(Ordering::SeqCst) {
+        1 => SecurityProfile::Server,
+        _ => SecurityProfile::Local,
+    }
+}
+
+/// The `[security]` flags of this process (`serve --listen`), applied over
+/// the file and the environment by every global-config load.
+static SECURITY_FLAGS: Mutex<Option<SecurityOverrides>> = Mutex::new(None);
+
+/// Record the `[security]` flags given to `serve --listen`. They apply only
+/// while the process profile is [`SecurityProfile::Server`], like
+/// `ENGRAMDB_SECURITY_*`. The `[security]` gates are read afresh on each
+/// call, so the flags are kept for the process rather than passed down.
+pub fn set_security_flags(flags: SecurityOverrides) {
+    *SECURITY_FLAGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(flags);
+}
+
+/// Apply the environment and, in a server process, the security flags.
+/// Returns the invalid variables.
+fn apply_process_layers(config: &mut GlobalConfig, profile: SecurityProfile) -> Vec<SettingError> {
+    let errors = config.apply_env(profile, &process_env);
+    if profile == SecurityProfile::Server {
+        let flags = SECURITY_FLAGS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(flags) = flags {
+            config.security.apply_overrides(&flags, &mut config.sources);
+        }
+    }
+    errors
+}
+
+/// Look a variable up in this process's environment. A variable whose value
+/// is not valid Unicode counts as unset.
+pub fn process_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
 
 /// Load configuration from config.toml, or return defaults if file doesn't exist
 ///
@@ -34,6 +93,9 @@ pub async fn load_config(config_path: &Path) -> Result<EngramConfig> {
     let config: EngramConfig = toml::from_str(&content)?;
     warn_legacy_daemon_keys(config_path, &config);
     warn_legacy_security_keys(config_path, &config);
+    if let Some(message) = legacy_global_message(config_path, &config) {
+        warn_once(config_path, WarnKind::LegacyGlobal, &message);
+    }
     if let Some(message) = retired_keys_message(config_path, &config) {
         warn_once(config_path, WarnKind::RetiredKeys, &message);
     }
@@ -143,6 +205,27 @@ pub fn legacy_security_message(config_path: &Path, config: &EngramConfig) -> Opt
     ))
 }
 
+/// The message for a project config that sets `[server]`, `[remote]`,
+/// `[sync]` or `[dashboard]` keys, or `None` when it sets none. Shared by the
+/// loader's warning and `doctor`.
+pub fn legacy_global_message(config_path: &Path, config: &EngramConfig) -> Option<String> {
+    let mut keys = config.legacy_global_keys();
+    if keys.is_empty() {
+        return None;
+    }
+    keys.sort();
+    let global = crate::paths::global_config_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "the global config file".to_string());
+    Some(format!(
+        "{} sets {}, which is ignored: [server], [remote], [sync] and [dashboard] are \
+         read only from the global config {global}, ENGRAMDB_* environment variables \
+         and flags — move the keys there and delete them from the project config",
+        config_path.display(),
+        keys.join(", ")
+    ))
+}
+
 /// The message for a config that still sets retired keys (see
 /// [`EngramConfig::retired_keys`]), or `None` when it sets none. Shared by the
 /// loader's warning and `doctor`.
@@ -201,15 +284,16 @@ pub async fn load_global_config(config_path: &Path) -> Result<GlobalConfig> {
             config_path,
             WarnKind::UnknownGlobalKeys,
             &format!(
-                "global config file {} sets [{}], which is ignored: only [daemon] and \
-                 [security] are read from the global config — model settings stay in each project's \
-                 .engramdb/config.toml",
+                "global config file {} sets [{}], which is ignored: only [daemon], \
+                 [security], [server], [remote], [sync] and [dashboard] are read from the \
+                 global config — model settings stay in each project's .engramdb/config.toml",
                 config_path.display(),
                 unknown.join("], [")
             ),
         );
     }
-    let config: GlobalConfig = table.try_into()?;
+    let mut config: GlobalConfig = table.clone().try_into()?;
+    config.record_file_sources(&table);
     if let Err(e) = config.validate() {
         warn_once(
             config_path,
@@ -224,14 +308,60 @@ pub async fn load_global_config(config_path: &Path) -> Result<GlobalConfig> {
     Ok(config)
 }
 
-/// Load the global config from [`crate::paths::global_config_path`], falling
-/// back to defaults on ANY failure — loudly, once per path per process.
+/// Load the global settings: the global config file, then the process's
+/// `ENGRAMDB_*` environment variables (`[security]`'s only when `profile`
+/// is [`SecurityProfile::Server`]). Flags are the caller's layer: apply
+/// them with each section's `apply_overrides`.
+///
+/// Strict: an unreadable file or an invalid variable is an error, naming
+/// every invalid variable. Use it where a bad setting should stop the
+/// command (`serve --listen`, `dashboard`); paths that must never fail on
+/// config use [`load_global_config_or_default`].
+pub async fn load_global_settings(profile: SecurityProfile) -> Result<GlobalConfig> {
+    let config_path = crate::paths::global_config_path()?;
+    let mut config = load_global_config(&config_path).await?;
+    let errors = apply_process_layers(&mut config, profile);
+    if !errors.is_empty() {
+        return Err(super::error::StorageError::Validation(
+            settings_errors_message(&errors),
+        ));
+    }
+    Ok(config)
+}
+
+/// One message for every invalid setting variable.
+pub fn settings_errors_message(errors: &[SettingError]) -> String {
+    errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Load the global config from [`crate::paths::global_config_path`] and
+/// apply the process's environment variables for the process's
+/// [`security_profile`], falling back to defaults on ANY file failure —
+/// loudly, once per path per process. An invalid variable is skipped with a
+/// warning (once per variable), and the others still apply.
 ///
 /// This is what every `[daemon]` and `[security]` read goes through: the client resolve path,
 /// the MCP heartbeat, `daemon run/status/stop/restart`, `doctor` and
 /// `stats --daemon`. Daemon failures must never break an operation, so a bad
 /// file means defaults, not an error.
 pub async fn load_global_config_or_default() -> GlobalConfig {
+    let mut config = load_global_file_or_default().await;
+    for error in apply_process_layers(&mut config, security_profile()) {
+        warn_once(
+            Path::new(error.env),
+            WarnKind::InvalidEnv,
+            &format!("ignoring {error}"),
+        );
+    }
+    config
+}
+
+/// The global config file alone, defaults on any failure (warned once).
+async fn load_global_file_or_default() -> GlobalConfig {
     let config_path = match crate::paths::global_config_path() {
         Ok(p) => p,
         Err(e) => {
@@ -256,6 +386,30 @@ pub async fn load_global_config_or_default() -> GlobalConfig {
     }
 }
 
+/// Synchronous counterpart of [`load_global_config_or_default`], for the
+/// callers that are not async (the model policy). Same layers and the same
+/// warnings.
+pub fn load_global_config_or_default_sync() -> GlobalConfig {
+    let mut config = crate::paths::global_config_path()
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| {
+            let table: toml::Table = toml::from_str(&text).ok()?;
+            let mut config: GlobalConfig = table.clone().try_into().ok()?;
+            config.record_file_sources(&table);
+            Some(config)
+        })
+        .unwrap_or_default();
+    for error in apply_process_layers(&mut config, security_profile()) {
+        warn_once(
+            Path::new(error.env),
+            WarnKind::InvalidEnv,
+            &format!("ignoring {error}"),
+        );
+    }
+    config
+}
+
 /// Which config problem a warning is about. Part of the dedup key, so one
 /// path can carry more than one distinct warning (an invalid value *and* a
 /// leftover `[daemon]` table are two problems, and the second must not be
@@ -266,6 +420,8 @@ enum WarnKind {
     Unreadable,
     LegacyDaemon,
     LegacySecurity,
+    LegacyGlobal,
+    InvalidEnv,
     RetiredKeys,
     Embeddings,
     UnknownGlobalKeys,
@@ -499,6 +655,44 @@ enabled = false
         assert!(log.iter().any(|m| m.contains("no longer read")), "{log:?}");
     }
 
+    /// A project config's `[server]` / `[remote]` / `[sync]` /
+    /// `[dashboard]` are named in a warning, never read.
+    #[test]
+    fn legacy_global_message_names_each_key() {
+        let cfg: EngramConfig =
+            toml::from_str("[server]\nlisten = [\"0.0.0.0\"]\n[sync]\n[dashboard]\nport = 1\n")
+                .unwrap();
+        let msg = legacy_global_message(Path::new("/p/.engramdb/config.toml"), &cfg).unwrap();
+        assert!(msg.contains("server.listen"), "{msg}");
+        assert!(msg.contains("dashboard.port"), "{msg}");
+        assert!(
+            msg.contains("sync,") || msg.ends_with("sync") || msg.contains(" sync"),
+            "{msg}"
+        );
+        assert!(legacy_global_message(Path::new("/p"), &EngramConfig::default()).is_none());
+    }
+
+    /// The new sections are known to the global file.
+    #[tokio::test]
+    async fn server_sections_are_known_global_sections() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        tokio::fs::write(
+            &path,
+            "[server]\nlisten = [\"tailscale0\"]\n[remote]\n[sync]\n[dashboard]\nport = 9000\n",
+        )
+        .await
+        .unwrap();
+        let cfg = load_global_config(&path).await.unwrap();
+        assert_eq!(cfg.server.listen, ["tailscale0"]);
+        assert_eq!(cfg.dashboard.port, Some(9000));
+        let log = emitted().lock().unwrap().clone();
+        assert!(
+            !log.iter().any(|m| m.contains(&path.display().to_string())),
+            "{log:?}"
+        );
+    }
+
     /// `[security]` in the global file is read, and is not reported as an
     /// unknown section.
     #[tokio::test]
@@ -509,8 +703,13 @@ enabled = false
             .await
             .unwrap();
         let cfg = load_global_config(&path).await.unwrap();
-        assert!(cfg.security.allow_all_projects_harvest);
-        assert!(!cfg.security.allow_cross_project_writes);
+        let eff = cfg.effective_security(SecurityProfile::Local);
+        assert!(eff.allow_all_projects_harvest);
+        assert!(!eff.allow_cross_project_writes);
+        assert_eq!(
+            cfg.source_of("security.allow_all_projects_harvest"),
+            engram_types::SettingSource::File
+        );
         let log = emitted().lock().unwrap().clone();
         assert!(
             !log.iter().any(|m| m.contains(&path.display().to_string())),

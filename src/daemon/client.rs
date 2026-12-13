@@ -685,11 +685,20 @@ const DAEMON_ENV_KEEP: &[&str] = &[
 /// resolves through.
 const DAEMON_ENV_KEEP_PREFIXES: &[&str] = &["ENGRAMDB_", "LC_", "XDG_"];
 
+/// Prefixes of `ENGRAMDB_*` variables a spawned daemon does not inherit,
+/// even though [`DAEMON_ENV_KEEP_PREFIXES`] keeps `ENGRAMDB_`: one session's
+/// sync settings must not become the daemon's for every session.
+pub(crate) const DAEMON_ENV_DROP_PREFIXES: &[&str] = &["ENGRAMDB_REMOTE_", "ENGRAMDB_SYNC_"];
+
 /// The environment a spawned daemon starts with: the entries of `vars` that
 /// [`DAEMON_ENV_KEEP`] or [`DAEMON_ENV_KEEP_PREFIXES`] name.
 ///
 /// `ENGRAMDB_IN_PROCESS` is dropped: it is one session's opt-out from the
-/// daemon, not a setting of the daemon. A relative value of a
+/// daemon, not a setting of the daemon. So are `ENGRAMDB_REMOTE_*` and
+/// `ENGRAMDB_SYNC_*` ([`DAEMON_ENV_DROP_PREFIXES`]): the daemon outlives the
+/// session that spawned it and runs the sync loop for every session, so it
+/// reads `[remote]` and `[sync]` from the global config file only. A daemon
+/// started by hand with `engramdb daemon run` keeps its own environment. A relative value of a
 /// [`DAEMON_ENV_PATHS`] variable is made absolute. A session that has such a
 /// relative value then differs from the daemon in `HOOK_ENV_KEYS` and runs
 /// its hooks in-process, which is the safe side.
@@ -703,6 +712,9 @@ fn daemon_env(
             };
             let upper = name.to_ascii_uppercase();
             upper != "ENGRAMDB_IN_PROCESS"
+                && !DAEMON_ENV_DROP_PREFIXES
+                    .iter()
+                    .any(|p| upper.starts_with(p))
                 && (DAEMON_ENV_KEEP.contains(&upper.as_str())
                     || DAEMON_ENV_KEEP_PREFIXES
                         .iter()
@@ -866,6 +878,18 @@ mod spawn_tests {
                 "https_proxy"
             ]
         );
+    }
+
+    /// Every global setting's variable reaches a spawned daemon, except the
+    /// `[remote]` / `[sync]` ones, which are deliberately dropped (the
+    /// daemon reads those from the global file only).
+    #[test]
+    fn spawned_daemon_keeps_every_setting_variable_but_remote_and_sync() {
+        for spec in crate::types::GlobalConfig::settings() {
+            let kept = !names(&[(spec.env, "x")]).is_empty();
+            let dropped = spec.key.starts_with("remote.") || spec.key.starts_with("sync.");
+            assert_eq!(kept, !dropped, "{} ({})", spec.env, spec.key);
+        }
     }
 
     /// A process started from the spawn command sees the allowlist and

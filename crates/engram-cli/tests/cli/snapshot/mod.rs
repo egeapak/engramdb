@@ -260,6 +260,18 @@ impl Fixture {
         self.finish(cmd, &all, None)
     }
 
+    /// Like [`Fixture::run`], but with extra environment variables — for the
+    /// `ENGRAMDB_*` global settings, whose invalid values are snapshotted.
+    pub fn run_with_env(&self, args: &[&str], env: &[(&str, &str)]) -> String {
+        let mut all = vec!["--no-maintenance", "--dir", self.path().to_str().unwrap()];
+        all.extend_from_slice(args);
+        let mut cmd = self.base();
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        self.finish(cmd, &all, None)
+    }
+
     /// Write an executable `#!/bin/sh` script and return its path.
     ///
     /// This is how an `$EDITOR` is faked: the real flows just spawn a command

@@ -83,6 +83,11 @@ pub const HOOK_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 /// been started without it. Cost: such a session pays the in-process hook
 /// latency (about 28.9 vs 18.9 ms p50 for `pre-tool-use`) while the daemon's
 /// values differ.
+///
+/// `ENGRAMDB_SYNC_ENABLED` and `ENGRAMDB_REMOTE_URL` decide whether a hook's
+/// writes (SessionEnd's demotion) produce sync operations. A spawned daemon
+/// never inherits them (`client::DAEMON_ENV_DROP_PREFIXES`), so a session
+/// that sets either runs its hooks in-process.
 pub const HOOK_ENV_KEYS: &[&str] = &[
     "ENGRAMDB_DATA_DIR",
     "ENGRAMDB_CONFIG_DIR",
@@ -92,6 +97,8 @@ pub const HOOK_ENV_KEYS: &[&str] = &[
     "ENGRAMDB_EMBEDDING_BACKEND",
     "ENGRAMDB_DISABLE_AUTO_MAINTENANCE",
     "ENGRAMDB_AUTO_MAINTENANCE_INTERVAL_SECS",
+    "ENGRAMDB_SYNC_ENABLED",
+    "ENGRAMDB_REMOTE_URL",
     "CLAUDE_CONFIG_DIR",
     "HOME",
     "XDG_DATA_HOME",

@@ -23,6 +23,7 @@ mod memory;
 pub mod normalize;
 mod project_list_grouping;
 mod provenance;
+pub mod settings;
 mod title_strategy;
 
 // Re-export all public types
@@ -45,4 +46,8 @@ pub use memory::{default_decay, Memory, MemoryType, MemoryUpdate, Status, Visibi
 pub use normalize::{normalize, normalize_counts, normalize_set, KeywordStems, NORMALIZER_STAMP};
 pub use project_list_grouping::ProjectListGrouping;
 pub use provenance::{Provenance, ProvenanceSource};
+pub use settings::{
+    DashboardConfig, EffectiveSecurity, RemoteConfig, SecurityConfig, SecurityProfile,
+    ServerConfig, SettingSource, SyncConfig,
+};
 pub use title_strategy::TitleStrategy;
