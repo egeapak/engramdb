@@ -77,15 +77,10 @@ pub fn custom_repos_allowed() -> bool {
 /// A synchronous read: the callers (`model_demands`, the model loaders) are
 /// not async, and the file is a few lines.
 fn read_opt_in() -> bool {
-    let Ok(path) = crate::storage::paths::global_config_path() else {
-        return false;
-    };
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    toml::from_str::<crate::types::GlobalConfig>(&content)
-        .map(|c| c.security.allow_custom_model_repos)
-        .unwrap_or(false)
+    let profile = crate::storage::config::security_profile();
+    crate::storage::config::load_global_config_or_default_sync()
+        .effective_security(profile)
+        .allow_custom_model_repos
 }
 
 #[cfg(test)]

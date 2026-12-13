@@ -32,5 +32,14 @@ test-group = "ml-models"
 fail-fast = false
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# `eval_titles_are_pinned` runs T5 over 10 memories. Under the Coverage
+# job's instrumentation it takes 106-129 s on most runners and over 300 s on
+# some (2026-12-13: PRs #201, #202 and #204 timed out with no T5 change, while
+# #203 and #205 passed). It gets 10 periods (600 s) instead of 5, so a slow
+# runner does not fail the gate. It still runs in full everywhere.
+[[profile.ci.overrides]]
+filter = "package(engram-models) & test(=title::t5::tests::eval_titles_are_pinned)"
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 [profile.ci.junit]
 path = "junit.xml"
