@@ -52,7 +52,7 @@
 //!   renamed into place before anything is deleted. On a device that pushes
 //!   to a server ([`OplogOptions::keep_unacked_local`]), its own memory ops
 //!   that the server has not acknowledged are copied into new *carry*
-//!   segments first (tag `c…`, split at `segment_bytes`), so a re-bootstrap
+//!   segments first (tag `carry-…`, split at `segment_bytes`), so a re-bootstrap
 //!   can still push them. A pass whose only old segments are carry segments
 //!   with every op still unsent does nothing.
 //! - **Nothing a newer binary wrote is deleted.** An op with keys this
@@ -111,6 +111,22 @@ pub const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024 * 1024;
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
 
 const MS_PER_DAY: u64 = 86_400_000;
+
+/// The latest `physical_ms` a received op may carry: a year before the end
+/// of the clock's range ([`engram_types::sync::MAX_PHYSICAL_MS`]), so a
+/// clock that observed it can keep ticking.
+pub const MAX_RECEIVED_PHYSICAL_MS: u64 = engram_types::sync::MAX_PHYSICAL_MS - 366 * MS_PER_DAY;
+
+/// Issue a local reading, or fail when the clock is at the end of its range
+/// (only a refused far-future op could put it there).
+fn tick(clock: &mut HlcClock, wall_ms: u64) -> Result<Hlc> {
+    clock.try_tick(wall_ms).ok_or_else(|| {
+        StorageError::Validation(format!(
+            "the op log's clock ({}) is at the end of its range; no later reading exists",
+            clock.last()
+        ))
+    })
+}
 
 /// Retention and rotation settings for one log.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -425,8 +441,8 @@ impl OpLog {
         let mut clock = self.load_clock_locked()?;
         let ops: Vec<Op> = bodies
             .into_iter()
-            .map(|b| Op::new(clock.tick(wall_ms), self.store.clone(), b))
-            .collect();
+            .map(|b| tick(&mut clock, wall_ms).map(|h| Op::new(h, self.store.clone(), b)))
+            .collect::<Result<_>>()?;
         self.save_clock_locked(&clock)?;
         self.write_ops_locked(&ops)?;
         Ok(ops)
@@ -442,24 +458,32 @@ impl OpLog {
                 op.id, op.store, self.store
             )));
         }
-        // This device's own ops come back from the server as echoes. They
-        // are already here; appending them would also make them look like
-        // unsent local work.
-        let ops: Vec<Op> = ops
+        // An op this close to the end of the clock's range would leave this
+        // device unable to issue a later reading (see `tick`). No real clock
+        // gets there; refusing it is loud, where accepting it would stop
+        // every later local write.
+        if let Some(op) = ops
             .iter()
-            .filter(|op| op.device() != self.device)
-            .cloned()
-            .collect();
+            .find(|op| op.hlc.physical_ms > MAX_RECEIVED_PHYSICAL_MS)
+        {
+            return Err(StorageError::Validation(format!(
+                "op {} has HLC {}, too close to the end of the clock's range",
+                op.id, op.hlc
+            )));
+        }
+        // This device's own ops are kept too: after a restore from backup
+        // the server can hold own ops the local log no longer has. An echo
+        // of an op already here is a duplicate the reads drop.
         if ops.is_empty() {
             return Ok(());
         }
         let _g = self.lock()?;
         let mut clock = self.load_clock_locked()?;
-        for op in &ops {
+        for op in ops {
             clock.observe(&op.hlc);
         }
         self.save_clock_locked(&clock)?;
-        self.write_ops_locked(&ops)
+        self.write_ops_locked(ops)
     }
 
     fn write_ops_locked(&self, ops: &[Op]) -> Result<()> {
@@ -560,7 +584,7 @@ impl OpLog {
     /// The store's state: the snapshot plus every kept memory op.
     fn fold_inner(&self) -> Result<StoreState> {
         let mut state = self
-            .read_snapshot()?
+            .read_snapshot_inner()?
             .map(|(_, s)| s.state)
             .unwrap_or_default();
         let read = self.read_family_inner(Family::Memory)?;
@@ -863,9 +887,17 @@ impl OpLog {
                 "memory {id} is in this device's log but not in the server's snapshot; \
                  pushing it again as new"
             );
+            let mut stamp_failed = None;
             let ops = StoreState::recreate_ops(m, id, |body| {
-                Op::new(clock.tick(wall_ms), self.store.clone(), body)
+                let hlc = tick(&mut clock, wall_ms).unwrap_or_else(|e| {
+                    stamp_failed = Some(e);
+                    clock.last()
+                });
+                Op::new(hlc, self.store.clone(), body)
             });
+            if let Some(e) = stamp_failed {
+                return Err(e);
+            }
             state.apply_all(&ops);
             unacked.extend(ops);
             recreated.push(id.clone());
@@ -1042,13 +1074,13 @@ fn parse_lines(bytes: &[u8]) -> Parsed {
 }
 
 /// Write `bytes` (the lines of `ops`) as a new closed segment.
-/// Is this a segment of carried ops (tag `c…`)?
+/// Is this a segment of carried ops (tag `carry-…`)?
 fn is_carry(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .and_then(|n| n.strip_suffix(".jsonl.zst"))
         .and_then(|stem| stem.rsplit('_').next())
-        .is_some_and(|tag| tag.starts_with('c'))
+        .is_some_and(|tag| tag.starts_with("carry-"))
 }
 
 /// Write carried ops as closed segments of at most about `segment_bytes`
@@ -1061,7 +1093,7 @@ fn write_carry(dir: &Path, ops: &[Op], segment_bytes: u64) -> Result<()> {
         serde_json::to_writer(&mut buf, op)?;
         buf.push(b'\n');
         if buf.len() as u64 >= segment_bytes || i + 1 == ops.len() {
-            write_closed_tagged(dir, &buf, &ops[start..=i], "c")?;
+            write_closed_tagged(dir, &buf, &ops[start..=i], "carry-")?;
             buf.clear();
             start = i + 1;
         }

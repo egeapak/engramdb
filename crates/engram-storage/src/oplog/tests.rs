@@ -1059,14 +1059,45 @@ fn different_ops_sharing_an_id_fold_the_same_in_any_file_order() {
 }
 
 #[test]
-fn echoes_of_own_ops_are_not_appended_again() {
+fn echoes_of_own_ops_change_nothing_and_restored_ones_come_back() {
     let tmp = TempDir::new().unwrap();
     let log = open(&tmp.path().join("oplog"), 1, device_opts());
     let mine = log
         .append_local_at(T0, vec![set_op("m", "f", json!(1))])
         .unwrap();
+    log.mark_acked(mine[0].hlc).unwrap();
+    let before = log.fold().unwrap();
     log.append_received(&mine).unwrap();
     assert_eq!(log.read_family(Family::Memory).unwrap().ops, mine);
+    assert_eq!(log.fold().unwrap(), before);
+    assert!(log.unacked_local().unwrap().is_empty());
+    // A log restored from before this op gets it back from the server.
+    let restored = open(&tmp.path().join("restored"), 1, device_opts());
+    restored.append_received(&mine).unwrap();
+    assert_eq!(restored.fold().unwrap(), before);
+}
+
+#[test]
+fn a_far_future_op_is_refused_and_local_writes_keep_working() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, small());
+    let far = Op::new(
+        Hlc::new(engram_types::sync::MAX_PHYSICAL_MS, u16::MAX, dev(2)),
+        store(),
+        set_op("m", "f", json!(1)),
+    );
+    assert!(log.append_received(&[far]).is_err());
+    let ok = Op::new(
+        Hlc::new(MAX_RECEIVED_PHYSICAL_MS, u16::MAX, dev(2)),
+        store(),
+        set_op("m", "f", json!(2)),
+    );
+    log.append_received(&[ok]).unwrap();
+    let mine = log
+        .append_local_at(T0, vec![set_op("m", "f", json!(3))])
+        .unwrap();
+    assert_eq!(log.fold().unwrap().memories["m"].values()["f"], json!(3));
+    assert_eq!(log.unacked_local().unwrap(), mine);
 }
 
 #[test]

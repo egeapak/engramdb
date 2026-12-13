@@ -66,9 +66,15 @@ Forward compatibility:
   `MAX_VALUE_DEPTH` (64): a snapshot wraps each value in a few more levels,
   and serde_json refuses input deeper than 128, so a deeper op would fold
   into a snapshot that can never be read back.
-- An HLC after the year 9999 (`MAX_PHYSICAL_MS`) is refused, so a clock that
-  observed a far-future reading can still tick. Skew below that is not held
-  back (§6.4: no hold).
+- An HLC after the year 9999 (`MAX_PHYSICAL_MS`) does not parse, and
+  `append_received` refuses an op within a year of that limit
+  (`MAX_RECEIVED_PHYSICAL_MS`), so a clock that observed a far-future
+  reading can still tick. `HlcClock::try_tick` answers `None` rather than
+  issue an unparseable reading. Skew below that is not held back (§6.4: no
+  hold).
+- `append_received` keeps this device's own ops: after a restore from
+  backup, the server can hold own ops the local log lost. An echo of an op
+  already in the log is a duplicate that reads drop.
 - In the fold, an op with keys this binary does not know is folded **and**
   kept whole in `carried`, so the keys survive a snapshot. A segment line
   that is a JSON object but not a readable op is kept verbatim in `raw`.
@@ -164,7 +170,7 @@ and the fold is idempotent, so the extra copy never changes the state.
   segment or older snapshot is deleted.
 - **On a device that pushes to a server** (`keep_unacked_local`), its own
   memory ops after `cursors.json`'s `acked_local` are first copied into
-  carry segments (tag `c…`, split at `segment_bytes` so none outgrows the
+  carry segments (tag `carry-…`, split at `segment_bytes` so none outgrows the
   read cap). Without this, compaction would fold away the unsent ops that a
   re-bootstrap must push. A pass whose only old segments are carry segments
   whose ops are all still unsent does nothing, instead of writing the same
@@ -203,6 +209,8 @@ difference, pushes `unacked` and pulls the tail.
 - Lines that are not JSON at all (torn writes) in a segment that compaction
   folds are dropped, with a warning.
 - Telemetry older than the window is deleted, sent or not.
+- Lines kept in `raw` (JSON this binary cannot read as an op) stay on this
+  replica: they are never pushed, so two replicas can differ in `raw`.
 
 ## Tests
 
@@ -219,8 +227,8 @@ difference, pushes `unacked` and pulls the tail.
   equals the server's. The test fails if no case re-bootstraps or compacts.
 - The random op sets include unknown kinds and unknown keys.
 - Review regressions: unknown keys and foreign lines survive compaction, ops
-  sharing an id fold the same in any file order, own echoes are not
-  appended, carry segments are split and not re-folded, re-bootstrap
+  sharing an id fold the same in any file order, own echoes change nothing,
+  a far-future op is refused while local writes keep working, carry segments are split and not re-folded, re-bootstrap
   refuses a newer snapshot and a log without `keep_unacked_local`, a reader
   thread never sees a partial state during rotation and compaction, and the
   deepest accepted value folds into a readable snapshot.

@@ -298,14 +298,29 @@ impl HlcClock {
     }
 
     /// Issue a reading for a local event at wall time `wall_ms`.
+    ///
+    /// # Panics
+    ///
+    /// When the clock is at the end of its range ([`MAX_PHYSICAL_MS`]); use
+    /// [`HlcClock::try_tick`] where a peer's reading may have put it there.
     pub fn tick(&mut self, wall_ms: u64) -> Hlc {
+        self.try_tick(wall_ms)
+            .expect("HLC clock is at the end of its range")
+    }
+
+    /// [`HlcClock::tick`] that answers `None` instead of issuing a reading
+    /// no parser would accept (`physical_ms` past [`MAX_PHYSICAL_MS`]).
+    pub fn try_tick(&mut self, wall_ms: u64) -> Option<Hlc> {
         let next = if wall_ms > self.last.0 {
             (wall_ms, 0)
         } else {
             Hlc::successor(self.last.0, self.last.1)
         };
+        if next.0 > MAX_PHYSICAL_MS {
+            return None;
+        }
         self.last = next;
-        Hlc::new(next.0, next.1, self.device)
+        Some(Hlc::new(next.0, next.1, self.device))
     }
 
     /// Take in a reading made elsewhere (or read back from the log).
@@ -938,6 +953,13 @@ mod tests {
     fn counter_overflow_carries_into_the_next_millisecond() {
         let mut c = HlcClock::resume(dev(1), Some(Hlc::new(10, u16::MAX, dev(1))));
         assert_eq!(c.tick(5), Hlc::new(11, 0, dev(1)));
+    }
+
+    #[test]
+    fn the_clock_refuses_to_pass_the_end_of_its_range() {
+        let mut c = HlcClock::resume(dev(1), Some(Hlc::new(MAX_PHYSICAL_MS, u16::MAX, dev(2))));
+        assert_eq!(c.try_tick(0), None);
+        assert_eq!(c.last(), Hlc::new(MAX_PHYSICAL_MS, u16::MAX, dev(1)));
     }
 
     #[test]
