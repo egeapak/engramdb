@@ -35,15 +35,11 @@ pub fn compute_project_id(project_dir: &Path) -> String {
     }
 
     // Fallback to absolute path
-    let abs_path = match project_dir.canonicalize() {
-        Ok(canonical) => {
-            if let Some(id) = hosted_id_of_canonical(&canonical) {
-                return id;
-            }
-            canonical
-        }
-        Err(_) => project_dir.to_path_buf(),
-    };
+    let canonical = project_dir.canonicalize().ok();
+    if let Some(id) = hosted_id(project_dir, canonical.as_deref()) {
+        return id;
+    }
+    let abs_path = canonical.unwrap_or_else(|| project_dir.to_path_buf());
     let path_str = abs_path.to_string_lossy();
     hash_string(&path_str)
 }
@@ -65,47 +61,59 @@ pub fn is_canonical_project_id(s: &str) -> bool {
 /// the directory's name *is* its id, so the ~80 places that compute an id
 /// from a directory (and `MemoryStore::open`) work for it unchanged.
 ///
-/// `project_dir` is a hosted directory when all three hold:
+/// `project_dir` is a hosted directory when its name is a canonical id
+/// ([`is_canonical_project_id`]) and its parent directory is the data dir's
+/// `hosted/` folder ([`crate::paths::hosted_dir`]). Either spelling counts:
 ///
-/// 1. its parent directory is named `hosted`,
-/// 2. its own name is a canonical id ([`is_canonical_project_id`]), and
-/// 3. its canonical path is directly under the canonical
-///    `<global_data_dir>/hosted` ([`crate::paths::hosted_dir`]).
+/// - the **canonical** path's parent is the canonical `hosted/` folder (a
+///   relative `--dir .`, a symlink into `hosted/`, `/tmp` → `/private/tmp`),
+///   or
+/// - the path **as given** ends in a canonical id, and its parent resolves to
+///   the canonical `hosted/` folder. This covers a hosted directory that does
+///   not exist yet (`MemoryStore::init` computes the id before it creates the
+///   directory) and a `hosted/<id>` that is a symlink to a store elsewhere.
 ///
-/// The rule is applied to the **canonical** path, never the spelling: a
-/// relative `--dir .`, a symlink into `hosted/`, or `/tmp` → `/private/tmp`
-/// all resolve the same way. The directory must exist, because a path that
-/// does not exist has no canonical form. A `hosted/<id>` directory anywhere
-/// else (a checkout that happens to use the name) is an ordinary project.
+/// Folders are compared as canonical paths, never by spelling, so a `hosted/`
+/// folder that is itself a symlink (to another volume) works. A
+/// `hosted/<id>` directory anywhere else is an ordinary project. On a
+/// case-insensitive file system the id must still be spelled in lowercase.
 ///
-/// Checks 1 and 2 are string comparisons on the canonical path that
-/// [`compute_project_id`] computes anyway, so an ordinary directory pays no
-/// extra system call. Only a path that passes them resolves the data dir.
+/// The name check is a string check on paths [`compute_project_id`] has
+/// anyway, so an ordinary directory pays no extra system call. Only a path
+/// whose last component is a canonical id resolves the data dir.
 ///
 /// A hosted directory that is also a git checkout with an `origin` remote
 /// gets its git id from [`compute_project_id`], as any checkout does.
 pub fn hosted_project_id(project_dir: &Path) -> Option<String> {
-    let canonical = project_dir.canonicalize().ok()?;
-    hosted_id_of_canonical(&canonical)
+    let canonical = project_dir.canonicalize().ok();
+    hosted_id(project_dir, canonical.as_deref())
 }
 
-/// [`hosted_project_id`] on a path that is already canonical. Both sides of
-/// the final comparison are canonical paths, so the comparison is exact.
-fn hosted_id_of_canonical(path: &Path) -> Option<String> {
-    let name = path.file_name()?.to_str()?;
-    if !is_canonical_project_id(name) {
+/// [`hosted_project_id`], given the path as spelled and its canonical form
+/// when it has one.
+fn hosted_id(spelled: &Path, canonical: Option<&Path>) -> Option<String> {
+    fn id_name(p: &Path) -> Option<String> {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| is_canonical_project_id(n))
+            .map(str::to_string)
+    }
+    let canonical_id = canonical.and_then(id_name);
+    let spelled_id = id_name(spelled);
+    if canonical_id.is_none() && spelled_id.is_none() {
+        // Every ordinary directory leaves here, with no system call.
         return None;
     }
-    let parent = path.parent()?;
-    if parent.file_name()? != HOSTED_DIR_NAME {
-        return None;
-    }
-    // Only a `hosted/<id>` path reaches the system calls below.
     let hosted_root = crate::paths::hosted_dir().ok()?.canonicalize().ok()?;
-    if parent != hosted_root {
-        return None;
+    if let (Some(id), Some(path)) = (canonical_id, canonical) {
+        // The parent of a canonical path is canonical.
+        if path.parent() == Some(hosted_root.as_path()) {
+            return Some(id);
+        }
     }
-    Some(name.to_string())
+    let id = spelled_id?;
+    let parent = spelled.parent()?.canonicalize().ok()?;
+    (parent == hosted_root).then_some(id)
 }
 
 /// A linked git worktree: where its main worktree is, and where git keeps
@@ -634,15 +642,42 @@ mod tests {
         }
     }
 
+    /// `MemoryStore::init` computes the id before it creates the directory,
+    /// so a hosted directory that does not exist yet already has its id.
     #[test]
-    fn a_missing_hosted_directory_is_not_hosted() {
-        let dir = crate::paths::hosted_dir().unwrap().join("c1b2c3d4e5f60718");
+    fn a_missing_hosted_directory_already_has_its_id() {
+        let hosted = crate::paths::hosted_dir().unwrap();
+        fs::create_dir_all(&hosted).unwrap();
+        let dir = hosted.join("c1b2c3d4e5f60718");
         assert!(!dir.exists());
+        assert_eq!(hosted_project_id(&dir).as_deref(), Some("c1b2c3d4e5f60718"));
+        assert_eq!(compute_project_id(&dir), "c1b2c3d4e5f60718");
+    }
+
+    #[test]
+    fn a_missing_lookalike_outside_the_data_dir_is_an_ordinary_project() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join(HOSTED_DIR_NAME).join(HOSTED_ID);
         assert_eq!(hosted_project_id(&dir), None);
         assert_eq!(
             compute_project_id(&dir),
             hash_string(&dir.to_string_lossy())
         );
+    }
+
+    /// A `hosted/<id>` that is a symlink to a store on another volume, whose
+    /// target has another name, is still named by its id.
+    #[cfg(unix)]
+    #[test]
+    fn a_hosted_entry_symlinked_elsewhere_keeps_its_id() {
+        let hosted = crate::paths::hosted_dir().unwrap();
+        fs::create_dir_all(&hosted).unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let target = tmp.path().join("store-on-another-volume");
+        fs::create_dir_all(&target).unwrap();
+        let entry = hosted.join("f1b2c3d4e5f60718");
+        std::os::unix::fs::symlink(&target, &entry).unwrap();
+        assert_eq!(compute_project_id(&entry), "f1b2c3d4e5f60718");
     }
 
     #[test]

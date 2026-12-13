@@ -133,7 +133,9 @@ pub fn global_data_dir() -> Result<PathBuf> {
 /// A hosted project is a project with no checkout on this machine (always so
 /// on a server); its store is `hosted_dir()/<id>/.engramdb/`, and
 /// [`crate::project_id::compute_project_id`] returns `<id>` for that
-/// directory. Nothing creates this directory yet.
+/// directory. Nothing creates this directory yet; whatever does must create
+/// it owner-only (`ensure_private_dir`), like `projects/`, because a hosted
+/// project's shared memories live under it.
 pub fn hosted_dir() -> Result<PathBuf> {
     Ok(global_data_dir()?.join(crate::project_id::HOSTED_DIR_NAME))
 }

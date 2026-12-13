@@ -5745,3 +5745,18 @@ async fn a_store_in_a_hosted_directory_uses_the_hosted_id() {
     let reopened = MemoryStore::open(&dir).await.unwrap();
     assert_eq!(reopened.project_id, id);
 }
+
+/// `init` computes the id before it creates the directory: a hosted directory
+/// that does not exist yet must still get the hosted id, or the index, the
+/// personal memories and the registry entry would land under a path hash.
+#[tokio::test]
+async fn init_creates_a_missing_hosted_directory_under_its_hosted_id() {
+    let id = "e2b2c3d4e5f60718";
+    std::fs::create_dir_all(crate::paths::hosted_dir().unwrap()).unwrap();
+    let dir = crate::paths::hosted_project_dir(id).unwrap();
+    assert!(!dir.exists());
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(&dir, &reg).await.unwrap();
+    assert_eq!(store.project_id, id);
+    assert_eq!(MemoryStore::open(&dir).await.unwrap().project_id, id);
+}
