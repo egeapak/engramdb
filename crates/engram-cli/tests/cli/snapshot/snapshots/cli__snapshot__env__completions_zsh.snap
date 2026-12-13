@@ -1695,8 +1695,9 @@ plain\:"Plain text output without colors"))' \
 ;;
 (serve)
 _arguments "${_arguments_options[@]}" : \
-'--transport=[Transport type (stdio or sse)]:TRANSPORT:_default' \
-'--port=[Port for SSE transport]:PORT:_default' \
+'--transport=[Transport\: \`stdio\` (the default). \`sse\` is deprecated; use \`--listen\`]:TRANSPORT:_default' \
+'--port=[Port for the deprecated \`--transport sse\` (default 3100)]:PORT:_default' \
+'(--transport --port)*--listen=[Run a network server on these addresses (comma-separated or repeated)]::ADDR[,ADDR...]:_default' \
 '--default-port=[Port for a listen address that names no port \[config\: server.default_port; env\: ENGRAMDB_SERVER_DEFAULT_PORT; default\: 7443\]]:PORT:_default' \
 '*--allowed-host=[Host name to accept besides loopback names and the bound addresses, e.g. the proxy'\''s public name; repeatable \[config\: server.allowed_hosts; env\: ENGRAMDB_SERVER_ALLOWED_HOSTS\]]:NAME:_default' \
 '*--allowed-origin=[Browser origin to let through; repeatable \[config\: server.allowed_origins; env\: ENGRAMDB_SERVER_ALLOWED_ORIGINS\]]:ORIGIN:_default' \
@@ -2707,7 +2708,7 @@ _engramdb_commands() {
 'challenge:Challenge a memory'\''s validity' \
 'gc:Run garbage collection on low-relevance memories' \
 'compress:List compression candidates (actual compression requires MCP mode)' \
-'serve:Start the MCP server' \
+'serve:Start the MCP server (stdio, or a network server with --listen)' \
 'dashboard:Open a local, read-only web dashboard of every store on this machine' \
 'daemon:Run the shared embedding daemon (normally auto-spawned by MCP)' \
 'completions:Generate shell completions' \
@@ -3200,7 +3201,7 @@ _engramdb__subcmd__help_commands() {
 'challenge:Challenge a memory'\''s validity' \
 'gc:Run garbage collection on low-relevance memories' \
 'compress:List compression candidates (actual compression requires MCP mode)' \
-'serve:Start the MCP server' \
+'serve:Start the MCP server (stdio, or a network server with --listen)' \
 'dashboard:Open a local, read-only web dashboard of every store on this machine' \
 'daemon:Run the shared embedding daemon (normally auto-spawned by MCP)' \
 'completions:Generate shell completions' \

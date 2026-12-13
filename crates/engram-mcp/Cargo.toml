@@ -30,7 +30,8 @@ schemars = "1"
 serde.workspace = true
 serde_json.workspace = true
 
-tokio.workspace = true
+# `signal`: `serve --listen` stops on Ctrl-C / SIGTERM and drains first.
+tokio = { workspace = true, features = ["signal"] }
 
 tracing.workspace = true
 anyhow.workspace = true

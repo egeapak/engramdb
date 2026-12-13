@@ -16,7 +16,7 @@ EngramDB gives your AI coding agent a memory layer that persists between convers
 - **Bi-temporal validity** — outdated memories are invalidated instead of deleted; superseded and consolidated memories stay queryable as history
 - **Task-scoped memories** — declare the task a session works on; completing it demotes its task-scoped memories, re-confirmed ones get promoted, and `verify`/`doctor` re-check what's still accurate
 - **Memory lifecycle** — criticality scoring, garbage collection, compression of stale memories
-- **MCP server** — full Model Context Protocol integration (stdio and SSE transports)
+- **MCP server** — full Model Context Protocol integration (stdio, and a network server with `serve --listen`)
 - **Shared embedding daemon** — auto-spawned and self-healing; loads models once machine-wide instead of once per agent session, stays resident while sessions are connected, and is usable from the CLI too, with graceful in-process fallback
 - **Claude Code plugin** — one-command install with hooks, MCP, and permissions
 - **Offline-first** — every model (embeddings, contradiction detection, reranking, titles) runs locally on EngramDB's own inference engine, with nothing else to install (Ollama is optional)

@@ -1,5 +1,5 @@
 //! The transports: stdio (`run_stdio`, with deferred startup and the
-//! abandoned-probe filter), streamable HTTP (`run_sse`), and the shutdown
+//! abandoned-probe filter), streamable HTTP (`run_http`), and the shutdown
 //! sequence they share.
 
 use super::*;
@@ -319,11 +319,67 @@ pub(super) fn http_server_config(
         .enforce_origin_validation()
 }
 
-/// Start the MCP server with streamable HTTP transport.
-pub async fn run_sse(
+/// What the network server lets through, from `[server]`.
+#[derive(Debug, Clone)]
+pub struct HttpOptions {
+    /// `Host` header allowlist (loopback names, bound IPs, listed names).
+    pub allowed_hosts: Vec<String>,
+    /// Browser origins let through. Empty: every request with an `Origin`
+    /// header is refused.
+    pub allowed_origins: Vec<String>,
+    /// Largest MCP request body, in bytes.
+    pub max_body_bytes: usize,
+}
+
+/// Resolves on Ctrl-C, or SIGTERM on Unix. If no handler can be installed it
+/// never resolves: the server then runs until it is killed.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::warn!("cannot listen for Ctrl-C ({e})");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!("cannot listen for SIGTERM ({e})");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = term => {}
+    }
+}
+
+/// Run the MCP server over streamable HTTP at `/mcp` on every listener.
+///
+/// The caller binds the listeners (`serve --listen` resolves its addresses and
+/// binds them before any startup work, so a wrong address fails at once).
+/// `options.allowed_hosts` is the `Host` header allowlist (rmcp's
+/// DNS-rebinding check), built by the caller: the loopback names, the bound
+/// IPs and the host names it was given. `dir` is the project `/mcp` serves. `on_ready`
+/// runs once, after the startup work succeeded and just before the listeners
+/// start accepting (the CLI prints its startup line there).
+///
+/// Ctrl-C (and SIGTERM on Unix) stops accepting, waits for in-flight
+/// requests (at most [`SHUTDOWN_STARTUP_WAIT`]), then runs the shutdown:
+/// in-flight ingests are drained and the stats flushed. A second signal
+/// exits at once.
+pub async fn run_http(
     dir: PathBuf,
-    port: u16,
+    listeners: Vec<tokio::net::TcpListener>,
+    options: HttpOptions,
     embedding_backend: Option<EmbeddingBackend>,
+    on_ready: impl FnOnce(),
 ) -> anyhow::Result<()> {
     use rmcp::transport::streamable_http_server::{
         session::local::LocalSessionManager, StreamableHttpService,
@@ -363,9 +419,9 @@ pub async fn run_sse(
     // shares the process-wide model cache / daemon so the check (and any
     // auto-reindex) reuse the same providers the connections will.
     //
-    // Unlike stdio, this runs before the listener binds: an HTTP client is
+    // Unlike stdio, this runs before the listeners accept: an HTTP client is
     // not probing a pipe on a short timeout, and a connection made during
-    // startup would only queue.
+    // startup only queues in the bound listener's backlog.
     let embedding_warning = {
         let warmup = EngramDbServer::new_with_stats(dir.clone(), embedding_backend, stats.clone())?
             .with_shared_model_caches(provider_cache.clone(), daemon.clone());
@@ -380,7 +436,12 @@ pub async fn run_sse(
     };
     let (embedding_warning, always_load, registration_notice) = embedding_warning;
 
-    let config = http_server_config();
+    let mut config = http_server_config()
+        .with_allowed_hosts(options.allowed_hosts)
+        .with_max_request_body_bytes(options.max_body_bytes);
+    if !options.allowed_origins.is_empty() {
+        config = config.with_allowed_origins(options.allowed_origins);
+    }
     let ct = config.cancellation_token.clone();
     let service = StreamableHttpService::new(
         {
@@ -408,13 +469,69 @@ pub async fn run_sse(
     );
 
     let router = axum::Router::new().nest_service("/mcp", service);
-    let addr = format!("127.0.0.1:{}", port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!("EngramDB MCP server listening on {}", addr);
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move { ct.cancelled().await })
-        .await?;
+    // A long-lived server is stopped by a signal. Without this, the signal
+    // killed the process and the drain and flush below never ran.
+    {
+        let ct = ct.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            tracing::info!("EngramDB: shutting down (a second Ctrl-C stops at once)");
+            ct.cancel();
+            // The handlers replaced the default action of the signal, so a
+            // second one must still be able to stop a shutdown that hangs.
+            shutdown_signal().await;
+            std::process::exit(130);
+        });
+    }
+    on_ready();
+
+    // One accept loop per listener, all sharing the router (and so the model
+    // cache and the session manager). The first loop to fail stops the rest,
+    // so the shutdown below runs once for the whole process.
+    let mut loops = tokio::task::JoinSet::new();
+    for listener in listeners {
+        let router = router.clone();
+        let ct = ct.clone();
+        loops.spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async move { ct.cancelled().await })
+                .await
+        });
+    }
+    let mut first_err: Option<anyhow::Error> = None;
+    let mut stopping: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+    loop {
+        let joined = tokio::select! {
+            joined = loops.join_next() => match joined {
+                Some(j) => j,
+                None => break,
+            },
+            () = ct.cancelled(), if stopping.is_none() => {
+                // Graceful shutdown waits for in-flight requests; a stalled
+                // client or a long tool call must not hold it forever.
+                stopping = Some(Box::pin(tokio::time::sleep(SHUTDOWN_STARTUP_WAIT)));
+                continue;
+            }
+            () = async { stopping.as_mut().unwrap().as_mut().await }, if stopping.is_some() => {
+                tracing::warn!(
+                    "EngramDB: requests still running {}s after shutdown began; stopping them",
+                    SHUTDOWN_STARTUP_WAIT.as_secs()
+                );
+                loops.abort_all();
+                while loops.join_next().await.is_some() {}
+                break;
+            }
+        };
+        let result = match joined {
+            Ok(r) => r.map_err(anyhow::Error::from),
+            Err(e) => Err(anyhow::Error::from(e)),
+        };
+        if let Err(e) = result {
+            ct.cancel();
+            first_err.get_or_insert(e);
+        }
+    }
 
     // In-flight ingests (`create`/`update` embed in the background), bounded
     // like the stdio shutdown's drain step.
@@ -437,5 +554,8 @@ pub async fn run_sse(
     if let Some(h) = flush_handle {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), h).await;
     }
-    Ok(())
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }

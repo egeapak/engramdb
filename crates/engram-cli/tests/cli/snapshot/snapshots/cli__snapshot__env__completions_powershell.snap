@@ -65,7 +65,7 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             [CompletionResult]::new('challenge', 'challenge', [CompletionResultType]::ParameterValue, 'Challenge a memory''s validity')
             [CompletionResult]::new('gc', 'gc', [CompletionResultType]::ParameterValue, 'Run garbage collection on low-relevance memories')
             [CompletionResult]::new('compress', 'compress', [CompletionResultType]::ParameterValue, 'List compression candidates (actual compression requires MCP mode)')
-            [CompletionResult]::new('serve', 'serve', [CompletionResultType]::ParameterValue, 'Start the MCP server')
+            [CompletionResult]::new('serve', 'serve', [CompletionResultType]::ParameterValue, 'Start the MCP server (stdio, or a network server with --listen)')
             [CompletionResult]::new('dashboard', 'dashboard', [CompletionResultType]::ParameterValue, 'Open a local, read-only web dashboard of every store on this machine')
             [CompletionResult]::new('daemon', 'daemon', [CompletionResultType]::ParameterValue, 'Run the shared embedding daemon (normally auto-spawned by MCP)')
             [CompletionResult]::new('completions', 'completions', [CompletionResultType]::ParameterValue, 'Generate shell completions')
@@ -1407,8 +1407,9 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             break
         }
         'engramdb;serve' {
-            [CompletionResult]::new('--transport', '--transport', [CompletionResultType]::ParameterName, 'Transport type (stdio or sse)')
-            [CompletionResult]::new('--port', '--port', [CompletionResultType]::ParameterName, 'Port for SSE transport')
+            [CompletionResult]::new('--transport', '--transport', [CompletionResultType]::ParameterName, 'Transport: `stdio` (the default). `sse` is deprecated; use `--listen`')
+            [CompletionResult]::new('--port', '--port', [CompletionResultType]::ParameterName, 'Port for the deprecated `--transport sse` (default 3100)')
+            [CompletionResult]::new('--listen', '--listen', [CompletionResultType]::ParameterName, 'Run a network server on these addresses (comma-separated or repeated)')
             [CompletionResult]::new('--default-port', '--default-port', [CompletionResultType]::ParameterName, 'Port for a listen address that names no port [config: server.default_port; env: ENGRAMDB_SERVER_DEFAULT_PORT; default: 7443]')
             [CompletionResult]::new('--allowed-host', '--allowed-host', [CompletionResultType]::ParameterName, 'Host name to accept besides loopback names and the bound addresses, e.g. the proxy''s public name; repeatable [config: server.allowed_hosts; env: ENGRAMDB_SERVER_ALLOWED_HOSTS]')
             [CompletionResult]::new('--allowed-origin', '--allowed-origin', [CompletionResultType]::ParameterName, 'Browser origin to let through; repeatable [config: server.allowed_origins; env: ENGRAMDB_SERVER_ALLOWED_ORIGINS]')
@@ -1902,7 +1903,7 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             [CompletionResult]::new('challenge', 'challenge', [CompletionResultType]::ParameterValue, 'Challenge a memory''s validity')
             [CompletionResult]::new('gc', 'gc', [CompletionResultType]::ParameterValue, 'Run garbage collection on low-relevance memories')
             [CompletionResult]::new('compress', 'compress', [CompletionResultType]::ParameterValue, 'List compression candidates (actual compression requires MCP mode)')
-            [CompletionResult]::new('serve', 'serve', [CompletionResultType]::ParameterValue, 'Start the MCP server')
+            [CompletionResult]::new('serve', 'serve', [CompletionResultType]::ParameterValue, 'Start the MCP server (stdio, or a network server with --listen)')
             [CompletionResult]::new('dashboard', 'dashboard', [CompletionResultType]::ParameterValue, 'Open a local, read-only web dashboard of every store on this machine')
             [CompletionResult]::new('daemon', 'daemon', [CompletionResultType]::ParameterValue, 'Run the shared embedding daemon (normally auto-spawned by MCP)')
             [CompletionResult]::new('completions', 'completions', [CompletionResultType]::ParameterValue, 'Generate shell completions')

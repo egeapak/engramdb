@@ -22,7 +22,7 @@ burn = ["engramdb/burn"]
 [dependencies]
 engramdb = { path = "../..", default-features = false }
 
-# Already in the binary for the MCP HTTP transport (`run_sse`). No `json` /
+# Already in the binary for the MCP HTTP transport (`run_http`). No `json` /
 # `query` features: they would pull in `serde_path_to_error`, and the two
 # helpers they provide are a dozen lines here (`api::json`, `api::query`).
 axum.workspace = true

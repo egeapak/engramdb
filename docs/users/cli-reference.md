@@ -444,23 +444,47 @@ Move memory files between format versions. `--target-version` defaults to `1`. B
 ## `serve` — start the MCP server
 
 ```bash
-engramdb serve [--transport stdio|sse] [--port <N>]
+engramdb serve                                  # stdio, one agent session
+engramdb serve --listen[=<addr>[,<addr>...]]    # network server
 ```
 
-`stdio` (default) is what Claude Code uses. `sse` runs an HTTP streaming server on `--port`. `--port` defaults to `3100` and is used only with `--transport sse`. The plugin's `mcpServers` entry runs `engramdb serve --dir .`.
+Without `--listen`, `serve` speaks MCP over stdio for one agent session. This is what Claude Code uses; the plugin's `mcpServers` entry runs `engramdb serve --dir .`.
 
-The HTTP server listens on `127.0.0.1` only and has no authentication. It refuses two kinds of request with `403`:
+With `--listen`, `serve` runs a long-lived network MCP server at `/mcp` for the project of `--dir`. Only the flag turns network mode on. The addresses come from the first of these that is set:
 
-- a request whose `Host` header is not `localhost`, `127.0.0.1` or `::1` (this blocks DNS-rebinding attacks);
-- a request that carries an `Origin` header. Browsers always send one on a cross-site request, so a web page you visit cannot read or change your memories. MCP clients such as Claude Code send no `Origin` header and are not affected. A browser-based MCP client therefore cannot connect to this server.
+1. the flag's value: `--listen 127.0.0.1:7443`, `--listen=a,b`, or `--listen` repeated;
+2. the `ENGRAMDB_SERVER_LISTEN` environment variable (comma-separated), for a bare `--listen`;
+3. `listen = [...]` under `[server]` in the global config file, for a bare `--listen`.
 
-**Network-server settings.** These flags set the `[server]` and `[security]` settings of the network server (`serve --listen`). Each also has a key in the global config file and an `ENGRAMDB_*` variable; a flag wins over both. See the [Global settings reference](./configuration.md#global-settings-reference). Until `--listen` exists, giving any of them to `serve` is an error, so none is ignored silently.
+A bare `--listen` with none of them set is an error. An address is one of:
+
+| Form | Example | Binds |
+|---|---|---|
+| IP and port | `127.0.0.1:7443`, `[::1]:7443`, `0.0.0.0:7443`, `[::]:7443` | that address |
+| IP alone | `0.0.0.0`, `::1`, `[::1]` | that address on `[server] default_port` (7443; `ENGRAMDB_SERVER_DEFAULT_PORT`) |
+| Interface name | `tailscale0`, `tailscale0:7443` | every IP address of the interface (Unix only) |
+| Host name | `localhost:7443` | every address the name resolves to |
+
+Names are resolved once, when the server starts. If an interface gets a new address later, restart the server. Every listed address binds, `0.0.0.0` and `[::]` included. An IPv6 address accepts IPv6 only, so list `0.0.0.0` and `[::]` both to accept both families. An unspecified address already covers every address of its family on that port, so `0.0.0.0:7443` together with `100.101.2.3:7443` fails with an error that names the overlap. Once startup has finished, the server prints one line with its addresses. Ctrl-C or SIGTERM stops it after in-flight embeddings finish (bounded) and usage statistics are written.
+
+**The server has no authentication of its own.** Anyone who can reach a listen address can read, change and delete your memories. Bind only addresses that nobody else reaches (loopback, a tailnet address), or put an authenticating proxy in front of it.
+
+The server refuses two kinds of request with `403`:
+
+- a request whose `Host` header is not `localhost`, `127.0.0.1`, `::1`, a host name given to `--listen` or `--allowed-host` (`server.allowed_hosts`), or a bound IP address (for `0.0.0.0` or `[::]`, any address of this machine's interfaces). This blocks DNS-rebinding attacks. A reverse proxy that forwards the client's `Host` unchanged must either rewrite it to the address it connects to, or the name must be listed with `--allowed-host`;
+- a request that carries an `Origin` header not listed in `server.allowed_origins` (`--allowed-origin`). Browsers always send one on a cross-site request, so a web page you visit cannot read or change your memories. MCP clients such as Claude Code send no `Origin` header and are not affected. A browser-based MCP client therefore cannot connect to this server.
+
+`--transport sse [--port <N>]` is deprecated and will be removed in the next release. It is the same as `--listen 127.0.0.1:<N>` (`<N>` defaults to `3100`) and prints a warning. The alias keeps the local security profile and refuses the network-server flags below. `--listen` cannot be combined with `--transport` or `--port`.
+
+**Security switches under `--listen`.** The network server runs under the server security profile. An unset `[security] allow_cross_project_writes` or `allow_all_projects_harvest` means allow there, because the server's single user reaches every project through it; set the switch to `false` (or pass `--allow-cross-project-writes=false`) to close it. `allow_custom_model_repos` stays off unless you turn it on. The global settings load strictly: an invalid `ENGRAMDB_*` variable or config value stops the server at start.
+
+**Network-server settings.** These flags set the `[server]` and `[security]` settings of the network server (`serve --listen`). Each also has a key in the global config file and an `ENGRAMDB_*` variable; a flag wins over both. See the [Global settings reference](./configuration.md#global-settings-reference). Giving any of them to a stdio `serve` (no `--listen`) is an error, so none is ignored silently. This release reads `--default-port`, `--allowed-host`, `--allowed-origin`, `--max-body-bytes` and the three `--allow-*` switches; the others are accepted with a warning and take effect with later server releases.
 
 | Flag | Setting |
 |---|---|
 | `--default-port <PORT>` | `server.default_port` (default `7443`): the port of a listen address that names none. |
 | `--allowed-host <NAME>` | `server.allowed_hosts`: a host name accepted besides loopback names and the bound addresses, such as the proxy's public name. Repeatable, or comma-separated. |
-| `--allowed-origin <ORIGIN>` | `server.allowed_origins`: a browser origin let through. Repeatable, or comma-separated. |
+| `--allowed-origin <ORIGIN>` | `server.allowed_origins`: a browser origin let through, written as scheme, host and port (`http://localhost:5173`). An origin without a port matches that host on any port today; a later rmcp release will match only the default port of its scheme, so give the port. Repeatable, or comma-separated. |
 | `--max-body-bytes <BYTES>` | `server.max_body_bytes` (default 16 MiB). |
 | `--max-sync-body-bytes <BYTES>` | `server.max_sync_body_bytes` (default 64 MiB). |
 | `--max-blob-bytes <BYTES>` | `server.max_blob_bytes` (default 64 MiB). |

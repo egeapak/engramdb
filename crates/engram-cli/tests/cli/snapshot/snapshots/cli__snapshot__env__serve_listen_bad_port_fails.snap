@@ -1,0 +1,9 @@
+---
+source: crates/engram-cli/tests/cli/snapshot/env.rs
+expression: "f.run(&[\"serve\", \"--listen\", \"127.0.0.1:99999\"])"
+---
+$ engramdb --no-maintenance --dir [PROJECT] serve --listen 127.0.0.1:99999
+exit: 1
+--- stdout ---
+--- stderr ---
+Error: `127.0.0.1:99999` is not a valid address: `99999` is not a port number (0-65535)

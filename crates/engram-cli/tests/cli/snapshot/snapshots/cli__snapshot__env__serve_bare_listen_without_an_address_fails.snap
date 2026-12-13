@@ -1,0 +1,9 @@
+---
+source: crates/engram-cli/tests/cli/snapshot/env.rs
+expression: "f.run(&[\"serve\", \"--listen\"])"
+---
+$ engramdb --no-maintenance --dir [PROJECT] serve --listen
+exit: 1
+--- stdout ---
+--- stderr ---
+Error: `serve --listen` was given no address. Give one with `--listen <addr>`, the ENGRAMDB_SERVER_LISTEN environment variable (comma-separated), or `listen` under `[server]` in the global config file

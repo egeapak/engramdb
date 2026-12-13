@@ -170,3 +170,165 @@ fn serve_drops_an_abandoned_discover_probe() {
         "the probe was answered late"
     );
 }
+
+// =====================================================================
+// serve --listen: network mode
+// =====================================================================
+
+/// A running `serve --listen`, killed when dropped, with the addresses its
+/// startup line named.
+struct Listening {
+    child: Child,
+    urls: Vec<String>,
+    // Kept so the reader threads keep draining the pipes.
+    _stdout: Receiver<String>,
+    stderr: Receiver<String>,
+}
+
+impl Listening {
+    /// Wait for a stderr line containing `needle`, within the deadline.
+    fn stderr_line(&self, needle: &str) -> String {
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.stderr.recv_timeout(left) {
+                Ok(line) if line.contains(needle) => return line,
+                Ok(_) => {}
+                Err(_) => panic!("no stderr line containing {needle:?}"),
+            }
+        }
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Start `serve` with `args` in `project` and wait for the startup line.
+/// `env` is set on top of the isolated environment.
+fn start_listening(
+    project: &std::path::Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> (Listening, String) {
+    let mut c = std_cmd();
+    c.current_dir(project)
+        .args(["serve", "--dir", "."])
+        .args(args)
+        .env("ENGRAMDB_OFFLINE", "1")
+        .env("RUST_LOG", "off")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let mut child = c.spawn().expect("spawn serve --listen");
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let (etx, stderr_lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if etx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let line = match lines.recv_timeout(DEADLINE) {
+        Ok(line) => line,
+        Err(_) => {
+            let _ = child.kill();
+            let err: Vec<String> = stderr_lines.try_iter().collect();
+            panic!("serve --listen printed no startup line; stderr: {err:?}");
+        }
+    };
+    let urls = line
+        .split_whitespace()
+        .filter(|w| w.starts_with("http://"))
+        .map(|w| w.trim_end_matches([',', '.']).to_string())
+        .collect();
+    (
+        Listening {
+            child,
+            urls,
+            _stdout: lines,
+            stderr: stderr_lines,
+        },
+        line,
+    )
+}
+
+/// POST an MCP `initialize` to `url` with `host` as the `Host` header and
+/// return the status line.
+fn post_initialize(url: &str, host: Option<&str>) -> String {
+    use std::io::Read;
+    let rest = url.strip_prefix("http://").unwrap();
+    let (authority, path) = rest.split_at(rest.find('/').unwrap());
+    let mut stream = std::net::TcpStream::connect(authority).expect("connect");
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    let body = INITIALIZE;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        host.unwrap_or(authority),
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut buf = [0u8; 64];
+    let n = stream.read(&mut buf).expect("read the status line");
+    String::from_utf8_lossy(&buf[..n])
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn serve_listen_binds_the_flag_address_and_answers_mcp() {
+    let project = project();
+    let (s, out) = start_listening(project.path(), &["--listen", "127.0.0.1:0"], &[]);
+    assert!(out.contains("no authentication"), "{out}");
+    assert_eq!(s.urls.len(), 1, "{out}");
+    let url = &s.urls[0];
+    assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+    assert!(!url.contains(":0/"), "the real port is printed: {url}");
+    let status = post_initialize(url, None);
+    assert!(status.contains(" 200"), "{status}");
+    // DNS rebinding: a foreign Host is refused.
+    let status = post_initialize(url, Some("evil.example"));
+    assert!(status.contains(" 403"), "{status}");
+}
+
+#[test]
+fn serve_bare_listen_reads_the_environment() {
+    let project = project();
+    let (s, out) = start_listening(
+        project.path(),
+        &["--listen"],
+        &[("ENGRAMDB_SERVER_LISTEN", " 127.0.0.1:0 ,")],
+    );
+    assert_eq!(s.urls.len(), 1, "{out}");
+    assert!(s.urls[0].starts_with("http://127.0.0.1:"), "{out}");
+}
+
+#[test]
+fn serve_transport_sse_is_a_deprecated_alias() {
+    let project = project();
+    let (s, out) = start_listening(project.path(), &["--transport", "sse", "--port", "0"], &[]);
+    s.stderr_line("deprecated");
+    assert!(s.urls[0].starts_with("http://127.0.0.1:"), "{out}");
+}

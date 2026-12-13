@@ -1,0 +1,10 @@
+---
+source: crates/engram-cli/tests/cli/snapshot/env.rs
+expression: "f.run(&[\"serve\", \"--listen\", \"--keep-all-transcripts\", \"--fan-in-max-stores\",\n\"4\"])"
+---
+$ engramdb --no-maintenance --dir [PROJECT] serve --listen --keep-all-transcripts --fan-in-max-stores 4
+exit: 1
+--- stdout ---
+--- stderr ---
+{"warning":"--fan-in-max-stores, --keep-all-transcripts have no effect yet: this release does not use them"}
+Error: `serve --listen` was given no address. Give one with `--listen <addr>`, the ENGRAMDB_SERVER_LISTEN environment variable (comma-separated), or `listen` under `[server]` in the global config file
