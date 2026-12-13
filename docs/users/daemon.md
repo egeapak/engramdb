@@ -25,7 +25,7 @@ Model-needing CLI commands (`query`, `add` / `create`, `update`, `reindex --embe
 - `--in-process` — or `ENGRAMDB_IN_PROCESS=1`, or `use_for_cli = false` in the global `[daemon]` — forces in-process loading and never contacts a daemon.
 - `enabled = false` in the global `[daemon]` disables the daemon for both CLI and MCP.
 
-Precedence (highest first): `--in-process` flag → `ENGRAMDB_IN_PROCESS` env → the global `[daemon].use_for_cli` → `--spawn-daemon` → default connect-only.
+Precedence (highest first): `--in-process` flag → `ENGRAMDB_IN_PROCESS` env → `ENGRAMDB_DAEMON_USE_FOR_CLI` env → the global `[daemon].use_for_cli` → `--spawn-daemon` → default connect-only.
 
 ## Hooks
 
@@ -79,7 +79,7 @@ use_for_cli = true        # false: CLI never uses the daemon (MCP still does)
 # socket_path = "/run/user/1000/engramdb/daemon.sock"   # optional override
 ```
 
-A missing file means the defaults above. The global file holds only `[daemon]`. Model settings (`[embeddings]`, `[nli]`, `[rerank]`, `[title]`) stay in each project's `.engramdb/config.toml`, because vectors are stored per project. Each request sends the project's model settings to the daemon, so one daemon serves projects that use different models.
+A missing file means the defaults above. Every key also has an environment variable that wins over the file: `ENGRAMDB_DAEMON_ENABLED`, `ENGRAMDB_DAEMON_IDLE_TIMEOUT_SECS`, `ENGRAMDB_DAEMON_SOCKET` and `ENGRAMDB_DAEMON_USE_FOR_CLI` (see the [Global settings reference](./configuration.md#global-settings-reference)). A daemon that EngramDB starts for you inherits only `ENGRAMDB_DAEMON_SOCKET` of these (and not `ENGRAMDB_REMOTE_*` or `ENGRAMDB_SYNC_*`): it serves every session, so it reads the rest from the global config file, and one session's value cannot set its idle timeout for everyone. Besides `[daemon]` the global file holds `[security]` and the server and sync sections. Model settings (`[embeddings]`, `[nli]`, `[rerank]`, `[title]`) stay in each project's `.engramdb/config.toml`, because vectors are stored per project. Each request sends the project's model settings to the daemon, so one daemon serves projects that use different models.
 
 `enabled` and `use_for_cli` are global too, so the daemon is used the same way in every project. To skip the daemon for one command or one session, use `--in-process` or `ENGRAMDB_IN_PROCESS=1`.
 

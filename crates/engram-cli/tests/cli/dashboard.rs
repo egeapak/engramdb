@@ -120,3 +120,34 @@ fn a_public_origin_with_a_path_exits_1_before_listening() {
     assert!(err.contains("no path"), "{err}");
     assert!(out.stdout.is_empty(), "nothing printed before the failure");
 }
+
+#[test]
+fn the_public_origin_comes_from_the_environment_and_the_flag_wins() {
+    let first_line = |extra: &[&str]| {
+        let home = TempDir::new().unwrap();
+        let mut child = engramdb(&home)
+            .env(
+                "ENGRAMDB_DASHBOARD_PUBLIC_ORIGIN",
+                "https://env.example.com",
+            )
+            .args(["--dir", home.path().to_str().unwrap(), "--format", "json"])
+            .args(["dashboard", "--no-open", "--port", "0"])
+            .args(extra)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        child.kill().ok();
+        child.wait().ok();
+        serde_json::from_str::<serde_json::Value>(line.trim()).expect("one JSON line")
+    };
+    let v = first_line(&[]);
+    assert_eq!(v["public_origin"], "https://env.example.com");
+    let v = first_line(&["--public-origin", "https://flag.example.com"]);
+    assert_eq!(v["public_origin"], "https://flag.example.com");
+}

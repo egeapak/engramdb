@@ -1,0 +1,9 @@
+---
+source: crates/engram-cli/tests/cli/snapshot/env.rs
+expression: "f.run(&[\"serve\", \"--local-daemon\", \"--allowed-host\", \"memory.example.com\"])"
+---
+$ engramdb --no-maintenance --dir [PROJECT] serve --local-daemon --allowed-host memory.example.com
+exit: 1
+--- stdout ---
+--- stderr ---
+Error: --allowed-host, --local-daemon only apply to the network server (`engramdb serve --listen`), not to `--transport stdio`

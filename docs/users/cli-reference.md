@@ -454,11 +454,34 @@ The HTTP server listens on `127.0.0.1` only and has no authentication. It refuse
 - a request whose `Host` header is not `localhost`, `127.0.0.1` or `::1` (this blocks DNS-rebinding attacks);
 - a request that carries an `Origin` header. Browsers always send one on a cross-site request, so a web page you visit cannot read or change your memories. MCP clients such as Claude Code send no `Origin` header and are not affected. A browser-based MCP client therefore cannot connect to this server.
 
+**Network-server settings.** These flags set the `[server]` and `[security]` settings of the network server (`serve --listen`). Each also has a key in the global config file and an `ENGRAMDB_*` variable; a flag wins over both. See the [Global settings reference](./configuration.md#global-settings-reference). Until `--listen` exists, giving any of them to `serve` is an error, so none is ignored silently.
+
+| Flag | Setting |
+|---|---|
+| `--default-port <PORT>` | `server.default_port` (default `7443`): the port of a listen address that names none. |
+| `--allowed-host <NAME>` | `server.allowed_hosts`: a host name accepted besides loopback names and the bound addresses, such as the proxy's public name. Repeatable, or comma-separated. |
+| `--allowed-origin <ORIGIN>` | `server.allowed_origins`: a browser origin let through. Repeatable, or comma-separated. |
+| `--max-body-bytes <BYTES>` | `server.max_body_bytes` (default 16 MiB). |
+| `--max-sync-body-bytes <BYTES>` | `server.max_sync_body_bytes` (default 64 MiB). |
+| `--max-blob-bytes <BYTES>` | `server.max_blob_bytes` (default 64 MiB). |
+| `--mcp-session-keep-alive-secs <SECS>` | `server.mcp_session_keep_alive_secs` (default `1800`). |
+| `--max-concurrent-ingests <N>` | `server.max_concurrent_ingests` (default `2`). |
+| `--fan-in-max-stores <N>` | `server.fan_in_max_stores` (default `1000`). |
+| `--keep-all-transcripts[=BOOL]` | `server.keep_all_transcripts` (default `true`). |
+| `--local-daemon[=BOOL]` | `server.local_daemon` (default `false`): also bind the daemon socket. |
+| `--allow-cross-project-writes[=BOOL]` | `security.allow_cross_project_writes` (default on the server `true`). |
+| `--allow-all-projects-harvest[=BOOL]` | `security.allow_all_projects_harvest` (default on the server `true`). |
+| `--allow-custom-model-repos[=BOOL]` | `security.allow_custom_model_repos` (default `false`). |
+
+A bare boolean flag means `true`; `=false` (or `0`, `no`, `off`) turns it off.
+
 ## `dashboard` — local web dashboard
 
 ```bash
-engramdb dashboard [--port <N>] [--bind <addr>] [--no-open] [--assets-dir <dir>] [--allow-writes] [--public-origin <url>]
+engramdb dashboard [--port <N>] [--bind <addr>] [--no-open] [--assets-dir <dir>] [--allow-writes[=BOOL]] [--public-origin <url>]
 ```
+
+`--port`, `--bind`, `--allow-writes` and `--public-origin` can also come from the global config file's `[dashboard]` section or from `ENGRAMDB_DASHBOARD_PORT`, `ENGRAMDB_DASHBOARD_BIND`, `ENGRAMDB_DASHBOARD_ALLOW_WRITES` and `ENGRAMDB_DASHBOARD_PUBLIC_ORIGIN`; a flag wins (see the [Global settings reference](./configuration.md#global-settings-reference)). An invalid variable stops the command with an error that names it.
 
 Serves a read-only (unless `--allow-writes`) web view of every store on this machine and opens it in your browser, printing only the bare address (no token). With `--no-open` it launches nothing and prints the sign-in URL (with the token) instead; if the browser cannot be launched, it prints the sign-in URL as a fallback. The project of the directory you ran it in is selected. See [dashboard.md](./dashboard.md).
 
@@ -468,8 +491,8 @@ Serves a read-only (unless `--allow-writes`) web view of every store on this mac
 | `--bind <addr>` | Address to listen on (default `127.0.0.1`). Any other address prints a warning: the dashboard is then reachable from the network, unencrypted, guarded only by the URL's token. |
 | `--no-open` | Print the sign-in URL (with its token), do not launch a browser. Without it the token is never printed unless the launch fails. |
 | `--assets-dir <dir>` | Serve the web files from `<dir>` (e.g. `crates/engram-dashboard/web`) instead of the copy built into the binary, uncached, so a frontend edit needs only a reload. |
-| `--allow-writes` | Allow the dashboard's one write: confirming or rejecting *proposed* relations between memories ([reviewing proposed relations](./dashboard.md#reviewing-proposed-relations)). Without it the review buttons are disabled and the server answers such a request with `403`. |
-| `--public-origin <url>` | The origin a reverse proxy serves the dashboard at, such as `https://dash.example.com`: `http` or `https`, a host, an optional port, no path. The dashboard then also answers requests for that host (with its port, or the scheme's default port), accepts exactly that `Origin` on a review, and the printed sign-in URL starts with it. A launched browser still opens the local address. `localhost` and loopback addresses are refused, since the dashboard already answers to them. Also `[dashboard] public_origin` in the global config file or `ENGRAMDB_DASHBOARD_PUBLIC_ORIGIN`; the flag wins. See [behind a reverse proxy](./dashboard.md#behind-a-reverse-proxy). |
+| `--allow-writes[=BOOL]` | Allow the dashboard's one write: confirming or rejecting *proposed* relations between memories ([reviewing proposed relations](./dashboard.md#reviewing-proposed-relations)). Without it the review buttons are disabled and the server answers such a request with `403`. `--allow-writes=false` keeps the dashboard read-only even when the config file or `ENGRAMDB_DASHBOARD_ALLOW_WRITES` turns writes on. |
+| `--public-origin <url>` | The origin a reverse proxy serves the dashboard at, such as `https://dash.example.com`: `http` or `https`, a host, an optional port, no path. The dashboard then also answers requests for that host (with its port, or the scheme's default port), accepts exactly that `Origin` on a review, and the printed sign-in URL starts with it. A launched browser still opens the local address. `localhost` and loopback addresses are refused, since the dashboard already answers to them. See [behind a reverse proxy](./dashboard.md#behind-a-reverse-proxy). |
 
 The URL carries a token that is new on every run, after `#` (`http://127.0.0.1:7341/#token=…`), so it is never sent to a server. The page keeps it for its tab, removes it from the address bar, and sends it as `Authorization: Bearer` on every `/api` request; one without it is refused with `401`. The page's own static files need no token. Unless `--no-open` is given, the browser is opened through a private temporary file, so the token never appears on a command line. With `--format json` the command prints `{"address", "address_url", "opened_browser", "current_project", "allow_writes", "public_origin"}` (`public_origin` is `null` when not set; `address_url` is always the local address, and `url` is on the public origin when one is set) once, plus `"url"` (the sign-in URL with the token) only when it would be printed in text mode — with `--no-open` or after a failed launch — and keeps serving.
 

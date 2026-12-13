@@ -936,6 +936,20 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand compress" -l no-mainte
 complete -c engramdb -n "__fish_engramdb_using_subcommand compress" -s h -l help -d 'Print help (see more with \'--help\')'
 complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l transport -d 'Transport type (stdio or sse)' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l port -d 'Port for SSE transport' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l default-port -d 'Port for a listen address that names no port [config: server.default_port; env: ENGRAMDB_SERVER_DEFAULT_PORT; default: 7443]' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l allowed-host -d 'Host name to accept besides loopback names and the bound addresses, e.g. the proxy\'s public name; repeatable [config: server.allowed_hosts; env: ENGRAMDB_SERVER_ALLOWED_HOSTS]' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l allowed-origin -d 'Browser origin to let through; repeatable [config: server.allowed_origins; env: ENGRAMDB_SERVER_ALLOWED_ORIGINS]' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l max-body-bytes -d 'Largest MCP request body in bytes [config: server.max_body_bytes; default: 16 MiB]' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l max-sync-body-bytes -d 'Largest sync push batch in bytes [config: server.max_sync_body_bytes; default: 64 MiB]' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l max-blob-bytes -d 'Largest compressed transcript blob in bytes [config: server.max_blob_bytes; default: 64 MiB]' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l mcp-session-keep-alive-secs -d 'Seconds a legacy MCP session may stay idle [config: server.mcp_session_keep_alive_secs; default: 1800]' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l max-concurrent-ingests -d 'Embedding ingests that may run at once [config: server.max_concurrent_ingests; default: 2]' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l fan-in-max-stores -d 'Most stores one all-projects query fans into [config: server.fan_in_max_stores; default: 1000]' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l keep-all-transcripts -d 'Keep every transcript copy, ignoring the archive size budget [config: server.keep_all_transcripts; default: true]' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l local-daemon -d 'Also bind the daemon socket, so CLI runs and hooks on this host share the server\'s models [config: server.local_daemon; default: false]' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l allow-cross-project-writes -d 'Let MCP tools write to any project [config: security.allow_cross_project_writes; env: ENGRAMDB_SECURITY_ALLOW_CROSS_PROJECT_WRITES; default on the server: true]' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l allow-all-projects-harvest -d 'Let MCP harvest tools read every project\'s transcripts [config: security.allow_all_projects_harvest; env: ENGRAMDB_SECURITY_ALLOW_ALL_PROJECTS_HARVEST; default on the server: true]' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l allow-custom-model-repos -d 'Let [nli].model name a repository that is not built in [config: security.allow_custom_model_repos; env: ENGRAMDB_SECURITY_ALLOW_CUSTOM_MODEL_REPOS; default: false]' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l format -d 'Output format' -r -f -a "pretty\t'Human-friendly colored output with formatting'
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
@@ -949,17 +963,17 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l in-process -
 complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l spawn-daemon -d 'Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)'
 complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l no-maintenance -d 'Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1'
 complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -s h -l help -d 'Print help (see more with \'--help\')'
-complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l port -d 'Port to listen on [default: 7341, or a free port when taken; 0: any free port]' -r
-complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l bind -d 'Address to listen on. Anything but loopback is reachable from the network' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l port -d 'Port to listen on [config: dashboard.port; env: ENGRAMDB_DASHBOARD_PORT; default: 7341, or a free port when taken; 0: any free port]' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l bind -d 'Address to listen on. Anything but loopback is reachable from the network [config: dashboard.bind; env: ENGRAMDB_DASHBOARD_BIND; default: 127.0.0.1]' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l assets-dir -d 'Serve the web files from this directory instead of the built-in copy (frontend development)' -r -F
-complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l public-origin -d 'The origin a reverse proxy serves the dashboard at, such as https://dash.example.com (no path). The dashboard then also answers to that host, and the sign-in URL starts with it' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l allow-writes -d 'Allow the dashboard\'s one write: confirming or rejecting proposed relations between memories [config: dashboard.allow_writes; env: ENGRAMDB_DASHBOARD_ALLOW_WRITES]' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l public-origin -d 'The origin a reverse proxy serves the dashboard at, such as https://dash.example.com (no path); the dashboard then also answers to that host, and the printed sign-in URL starts with it [config: dashboard.public_origin; env: ENGRAMDB_DASHBOARD_PUBLIC_ORIGIN]' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l format -d 'Output format' -r -f -a "pretty\t'Human-friendly colored output with formatting'
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l dir -d 'Working directory (default: current directory)' -r -F
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l embedding-backend -d 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l no-open -d 'Print the sign-in URL (with its token) instead of opening a browser. Without it the terminal shows only the bare address, unless the browser cannot be launched'
-complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l allow-writes -d 'Allow the dashboard\'s one write: confirming or rejecting proposed relations between memories'
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -s v -l verbose -d 'Verbose output'

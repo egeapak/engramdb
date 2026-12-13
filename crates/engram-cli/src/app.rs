@@ -782,6 +782,10 @@ pub enum Command {
         /// Port for SSE transport
         #[arg(long)]
         port: Option<u16>,
+
+        /// Network-server settings (they apply only to the network server)
+        #[command(flatten)]
+        server: crate::server_args::ServeServerArgs,
     },
 
     /// Open a local, read-only web dashboard of every store on this machine
@@ -1508,13 +1512,13 @@ pub struct CompressArgs {
 // comment: the `Command::Dashboard` variant's doc is the help text.
 #[derive(Args)]
 pub struct DashboardArgs {
-    /// Port to listen on [default: 7341, or a free port when taken; 0: any free port]
+    /// Port to listen on [config: dashboard.port; env: ENGRAMDB_DASHBOARD_PORT; default: 7341, or a free port when taken; 0: any free port]
     #[arg(long)]
     pub port: Option<u16>,
 
-    /// Address to listen on. Anything but loopback is reachable from the network
-    #[arg(long, default_value = "127.0.0.1")]
-    pub bind: std::net::IpAddr,
+    /// Address to listen on. Anything but loopback is reachable from the network [config: dashboard.bind; env: ENGRAMDB_DASHBOARD_BIND; default: 127.0.0.1]
+    #[arg(long)]
+    pub bind: Option<std::net::IpAddr>,
 
     /// Print the sign-in URL (with its token) instead of opening a browser.
     /// Without it the terminal shows only the bare address, unless the
@@ -1526,13 +1530,11 @@ pub struct DashboardArgs {
     #[arg(long, value_name = "DIR")]
     pub assets_dir: Option<PathBuf>,
 
-    /// Allow the dashboard's one write: confirming or rejecting proposed relations between memories
-    #[arg(long)]
-    pub allow_writes: bool,
+    /// Allow the dashboard's one write: confirming or rejecting proposed relations between memories [config: dashboard.allow_writes; env: ENGRAMDB_DASHBOARD_ALLOW_WRITES]
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true", value_parser = engramdb::types::settings::parse_bool)]
+    pub allow_writes: Option<bool>,
 
-    /// The origin a reverse proxy serves the dashboard at, such as
-    /// https://dash.example.com (no path). The dashboard then also answers to
-    /// that host, and the sign-in URL starts with it
+    /// The origin a reverse proxy serves the dashboard at, such as https://dash.example.com (no path); the dashboard then also answers to that host, and the printed sign-in URL starts with it [config: dashboard.public_origin; env: ENGRAMDB_DASHBOARD_PUBLIC_ORIGIN]
     #[arg(long, value_name = "URL")]
     pub public_origin: Option<String>,
 }
@@ -2161,7 +2163,9 @@ mod tests {
     fn test_serve_command_defaults() {
         let cli = Cli::try_parse_from(["engramdb", "serve"]).unwrap();
         match cli.command {
-            Command::Serve { transport, port } => {
+            Command::Serve {
+                transport, port, ..
+            } => {
                 assert_eq!(transport, "stdio");
                 assert_eq!(port, None);
             }

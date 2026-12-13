@@ -701,6 +701,7 @@ pub async fn doctor_environment(
         check_claude_plugin(),
         check_hook_config(dir, supported_hooks),
         check_maintenance(dir).await,
+        check_global_settings().await,
         daemon_check,
     ];
 
@@ -1240,10 +1241,14 @@ fn ignored_sections(
         names.push("[security]");
         details.push(message);
     }
-    if names.is_empty() {
-        None
-    } else {
-        Some((names.join(" and "), details))
+    if let Some(message) = crate::storage::config::legacy_global_message(config_path, config) {
+        names.push("[server]/[remote]/[sync]/[dashboard]");
+        details.push(message);
+    }
+    match names.as_slice() {
+        [] => None,
+        [one] => Some((one.to_string(), details)),
+        [init @ .., last] => Some((format!("{} and {last}", init.join(", ")), details)),
     }
 }
 
@@ -1968,6 +1973,75 @@ async fn check_maintenance(dir: &Path) -> EnvironmentCheck {
         message: format!("enabled (every {})", humanize_interval(status.interval)),
         suggestion: None,
         details: vec![format!("last run: {last_run}")],
+        status: Some(CheckStatus::Info),
+    }
+}
+
+/// The `[security]` switches in force in this process, where each came
+/// from, and any `ENGRAMDB_*` setting variable that does not parse (a Fail:
+/// the setting it names is not applying).
+async fn check_global_settings() -> EnvironmentCheck {
+    let profile = crate::storage::config::security_profile();
+    let config = crate::storage::config::load_global_config_or_default().await;
+    global_settings_check(&config, profile, &invalid_setting_variables(profile))
+}
+
+/// The invalid setting variables of this process, as messages.
+fn invalid_setting_variables(profile: crate::types::SecurityProfile) -> Vec<String> {
+    let mut scratch = crate::types::GlobalConfig::default();
+    scratch
+        .apply_env(profile, &crate::storage::config::process_env)
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// The "Global settings" check for `config`, resolved in a process of
+/// `profile`, with `invalid` the variables that did not parse.
+fn global_settings_check(
+    config: &crate::types::GlobalConfig,
+    profile: crate::types::SecurityProfile,
+    invalid: &[String],
+) -> EnvironmentCheck {
+    let security = config.effective_security(profile);
+    let mut details: Vec<String> = security
+        .switches()
+        .iter()
+        .map(|s| format!("{} = {} ({})", s.key, s.value, s.source))
+        .collect();
+    if profile == crate::types::SecurityProfile::Local {
+        let ignored: Vec<&str> = crate::types::SecurityConfig::SETTINGS
+            .iter()
+            .map(|s| s.env)
+            .filter(|env| crate::storage::config::process_env(env).is_some())
+            .collect();
+        if !ignored.is_empty() {
+            details.push(format!(
+                "ignored here (only `serve --listen` reads them): {}",
+                ignored.join(", ")
+            ));
+        }
+    }
+    if !invalid.is_empty() {
+        details.extend(invalid.iter().map(|e| format!("invalid: {e}")));
+        return EnvironmentCheck {
+            name: "Global settings".to_string(),
+            passed: false,
+            message: format!("{} invalid ENGRAMDB_* setting variable(s)", invalid.len()),
+            suggestion: Some(
+                "Fix or unset the variables listed; each one is ignored until it parses"
+                    .to_string(),
+            ),
+            details,
+            status: None,
+        };
+    }
+    EnvironmentCheck {
+        name: "Global settings".to_string(),
+        passed: true,
+        message: format!("{profile} profile"),
+        suggestion: None,
+        details,
         status: Some(CheckStatus::Info),
     }
 }
@@ -6774,5 +6848,40 @@ mod harvest_doctor_tests {
             .unwrap()
             .message
             .contains("over the"));
+    }
+
+    #[test]
+    fn global_settings_show_each_switch_and_its_source() {
+        use crate::types::{GlobalConfig, SecurityProfile, SettingSource};
+        let mut config: GlobalConfig = toml::from_str(
+            "[security]\nallow_cross_project_writes = false\n[server]\ndefault_port = 9\n",
+        )
+        .unwrap();
+        config.sources.insert(
+            "security.allow_cross_project_writes".into(),
+            SettingSource::File,
+        );
+        config
+            .sources
+            .insert("server.default_port".into(), SettingSource::File);
+        let check = global_settings_check(&config, SecurityProfile::Server, &[]);
+        assert!(check.passed);
+        assert_eq!(check.message, "server profile");
+        assert_eq!(
+            check.details,
+            [
+                "security.allow_cross_project_writes = false (config file)",
+                "security.allow_all_projects_harvest = true (default)",
+                "security.allow_custom_model_repos = false (default)",
+            ]
+        );
+
+        let bad = global_settings_check(
+            &GlobalConfig::default(),
+            SecurityProfile::Local,
+            &["ENGRAMDB_SERVER_DEFAULT_PORT=\"x\" is not valid".into()],
+        );
+        assert!(!bad.passed);
+        assert!(bad.details.iter().any(|d| d.starts_with("invalid: ")));
     }
 }
