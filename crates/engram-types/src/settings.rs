@@ -10,7 +10,9 @@
 //! - Lists are comma-separated; blanks are trimmed and empty items dropped.
 //! - Booleans accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off`, in
 //!   any case.
-//! - An empty value for an optional setting clears it.
+//! - An empty value for an optional setting clears it, except for an
+//!   optional switch (`Option<bool>`: `[security]`, `sync.enabled`), where
+//!   it is an error.
 //! - Per-project tables (`[sync.projects."<id>"]`) are config-file only.
 //!
 //! These sections are read only from the **global** config file. A project's
@@ -224,8 +226,32 @@ fn max_of<T>() -> &'static str {
     }
 }
 
+impl SettingValue for bool {
+    type Flag = Option<bool>;
+    fn parse_env(raw: &str) -> Result<Self, String> {
+        parse_bool(raw)
+    }
+    fn apply_flag(&mut self, flag: &Self::Flag) -> bool {
+        flag.map(|v| *self = v).is_some()
+    }
+}
+
+/// An optional switch (`[security]`, `sync.enabled`). Unlike the other
+/// optional settings an empty value is an error, not "unset": under
+/// `serve --listen` unsetting a `[security]` switch falls back to the
+/// profile default, which is `true`, so an empty template value would
+/// silently open a gate the file closed.
+impl SettingValue for Option<bool> {
+    type Flag = Option<bool>;
+    fn parse_env(raw: &str) -> Result<Self, String> {
+        parse_bool(raw).map(Some)
+    }
+    fn apply_flag(&mut self, flag: &Self::Flag) -> bool {
+        flag.map(|v| *self = Some(v)).is_some()
+    }
+}
+
 plain_setting_value! {
-    bool => parse_bool;
     u16 => parse_number::<u16>;
     u32 => parse_number::<u32>;
     u64 => parse_number::<u64>;
@@ -592,7 +618,7 @@ settings_section! {
         /// `--in-process` flag > `ENGRAMDB_IN_PROCESS` env >
         /// `ENGRAMDB_DAEMON_USE_FOR_CLI` env > this config value.
         use_for_cli: bool = true,
-            env "ENGRAMDB_DAEMON_USE_FOR_CLI", flag Some("--in-process");
+            env "ENGRAMDB_DAEMON_USE_FOR_CLI", flag None;
     }
 }
 
@@ -1033,6 +1059,7 @@ mod tests {
             assert_eq!(parse_bool(f), Ok(false), "{f}");
         }
         assert!(parse_bool("").is_err());
+        assert!(<Option<bool> as SettingValue>::parse_env("").is_err());
     }
 
     #[test]

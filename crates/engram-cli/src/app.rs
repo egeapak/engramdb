@@ -1531,8 +1531,8 @@ pub struct DashboardArgs {
     pub assets_dir: Option<PathBuf>,
 
     /// Allow the dashboard's one write: confirming or rejecting proposed relations between memories [config: dashboard.allow_writes; env: ENGRAMDB_DASHBOARD_ALLOW_WRITES]
-    #[arg(long)]
-    pub allow_writes: bool,
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true", value_parser = engramdb::types::settings::parse_bool)]
+    pub allow_writes: Option<bool>,
 }
 
 // Arguments of `engramdb rollback`. A plain comment, not a doc

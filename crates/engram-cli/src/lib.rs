@@ -971,7 +971,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                     flags: engramdb::types::config::DashboardOverrides {
                         port,
                         bind,
-                        allow_writes: allow_writes.then_some(true),
+                        allow_writes,
                         ..Default::default()
                     },
                     no_open,

@@ -690,6 +690,18 @@ const DAEMON_ENV_KEEP_PREFIXES: &[&str] = &["ENGRAMDB_", "LC_", "XDG_"];
 /// sync settings must not become the daemon's for every session.
 pub(crate) const DAEMON_ENV_DROP_PREFIXES: &[&str] = &["ENGRAMDB_REMOTE_", "ENGRAMDB_SYNC_"];
 
+/// `[daemon]` variables a spawned daemon does not inherit. The daemon
+/// serves every session, so one session's idle timeout must not become
+/// everyone's (the reason `[daemon]` is global at all); `enabled` and
+/// `use_for_cli` are client-side choices. The daemon reads these from the
+/// global file. `ENGRAMDB_DAEMON_SOCKET` is kept: the daemon must bind the
+/// socket its spawner connects to.
+pub(crate) const DAEMON_ENV_DROP: &[&str] = &[
+    "ENGRAMDB_DAEMON_ENABLED",
+    "ENGRAMDB_DAEMON_IDLE_TIMEOUT_SECS",
+    "ENGRAMDB_DAEMON_USE_FOR_CLI",
+];
+
 /// The environment a spawned daemon starts with: the entries of `vars` that
 /// [`DAEMON_ENV_KEEP`] or [`DAEMON_ENV_KEEP_PREFIXES`] name.
 ///
@@ -712,6 +724,7 @@ fn daemon_env(
             };
             let upper = name.to_ascii_uppercase();
             upper != "ENGRAMDB_IN_PROCESS"
+                && !DAEMON_ENV_DROP.contains(&upper.as_str())
                 && !DAEMON_ENV_DROP_PREFIXES
                     .iter()
                     .any(|p| upper.starts_with(p))
@@ -881,13 +894,16 @@ mod spawn_tests {
     }
 
     /// Every global setting's variable reaches a spawned daemon, except the
-    /// `[remote]` / `[sync]` ones, which are deliberately dropped (the
-    /// daemon reads those from the global file only).
+    /// `[remote]` / `[sync]` ones and the per-session `[daemon]` ones, which
+    /// are deliberately dropped (the daemon reads those from the global file
+    /// only).
     #[test]
     fn spawned_daemon_keeps_every_setting_variable_but_remote_and_sync() {
         for spec in crate::types::GlobalConfig::settings() {
             let kept = !names(&[(spec.env, "x")]).is_empty();
-            let dropped = spec.key.starts_with("remote.") || spec.key.starts_with("sync.");
+            let dropped = spec.key.starts_with("remote.")
+                || spec.key.starts_with("sync.")
+                || super::DAEMON_ENV_DROP.contains(&spec.env);
             assert_eq!(kept, !dropped, "{} ({})", spec.env, spec.key);
         }
     }

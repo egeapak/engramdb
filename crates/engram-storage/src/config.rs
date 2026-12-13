@@ -340,8 +340,9 @@ pub fn settings_errors_message(errors: &[SettingError]) -> String {
 
 /// Load the global config from [`crate::paths::global_config_path`] and
 /// apply the process's environment variables for the process's
-/// [`security_profile`], falling back to defaults on ANY file failure —
-/// loudly, once per path per process. An invalid variable is skipped with a
+/// [`security_profile`], falling back to defaults on a file failure —
+/// loudly, once per path per process. A file that is TOML but has a bad
+/// section keeps its other sections. An invalid variable is skipped with a
 /// warning (once per variable), and the others still apply.
 ///
 /// This is what every `[daemon]` and `[security]` read goes through: the client resolve path,
@@ -357,6 +358,7 @@ pub async fn load_global_config_or_default() -> GlobalConfig {
             &format!("ignoring {error}"),
         );
     }
+    warn_invalid_after_layers(&config);
     config
 }
 
@@ -372,17 +374,54 @@ async fn load_global_file_or_default() -> GlobalConfig {
     match load_global_config(&config_path).await {
         Ok(config) => config,
         Err(e) => {
-            warn_once(
-                &config_path,
-                WarnKind::Unreadable,
-                &format!(
-                    "ignoring global config file {}: {e}; ALL settings in it are falling \
-                     back to defaults — fix the file (see `engramdb doctor`) to restore them",
-                    config_path.display()
-                ),
-            );
-            GlobalConfig::default()
+            let text = tokio::fs::read_to_string(&config_path).await.ok();
+            lenient_fallback(&config_path, text.as_deref(), &e.to_string())
         }
+    }
+}
+
+/// The global file when the strict parse failed: section by section if the
+/// file is TOML at all (a bad section keeps its defaults, the others still
+/// apply), defaults otherwise. Warned once per path either way.
+fn lenient_fallback(config_path: &Path, text: Option<&str>, error: &str) -> GlobalConfig {
+    if let Some(table) = text.and_then(|t| toml::from_str::<toml::Table>(t).ok()) {
+        let (config, errors) = GlobalConfig::from_table_lenient(&table);
+        warn_once(
+            config_path,
+            WarnKind::Unreadable,
+            &format!(
+                "global config file {}: ignoring {} (those sections fall back to defaults; \
+                 the others apply) — fix the file (see `engramdb doctor`) to restore them",
+                config_path.display(),
+                errors.join("; ")
+            ),
+        );
+        return config;
+    }
+    warn_once(
+        config_path,
+        WarnKind::Unreadable,
+        &format!(
+            "ignoring global config file {}: {error}; ALL settings in it are falling \
+             back to defaults — fix the file (see `engramdb doctor`) to restore them",
+            config_path.display()
+        ),
+    );
+    GlobalConfig::default()
+}
+
+/// Warn once when the settings are invalid only after the environment and
+/// flags were applied (the file alone was validated by the file loader).
+fn warn_invalid_after_layers(config: &GlobalConfig) {
+    if let Err(e) = config.validate() {
+        warn_once(
+            Path::new("ENGRAMDB_*"),
+            WarnKind::Invalid,
+            &format!(
+                "the global settings are invalid ({e}); continuing with the values as \
+                 given — check the ENGRAMDB_* variables and the global config file"
+            ),
+        );
     }
 }
 
@@ -390,16 +429,23 @@ async fn load_global_file_or_default() -> GlobalConfig {
 /// callers that are not async (the model policy). Same layers and the same
 /// warnings.
 pub fn load_global_config_or_default_sync() -> GlobalConfig {
-    let mut config = crate::paths::global_config_path()
-        .ok()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| {
-            let table: toml::Table = toml::from_str(&text).ok()?;
-            let mut config: GlobalConfig = table.clone().try_into().ok()?;
-            config.record_file_sources(&table);
-            Some(config)
-        })
-        .unwrap_or_default();
+    let mut config = match crate::paths::global_config_path() {
+        Err(_) => GlobalConfig::default(),
+        Ok(path) => match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => GlobalConfig::default(),
+            Err(e) => lenient_fallback(&path, None, &e.to_string()),
+            Ok(text) => match toml::from_str::<toml::Table>(&text) {
+                Ok(table) => match table.clone().try_into::<GlobalConfig>() {
+                    Ok(mut config) => {
+                        config.record_file_sources(&table);
+                        config
+                    }
+                    Err(e) => lenient_fallback(&path, Some(&text), &e.to_string()),
+                },
+                Err(e) => lenient_fallback(&path, None, &e.to_string()),
+            },
+        },
+    };
     for error in apply_process_layers(&mut config, security_profile()) {
         warn_once(
             Path::new(error.env),
@@ -407,6 +453,7 @@ pub fn load_global_config_or_default_sync() -> GlobalConfig {
             &format!("ignoring {error}"),
         );
     }
+    warn_invalid_after_layers(&config);
     config
 }
 
@@ -690,6 +737,29 @@ enabled = false
         assert!(
             !log.iter().any(|m| m.contains(&path.display().to_string())),
             "{log:?}"
+        );
+    }
+
+    /// A bad value in one new section keeps `[security]` and `[daemon]`.
+    #[test]
+    fn the_fallback_keeps_the_good_sections() {
+        let path = Path::new("/nonexistent/global.toml");
+        let cfg = lenient_fallback(
+            path,
+            Some("[dashboard]\nbind = \"localhost\"\n[daemon]\nenabled = false\n"),
+            "bad",
+        );
+        assert!(!cfg.daemon.enabled);
+        let log = emitted().lock().unwrap().clone();
+        assert!(
+            log.iter()
+                .any(|m| m.contains("[dashboard]") && m.contains("the others apply")),
+            "{log:?}"
+        );
+        assert!(
+            lenient_fallback(path, Some("not toml {"), "bad")
+                .daemon
+                .enabled
         );
     }
 

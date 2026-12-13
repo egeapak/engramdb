@@ -1242,7 +1242,7 @@ fn ignored_sections(
         details.push(message);
     }
     if let Some(message) = crate::storage::config::legacy_global_message(config_path, config) {
-        names.push("server/sync");
+        names.push("[server]/[remote]/[sync]/[dashboard]");
         details.push(message);
     }
     match names.as_slice() {
@@ -2009,15 +2009,18 @@ fn global_settings_check(
         .iter()
         .map(|s| format!("{} = {} ({})", s.key, s.value, s.source))
         .collect();
-    let explicit = config
-        .sources
-        .iter()
-        .filter(|(k, _)| !k.starts_with("security."))
-        .count();
-    if explicit > 0 {
-        details.push(format!(
-            "{explicit} other setting(s) set in the global config file or ENGRAMDB_* variables"
-        ));
+    if profile == crate::types::SecurityProfile::Local {
+        let ignored: Vec<&str> = crate::types::SecurityConfig::SETTINGS
+            .iter()
+            .map(|s| s.env)
+            .filter(|env| crate::storage::config::process_env(env).is_some())
+            .collect();
+        if !ignored.is_empty() {
+            details.push(format!(
+                "ignored here (only `serve --listen` reads them): {}",
+                ignored.join(", ")
+            ));
+        }
     }
     if !invalid.is_empty() {
         details.extend(invalid.iter().map(|e| format!("invalid: {e}")));
@@ -6870,7 +6873,6 @@ mod harvest_doctor_tests {
                 "security.allow_cross_project_writes = false (config file)",
                 "security.allow_all_projects_harvest = true (default)",
                 "security.allow_custom_model_repos = false (default)",
-                "1 other setting(s) set in the global config file or ENGRAMDB_* variables",
             ]
         );
 

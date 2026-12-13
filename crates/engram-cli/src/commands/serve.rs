@@ -17,10 +17,12 @@ pub async fn run_serve(
 ) -> Result<()> {
     let dir = dir.to_path_buf();
 
-    if transport == "stdio" && !server.is_empty() {
+    // Only `serve --listen` reads these; until then no transport does, so
+    // they are refused rather than silently ignored.
+    if !server.is_empty() {
         anyhow::bail!(
-            "{} only apply to the network server (`engramdb serve --listen`), not to a \
-             stdio session",
+            "{} only apply to the network server (`engramdb serve --listen`), not to \
+             `--transport {transport}`",
             server.given().join(", ")
         );
     }

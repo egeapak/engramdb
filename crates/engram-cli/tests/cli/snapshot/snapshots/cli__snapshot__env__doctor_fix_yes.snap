@@ -134,6 +134,17 @@ exit: 1
           "status": "info"
         },
         {
+          "name": "Global settings",
+          "passed": true,
+          "message": "local profile",
+          "details": [
+            "security.allow_cross_project_writes = false (default)",
+            "security.allow_all_projects_harvest = false (default)",
+            "security.allow_custom_model_repos = false (default)"
+          ],
+          "status": "info"
+        },
+        {
           "name": "Embedding daemon",
           "passed": true,
           "message": "disabled in the global config (models load in-process per MCP)",

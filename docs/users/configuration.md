@@ -356,10 +356,10 @@ Variables read only by benches and examples are not listed.
 
 ## Global settings reference
 
-Every key of the global sections, its environment variable and its flag. Precedence: flag > environment variable > global config file > default. Lists in a variable are comma-separated; booleans take `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`; an empty value clears an optional setting. A variable whose value does not parse is ignored with a warning, `engramdb doctor` reports it as a failure, and `serve --listen` and `dashboard` refuse to start. `[sync.projects."<id>"]` tables are config-file only.
+Every key of the global sections, its environment variable and its flag. Precedence: flag > environment variable > global config file > default. Lists in a variable are comma-separated; booleans take `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`; an empty value clears an optional setting, except an optional switch (`[security]`, `sync.enabled`), where it is an error. A variable whose value does not parse is ignored with a warning, `engramdb doctor` reports it as a failure, and `serve --listen` and `dashboard` refuse to start. `[sync.projects."<id>"]` tables are config-file only.
 
 - `ENGRAMDB_SECURITY_*` and the `serve --allow-*` flags apply only in a `serve --listen` process.
-- A daemon that EngramDB starts for you does not inherit `ENGRAMDB_REMOTE_*` or `ENGRAMDB_SYNC_*`: it reads `[remote]` and `[sync]` from the global config file only. A daemon you start yourself with `engramdb daemon run` keeps its environment.
+- A daemon that EngramDB starts for you does not inherit `ENGRAMDB_REMOTE_*`, `ENGRAMDB_SYNC_*`, `ENGRAMDB_DAEMON_ENABLED`, `ENGRAMDB_DAEMON_IDLE_TIMEOUT_SECS` or `ENGRAMDB_DAEMON_USE_FOR_CLI`: it reads those settings from the global config file only, because it serves every session and one session's value must not decide them for the others. A daemon you start yourself with `engramdb daemon run` keeps its environment.
 - The `[remote]` and `[sync]` flags belong to commands that later releases add (`remote attach`, `sync`); today these settings come from the file and the environment.
 
 | Key | Environment variable | Flag | Default |
@@ -367,7 +367,7 @@ Every key of the global sections, its environment variable and its flag. Precede
 | `daemon.enabled` | `ENGRAMDB_DAEMON_ENABLED` | — | `true` |
 | `daemon.idle_timeout_secs` | `ENGRAMDB_DAEMON_IDLE_TIMEOUT_SECS` | `daemon run --idle-timeout` | `900` |
 | `daemon.socket_path` | `ENGRAMDB_DAEMON_SOCKET` | `daemon --socket` | per-user default |
-| `daemon.use_for_cli` | `ENGRAMDB_DAEMON_USE_FOR_CLI` | `--in-process` | `true` |
+| `daemon.use_for_cli` | `ENGRAMDB_DAEMON_USE_FOR_CLI` | — (`--in-process` forces in-process) | `true` |
 | `security.allow_cross_project_writes` | `ENGRAMDB_SECURITY_ALLOW_CROSS_PROJECT_WRITES` | `serve --allow-cross-project-writes` | by mode: see [`[security]`](#security) |
 | `security.allow_all_projects_harvest` | `ENGRAMDB_SECURITY_ALLOW_ALL_PROJECTS_HARVEST` | `serve --allow-all-projects-harvest` | by mode: see [`[security]`](#security) |
 | `security.allow_custom_model_repos` | `ENGRAMDB_SECURITY_ALLOW_CUSTOM_MODEL_REPOS` | `serve --allow-custom-model-repos` | by mode: see [`[security]`](#security) |

@@ -42,6 +42,10 @@ Global settings & models
   ⚠ Hook configuration: not configured
   Hint: Install the Claude Code plugin to configure hooks automatically
   ○ Auto-maintenance: disabled
+  ○ Global settings: local profile
+      security.allow_cross_project_writes = false (default)
+      security.allow_all_projects_harvest = false (default)
+      security.allow_custom_model_repos = false (default)
   ○ Embedding daemon: disabled in the global config (models load in-process per MCP)
       socket: [RUNTIME]/d.sock
       config: [CONFIG]/config.toml (enabled=false, idle_timeout_secs=900)

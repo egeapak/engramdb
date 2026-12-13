@@ -18,6 +18,48 @@ Options:
       --port <PORT>
           Port for SSE transport
 
+      --default-port <PORT>
+          Port for a listen address that names no port [config: server.default_port; env: ENGRAMDB_SERVER_DEFAULT_PORT; default: 7443]
+
+      --allowed-host <NAME>
+          Host name to accept besides loopback names and the bound addresses, e.g. the proxy's public name; repeatable [config: server.allowed_hosts; env: ENGRAMDB_SERVER_ALLOWED_HOSTS]
+
+      --allowed-origin <ORIGIN>
+          Browser origin to let through; repeatable [config: server.allowed_origins; env: ENGRAMDB_SERVER_ALLOWED_ORIGINS]
+
+      --max-body-bytes <BYTES>
+          Largest MCP request body in bytes [config: server.max_body_bytes; default: 16 MiB]
+
+      --max-sync-body-bytes <BYTES>
+          Largest sync push batch in bytes [config: server.max_sync_body_bytes; default: 64 MiB]
+
+      --max-blob-bytes <BYTES>
+          Largest compressed transcript blob in bytes [config: server.max_blob_bytes; default: 64 MiB]
+
+      --mcp-session-keep-alive-secs <SECS>
+          Seconds a legacy MCP session may stay idle [config: server.mcp_session_keep_alive_secs; default: 1800]
+
+      --max-concurrent-ingests <N>
+          Embedding ingests that may run at once [config: server.max_concurrent_ingests; default: 2]
+
+      --fan-in-max-stores <N>
+          Most stores one all-projects query fans into [config: server.fan_in_max_stores; default: 1000]
+
+      --keep-all-transcripts [<BOOL>]
+          Keep every transcript copy, ignoring the archive size budget [config: server.keep_all_transcripts; default: true]
+
+      --local-daemon [<BOOL>]
+          Also bind the daemon socket, so CLI runs and hooks on this host share the server's models [config: server.local_daemon; default: false]
+
+      --allow-cross-project-writes [<BOOL>]
+          Let MCP tools write to any project [config: security.allow_cross_project_writes; env: ENGRAMDB_SECURITY_ALLOW_CROSS_PROJECT_WRITES; default on the server: true]
+
+      --allow-all-projects-harvest [<BOOL>]
+          Let MCP harvest tools read every project's transcripts [config: security.allow_all_projects_harvest; env: ENGRAMDB_SECURITY_ALLOW_ALL_PROJECTS_HARVEST; default on the server: true]
+
+      --allow-custom-model-repos [<BOOL>]
+          Let [nli].model name a repository that is not built in [config: security.allow_custom_model_repos; env: ENGRAMDB_SECURITY_ALLOW_CUSTOM_MODEL_REPOS; default: false]
+
       --format <FORMAT>
           Output format
 

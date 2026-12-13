@@ -2230,6 +2230,47 @@ impl GlobalConfig {
         GLOBAL_SECTIONS.iter().flat_map(|(_, specs)| specs.iter())
     }
 
+    /// Build a config from a parsed file, one section at a time: a section
+    /// that does not deserialize keeps its defaults, and the others still
+    /// apply. Returns the config (with its file sources recorded) and one
+    /// message per section that failed. The fallback of the loaders that
+    /// must never fail on config: before the server sections existed an
+    /// unknown table could not break the file, and one bad
+    /// `[dashboard] bind` must not reset `[security]` and `[daemon]`.
+    pub fn from_table_lenient(table: &toml::Table) -> (Self, Vec<String>) {
+        fn section<T: serde::de::DeserializeOwned + Default>(
+            table: &toml::Table,
+            name: &str,
+            errors: &mut Vec<String>,
+        ) -> T {
+            match table.get(name) {
+                None => T::default(),
+                Some(value) => value.clone().try_into().unwrap_or_else(|e| {
+                    errors.push(format!("[{name}]: {e}"));
+                    T::default()
+                }),
+            }
+        }
+        let mut errors = Vec::new();
+        let mut config = Self {
+            daemon: section(table, "daemon", &mut errors),
+            security: section(table, "security", &mut errors),
+            server: section(table, "server", &mut errors),
+            remote: section(table, "remote", &mut errors),
+            sync: section(table, "sync", &mut errors),
+            dashboard: section(table, "dashboard", &mut errors),
+            sources: SettingSources::new(),
+        };
+        let mut good = table.clone();
+        for e in &errors {
+            if let Some(name) = e.strip_prefix('[').and_then(|r| r.split(']').next()) {
+                good.remove(name);
+            }
+        }
+        config.record_file_sources(&good);
+        (config, errors)
+    }
+
     /// Record in [`Self::sources`] every key the parsed file `table` sets.
     pub fn record_file_sources(&mut self, table: &toml::Table) {
         for (section, specs) in GLOBAL_SECTIONS {
@@ -3481,6 +3522,26 @@ interval_secs = 60
                 spec.key
             );
         }
+    }
+
+    /// One bad section keeps its defaults; the others still apply.
+    #[test]
+    fn a_bad_section_does_not_reset_the_others() {
+        let table: toml::Table = toml::from_str(
+            "[dashboard]\nbind = \"localhost\"\n[security]\nallow_cross_project_writes = true\n[daemon]\nenabled = false\n",
+        )
+        .unwrap();
+        let (cfg, errors) = GlobalConfig::from_table_lenient(&table);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("[dashboard]"), "{errors:?}");
+        assert!(!cfg.daemon.enabled);
+        assert!(
+            cfg.effective_security(SecurityProfile::Local)
+                .allow_cross_project_writes
+        );
+        assert_eq!(cfg.dashboard, DashboardConfig::default());
+        assert_eq!(cfg.source_of("dashboard.bind"), SettingSource::Default);
+        assert_eq!(cfg.source_of("daemon.enabled"), SettingSource::File);
     }
 
     /// Every global setting has an environment variable and a row in the
