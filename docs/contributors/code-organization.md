@@ -69,7 +69,7 @@ re-exported from it).
 ├── manifest.rs          # manifest.toml: Manifest, EmbeddingFingerprint
 ├── memory_file/         # frontmatter+markdown serializer (v1 YAML, v2 TOML)
 ├── paths.rs             # platform paths (project/global/cache/lancedb/...)
-├── project_id.rs        # SHA-256-derived 16-char IDs, detect_worktree_main
+├── project_id.rs        # SHA-256-derived 16-char IDs, the hosted-id rule, detect_worktree_main
 ├── registry.rs          # FileRegistry/InMemoryRegistry, parent-child
 ├── task_state.rs        # session→task association (.engramdb/state/, flock-serialized)
 ├── worktree.rs          # resolve_project_root, consolidate_worktree_into_main

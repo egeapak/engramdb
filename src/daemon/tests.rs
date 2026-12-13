@@ -2708,3 +2708,41 @@ async fn check_health_leaves_an_unparseable_version_alone() {
         "a daemon of unknown version was evicted: {ops:?}"
     );
 }
+
+/// The sweeper runs without a daemon: a process that hosts its own models
+/// (`serve --listen`) spawns it on its own cache. It unloads a model nobody
+/// used for the window, and it stops when shutdown is signalled.
+#[tokio::test]
+async fn the_model_sweeper_unloads_idle_models_without_a_daemon() {
+    let loader =
+        std::sync::Arc::new(crate::ops::provider_cache::test_support::FakeLoader::default());
+    let cache = crate::ops::ProviderCache::with_loader(loader.clone(), 8);
+    let mut c = EngramConfig::default();
+    c.nli.enabled = false;
+    c.rerank.enabled = false;
+    c.title.strategy = crate::title::TitleStrategy::Keyword;
+    let providers = cache.get(&c, Some(EmbeddingBackend::Burn)).await;
+    assert!(
+        providers.embedding.is_some(),
+        "the fake loader serves a model"
+    );
+    drop(providers);
+    assert_eq!(cache.loaded_count().await, 1);
+
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let sweeper = super::server::spawn_model_sweeper(cache.clone(), Duration::from_millis(300), rx);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while cache.loaded_count().await > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sweeper never unloaded the idle model"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), sweeper)
+        .await
+        .expect("the sweeper stops on shutdown")
+        .expect("the sweeper task does not panic");
+}

@@ -23,6 +23,10 @@ use std::path::{Path, PathBuf};
 /// 2. Normalize URL: strip protocol, remove .git suffix, lowercase
 /// 3. SHA-256 hash, take first 16 hex chars
 /// 4. Fallback: SHA-256 of absolute cwd path, first 16 hex chars
+///
+/// A **hosted** project directory is the exception to step 4: see
+/// [`hosted_project_id`]. Its id is its own directory name, so a project with
+/// no checkout on this machine keeps the id it has everywhere else.
 pub fn compute_project_id(project_dir: &Path) -> String {
     // Try git remote first
     if let Some(remote_url) = get_git_remote(project_dir) {
@@ -31,11 +35,77 @@ pub fn compute_project_id(project_dir: &Path) -> String {
     }
 
     // Fallback to absolute path
-    let abs_path = project_dir
-        .canonicalize()
-        .unwrap_or_else(|_| project_dir.to_path_buf());
+    let abs_path = match project_dir.canonicalize() {
+        Ok(canonical) => {
+            if let Some(id) = hosted_id_of_canonical(&canonical) {
+                return id;
+            }
+            canonical
+        }
+        Err(_) => project_dir.to_path_buf(),
+    };
     let path_str = abs_path.to_string_lossy();
     hash_string(&path_str)
+}
+
+/// The directory under the global data dir that holds hosted projects.
+pub const HOSTED_DIR_NAME: &str = "hosted";
+
+/// Whether `s` is a project id exactly as [`compute_project_id`] writes one:
+/// sixteen **lowercase** ASCII hex digits.
+pub fn is_canonical_project_id(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The id of a hosted project directory, or `None` when `project_dir` is not
+/// one.
+///
+/// A hosted project is a project with no checkout on this machine (always so
+/// on a server). Its store lives at `<global_data_dir>/hosted/<id>/`, and
+/// the directory's name *is* its id, so the ~80 places that compute an id
+/// from a directory (and `MemoryStore::open`) work for it unchanged.
+///
+/// `project_dir` is a hosted directory when all three hold:
+///
+/// 1. its parent directory is named `hosted`,
+/// 2. its own name is a canonical id ([`is_canonical_project_id`]), and
+/// 3. its canonical path is directly under the canonical
+///    `<global_data_dir>/hosted` ([`crate::paths::hosted_dir`]).
+///
+/// The rule is applied to the **canonical** path, never the spelling: a
+/// relative `--dir .`, a symlink into `hosted/`, or `/tmp` → `/private/tmp`
+/// all resolve the same way. The directory must exist, because a path that
+/// does not exist has no canonical form. A `hosted/<id>` directory anywhere
+/// else (a checkout that happens to use the name) is an ordinary project.
+///
+/// Checks 1 and 2 are string comparisons on the canonical path that
+/// [`compute_project_id`] computes anyway, so an ordinary directory pays no
+/// extra system call. Only a path that passes them resolves the data dir.
+///
+/// A hosted directory that is also a git checkout with an `origin` remote
+/// gets its git id from [`compute_project_id`], as any checkout does.
+pub fn hosted_project_id(project_dir: &Path) -> Option<String> {
+    let canonical = project_dir.canonicalize().ok()?;
+    hosted_id_of_canonical(&canonical)
+}
+
+/// [`hosted_project_id`] on a path that is already canonical. Both sides of
+/// the final comparison are canonical paths, so the comparison is exact.
+fn hosted_id_of_canonical(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    if !is_canonical_project_id(name) {
+        return None;
+    }
+    let parent = path.parent()?;
+    if parent.file_name()? != HOSTED_DIR_NAME {
+        return None;
+    }
+    // Only a `hosted/<id>` path reaches the system calls below.
+    let hosted_root = crate::paths::hosted_dir().ok()?.canonicalize().ok()?;
+    if parent != hosted_root {
+        return None;
+    }
+    Some(name.to_string())
 }
 
 /// A linked git worktree: where its main worktree is, and where git keeps
@@ -489,5 +559,122 @@ mod tests {
         assert_eq!(link.main_root, main.canonicalize().unwrap());
         assert!(link.gitdir.join("index").exists());
         assert!(detect_worktree(&main).is_none());
+    }
+
+    // ---- Hosted projects ----
+
+    const HOSTED_ID: &str = "0123456789abcdef";
+
+    /// A fresh hosted directory `<data>/hosted/<id>` in this process's
+    /// isolated data dir. Each test uses its own id, so tests in one process
+    /// never share a directory.
+    fn make_hosted(id: &str) -> PathBuf {
+        let dir = crate::paths::hosted_project_dir(id).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_hosted_directory_is_named_by_its_id() {
+        let id = "a1b2c3d4e5f60718";
+        let dir = make_hosted(id);
+        assert_eq!(compute_project_id(&dir), id);
+        assert_eq!(hosted_project_id(&dir).as_deref(), Some(id));
+    }
+
+    #[test]
+    fn a_hosted_directory_is_recognized_by_its_canonical_path() {
+        let id = "b1b2c3d4e5f60718";
+        let dir = make_hosted(id);
+        // A dotted spelling of the same directory.
+        let dotted = dir.join("..").join(id);
+        assert_eq!(compute_project_id(&dotted), id);
+
+        // A symlink from elsewhere into hosted/ names the same directory.
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&dir, &link).unwrap();
+            assert_eq!(compute_project_id(&link), id);
+        }
+    }
+
+    #[test]
+    fn a_hosted_named_directory_outside_the_data_dir_is_an_ordinary_project() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join(HOSTED_DIR_NAME).join(HOSTED_ID);
+        fs::create_dir_all(&dir).unwrap();
+        let id = compute_project_id(&dir);
+        assert_ne!(id, HOSTED_ID);
+        assert_eq!(
+            id,
+            hash_string(&dir.canonicalize().unwrap().to_string_lossy())
+        );
+        assert_eq!(hosted_project_id(&dir), None);
+    }
+
+    #[test]
+    fn a_non_canonical_name_under_hosted_is_an_ordinary_project() {
+        let hosted = crate::paths::hosted_dir().unwrap();
+        for name in [
+            "0123456789ABCDEF",
+            "0123456789abcde",
+            "not-an-id",
+            "0123456789abcdefa",
+        ] {
+            let dir = hosted.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            assert_eq!(hosted_project_id(&dir), None, "{name}");
+            assert_eq!(
+                compute_project_id(&dir),
+                hash_string(&dir.canonicalize().unwrap().to_string_lossy()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_hosted_directory_is_not_hosted() {
+        let dir = crate::paths::hosted_dir().unwrap().join("c1b2c3d4e5f60718");
+        assert!(!dir.exists());
+        assert_eq!(hosted_project_id(&dir), None);
+        assert_eq!(
+            compute_project_id(&dir),
+            hash_string(&dir.to_string_lossy())
+        );
+    }
+
+    #[test]
+    fn a_nested_directory_inside_a_hosted_project_is_not_hosted() {
+        let dir = make_hosted("d1b2c3d4e5f60718");
+        let nested = dir.join(HOSTED_DIR_NAME).join(HOSTED_ID);
+        fs::create_dir_all(&nested).unwrap();
+        assert_eq!(hosted_project_id(&nested), None);
+    }
+
+    #[test]
+    fn canonical_project_ids_are_lowercase_sixteen_hex() {
+        assert!(is_canonical_project_id(HOSTED_ID));
+        assert!(is_canonical_project_id(&hash_string("anything")));
+        assert!(!is_canonical_project_id("0123456789ABCDEF"));
+        assert!(!is_canonical_project_id("0123456789abcdeg"));
+        assert!(!is_canonical_project_id(""));
+        assert!(!is_canonical_project_id("../../../etc/xx"));
+    }
+
+    #[test]
+    fn hosted_project_dir_refuses_a_non_id() {
+        for bad in [
+            "..",
+            "../0123456789abcdef",
+            "0123456789ABCDEF",
+            "",
+            "global",
+        ] {
+            assert!(crate::paths::hosted_project_dir(bad).is_err(), "{bad}");
+        }
+        let dir = crate::paths::hosted_project_dir(HOSTED_ID).unwrap();
+        assert_eq!(dir, crate::paths::hosted_dir().unwrap().join(HOSTED_ID));
     }
 }

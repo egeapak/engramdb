@@ -189,6 +189,12 @@ harness = false
 name = "discover_walk"
 harness = false
 
+# A/B harness for `compute_project_id` with and without the hosted-id rule:
+# ordinary directories must cost the same.
+[[bench]]
+name = "project_id"
+harness = false
+
 # Resident memory, not time: samples the daemon's RSS while projects are
 # opened, used and closed, and the MCP store path's RSS over open/close
 # cycles. Not Criterion; prints a table. `-- --check` exits 1 on a failed bound.

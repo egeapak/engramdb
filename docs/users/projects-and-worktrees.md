@@ -34,6 +34,12 @@ engramdb projects list
 engramdb projects info       # current project
 ```
 
+### How an ID is computed
+
+- With a git `origin` remote, the ID comes from the remote URL, so every clone of the repository has the same ID.
+- Without one, the ID comes from the directory's canonical path.
+- **Hosted projects** are the exception. A hosted project is a project with no checkout on this machine. Its store lives in `<data dir>/hosted/<id>/`, and its ID is that directory's name. The rule applies only when the directory exists, its name is 16 lowercase hex digits, and it sits directly in the data directory's `hosted/` folder. A `hosted/<id>` folder anywhere else is an ordinary project. Nothing creates hosted projects yet; the self-hosted server and device sync will.
+
 ## Personal vs shared visibility
 
 When you add a memory, `--visibility` decides where it goes:
