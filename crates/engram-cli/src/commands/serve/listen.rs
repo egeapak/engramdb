@@ -334,11 +334,14 @@ pub fn system_interfaces() -> std::io::Result<Interfaces> {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     let mut map = Interfaces::new();
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    let mut out = std::mem::MaybeUninit::<*mut libc::ifaddrs>::uninit();
     // SAFETY: `getifaddrs` writes a list head we own until `freeifaddrs`.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+    if unsafe { libc::getifaddrs(out.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: `getifaddrs` returned 0, so it wrote the head (possibly null
+    // for an empty list, which the loop below checks).
+    let head = unsafe { out.assume_init() };
     let mut cur = head;
     while !cur.is_null() {
         // SAFETY: `cur` is a node of the list `getifaddrs` returned, which
@@ -402,8 +405,11 @@ pub fn system_interfaces() -> std::io::Result<Interfaces> {
             entry.push(addr);
         }
     }
-    // SAFETY: `head` came from a successful `getifaddrs` and is freed once.
-    unsafe { libc::freeifaddrs(head) };
+    if !head.is_null() {
+        // SAFETY: `head` came from a successful `getifaddrs` and is freed
+        // once.
+        unsafe { libc::freeifaddrs(head) };
+    }
     Ok(map)
 }
 
