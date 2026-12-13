@@ -463,7 +463,7 @@ name, and tell it that name with `--public-origin`:
 engramdb dashboard --bind 127.0.0.1 --port 7341 --no-open \
   --public-origin https://dash.example.com
 # EngramDB dashboard: https://dash.example.com/#token=…
-# Listening on 127.0.0.1:7341 for the reverse proxy.
+# Public origin: https://dash.example.com (the reverse proxy forwards to 127.0.0.1:7341)
 ```
 
 - The value is `http` or `https`, a host and an optional port. It has no
@@ -475,6 +475,14 @@ engramdb dashboard --bind 127.0.0.1 --port 7341 --no-open \
 - A relation review must come with exactly that `Origin`.
 - The token is unchanged: open the printed sign-in URL. The proxy's own
   sign-in (Cloudflare Access, your tailnet) comes on top of it.
+- Without `--no-open`, the browser on this machine still opens the local
+  address (`http://127.0.0.1:7341/`), so it works even while the proxy is
+  down. To get the public sign-in URL for another device, start with
+  `--no-open`.
+- The public host cannot be `localhost` or a loopback address (the dashboard
+  already answers to those). Give an IP address in its usual form
+  (`192.168.1.5`, `[2001:db8::1]`) and a non-ASCII name in its punycode
+  (`xn--…`) form, since that is what browsers send.
 - You can also set it once in the global config file, or with
   `ENGRAMDB_DASHBOARD_PUBLIC_ORIGIN`. The flag wins over the variable, and
   the variable over the file:

@@ -447,6 +447,14 @@ async fn non_get_requests_accept_exactly_the_public_origin() {
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{origin}");
         assert_eq!(r.json()["error"]["code"], "csrf");
     }
+    // A local Host keeps the local rule, plus the public origin only.
+    let local = format!("http://{HOST}");
+    let r = send(&app, post(HOST, &local, CSRF)).await;
+    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+    for origin in ["https://evil.example", "http://dash.example.com", "null"] {
+        let r = send(&app, post(HOST, origin, CSRF)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "local host, {origin}");
+    }
     // Without the setting the public origin is a foreign one.
     let r = send(&app_with(None, None, false), post(HOST, PUBLIC, CSRF)).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);

@@ -105,26 +105,12 @@ impl PublicOrigin {
         }
         let (name, port) = split_host(authority)
             .ok_or_else(|| format!("public origin `{text}` has no valid host and port"))?;
-        let valid_name = if authority.starts_with('[') {
-            name.parse::<std::net::Ipv6Addr>().is_ok()
-        } else {
-            !name.is_empty()
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-        };
-        if !valid_name {
-            return Err(format!("public origin `{text}` has no valid host name"));
-        }
+        let host = canonical_host(name, authority.starts_with('['))
+            .map_err(|why| format!("public origin `{text}` {why}"))?;
         if port == Some(0) {
             return Err(format!("public origin `{text}` has port 0"));
         }
         let default = if https { 443 } else { 80 };
-        let host = if authority.starts_with('[') {
-            format!("[{name}]")
-        } else {
-            name.to_string()
-        };
         Ok(Self {
             https,
             host,
@@ -148,15 +134,62 @@ impl PublicOrigin {
     /// Whether a `Host` header names this origin. Without a port in the
     /// header the scheme's default port is meant (RFC 9110 §7.2).
     fn matches_host(&self, name: &str, port: Option<u16>, bracketed: bool) -> bool {
-        let name_ok = if bracketed {
-            self.host.len() == name.len() + 2
-                && self.host.starts_with('[')
-                && self.host[1..self.host.len() - 1].eq_ignore_ascii_case(name)
-        } else {
-            self.host.eq_ignore_ascii_case(name)
-        };
+        // A browser sends the host in the same canonical form `parse`
+        // stores; anything it cannot canonicalize names some other host.
+        let name_ok = canonical_host(name, bracketed).is_ok_and(|h| h == self.host);
         name_ok && port.unwrap_or_else(|| self.default_port()) == self.effective_port()
     }
+}
+
+/// The host as a browser serializes it in `Host` and `Origin`: an IPv6
+/// literal in brackets and its shortest form, an IPv4 literal in dotted
+/// decimal, a name in lower case. `Err` says what is wrong.
+///
+/// Refused: a loopback name or address (the local checks already accept it,
+/// and a public origin there would make local reviews need its scheme),
+/// non-canonical IPv4 forms (`127.1`, `0x7f.0.0.1`: a browser rewrites them,
+/// so they would never match), non-ASCII names (a browser sends the punycode
+/// form), and names with an empty, overlong or hyphen-edged label.
+fn canonical_host(name: &str, bracketed: bool) -> Result<String, String> {
+    if bracketed {
+        let ip: std::net::Ipv6Addr = name
+            .parse()
+            .map_err(|_| "has no valid IPv6 address in its brackets".to_string())?;
+        if ip.is_loopback() || ip.is_unspecified() {
+            return Err("names a loopback address; the dashboard already answers to it".into());
+        }
+        return Ok(format!("[{ip}]"));
+    }
+    if !name.is_ascii() {
+        return Err("has a non-ASCII host name; use its punycode (`xn--…`) form".into());
+    }
+    let lower = name.to_ascii_lowercase();
+    let last = lower.rsplit('.').next().unwrap_or("");
+    if !last.is_empty() && last.chars().all(|c| c.is_ascii_digit() || c == 'x') {
+        // Looks like an IPv4 literal: only the dotted-decimal form matches.
+        let ip: std::net::Ipv4Addr = lower
+            .parse()
+            .map_err(|_| "has an IPv4 address that is not in dotted-decimal form".to_string())?;
+        if ip.is_loopback() || ip.is_unspecified() {
+            return Err("names a loopback address; the dashboard already answers to it".into());
+        }
+        return Ok(ip.to_string());
+    }
+    let labels_ok = !lower.is_empty()
+        && lower.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    if !labels_ok {
+        return Err("has no valid host name".into());
+    }
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return Err("names localhost; the dashboard already answers to it".into());
+    }
+    Ok(lower)
 }
 
 impl std::fmt::Display for PublicOrigin {
@@ -250,6 +283,12 @@ impl Security {
         if let Some(origin) = &self.public_origin {
             return format!("{origin}/#token={}", self.token);
         }
+        self.local_url()
+    }
+
+    /// `http://HOST:PORT/#token=…` even when a public origin is set: what a
+    /// browser on this machine opens, which works without the proxy.
+    pub fn local_url(&self) -> String {
         format!(
             "http://{}:{}/#token={}",
             self.url_host(),
@@ -534,6 +573,14 @@ mod unit {
             ),
             ("https://[2001:DB8::1]:9000", "https://[2001:db8::1]:9000"),
             ("  https://10.0.0.5  ", "https://10.0.0.5"),
+            ("https://[2001:DB8:0:0::1]", "https://[2001:db8::1]"),
+            ("https://[::ffff:1.2.3.4]", "https://[::ffff:1.2.3.4]"),
+            (
+                "https://xn--bcher-kva.example",
+                "https://xn--bcher-kva.example",
+            ),
+            ("https://dash.example.com:+443", "https://dash.example.com"),
+            ("https://dash.example.com:0443", "https://dash.example.com"),
         ] {
             assert_eq!(origin(raw).to_string(), want, "{raw}");
         }
@@ -552,6 +599,22 @@ mod unit {
             "https://dash_example.com",
             "https://[not-v6]:1",
             "https://::1",
+            "https://[fe80::1%25eth0]",
+            "https://dash.example.com.",
+            "https://.",
+            "https://-",
+            "https://a..b",
+            "https://-foo.example",
+            "https://foo-.example",
+            "https://bücher.example",
+            "https://127.1",
+            "https://0x7f.0.0.1",
+            "https://2130706433",
+            "https://localhost",
+            "https://app.localhost",
+            "http://127.0.0.1:7341",
+            "https://[::1]",
+            "https://0.0.0.0",
         ] {
             assert!(PublicOrigin::parse(bad).is_err(), "{bad}");
         }
@@ -586,6 +649,13 @@ mod unit {
         assert!(v6.host_allowed("[2001:DB8::1]"));
         assert!(v6.host_allowed("[2001:db8::1]:443"));
         assert!(!v6.host_allowed("2001:db8::1"));
+        assert!(
+            v6.host_allowed("[2001:db8:0:0::1]"),
+            "compared as addresses"
+        );
+        let trailing =
+            sec("127.0.0.1:7341").with_public_origin(Some(origin("https://dash.example.com")));
+        assert!(!trailing.host_allowed("dash.example.com."));
     }
 
     #[test]
@@ -593,6 +663,7 @@ mod unit {
         let s = sec("127.0.0.1:7341")
             .with_public_origin(Some(origin("https://dash.example.com:8443/")));
         assert_eq!(s.launch_url(), "https://dash.example.com:8443/#token=t");
+        assert_eq!(s.local_url(), "http://127.0.0.1:7341/#token=t");
     }
 
     #[test]

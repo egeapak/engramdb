@@ -164,6 +164,7 @@ pub struct Dashboard {
     listener: tokio::net::TcpListener,
     state: Arc<AppState>,
     url: String,
+    local_url: String,
     addr: SocketAddr,
 }
 
@@ -191,19 +192,30 @@ impl Dashboard {
         let addr = listener.local_addr()?;
         let security = security::Security::new(addr)?.with_public_origin(opts.public_origin);
         let url = security.launch_url();
+        let local_url = security.local_url();
         let current = CurrentProject::resolve(&opts.dir);
         let state = AppState::new(security, opts.assets_dir, opts.allow_writes, current);
         Ok(Self {
             listener,
             state,
             url,
+            local_url,
             addr,
         })
     }
 
-    /// The URL to open, token included. Print it to the user only.
+    /// The sign-in URL, token included: on the public origin when one is
+    /// set. Print it to the user only.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// The sign-in URL on this machine's own address, token included: the
+    /// same as [`Self::url`] unless a public origin is set. This is the one
+    /// a local browser is opened with, so the launch does not depend on the
+    /// reverse proxy being up.
+    pub fn local_url(&self) -> &str {
+        &self.local_url
     }
 
     pub fn local_addr(&self) -> SocketAddr {

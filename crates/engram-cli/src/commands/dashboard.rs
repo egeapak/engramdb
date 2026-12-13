@@ -56,16 +56,26 @@ pub async fn run_dashboard(
         public_origin: public_origin.clone(),
     })
     .await?;
+    // On the public origin when one is set: the URL that is printed.
     let url = dashboard.url().to_string();
-    // The address without the token: everything before the `#` fragment.
-    let address_url = url.split('#').next().unwrap_or(&url).to_string();
+    // A local browser opens this machine's own address, so the launch works
+    // even while the reverse proxy is down. The same as `url` without a
+    // public origin.
+    let local_url = dashboard.local_url().to_string();
+    // The address that was opened, without the token: everything before the
+    // `#` fragment.
+    let address_url = local_url
+        .split('#')
+        .next()
+        .unwrap_or(&local_url)
+        .to_string();
 
     // Launch first, so what is printed can depend on whether it worked.
     // Held until the server stops: dropping it deletes the launch file.
     let launch = if params.no_open {
         None
     } else {
-        engram_dashboard::open_browser(&url)
+        engram_dashboard::open_browser(&local_url)
     };
     // The sign-in URL (with the token) reaches the terminal only when the
     // user needs it to get in: with `--no-open`, or — the one declared
@@ -104,10 +114,10 @@ pub async fn run_dashboard(
                 "EngramDB dashboard at {address_url} — opened in your browser"
             );
         }
-        if public_origin.is_some() {
+        if let Some(origin) = &public_origin {
             outln!(
                 formatter,
-                "Listening on {} for the reverse proxy.",
+                "Public origin: {origin} (the reverse proxy forwards to {})",
                 dashboard.local_addr()
             );
         }
