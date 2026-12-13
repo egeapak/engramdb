@@ -235,7 +235,7 @@ fn setup_dry_run_no_plugin() {
 }
 
 // =====================================================================
-// serve — the one outcome that does not start a server
+// serve — the outcomes that do not start a server
 // =====================================================================
 
 #[test]
@@ -261,6 +261,67 @@ fn serve_server_flag_on_stdio_fails() {
             "--local-daemon",
             "--allowed-host",
             "memory.example.com"
+        ])
+    );
+}
+
+/// A bare `--listen` with no `ENGRAMDB_SERVER_LISTEN` and no `[server] listen`
+/// names all three places an address can come from.
+#[test]
+fn serve_bare_listen_without_an_address_fails() {
+    let f = Fixture::new();
+    f.init();
+    insta::assert_snapshot!(
+        "serve_bare_listen_without_an_address_fails",
+        f.run(&["serve", "--listen"])
+    );
+}
+
+#[test]
+fn serve_listen_bad_port_fails() {
+    let f = Fixture::new();
+    f.init();
+    insta::assert_snapshot!(
+        "serve_listen_bad_port_fails",
+        f.run(&["serve", "--listen", "127.0.0.1:99999"])
+    );
+}
+
+/// A trailing comma leaves an empty entry, which is refused rather than
+/// skipped: it is more likely a missing address than a style choice.
+#[test]
+fn serve_listen_empty_entry_fails() {
+    let f = Fixture::new();
+    f.init();
+    insta::assert_snapshot!(
+        "serve_listen_empty_entry_fails",
+        f.run(&["serve", "--listen=127.0.0.1:7443,"])
+    );
+}
+
+#[test]
+fn serve_listen_malformed_ipv6_fails() {
+    let f = Fixture::new();
+    f.init();
+    insta::assert_snapshot!(
+        "serve_listen_malformed_ipv6_fails",
+        f.run(&["serve", "--listen", "[::1:7443"])
+    );
+}
+
+/// `--listen` and stdio are exclusive: clap refuses the pair with exit 2.
+#[test]
+fn serve_listen_with_transport_fails() {
+    let f = Fixture::new();
+    f.init();
+    insta::assert_snapshot!(
+        "serve_listen_with_transport_fails",
+        f.run(&[
+            "serve",
+            "--listen",
+            "127.0.0.1:7443",
+            "--transport",
+            "stdio"
         ])
     );
 }

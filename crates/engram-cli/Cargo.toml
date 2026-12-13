@@ -47,6 +47,9 @@ shell-words = "1"
 dirs.workspace = true
 
 tokio.workspace = true
+# `serve --listen` binds IPv6 listeners IPv6-only (`IPV6_V6ONLY`), which
+# tokio cannot set. Already in the dependency tree via tokio et al.
+socket2 = "0.6"
 
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -57,6 +60,9 @@ anyhow.workspace = true
 # hardening, so this adds no new dependency to the tree.
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["stdio"] }
+# `getifaddrs(3)`: `serve --listen <interface>` binds every address of a
+# network interface. Already in the dependency tree via tokio et al.
+libc.workspace = true
 
 [dev-dependencies]
 engramdb = { path = "../..", default-features = false, features = ["test-support"] }

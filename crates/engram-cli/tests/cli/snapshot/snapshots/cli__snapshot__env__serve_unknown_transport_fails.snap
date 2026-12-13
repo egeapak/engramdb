@@ -6,4 +6,4 @@ $ engramdb --no-maintenance --dir [PROJECT] serve --transport carrier-pigeon
 exit: 1
 --- stdout ---
 --- stderr ---
-Error: Unknown transport: carrier-pigeon. Use 'stdio' or 'sse'.
+Error: Unknown transport: carrier-pigeon. Use 'stdio', or `--listen <addr>` for network mode.

@@ -955,8 +955,12 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Serve {
             transport,
             port,
+            listen,
             server,
-        } => commands::run_serve(&dir, &transport, port, &server, backend, &formatter).await,
+        } => {
+            let mode = commands::serve::ServeMode::from_args(transport.as_deref(), port, listen)?;
+            commands::run_serve(&dir, mode, &server, backend, &formatter).await
+        }
         Command::Daemon { command } => commands::run_daemon_cmd(command, &formatter).await,
         Command::Dashboard(app::DashboardArgs {
             port,

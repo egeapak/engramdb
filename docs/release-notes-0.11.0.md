@@ -48,3 +48,18 @@ The engine runs only the default model family, so these options are gone:
 | Cargo features | `onnxruntime`, `load-dynamic`, `bundled-onnxruntime`, `coreml`, `xnnpack` | Removed. `burn` (default) is the local-model feature. |
 
 `engramdb doctor` no longer has an "ONNX Runtime" check.
+
+## `serve --listen`: the network server
+
+`engramdb serve --listen <addr>` runs the MCP server over streamable HTTP at
+`/mcp` on every address you give: an IP with a port (`127.0.0.1:7443`,
+`[::]:7443`), an IP alone (port 7443), a network interface name
+(`tailscale0`, every address of that interface) or a host name. Names are
+resolved once, at start. A bare `--listen` reads the addresses from
+`ENGRAMDB_SERVER_LISTEN`, then `[server] listen` in the global config file.
+Only the flag turns network mode on, so the stdio sessions that agents start
+are never affected. The server has no authentication of its own; see the
+`serve` section of `docs/users/cli-reference.md`.
+
+`serve --transport sse [--port <N>]` still works for this release, as an alias
+of `--listen 127.0.0.1:<N>`, and prints a deprecation warning.

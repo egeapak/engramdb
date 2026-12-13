@@ -6,4 +6,4 @@ $ engramdb --no-maintenance --dir [PROJECT] serve --local-daemon --allowed-host 
 exit: 1
 --- stdout ---
 --- stderr ---
-Error: --allowed-host, --local-daemon only apply to the network server (`engramdb serve --listen`), not to `--transport stdio`
+Error: --allowed-host, --local-daemon only apply to the network server (`engramdb serve --listen`), not to a stdio session

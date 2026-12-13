@@ -80,6 +80,10 @@ pub fn isolation_env(home: &Path, runtime: &Path) -> Vec<(&'static str, Option<O
         ("MCP_SESSION_ID", None),
         ("EDITOR", None),
         ("VISUAL", None),
+        // A bare `serve --listen` reads these; a developer's own value must
+        // not change what a test binds.
+        ("ENGRAMDB_SERVER_LISTEN", None),
+        ("ENGRAMDB_SERVER_DEFAULT_PORT", None),
     ];
     if let Some(cache) = real_model_cache() {
         env.push(("ENGRAMDB_MODEL_CACHE_DIR", Some(cache.into_os_string())));

@@ -582,6 +582,6 @@ not auto-approve this tool.
 The server supports two transports:
 
 - **stdio** (default for Claude Code): one process per agent session.
-- **HTTP/SSE**: streamable HTTP for cases where you want a long-lived server with per-connection MCP instances. Start with `engramdb serve --transport sse --port <N>`.
+- **Streamable HTTP**: a long-lived network server at `/mcp` with per-connection MCP instances. Start with `engramdb serve --listen <addr>` (for example `--listen 127.0.0.1:7443`); see the `serve` section of the CLI reference for the address forms. It has no authentication of its own. `--transport sse --port <N>` is a deprecated alias of `--listen 127.0.0.1:<N>`.
 
 The session ID is sourced from `CLAUDE_SESSION_ID` or `MCP_SESSION_ID` env var, falling back to a fresh UUID per process. This is the same session ID that appears in `Provenance.session_id` for memories created during the session.

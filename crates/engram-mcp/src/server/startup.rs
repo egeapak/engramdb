@@ -19,7 +19,7 @@ pub(super) enum StartupStatus {
 impl StartupStatus {
     /// A receiver that is already `Ready`, for servers whose startup work is
     /// not deferred (tests, and the per-connection HTTP servers, whose startup
-    /// runs once in `run_sse` before the listener binds).
+    /// runs once in `run_http` before the listeners accept).
     pub(super) fn ready_receiver() -> tokio::sync::watch::Receiver<StartupStatus> {
         tokio::sync::watch::channel(StartupStatus::Ready).1
     }
@@ -147,7 +147,7 @@ impl EngramDbServer {
     /// Slow on a cold start: the model check resolves the embedding
     /// providers, which spawns the shared daemon or loads ONNX in-process.
     /// `run_stdio` therefore runs this after the MCP handshake (see
-    /// [`serve_with_deferred_startup`]); `run_sse` runs it before binding.
+    /// [`serve_with_deferred_startup`]); `run_http` runs it before accepting.
     pub(super) async fn run_startup(&self) -> anyhow::Result<()> {
         // Hydrate counters by replaying recent events from each project's
         // LanceDB `stats_events` table. Replay resets a project's counters,

@@ -773,15 +773,39 @@ pub enum Command {
     /// List compression candidates (actual compression requires MCP mode)
     Compress(CompressArgs),
 
-    /// Start the MCP server
+    /// Start the MCP server (stdio, or a network server with --listen)
+    ///
+    /// Without `--listen`, serves one agent session over stdio. With
+    /// `--listen`, runs a network MCP server at `/mcp` on every address
+    /// given. A bare `--listen` reads the addresses from
+    /// `ENGRAMDB_SERVER_LISTEN`, then `[server] listen` in the global config.
     Serve {
-        /// Transport type (stdio or sse)
-        #[arg(long, default_value = "stdio")]
-        transport: String,
+        /// Transport: `stdio` (the default). `sse` is deprecated; use `--listen`.
+        #[arg(long)]
+        transport: Option<String>,
 
-        /// Port for SSE transport
+        /// Port for the deprecated `--transport sse` (default 3100)
         #[arg(long)]
         port: Option<u16>,
+
+        /// Run a network server on these addresses (comma-separated or repeated)
+        ///
+        /// Each address is an IP with a port (`127.0.0.1:7443`, `[::1]:7443`,
+        /// `0.0.0.0:7443`), an IP alone (the port is `[server] default_port`,
+        /// 7443), or a name with or without a port (`tailscale0`,
+        /// `tailscale0:7443`, `localhost:7443`): a network interface binds
+        /// all its addresses, any other name is looked up as a host name.
+        /// Names are resolved once, at start. The server has no
+        /// authentication of its own.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            value_delimiter = ',',
+            action = clap::ArgAction::Append,
+            value_name = "ADDR[,ADDR...]",
+            conflicts_with_all = ["transport", "port"],
+        )]
+        listen: Option<Vec<String>>,
 
         /// Network-server settings (they apply only to the network server)
         #[command(flatten)]
@@ -2160,12 +2184,54 @@ mod tests {
         let cli = Cli::try_parse_from(["engramdb", "serve"]).unwrap();
         match cli.command {
             Command::Serve {
-                transport, port, ..
+                transport,
+                port,
+                listen,
+                ..
             } => {
-                assert_eq!(transport, "stdio");
+                assert_eq!(transport, None);
                 assert_eq!(port, None);
+                assert_eq!(listen, None);
             }
             _ => panic!("Expected Serve command"),
+        }
+    }
+
+    fn serve_listen(args: &[&str]) -> Option<Vec<String>> {
+        let mut all = vec!["engramdb", "serve"];
+        all.extend_from_slice(args);
+        match Cli::try_parse_from(all).unwrap().command {
+            Command::Serve { listen, .. } => listen,
+            _ => panic!("Expected Serve command"),
+        }
+    }
+
+    #[test]
+    fn test_serve_listen_forms() {
+        // Bare: network mode, addresses from env or config.
+        assert_eq!(serve_listen(&["--listen"]), Some(vec![]));
+        // A bare flag followed by another flag does not swallow it.
+        assert_eq!(serve_listen(&["--listen", "--dir", "."]), Some(vec![]));
+        assert_eq!(
+            serve_listen(&["--listen", "0.0.0.0:7443"]),
+            Some(vec!["0.0.0.0:7443".to_string()])
+        );
+        assert_eq!(
+            serve_listen(&["--listen=127.0.0.1:1,tailscale0"]),
+            Some(vec!["127.0.0.1:1".to_string(), "tailscale0".to_string()])
+        );
+        assert_eq!(
+            serve_listen(&["--listen", "[::1]:1", "--listen", "eth0"]),
+            Some(vec!["[::1]:1".to_string(), "eth0".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_serve_listen_excludes_the_stdio_flags() {
+        for extra in [["--transport", "stdio"], ["--port", "1"]] {
+            let mut args = vec!["engramdb", "serve", "--listen"];
+            args.extend_from_slice(&extra);
+            assert!(Cli::try_parse_from(args).is_err(), "{extra:?}");
         }
     }
 
