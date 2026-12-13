@@ -829,8 +829,15 @@ impl ServerConfig {
             anyhow::bail!("server.default_port must not be 0");
         }
         for (key, value) in [
-            ("server.max_concurrent_ingests", self.max_concurrent_ingests),
-            ("server.fan_in_max_stores", self.fan_in_max_stores),
+            (
+                "server.max_concurrent_ingests",
+                self.max_concurrent_ingests as u64,
+            ),
+            ("server.fan_in_max_stores", self.fan_in_max_stores as u64),
+            // 0 would answer every request with 413.
+            ("server.max_body_bytes", self.max_body_bytes),
+            ("server.max_sync_body_bytes", self.max_sync_body_bytes),
+            ("server.max_blob_bytes", self.max_blob_bytes),
         ] {
             if value == 0 {
                 anyhow::bail!("{key} must be at least 1");

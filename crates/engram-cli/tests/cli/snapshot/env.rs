@@ -311,6 +311,38 @@ fn serve_listen_malformed_ipv6_fails() {
 
 /// `--listen` and stdio are exclusive: clap refuses the pair with exit 2.
 #[test]
+fn serve_listen_warns_about_unused_server_flags() {
+    let f = Fixture::new();
+    f.init();
+    // No address, so the command stops after the warning.
+    insta::assert_snapshot!(
+        "serve_listen_warns_about_unused_server_flags",
+        f.run(&[
+            "serve",
+            "--listen",
+            "--keep-all-transcripts",
+            "--fan-in-max-stores",
+            "4"
+        ])
+    );
+}
+
+#[test]
+fn serve_transport_sse_refuses_server_flags() {
+    let f = Fixture::new();
+    f.init();
+    insta::assert_snapshot!(
+        "serve_transport_sse_refuses_server_flags",
+        f.run(&[
+            "serve",
+            "--transport",
+            "sse",
+            "--allow-cross-project-writes"
+        ])
+    );
+}
+
+#[test]
 fn serve_listen_with_transport_fails() {
     let f = Fixture::new();
     f.init();

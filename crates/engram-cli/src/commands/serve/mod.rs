@@ -13,6 +13,18 @@ use std::path::Path;
 /// The port `--transport sse` used when `--port` was not given.
 const SSE_DEFAULT_PORT: u16 = 3100;
 
+/// The network-server flags this release reads. `--listen` warns about any
+/// other given flag rather than accepting it in silence.
+const USED_SERVER_FLAGS: &[&str] = &[
+    "--default-port",
+    "--allowed-host",
+    "--allowed-origin",
+    "--max-body-bytes",
+    "--allow-cross-project-writes",
+    "--allow-all-projects-harvest",
+    "--allow-custom-model-repos",
+];
+
 /// How `serve` was asked to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServeMode {
@@ -57,35 +69,57 @@ pub async fn run_serve(
     formatter: &OutputFormatter,
 ) -> Result<()> {
     let dir = dir.to_path_buf();
-    let flag = match mode {
+    let refuse_server_flags = |session: &str| -> Result<()> {
+        if server_args.is_empty() {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "{} only apply to the network server (`engramdb serve --listen`), not to {session}",
+            server_args.given().join(", ")
+        )
+    };
+    let (config, entries) = match mode {
         ServeMode::Stdio => {
-            if !server_args.is_empty() {
-                anyhow::bail!(
-                    "{} only apply to the network server (`engramdb serve --listen`), not to \
-                     a stdio session",
-                    server_args.given().join(", ")
-                );
-            }
+            refuse_server_flags("a stdio session")?;
             server::run_stdio(dir, embedding_backend).await?;
             return Ok(());
         }
         ServeMode::LegacySse(port) => {
+            // The alias keeps what it did before: the local security
+            // profile, no network-server flags, loopback only.
+            refuse_server_flags("`--transport sse`")?;
             let port = port.unwrap_or(SSE_DEFAULT_PORT);
             formatter.print_warning(&format!(
                 "`serve --transport sse` is deprecated and will be removed in the next \
                  release. Use `serve --listen 127.0.0.1:{port}` instead."
             ));
-            vec![format!("127.0.0.1:{port}")]
+            (
+                engramdb::types::ServerConfig::default(),
+                vec![format!("127.0.0.1:{port}")],
+            )
         }
-        ServeMode::Listen(flag) => flag,
+        ServeMode::Listen(flag) => {
+            // First thing in network mode: the server security profile and
+            // the server flags, then the settings (flag > env > global file
+            // > default).
+            let flag_listen = (!flag.is_empty()).then(|| flag.clone());
+            let config = crate::server_args::enter_server_mode(server_args, flag_listen).await?;
+            let unused = server_args
+                .given()
+                .into_iter()
+                .filter(|f| !USED_SERVER_FLAGS.contains(f))
+                .collect::<Vec<_>>();
+            if !unused.is_empty() {
+                formatter.print_warning(&format!(
+                    "{} have no effect yet: this release does not use them",
+                    unused.join(", ")
+                ));
+            }
+            let entries = listen::choose_entries(flag, config.server.listen.clone())?;
+            (config.server, entries)
+        }
     };
-
-    // First thing in network mode: the server security profile and the
-    // server flags, then the settings (flag > env > global file > default).
-    let flag_listen = (!flag.is_empty()).then(|| flag.clone());
-    let config = crate::server_args::enter_server_mode(server_args, flag_listen).await?;
-    let entries = listen::choose_entries(flag, config.server.listen.clone())?;
-    let resolved = listen::resolve_entries(&entries, config.server.default_port)?;
+    let resolved = listen::resolve_entries(&entries, config.default_port)?;
 
     // Bind every address before any startup work, so a wrong address fails
     // at once and names itself.
@@ -103,11 +137,11 @@ pub async fn run_serve(
         listen::Interfaces::new()
     };
     let mut extra_hosts = resolved.host_names.clone();
-    extra_hosts.extend(config.server.allowed_hosts.iter().cloned());
+    extra_hosts.extend(config.allowed_hosts.iter().cloned());
     let options = server::HttpOptions {
         allowed_hosts: listen::allowed_hosts_for(&bound, &interfaces, &extra_hosts),
-        allowed_origins: config.server.allowed_origins.clone(),
-        max_body_bytes: usize::try_from(config.server.max_body_bytes).unwrap_or(usize::MAX),
+        allowed_origins: config.allowed_origins.clone(),
+        max_body_bytes: usize::try_from(config.max_body_bytes).unwrap_or(usize::MAX),
     };
 
     // Printed once the startup work has succeeded, right before the

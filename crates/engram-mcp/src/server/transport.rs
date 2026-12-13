@@ -370,8 +370,10 @@ async fn shutdown_signal() {
 /// runs once, after the startup work succeeded and just before the listeners
 /// start accepting (the CLI prints its startup line there).
 ///
-/// Ctrl-C (and SIGTERM on Unix) stops accepting, then runs the shutdown:
-/// in-flight ingests are drained and the stats flushed.
+/// Ctrl-C (and SIGTERM on Unix) stops accepting, waits for in-flight
+/// requests (at most [`SHUTDOWN_STARTUP_WAIT`]), then runs the shutdown:
+/// in-flight ingests are drained and the stats flushed. A second signal
+/// exits at once.
 pub async fn run_http(
     dir: PathBuf,
     listeners: Vec<tokio::net::TcpListener>,
@@ -474,7 +476,12 @@ pub async fn run_http(
         let ct = ct.clone();
         tokio::spawn(async move {
             shutdown_signal().await;
+            tracing::info!("EngramDB: shutting down (a second Ctrl-C stops at once)");
             ct.cancel();
+            // The handlers replaced the default action of the signal, so a
+            // second one must still be able to stop a shutdown that hangs.
+            shutdown_signal().await;
+            std::process::exit(130);
         });
     }
     on_ready();
@@ -493,7 +500,29 @@ pub async fn run_http(
         });
     }
     let mut first_err: Option<anyhow::Error> = None;
-    while let Some(joined) = loops.join_next().await {
+    let mut stopping: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+    loop {
+        let joined = tokio::select! {
+            joined = loops.join_next() => match joined {
+                Some(j) => j,
+                None => break,
+            },
+            () = ct.cancelled(), if stopping.is_none() => {
+                // Graceful shutdown waits for in-flight requests; a stalled
+                // client or a long tool call must not hold it forever.
+                stopping = Some(Box::pin(tokio::time::sleep(SHUTDOWN_STARTUP_WAIT)));
+                continue;
+            }
+            () = async { stopping.as_mut().unwrap().as_mut().await }, if stopping.is_some() => {
+                tracing::warn!(
+                    "EngramDB: requests still running {}s after shutdown began; stopping them",
+                    SHUTDOWN_STARTUP_WAIT.as_secs()
+                );
+                loops.abort_all();
+                while loops.join_next().await.is_some() {}
+                break;
+            }
+        };
         let result = match joined {
             Ok(r) => r.map_err(anyhow::Error::from),
             Err(e) => Err(anyhow::Error::from(e)),

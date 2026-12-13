@@ -61,5 +61,15 @@ Only the flag turns network mode on, so the stdio sessions that agents start
 are never affected. The server has no authentication of its own; see the
 `serve` section of `docs/users/cli-reference.md`.
 
+With `--listen`, the process runs under the server security profile: an unset
+`[security] allow_cross_project_writes` or `allow_all_projects_harvest` means
+allow, and `allow_custom_model_repos` stays off. Set a switch to `false` to
+close it. The global settings load strictly: an invalid `ENGRAMDB_*` variable
+or config value stops the server at start instead of falling back to a
+default. A network-server flag that this release does not read yet prints a
+warning.
+
 `serve --transport sse [--port <N>]` still works for this release, as an alias
-of `--listen 127.0.0.1:<N>`, and prints a deprecation warning.
+of `--listen 127.0.0.1:<N>`, and prints a deprecation warning. The alias keeps
+its old behaviour: the local security profile, loopback only, and no
+network-server flags (giving one is an error).

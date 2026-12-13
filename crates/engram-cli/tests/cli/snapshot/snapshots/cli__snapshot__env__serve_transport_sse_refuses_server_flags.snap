@@ -1,0 +1,9 @@
+---
+source: crates/engram-cli/tests/cli/snapshot/env.rs
+expression: "f.run(&[\"serve\", \"--transport\", \"sse\", \"--allow-cross-project-writes\"])"
+---
+$ engramdb --no-maintenance --dir [PROJECT] serve --transport sse --allow-cross-project-writes
+exit: 1
+--- stdout ---
+--- stderr ---
+Error: --allow-cross-project-writes only apply to the network server (`engramdb serve --listen`), not to `--transport sse`
