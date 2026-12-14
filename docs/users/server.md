@@ -220,9 +220,11 @@ ENGRAMDB_DATA_DIR=/var/lib/engramdb/data
 ENGRAMDB_CONFIG_DIR=/var/lib/engramdb/config engramdb sync backup --out …`;
 with Docker: `docker exec engramdb engramdb sync backup --out /data-backup/…`
 on a mounted volume). The server can keep running: each store is copied
-under its write lock, so no memory write falls inside its copy. A line that
-a hook or the harvest ledger appends at that moment can be cut; stop the
-server first for an exact copy. The backup directory is mode 0700 and holds
+under its write lock, so no memory write falls inside its copy. Some writes
+take no store lock: a line that a hook or the harvest ledger appends, a
+transcript copy or an uploaded blob that is being installed. Such a line can
+be cut and such a file can be caught half-written or missed; stop the server
+first for an exact copy. The backup directory is mode 0700 and holds
 every memory and conversation: keep it as private as the data directory.
 
 The backup leaves out what can be made again: the search index (the
@@ -235,8 +237,22 @@ server stopped:
 engramdb sync restore --from /backups/engramdb-2026-12-14
 ```
 
-The restore copies everything back, then rebuilds each store's index, which
-embeds every memory again (minutes for thousands of memories). The restored
+The restore checks every file it will write before it writes one, and
+refuses when one is already there. Then it copies everything back and
+rebuilds each store's index, which embeds every memory again (minutes for
+thousands of memories). A restore that stops partway (a crash, a full disk)
+leaves a partial copy, which the next restore refuses: delete the contents of
+the data directory and the registry file, then run the restore again.
+
+A checkout's `.engramdb/` is written back only into a checkout that is on the
+machine. For a checkout that is not (not cloned yet, or another home
+directory), the report names the copy under `checkouts/` to put back after
+you clone it.
+
+The backup holds the machine's sync device id. Restore it onto the machine
+it came from, or onto a new server that replaces the old one. Do not restore
+a device's backup onto a second device while the first one still syncs: two
+devices with one id can make clashing op ids. The restored
 server starts a new numbered feed. On their next sync, every device sees the
 new feed and takes a full copy from the server. A change a device had not
 sent yet is pushed again. A change the server received after the backup is

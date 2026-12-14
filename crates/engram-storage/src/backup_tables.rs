@@ -76,7 +76,7 @@ pub async fn dump_tables(store_id: &str, out_dir: &Path) -> Result<Vec<String>> 
     if names.is_empty() {
         return Ok(names);
     }
-    tokio::fs::create_dir_all(out_dir).await?;
+    create_private_dir(out_dir)?;
     for name in &names {
         let table = conn
             .open_table(name)
@@ -100,8 +100,17 @@ pub async fn dump_tables(store_id: &str, out_dir: &Path) -> Result<Vec<String>> 
 }
 
 fn write_ipc(path: &Path, schema: &arrow_schema::SchemaRef, batches: &[RecordBatch]) -> Result<()> {
-    let file =
-        std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    // The dump holds usage events and conversation summaries: owner-only.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
     let mut writer = arrow_ipc::writer::FileWriter::try_new(std::io::BufWriter::new(file), schema)?;
     for b in batches {
         // A scan can return batches whose schema differs in metadata only;
@@ -114,6 +123,19 @@ fn write_ipc(path: &Path, schema: &arrow_schema::SchemaRef, batches: &[RecordBat
     std::io::Write::flush(&mut inner)?;
     inner.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     Ok(())
+}
+
+/// Create `dir` and its missing parents, owner-only on Unix.
+fn create_private_dir(dir: &Path) -> Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
+        .with_context(|| format!("creating {}", dir.display()))
 }
 
 fn read_ipc(path: &Path) -> Result<(arrow_schema::SchemaRef, Vec<RecordBatch>)> {
