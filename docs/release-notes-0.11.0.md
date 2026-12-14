@@ -118,6 +118,12 @@ its record, the server keeps every copy, and another device downloads a copy
 when a harvest command needs it (`[sync] transcripts_fetch = "eager"` downloads
 each one as it is announced).
 
+Curated conversation summaries replicate as well. A summary written or cleared
+on one device after sync is on reaches every device that has the conversation
+indexed, and a device that indexes the conversation later picks it up then.
+Forgetting a conversation (`harvest ledger rm`) clears its summary everywhere.
+A summary written before sync was on replicates once it is written again.
+
 `serve --transport sse [--port <N>]` still works for this release, as an alias
 of `--listen 127.0.0.1:<N>`, and prints a deprecation warning. The alias keeps
 its old behaviour: the local security profile, loopback only, and no

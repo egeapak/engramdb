@@ -8,8 +8,8 @@
 //! original write; running them again here would multiply them on every
 //! replica.
 //!
-//! Nothing ships ops yet (that is Phase 3's sync loop); this is the entry
-//! point it will call.
+//! Curated summaries (§7.3) are applied here too, after the store's own
+//! apply: they need the embedding model, which the storage crate lacks.
 
 use crate::retrieval::RetrievalEngine;
 use crate::storage::store::apply::ApplyOutcome;
@@ -27,7 +27,36 @@ pub async fn apply_remote(
 ) -> anyhow::Result<(ApplyOutcome, Option<tokio::task::JoinHandle<()>>)> {
     let outcome = engine.store().apply_remote(ops).await?;
     let embeds = engine.spawn_embed_applied(outcome.written.clone());
+    crate::ops::harvest_index::apply_replicated_summaries(
+        engine,
+        &engine.store().project_id,
+        &crate::storage::summary_sync::received(ops),
+    )
+    .await;
     Ok((outcome, embeds))
+}
+
+/// After a re-bootstrap: bring every curated summary the new fold holds
+/// to the conversation index (§7.3).
+pub async fn apply_all_summaries(engine: &RetrievalEngine) {
+    let project_id = engine.store().project_id.clone();
+    let pid = project_id.clone();
+    let sessions: Vec<String> =
+        match tokio::task::spawn_blocking(move || crate::storage::summary_sync::snapshot(&pid))
+            .await
+        {
+            Ok(Ok(Some(m))) => m.into_keys().collect(),
+            Ok(Ok(None)) => return,
+            Ok(Err(e)) => {
+                tracing::warn!("curated summaries: the op log did not answer ({e})");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!("curated summaries: the op log did not answer ({e})");
+                return;
+            }
+        };
+    crate::ops::harvest_index::apply_replicated_summaries(engine, &project_id, &sessions).await;
 }
 
 /// Run the external-change scan (server plan §6.6) on the engine's store

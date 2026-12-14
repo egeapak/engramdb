@@ -630,6 +630,12 @@ pub fn next_hlc() -> Hlc {
     tick()
 }
 
+/// Let this process's ledger clock see a record's stamp read from the op
+/// log's fold, so the next [`next_hlc`] sorts after it.
+pub fn observe_hlc(hlc: &Hlc) {
+    observe(hlc);
+}
+
 /// The next HLC. Never panics: if the clock has no next value (it cannot
 /// get there through [`observe`], which refuses far-future stamps), the
 /// line is stamped with the wall clock instead and a warning is logged.
