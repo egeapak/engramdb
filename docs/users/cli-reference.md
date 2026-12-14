@@ -966,7 +966,7 @@ re-appending the same entries on every command — which would undo a
 a line records only the fields that change — so the SessionEnd hook writing
 where a transcript ended up cannot disturb a decision you recorded, and vice
 versa, without either side reading the file first. Reading folds the lines
-together in timestamp order, last write wins. A partial line left by a crash
+together in clock order (a hybrid logical clock, so a write made after a read wins even if the wall clock is behind), last write wins. A partial line left by a crash
 costs that line and nothing else. The file is also only ever read and written
 as a **plain file**: if `harvest_ledger.jsonl` is a symlink, a named pipe or
 anything else — which a repository you cloned can arrange, since `.engramdb/`

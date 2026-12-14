@@ -46,17 +46,37 @@
 //! and without either clobbering the other. `null` is distinct from absent and
 //! means "clear this field", which is how an archive reference is dropped.
 //!
-//! Lines are folded **in timestamp order**, ties broken by file order. Position
-//! is deliberately *not* the ordering: [`adopt_ledger`] concatenates a whole
-//! foreign log onto the end of this one, and compaction rewrites the file
-//! underneath concurrent appenders. Both are correct only if a record carries
-//! its own place in the sequence. The cost is that a clock stepped backwards
-//! could let an older record win; on a single machine's ledger that is a far
-//! smaller exposure than the two reorderings it buys — and it is **reported**
-//! rather than absorbed: [`mark_harvested`] folds the file back and says so
-//! when the line it just wrote lost, so a review discarded by a backwards clock
-//! is visible at the moment it happens instead of the next time somebody
-//! wonders why the session is still being offered.
+//! Lines are folded **in hybrid-logical-clock (HLC) order** (server plan
+//! §7.2), ties broken by `at`, then by file order. A line written by this
+//! version carries `hlc` (`ms:counter:device`); a line from an older binary
+//! has none and sorts as `(at in ms, 0, device 0)`, so old and new lines fold
+//! together and an older binary, which ignores `hlc`, still folds by `at`
+//! (each new line's `at` is its HLC's physical time). Position is
+//! deliberately *not* the ordering: [`adopt_ledger`] concatenates a whole
+//! foreign log onto the end of this one, compaction rewrites the file
+//! underneath concurrent appenders, and Phase 3 replicates lines between
+//! devices. All three are correct only if a record carries its own place in
+//! the sequence.
+//!
+//! The process clock **observes** every line it reads (an old line as its
+//! `(at, 0, device 0)` reading), so a line written after a read sorts after
+//! everything that read saw, even when this machine's wall clock is behind (a
+//! skewed clock, or another device's lines). It does not adopt a stamp more
+//! than a day ahead of the wall clock (`MAX_OBSERVED_SKEW_MS`): such a line
+//! still folds where its stamp puts it, with a warning, but a crafted or
+//! corrupt far-future line cannot drag every later line into the future or
+//! exhaust the clock. A decision line also records `decided_hlc`, which
+//! compaction keeps, so the decision instant survives a snapshot. A line can
+//! still lose to a *concurrent* writer it never saw, or to a line stamped more
+//! than a day ahead; that is **reported** rather than absorbed:
+//! [`mark_harvested`] folds the file back and says so when the line it just
+//! wrote lost, so a discarded review is visible at the moment it happens.
+//!
+//! Declared: a new line's `at` is its HLC's physical time, cut to the
+//! millisecond, while an old line keeps sub-millisecond precision. When an old
+//! line and a new line fall in the same millisecond, this version orders them
+//! by HLC (the new line last) and an older binary by `at`, so the two can
+//! disagree on that one pair's last-write-wins.
 //!
 //! # Two axes, not one
 //!
@@ -73,9 +93,11 @@
 
 use crate::error::Result;
 use chrono::{DateTime, Duration, Utc};
+use engram_types::sync::{DeviceId, Hlc, HlcClock};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// Entries older than this are dropped, bounding the log's growth on a
 /// long-lived project. Well past any window in which re-harvesting an old
@@ -324,6 +346,18 @@ struct LedgerLine {
     /// as it did then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decided_at: Option<DateTime<Utc>>,
+    /// The line's hybrid logical clock reading (server plan §7.2): the
+    /// order of the fold. `at` is its physical part, kept for older
+    /// binaries, which ignore this key. A line without it (written before
+    /// it existed, or rewritten by an older binary's compaction) reads as
+    /// `(at in ms, 0, device 0)`, see [`LedgerLine::order`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hlc: Option<Hlc>,
+    /// The HLC of the line that set the decision, on a compaction snapshot:
+    /// [`Self::decided_at`] with the clock's order. `decided_at` stays its
+    /// physical part, for older binaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decided_hlc: Option<Hlc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     memory_ids: Option<Vec<String>>,
     /// Only written by the migration, which carries over counts from ledgers
@@ -361,9 +395,12 @@ struct LedgerLine {
 impl LedgerLine {
     /// A patch that changes nothing, to be filled in by the caller.
     fn touching(session_id: &str) -> Self {
+        let hlc = tick();
         Self {
             session_id: session_id.to_string(),
-            at: Utc::now(),
+            at: physical(&hlc),
+            hlc: Some(hlc),
+            decided_hlc: None,
             stage: None,
             decision: None,
             decided_at: None,
@@ -375,6 +412,91 @@ impl LedgerLine {
             removed: false,
         }
     }
+}
+
+impl LedgerLine {
+    /// Where the line sorts: its HLC, or for a line without one,
+    /// `(at in ms, 0, device 0)`.
+    fn order(&self) -> Hlc {
+        self.hlc.unwrap_or_else(|| legacy_hlc(self.at))
+    }
+}
+
+/// The HLC an old line (no `hlc`) reads as.
+fn legacy_hlc(at: DateTime<Utc>) -> Hlc {
+    Hlc::new(at.timestamp_millis().max(0) as u64, 0, DeviceId::ZERO)
+}
+
+/// An HLC's physical part as a time.
+fn physical(hlc: &Hlc) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(hlc.physical_ms.min(i64::MAX as u64) as i64)
+        .unwrap_or_else(Utc::now)
+}
+
+/// This process's ledger clock, on this device's id (the op log's device
+/// file). Every line it issues sorts after every line this process has
+/// issued or read ([`parse_lines`] observes them), so a decision recorded
+/// after a read never loses to a line it saw, whatever the wall clock did.
+/// Without a device id (the data dir cannot be written), lines are stamped
+/// on device 0, the device old lines read as.
+fn clock() -> &'static Mutex<HlcClock> {
+    static CLOCK: OnceLock<Mutex<HlcClock>> = OnceLock::new();
+    CLOCK.get_or_init(|| {
+        let device = crate::oplog::device_id_path()
+            .and_then(|p| crate::oplog::load_or_create_device_id(&p))
+            .unwrap_or_else(|e| {
+                tracing::warn!("harvest ledger: no device id ({e}); lines use device 0");
+                DeviceId::ZERO
+            });
+        Mutex::new(HlcClock::new(device))
+    })
+}
+
+/// How far ahead of this machine's wall clock a line's HLC may be and still
+/// be observed. A line further ahead (a corrupt or crafted line, or a device
+/// with a badly wrong clock) still folds where its HLC puts it, but this
+/// clock does not adopt it: adopting a year-9000 stamp would stamp every
+/// later line in year 9000, keep those entries out of the 365-day window
+/// forever, and a stamp at the end of the range would leave no next tick.
+const MAX_OBSERVED_SKEW_MS: u64 = 24 * 60 * 60 * 1000;
+
+fn wall_ms() -> u64 {
+    Utc::now().timestamp_millis().max(0) as u64
+}
+
+/// The next HLC. Never panics: if the clock has no next value (it cannot
+/// get there through [`observe`], which refuses far-future stamps), the
+/// line is stamped with the wall clock instead and a warning is logged.
+fn tick() -> Hlc {
+    let wall = wall_ms();
+    let mut clock = clock().lock().unwrap_or_else(|e| e.into_inner());
+    match clock.try_tick(wall) {
+        Some(hlc) => hlc,
+        None => {
+            tracing::warn!(
+                "harvest ledger: the clock is at the end of its range; using the wall clock"
+            );
+            Hlc::new(wall, 0, clock.device())
+        }
+    }
+}
+
+/// Let the clock see `hlc`, unless it is more than [`MAX_OBSERVED_SKEW_MS`]
+/// ahead of the wall clock (then warn, and ignore it).
+fn observe(hlc: &Hlc) {
+    let wall = wall_ms();
+    if hlc.physical_ms > wall.saturating_add(MAX_OBSERVED_SKEW_MS) {
+        tracing::warn!(
+            "harvest ledger: a line is stamped {} ms ahead of this clock; it is folded \
+             where its stamp puts it, but this clock does not adopt it",
+            hlc.physical_ms - wall
+        );
+        return;
+    }
+    clock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .observe(hlc);
 }
 
 /// Deserialize `Option<Option<T>>` so a present `null` is `Some(None)`.
@@ -401,6 +523,10 @@ where
 struct Folded {
     entry: HarvestEntry,
     last_at: DateTime<Utc>,
+    /// The newest HLC any of its lines carried (the snapshot's order).
+    last_hlc: Hlc,
+    /// The HLC of the line that set the decision, `None` while undecided.
+    decided_hlc: Option<Hlc>,
 }
 
 /// Where the log lives under a project root.
@@ -467,7 +593,7 @@ fn read_ledger_text(path: &Path) -> String {
     }
 }
 
-/// Parse every line, in timestamp order, skipping the ones that cannot be read.
+/// Parse every line, in HLC order, skipping the ones that cannot be read.
 ///
 /// A line is skipped rather than fatal, and the rest of the log stands. This is
 /// what replaces the quarantine the whole-map format needed: a torn final line
@@ -500,8 +626,25 @@ fn parse_lines(raw: &str) -> Vec<LedgerLine> {
             ),
         }
     }
-    // Stable, so same-instant lines keep the order they were written in.
-    out.sort_by_key(|l| l.at);
+    // By HLC, then by `at` (two old lines in one millisecond keep their
+    // time order). Stable, so equal lines keep the order they were written
+    // in.
+    out.sort_by_key(|l| (l.order(), l.at));
+    // Old lines are observed too, as their `(at, 0, device 0)` reading: a
+    // decision recorded after reading one must sort after it.
+    // A line too far ahead is skipped here (and warned about by `observe`),
+    // so the newest sane line is still observed.
+    let limit = wall_ms().saturating_add(MAX_OBSERVED_SKEW_MS);
+    let (sane, ahead): (Vec<Hlc>, Vec<Hlc>) = out
+        .iter()
+        .map(LedgerLine::order)
+        .partition(|h| h.physical_ms <= limit);
+    if let Some(max) = ahead.iter().max() {
+        observe(max);
+    }
+    if let Some(max) = sane.iter().max() {
+        observe(max);
+    }
     out
 }
 
@@ -515,34 +658,43 @@ fn fold(lines: Vec<LedgerLine>) -> HashMap<String, Folded> {
 /// Compaction needs them: a snapshot that simply left a removed session out
 /// also dropped the fact that it *was* removed, so older lines arriving later
 /// (a sub-project's ledger adopted after the compaction) brought it back.
-fn fold_with_tombstones(
-    lines: Vec<LedgerLine>,
-) -> (HashMap<String, Folded>, HashMap<String, DateTime<Utc>>) {
+fn fold_with_tombstones(lines: Vec<LedgerLine>) -> (HashMap<String, Folded>, Tombstones) {
     let mut map: HashMap<String, Folded> = HashMap::new();
-    let mut tombstones: HashMap<String, DateTime<Utc>> = HashMap::new();
+    let mut tombstones: Tombstones = HashMap::new();
     for line in lines {
+        let order = line.order();
         if line.removed {
             map.remove(&line.session_id);
-            tombstones.insert(line.session_id, line.at);
+            tombstones.insert(line.session_id, (line.at, line.hlc));
             continue;
         }
         tombstones.remove(&line.session_id);
         let folded = map.entry(line.session_id).or_insert_with(|| Folded {
             entry: HarvestEntry::seed(line.at),
             last_at: line.at,
+            last_hlc: order,
+            decided_hlc: None,
         });
         folded.last_at = folded.last_at.max(line.at);
+        folded.last_hlc = folded.last_hlc.max(order);
         if let Some(stage) = line.stage {
             folded.entry.stage = stage;
         }
         if let Some(decision) = line.decision {
             folded.entry.decision = Some(decision);
             folded.entry.harvested_at = line.at;
+            folded.decided_hlc = Some(order);
         }
         // After the decision, so a compaction snapshot restores the instant the
-        // decision was really taken instead of the instant it was rewritten.
-        if let Some(decided_at) = line.decided_at {
+        // decision was really taken instead of the instant it was rewritten:
+        // `decided_hlc` when the snapshot has it, else `decided_at` (an
+        // older binary's snapshot).
+        if let Some(decided_hlc) = line.decided_hlc {
+            folded.entry.harvested_at = line.decided_at.unwrap_or_else(|| physical(&decided_hlc));
+            folded.decided_hlc = Some(decided_hlc);
+        } else if let Some(decided_at) = line.decided_at {
             folded.entry.harvested_at = decided_at;
+            folded.decided_hlc = Some(legacy_hlc(decided_at));
         }
         if let Some(ids) = line.memory_ids {
             folded.entry.memories_created = ids.len();
@@ -565,13 +717,19 @@ fn fold_with_tombstones(
     (map, tombstones)
 }
 
+/// When a session was removed: the removal line's `at` and HLC (none on an
+/// old line).
+type Removal = (DateTime<Utc>, Option<Hlc>);
+/// Removed sessions, by id.
+type Tombstones = HashMap<String, Removal>;
+
 /// The tombstones a compacted log still has to carry: those younger than the
 /// age window. An older one guards against lines the window drops anyway.
-fn kept_tombstones(mut tombstones: HashMap<String, DateTime<Utc>>) -> Vec<(String, DateTime<Utc>)> {
+fn kept_tombstones(mut tombstones: Tombstones) -> Vec<(String, Removal)> {
     let cutoff = Utc::now() - Duration::days(PRUNE_AFTER_DAYS);
-    tombstones.retain(|_, at| *at > cutoff);
-    let mut kept: Vec<(String, DateTime<Utc>)> = tombstones.into_iter().collect();
-    kept.sort();
+    tombstones.retain(|_, (at, _)| *at > cutoff);
+    let mut kept: Vec<(String, Removal)> = tombstones.into_iter().collect();
+    kept.sort_by(|a, b| a.0.cmp(&b.0));
     kept
 }
 
@@ -668,8 +826,9 @@ pub struct MarkOutcome {
     /// The appended line lost the fold to a decision line already in the log,
     /// so the review was recorded and immediately discarded.
     ///
-    /// Only reachable through a clock that stepped backwards (lines are folded
-    /// in timestamp order, not file order — see the module docs), which is the
+    /// Only reachable through a concurrent writer or a line stamped more than a
+    /// day ahead (lines are folded in HLC order, not file order — see the
+    /// module docs), which is the
     /// price paid for making adoption and compaction reorderable. The price is
     /// small; paying it *silently* is not, because the visible symptom is a
     /// session that keeps being offered with no indication that anything was
@@ -719,30 +878,34 @@ pub fn mark_harvested(
              recorded by passing no memory ids at all)"
         )));
     }
+    // Read first, so this process's clock has observed every line in the
+    // log and the decision sorts after all of them, even on another
+    // device's skewed clock.
+    let _ = parse_lines(&read_ledger_text(&ledger_path(project_dir)));
     let mut line = LedgerLine::touching(session_id);
     line.decision = Some(decision);
     line.memory_ids = Some(memory_ids.to_vec());
     line.note = Some(note.clone());
     let at = line.at;
+    let ours = line.order();
     append(project_dir, &[line])?;
 
-    let entry = read_folded(project_dir)
-        .remove(session_id)
-        .map(|f| f.entry)
-        .unwrap_or(HarvestEntry {
-            harvested_at: at,
-            memories_created: memory_ids.len(),
-            memory_ids: memory_ids.to_vec(),
-            decision: Some(decision),
-            stage: HarvestStage::Collected,
-            note,
-            archive: None,
-            index_failed_at: None,
-        });
+    let folded = read_folded(project_dir).remove(session_id);
+    let won = folded.as_ref().and_then(|f| f.decided_hlc) == Some(ours);
+    let entry = folded.map(|f| f.entry).unwrap_or(HarvestEntry {
+        harvested_at: at,
+        memories_created: memory_ids.len(),
+        memory_ids: memory_ids.to_vec(),
+        decision: Some(decision),
+        stage: HarvestStage::Collected,
+        note,
+        archive: None,
+        index_failed_at: None,
+    });
     // The fold stamps `harvested_at` from the winning decision line's own
     // timestamp, so "the entry does not carry ours" is exactly "a later
     // decision line outranked ours".
-    let superseded = entry.harvested_at != at || entry.decision != Some(decision);
+    let superseded = !won || entry.decision != Some(decision);
     if superseded {
         tracing::warn!(
             "harvest ledger: the decision just recorded for session {session_id} was discarded \
@@ -1140,6 +1303,9 @@ fn migrate_legacy_map(project_dir: &Path) {
             // `at` already *is* the recorded decision time here, so nothing to
             // restate.
             decided_at: None,
+            // An old line: it sorts as one (see `LedgerLine::order`).
+            hlc: None,
+            decided_hlc: None,
             memory_ids: Some(entry.memory_ids),
             memories_created: Some(entry.memories_created),
             note: Some(entry.note),
@@ -1285,6 +1451,9 @@ fn maybe_compact(project_dir: &Path) {
             // every line folded into it, so it has to sort after all of them or
             // a concurrent append could beat data that is newer than itself.
             at: f.last_at,
+            // The high-water HLC too: an old line's reads as itself.
+            hlc: Some(f.last_hlc).filter(|h| h.device != DeviceId::ZERO || h.counter != 0),
+            decided_hlc: f.decided_hlc,
             stage: Some(entry.stage),
             // The raw decision, not `decision()`: an entry no line ever
             // decided stays undecided, as the fold of the original log says.
@@ -1311,11 +1480,12 @@ fn maybe_compact(project_dir: &Path) {
         body.extend_from_slice(encoded.as_bytes());
         body.push(b'\n');
     }
-    for (id, at) in tombstones {
+    for (id, (at, hlc)) in tombstones {
         let mut line = LedgerLine::touching(&id);
         // The removal's own instant: it must keep losing to anything newer
         // and keep beating anything older.
         line.at = at;
+        line.hlc = hlc;
         line.removed = true;
         let Ok(encoded) = serde_json::to_string(&line) else {
             return;
@@ -2043,17 +2213,19 @@ mod tests {
 
     #[test]
     fn a_mark_the_fold_discards_reports_itself() {
-        // The cost of ordering by timestamp rather than file position: a clock
-        // stepped backwards puts this write *before* a decision already in the
-        // log, and the fold keeps the old one. The visible symptom is a
-        // session that keeps being offered, with nothing saying a review was
-        // rejected — so the rejection is reported at the moment it happens.
+        // A line stamped more than a day ahead is not adopted by the clock
+        // (`MAX_OBSERVED_SKEW_MS`), so this write sorts *before* it and the
+        // fold keeps the old decision. The visible symptom is a session that
+        // keeps being offered, with nothing saying a review was rejected — so
+        // the rejection is reported at the moment it happens.
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
 
         let mut planted = LedgerLine::touching("s1");
         planted.decision = Some(HarvestDecision::Deferred);
-        planted.at = Utc::now() + Duration::days(1);
+        planted.at = Utc::now() + Duration::days(3);
+        // A line with no HLC: it sorts by `at`, like an old binary's.
+        planted.hlc = None;
         append(dir, &[planted]).unwrap();
 
         let outcome = mark_harvested(dir, "s1", &[], HarvestDecision::Skipped, None).unwrap();
@@ -2373,11 +2545,15 @@ mod tests {
 
         let mut archived = LedgerLine::touching("archived");
         archived.at = long_ago;
+        // A line with no HLC: it sorts by `at`, like an old binary's.
+        archived.hlc = None;
         archived.decision = Some(HarvestDecision::Harvested);
         archived.memory_ids = Some(vec!["m1".into()]);
         archived.archive = Some(Some(sample_archive()));
         let mut bare = LedgerLine::touching("no-archive");
         bare.at = long_ago;
+        // A line with no HLC: it sorts by `at`, like an old binary's.
+        bare.hlc = None;
         bare.decision = Some(HarvestDecision::Skipped);
         append(dir, &[archived, bare]).unwrap();
 
@@ -2604,6 +2780,8 @@ mod tests {
         let dir = tmp.path();
         let mut ghost = LedgerLine::touching("ghost");
         ghost.at = Utc::now() - Duration::days(PRUNE_AFTER_DAYS + 35);
+        // A line with no HLC: it sorts by `at`, like an old binary's.
+        ghost.hlc = None;
         ghost.decision = Some(HarvestDecision::Skipped);
         ghost.archive = Some(Some(sample_archive()));
         append(dir, &[ghost]).unwrap();
@@ -2908,6 +3086,19 @@ mod tests {
         let mut line = serde_json::Map::new();
         line.insert("session_id".into(), SESSIONS[g.below(6) as usize].into());
         line.insert("at".into(), serde_json::to_value(at(g)).unwrap());
+        // Half the lines carry an HLC, from one of two devices whose wall
+        // clocks are five minutes apart; `at` is then its physical part.
+        if g.chance(2) {
+            let ms = at(g).timestamp_millis() as u64;
+            let (ms, device) = if g.chance(2) {
+                (ms, DeviceId([1; 8]))
+            } else {
+                (ms - 300_000, DeviceId([2; 8]))
+            };
+            let hlc = Hlc::new(ms, g.below(3) as u16, device);
+            line.insert("hlc".into(), serde_json::to_value(hlc).unwrap());
+            line.insert("at".into(), serde_json::to_value(physical(&hlc)).unwrap());
+        }
         if g.chance(12) {
             line.insert("removed".into(), true.into());
             return line.into();
@@ -3025,5 +3216,204 @@ mod tests {
             compacted, 500,
             "every generated log must actually be compacted"
         );
+    }
+}
+
+#[cfg(test)]
+mod hlc_tests {
+    //! The ledger on HLC (server plan §7.2).
+    use super::*;
+    use tempfile::TempDir;
+
+    fn dev(n: u8) -> DeviceId {
+        DeviceId([n; 8])
+    }
+
+    fn line(session: &str, hlc: Option<Hlc>, at: DateTime<Utc>) -> LedgerLine {
+        let mut l = LedgerLine::touching(session);
+        l.hlc = hlc;
+        l.at = hlc.map(|h| physical(&h)).unwrap_or(at);
+        l
+    }
+
+    fn write(dir: &Path, lines: &[LedgerLine]) {
+        std::fs::create_dir_all(dir.join(".engramdb").join("state")).unwrap();
+        let mut text = String::new();
+        for l in lines {
+            text.push_str(&serde_json::to_string(l).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(ledger_path(dir), text).unwrap();
+    }
+
+    #[test]
+    fn a_new_line_carries_an_hlc_and_its_physical_time() {
+        let l = LedgerLine::touching("s1");
+        let hlc = l.hlc.expect("new lines carry an HLC");
+        assert_eq!(l.at, physical(&hlc));
+        let text = serde_json::to_string(&l).unwrap();
+        assert!(text.contains(r#""hlc":""#), "{text}");
+        let back: LedgerLine = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.hlc, Some(hlc));
+    }
+
+    /// An older binary's `LedgerLine` (no `hlc`, no `decided_hlc`) still
+    /// parses a new line, and reads the same `at`.
+    #[test]
+    fn an_older_binary_parses_new_lines() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldLine {
+            session_id: String,
+            at: DateTime<Utc>,
+            #[serde(default)]
+            decided_at: Option<DateTime<Utc>>,
+            #[serde(default)]
+            decision: Option<HarvestDecision>,
+        }
+        let mut l = LedgerLine::touching("s1");
+        l.decision = Some(HarvestDecision::Harvested);
+        l.decided_hlc = l.hlc;
+        l.decided_at = Some(l.at);
+        let old: OldLine = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        assert_eq!(old.at, l.at);
+        assert_eq!(old.decision, Some(HarvestDecision::Harvested));
+    }
+
+    /// A line stamped at the end of the clock's range (crafted or corrupt)
+    /// neither panics the next write nor drags later lines into the future.
+    #[test]
+    fn a_far_future_line_is_not_adopted() {
+        let tmp = TempDir::new().unwrap();
+        let end = Hlc::new(engram_types::sync::MAX_PHYSICAL_MS, u16::MAX, dev(1));
+        let mut bad = line("s1", Some(end), Utc::now());
+        bad.decision = Some(HarvestDecision::Deferred);
+        write(tmp.path(), &[bad]);
+        let out = mark_harvested(tmp.path(), "s2", &[], HarvestDecision::Skipped, None).unwrap();
+        assert!(!out.superseded);
+        let next = LedgerLine::touching("s3");
+        let ahead = next.at - Utc::now();
+        assert!(
+            ahead < Duration::days(2),
+            "a new line was stamped {ahead} ahead"
+        );
+    }
+
+    /// An old line (no `hlc`) from a clock an hour ahead is observed too, so
+    /// a decision recorded after reading it wins.
+    #[test]
+    fn a_decision_after_reading_an_old_line_ahead_wins() {
+        let tmp = TempDir::new().unwrap();
+        let mut old = line("s1", None, Utc::now() + Duration::hours(1));
+        old.decision = Some(HarvestDecision::Deferred);
+        write(tmp.path(), &[old]);
+        let out = mark_harvested(tmp.path(), "s1", &[], HarvestDecision::Skipped, None).unwrap();
+        assert!(!out.superseded);
+        assert_eq!(
+            read_harvested(tmp.path())["s1"].decision(),
+            HarvestDecision::Skipped
+        );
+    }
+
+    /// Lines fold in HLC order: a line from a device whose wall clock is
+    /// behind still wins when its HLC is later, and an old line reads as
+    /// `(at in ms, 0, device 0)`.
+    #[test]
+    fn mixed_old_and_new_lines_fold_in_hlc_order() {
+        let tmp = TempDir::new().unwrap();
+        let t = 1_800_000_000_000u64;
+        let at = |ms: u64| physical(&Hlc::new(ms, 0, DeviceId::ZERO));
+        let mut old = line("s1", None, at(t + 5));
+        old.decision = Some(HarvestDecision::Skipped);
+        // Device 1, same millisecond as `old` but a later counter.
+        let mut a = line("s1", Some(Hlc::new(t + 5, 1, dev(1))), at(0));
+        a.decision = Some(HarvestDecision::Deferred);
+        // Device 2 at an earlier millisecond: loses to both.
+        let mut b = line("s1", Some(Hlc::new(t + 4, 9, dev(2))), at(0));
+        b.decision = Some(HarvestDecision::Harvested);
+        write(tmp.path(), &[a.clone(), old, b]);
+        let e = &read_harvested(tmp.path())["s1"];
+        assert_eq!(e.decision(), HarvestDecision::Deferred);
+        assert_eq!(e.harvested_at, physical(&a.hlc.unwrap()));
+    }
+
+    /// A decision recorded after reading a line stamped later by another
+    /// device's clock sorts after it: the read made this clock observe it.
+    #[test]
+    fn a_decision_after_a_read_beats_a_skewed_clock() {
+        let tmp = TempDir::new().unwrap();
+        let ahead = Utc::now().timestamp_millis() as u64 + 3_600_000;
+        let mut l = line("s1", Some(Hlc::new(ahead, 0, dev(7))), Utc::now());
+        l.decision = Some(HarvestDecision::Deferred);
+        write(tmp.path(), &[l]);
+        let out = mark_harvested(tmp.path(), "s1", &[], HarvestDecision::Skipped, None).unwrap();
+        assert!(!out.superseded);
+        assert_eq!(out.entry.decision(), HarvestDecision::Skipped);
+    }
+
+    /// The 365-day window is measured from the HLC's physical time.
+    #[test]
+    fn the_age_window_uses_the_hlc_physical_time() {
+        let tmp = TempDir::new().unwrap();
+        let old_ms = (Utc::now() - Duration::days(PRUNE_AFTER_DAYS + 1)).timestamp_millis() as u64;
+        let mut stale = line("s-old", Some(Hlc::new(old_ms, 0, dev(1))), Utc::now());
+        stale.decision = Some(HarvestDecision::Skipped);
+        let mut fresh = LedgerLine::touching("s-new");
+        fresh.decision = Some(HarvestDecision::Skipped);
+        write(tmp.path(), &[stale, fresh]);
+        let map = read_harvested(tmp.path());
+        assert!(!map.contains_key("s-old"));
+        assert!(map.contains_key("s-new"));
+    }
+
+    /// An older binary's compaction drops `hlc` and `decided_hlc`. The fold
+    /// of what it leaves equals the fold before, but for lines that tie on
+    /// the millisecond across devices (declared).
+    #[test]
+    fn an_older_binary_dropping_the_hlc_keeps_the_fold() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let t = (Utc::now() - Duration::days(3)).timestamp_millis() as u64;
+        let mut lines = Vec::new();
+        for (i, (session, decision)) in [
+            ("s1", HarvestDecision::Skipped),
+            ("s1", HarvestDecision::Harvested),
+            ("s2", HarvestDecision::Deferred),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut l = line(
+                session,
+                Some(Hlc::new(t + i as u64 * 10, 0, dev(1))),
+                Utc::now(),
+            );
+            l.decision = Some(decision);
+            lines.push(l);
+        }
+        write(dir, &lines);
+        let before: Vec<_> = {
+            let mut v: Vec<_> = read_harvested(dir)
+                .into_iter()
+                .map(|(k, e)| (k, format!("{e:?}")))
+                .collect();
+            v.sort();
+            v
+        };
+        let stripped: Vec<LedgerLine> = lines
+            .into_iter()
+            .map(|mut l| {
+                l.hlc = None;
+                l.decided_hlc = None;
+                l
+            })
+            .collect();
+        write(dir, &stripped);
+        let mut after: Vec<_> = read_harvested(dir)
+            .into_iter()
+            .map(|(k, e)| (k, format!("{e:?}")))
+            .collect();
+        after.sort();
+        assert_eq!(before, after);
     }
 }
