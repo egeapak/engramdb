@@ -902,6 +902,161 @@ impl StoreState {
     }
 }
 
+impl StoreState {
+    /// Every op that states `m`'s state at the HLCs it carries: the ops of
+    /// [`Self::recreate_ops_at`], plus its removals: a `link_del` at each
+    /// link's delete HLC, an `elem_del` per removed tag and a
+    /// `challenge_clear` per cleared challenge (both at `created`: an
+    /// observed-remove set and a clear do not order by HLC).
+    pub fn state_ops_at(
+        m: &MemoryState,
+        mem: &str,
+        mut make: impl FnMut(Hlc, OpBody) -> Op,
+    ) -> Vec<Op> {
+        let Some(created) = m.created else {
+            return Vec::new();
+        };
+        let mut out = Self::recreate_ops_at(m, mem, &mut make);
+        for (key, l) in &m.links {
+            if let Some(del) = l.del {
+                out.push(make(
+                    del,
+                    OpBody::LinkDel {
+                        mem: mem.to_string(),
+                        key: key.clone(),
+                    },
+                ));
+            }
+        }
+        for (set, elems) in &m.sets {
+            for (elem, e) in elems {
+                if !e.removed.is_empty() {
+                    out.push(make(
+                        created,
+                        OpBody::ElemDel {
+                            mem: mem.to_string(),
+                            set: set.clone(),
+                            elem: elem.clone(),
+                            tags: e.removed.iter().copied().collect(),
+                        },
+                    ));
+                }
+            }
+        }
+        let cleared: Vec<String> = m
+            .challenges
+            .iter()
+            .filter(|(_, c)| c.cleared)
+            .map(|(cid, _)| cid.clone())
+            .collect();
+        if !cleared.is_empty() {
+            out.push(make(
+                created,
+                OpBody::ChallengeClear {
+                    mem: mem.to_string(),
+                    cids: cleared,
+                },
+            ));
+        }
+        out
+    }
+
+    /// The ops that bring `self` up to `self ⊔ previous`, each at the HLC
+    /// `previous` holds it at, so a newer write `self` has of any part still
+    /// wins. Only ops that change `self` are returned: a part `self`
+    /// already holds, or holds newer, gives none.
+    ///
+    /// A device that re-bootstraps from a server restored from an older
+    /// backup uses it to push back what the server lost: changes it had
+    /// pushed and the server had acknowledged before the backup's cut was
+    /// taken back. Memory deletes, memory state (fields, links, sets,
+    /// challenges, removals included) and records are covered; ops kept
+    /// whole in `carried` are not.
+    pub fn merge_back_ops(
+        &self,
+        previous: &StoreState,
+        mut make: impl FnMut(Hlc, OpBody) -> Op,
+    ) -> Vec<Op> {
+        let mut out = Vec::new();
+        // One memory or record at a time, on a copy that holds only it.
+        let keep_changing = |mut mini: StoreState, ops: Vec<Op>, out: &mut Vec<Op>| {
+            for op in ops {
+                let before = mini.clone();
+                mini.apply(&op);
+                if mini != before {
+                    out.push(op);
+                }
+            }
+        };
+        let mini_of = |id: &str| {
+            let mut mini = StoreState::default();
+            if let Some(m) = self.memories.get(id) {
+                mini.memories.insert(id.to_string(), m.clone());
+            }
+            if let Some(at) = self.deleted.get(id) {
+                mini.deleted.insert(id.to_string(), *at);
+            }
+            mini
+        };
+        for (id, at) in &previous.deleted {
+            let op = make(*at, OpBody::Delete { mem: id.clone() });
+            keep_changing(mini_of(id), vec![op], &mut out);
+        }
+        for (id, m) in previous.live() {
+            if self.deleted.contains_key(id) {
+                continue;
+            }
+            let ops = Self::state_ops_at(m, id, &mut make);
+            keep_changing(mini_of(id), ops, &mut out);
+        }
+        for (ns, recs) in &previous.records {
+            for (key, r) in recs {
+                let mut ops = Vec::new();
+                if let Some(at) = r.removed {
+                    ops.push(make(
+                        at,
+                        OpBody::Record {
+                            ns: ns.clone(),
+                            key: key.clone(),
+                            at,
+                            fields: Map::new(),
+                            remove: true,
+                        },
+                    ));
+                }
+                let mut by_at: BTreeMap<Hlc, Map<String, Value>> = BTreeMap::new();
+                for (name, f) in &r.fields {
+                    by_at
+                        .entry(f.at)
+                        .or_default()
+                        .insert(name.clone(), f.val.clone());
+                }
+                for (at, fields) in by_at {
+                    ops.push(make(
+                        at,
+                        OpBody::Record {
+                            ns: ns.clone(),
+                            key: key.clone(),
+                            at,
+                            fields,
+                            remove: false,
+                        },
+                    ));
+                }
+                let mut mini = StoreState::default();
+                if let Some(cur) = self.records.get(ns).and_then(|m| m.get(key)) {
+                    mini.records
+                        .entry(ns.clone())
+                        .or_default()
+                        .insert(key.clone(), cur.clone());
+                }
+                keep_changing(mini, ops, &mut out);
+            }
+        }
+        out
+    }
+}
+
 /// `BTreeMap<LinkKey, LinkState>` as a list: JSON object keys must be
 /// strings.
 mod link_map {

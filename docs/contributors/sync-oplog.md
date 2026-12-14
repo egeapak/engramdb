@@ -368,9 +368,13 @@ lost cursor and `remote detach`).
 - **Every device keeps its unsent ops** through compaction
   (`keep_unacked_local` is on for every non-server log, remote or not), so a
   remote attached later still finds them.
-- **Declared:** a re-bootstrap keeps only ops the server never acknowledged.
-  An edit the server acknowledged and then lost (restored from an older
-  backup) is reverted on the device to the server's state.
+- **A server restored from an older backup** has a new feed epoch, so every
+  device re-bootstraps. The device then pushes back what the server lost:
+  every part of its previous fold the snapshot lacks (see "Re-bootstrap"
+  below), at the HLCs it already had, so a write the server took after the
+  restore still wins. A server that sets `follow: true` in its snapshot (a
+  restore to a point in time) gets nothing back: its devices take its state
+  as it is.
 - **Settings writes.** `remote attach` / `detach` edit keys of the global
   config (`storage::config::set_global_keys`), keeping every other line and
   comment, and refuse an edit whose result would not load.
@@ -505,8 +509,9 @@ ledger step of `MemoryStore::{apply_remote, rebootstrap_remote}`
   - Ledger lines written before sync was turned on are not sent: only a
     line written after that replicates, and it sends only the fields it
     writes.
-  - A re-bootstrap does not send local entries the server lacks; it only
-    writes the server's entries here.
+  - A re-bootstrap sends back only ledger fields that were in the device's
+    fold (fields that replicate); a local line written before sync was on
+    is not sent.
   - A re-bootstrap appends every record of the fold again, so the ledger
     grows by one line per received field group until compaction.
   - Adopting a sub-project's ledger records its lines again, including lines
@@ -1011,10 +1016,29 @@ the server's snapshot (`OpLog::snapshot` on the server) and calls
 2. The new state is the server snapshot plus those ops.
 3. A memory that exists here, is absent from the new state and is not
    deleted there cannot come from a correct history. If one is found anyway,
-   it is recreated with fresh ops (`recreate_ops`), never dropped.
+   it is merged back (step 5), never dropped; what merge-back cannot
+   restate is recreated with fresh ops (`recreate_ops`). Neither happens
+   with `follow: true` (below): such a server lacks memories on purpose.
 4. The clock observes the snapshot's largest HLC and its `cut`. Local
    `raw` lines are added to the written snapshot.
-5. Files: the server snapshot is written as the next generation, the kept
+5. **Merge back** (`StoreState::merge_back_ops`), unless the snapshot has
+   `follow: true` (`oplog::follows`): for every deleted marker, live memory
+   and record of the previous fold, the ops that restate it at the HLCs the
+   fold holds (`state_ops_at`: `recreate_ops_at` plus link deletes, set
+   removals with their tags and cleared challenges; set adds keep their tag
+   as op id). Each op is applied to a copy of the new state that holds only
+   that memory or record, and kept only if it changes it, so a part the
+   server has, or has newer, gives nothing. It runs before the recreation
+   check of step 3. The kept ops are applied to the new state and join `unacked`.
+   Their HLCs are at or below `acked_local`, so their ids go into the
+   cursor's `pending_push` **before** the carry is written (a crash between
+   the two leaves an id with no op, never an op nothing would push).
+   `unacked_local` and compaction's carry count an op as unsent when it is
+   this device's after `acked_local` **or** its id is in `pending_push`;
+   `ack_pushed` removes acknowledged ids, and moves `acked_local` over this
+   device's own ops only. Ops kept whole in `carried` (an unknown memory
+   field the fold cannot restate) are not merged back.
+6. Files: the server snapshot is written as the next generation, the kept
    ops as a new segment, then the old memory segments and snapshots are
    deleted and `pulled_seq` is set. Telemetry segments are not touched.
 

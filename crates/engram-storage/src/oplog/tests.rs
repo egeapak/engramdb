@@ -790,8 +790,8 @@ fn rebootstrap_keeps_unsent_edits_and_never_drops_a_memory() {
             ],
         )
         .unwrap();
-    // A memory the device has but nobody can explain (a lost op): it must
-    // survive as new ops, not vanish.
+    // A memory the device has but the server lacks (a lost op): it must
+    // survive, pushed back at its own HLC, not vanish.
     let orphan = Op::new(Hlc::new(T0 + 2, 0, dev(3)), store(), create("orphan"));
     device.append_received(&[orphan]).unwrap();
     // The server moved on and compacted.
@@ -803,7 +803,7 @@ fn rebootstrap_keeps_unsent_edits_and_never_drops_a_memory() {
     let outcome = device
         .rebootstrap_at(T0 + 100 * DAY, server.snapshot().unwrap(), 42)
         .unwrap();
-    assert_eq!(outcome.recreated, ["orphan"]);
+    assert!(outcome.recreated.is_empty());
     let live: Vec<&String> = outcome.state.live().map(|(k, _)| k).collect();
     assert_eq!(live, ["local", "orphan", "remote", "shared"]);
     assert_eq!(
@@ -812,7 +812,7 @@ fn rebootstrap_keeps_unsent_edits_and_never_drops_a_memory() {
     );
     assert_eq!(device.fold().unwrap(), outcome.state);
     assert_eq!(device.cursors().unwrap().pulled_seq, Some(42));
-    // Everything to push: the unsent ops plus the recreation.
+    // Everything to push: the unsent ops plus the merged-back orphan.
     let pending = device.unacked_local().unwrap();
     assert!(unsent.iter().all(|op| pending.contains(op)));
     assert_eq!(pending.len(), unsent.len() + 1);
@@ -1152,6 +1152,147 @@ fn carried_ops_are_split_and_not_refolded_while_unsent() {
     let later = log.compact_at(T0 + 102 * DAY).unwrap();
     assert_eq!(later.carried_unacked, 30);
     assert_eq!(log.unacked_local().unwrap(), mine[50..]);
+}
+
+/// A server restored from an older backup, and a device that pushed more
+/// before the backup was lost: the device's later, acknowledged work.
+fn restored_server_and_device(tmp: &TempDir) -> (Snapshot, OpLog, Vec<Op>) {
+    let server = open(&tmp.path().join("server"), 9, small());
+    let device = open(&tmp.path().join("device"), 1, device_opts());
+    let create = |mem: &str| OpBody::Create {
+        mem: mem.into(),
+        fields: json!({"summary": mem}).as_object().unwrap().clone(),
+    };
+    let push = |ops: Vec<Op>| {
+        server.append_received(&ops).unwrap();
+        let ids: HashSet<OpId> = ops.iter().map(|op| op.id).collect();
+        device.ack_pushed(&ids).unwrap();
+    };
+    push(device.append_local_at(T0, vec![create("old")]).unwrap());
+    // The backup is taken here.
+    let backup = server.snapshot().unwrap();
+    let later = device
+        .append_local_at(
+            T0 + 10,
+            vec![
+                create("later"),
+                set_op("old", "summary", json!("edited after the backup")),
+                set_op("old", "status", json!("device")),
+                OpBody::ElemAdd {
+                    mem: "old".into(),
+                    set: engram_types::sync::OR_SETS[0].into(),
+                    elem: "x".into(),
+                },
+                OpBody::Record {
+                    ns: "ledger".into(),
+                    key: "s1".into(),
+                    at: Hlc::new(T0 + 10, 0, dev(1)),
+                    fields: json!({"note": "kept"}).as_object().unwrap().clone(),
+                    remove: false,
+                },
+                OpBody::Delete { mem: "gone".into() },
+            ],
+        )
+        .unwrap();
+    push(later.clone());
+    assert!(device.unacked_local().unwrap().is_empty());
+    // After the restore the server takes a newer write of one field.
+    let mut restored = backup;
+    let newer = Op::new(
+        Hlc::new(T0 + 20, 0, dev(9)),
+        store(),
+        set_op("old", "status", json!("server")),
+    );
+    restored.state.apply(&newer);
+    (restored, device, later)
+}
+
+#[test]
+fn rebootstrap_pushes_back_what_an_older_server_snapshot_lacks() {
+    let tmp = TempDir::new().unwrap();
+    let (restored, device, _) = restored_server_and_device(&tmp);
+    let outcome = device
+        .rebootstrap_at(T0 + DAY, restored.clone(), 7)
+        .unwrap();
+    assert!(outcome.recreated.is_empty());
+    let state = &outcome.state;
+    let live: Vec<&String> = state.live().map(|(k, _)| k).collect();
+    assert_eq!(live, ["later", "old"]);
+    let old = state.memories["old"].values();
+    assert_eq!(old["summary"], json!("edited after the backup"));
+    // The server's newer write wins over the older one pushed back.
+    assert_eq!(old["status"], json!("server"));
+    assert!(state.deleted.contains_key("gone"));
+    assert_eq!(
+        state.records["ledger"]["s1"].fields["note"].val,
+        json!("kept")
+    );
+    assert_eq!(device.fold().unwrap(), outcome.state);
+    // Every merged-back op is pending, although its HLC is acknowledged.
+    let pending = device.unacked_local().unwrap();
+    assert!(!pending.is_empty());
+    assert_eq!(pending.len(), device.cursors().unwrap().pending_push.len());
+    // Pushing them brings the restored server to the device's state.
+    let mut server = restored.state;
+    server.apply_all(&pending);
+    assert_eq!(server, device.fold().unwrap());
+}
+
+#[test]
+fn a_server_that_asks_to_be_followed_gets_nothing_back() {
+    let tmp = TempDir::new().unwrap();
+    let (mut restored, device, _) = restored_server_and_device(&tmp);
+    restored
+        .extra
+        .insert(SNAPSHOT_FOLLOW_KEY.into(), json!(true));
+    assert!(follows(&restored));
+    let outcome = device
+        .rebootstrap_at(T0 + DAY, restored.clone(), 7)
+        .unwrap();
+    assert!(outcome.unacked.is_empty());
+    assert_eq!(outcome.state, restored.state);
+    assert!(device.unacked_local().unwrap().is_empty());
+    assert!(device.cursors().unwrap().pending_push.is_empty());
+}
+
+#[test]
+fn merged_back_ops_survive_compaction_until_acknowledged() {
+    let tmp = TempDir::new().unwrap();
+    let (restored, device, _) = restored_server_and_device(&tmp);
+    device.rebootstrap_at(T0 + DAY, restored, 7).unwrap();
+    let pending = device.unacked_local().unwrap();
+    device.compact_at(T0 + 200 * DAY).unwrap();
+    assert_eq!(device.unacked_local().unwrap(), pending);
+    let ids: HashSet<OpId> = pending.iter().map(|op| op.id).collect();
+    let half: HashSet<OpId> = ids.iter().take(ids.len() / 2).copied().collect();
+    device.ack_pushed(&half).unwrap();
+    let rest = device.unacked_local().unwrap();
+    assert_eq!(rest.len(), pending.len() - half.len());
+    device.ack_pushed(&ids).unwrap();
+    assert!(device.unacked_local().unwrap().is_empty());
+    assert!(device.cursors().unwrap().pending_push.is_empty());
+    // The acknowledged mark did not move back.
+    assert!(device.cursors().unwrap().acked_local >= Some(Hlc::new(T0 + 10, 0, dev(1))));
+}
+
+#[test]
+fn a_current_server_snapshot_gets_nothing_back() {
+    let tmp = TempDir::new().unwrap();
+    let server = open(&tmp.path().join("server"), 9, small());
+    let device = open(&tmp.path().join("device"), 1, device_opts());
+    let ops = device
+        .append_local_at(T0, vec![set_op("m", "summary", json!("x"))])
+        .unwrap();
+    server.append_received(&ops).unwrap();
+    device
+        .ack_pushed(&ops.iter().map(|op| op.id).collect())
+        .unwrap();
+    server.compact_at(T0 + 100 * DAY).unwrap();
+    let outcome = device
+        .rebootstrap_at(T0 + 100 * DAY, server.snapshot().unwrap(), 1)
+        .unwrap();
+    assert!(outcome.unacked.is_empty());
+    assert!(device.cursors().unwrap().pending_push.is_empty());
 }
 
 #[test]
