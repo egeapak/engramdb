@@ -289,6 +289,15 @@ impl DeviceSync {
                 let (outcome, _embeds) =
                     crate::ops::sync_apply::apply_remote(&engine, &ops).await?;
                 r.changed += outcome.written.len() + outcome.deleted.len();
+                if self
+                    .global
+                    .sync
+                    .transcripts_fetch_for(crate::storage::config::security_profile())
+                    == engram_types::settings::TranscriptsFetch::Eager
+                    && self.global.sync.transcripts
+                {
+                    super::blobs::fetch_announced(&self.client, &store, &ops).await;
+                }
             }
             let next = page.next.max(after);
             let page_epoch = page.epoch.clone();
@@ -314,6 +323,8 @@ impl DeviceSync {
         let mut pushed = 0;
         let mut batches: std::collections::VecDeque<Vec<Op>> = batches(unacked).into();
         while let Some(batch) = batches.pop_front() {
+            // A copy's bytes reach the server before its record does.
+            super::blobs::upload_for(&self.client, key, &batch, log.device()).await?;
             match self.client.push(key, &batch).await {
                 Ok(_) => {}
                 // Too large for the server's body limit: halve it.

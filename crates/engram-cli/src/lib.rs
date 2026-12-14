@@ -460,6 +460,9 @@ pub async fn run(cli: Cli) -> Result<()> {
         } => flags.install()?,
         _ => {}
     }
+    // A harvest command that needs a transcript copy another device took
+    // fetches it from the server (lazy fetching; a no-op without a remote).
+    engramdb::sync::blobs::install_fetcher();
 
     // Determine working directory
     let dir = cli

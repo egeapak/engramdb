@@ -2381,6 +2381,7 @@ mod tests {
                 original_bytes: 100,
                 sha256: "deadbeef".into(),
                 archived_at: Utc::now(),
+                blob_sha256: None,
             },
         )
         .unwrap();

@@ -1,0 +1,296 @@
+//! Transcript copies between replicas (server plan §7.4).
+//!
+//! A copy travels in two parts: a `transcript` record op in the root
+//! project's op log (key: the session id; fields: [`TranscriptRef`]) and
+//! the compressed file itself, a content-addressed blob the device uploads
+//! to `/sync/v1/blobs/{sha256}` before it pushes the op. The record folds
+//! into `StoreState::records`, so it survives compaction.
+//!
+//! - **Production** ([`record`]): after the SessionEnd hook archived a
+//!   session, when sync is on for the root project and `[sync]
+//!   transcripts` is set. Best-effort, like the archive itself.
+//! - **Removal** ([`record_removed`]): only an explicit `harvest ledger rm`
+//!   of the copy writes a removal. Retention eviction is local cache policy
+//!   and replicates nothing. Declared: a removal stops later fetches; a copy
+//!   another device already holds stays there until its own eviction or
+//!   `ledger rm`.
+//! - **Lookup** ([`lookup`]): what the fold says about a session's copy,
+//!   for a fetch.
+
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use engram_types::sync::OpBody;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::error::{Result, StorageError};
+use crate::transcript_archive::ArchiveRef;
+
+/// The record kind of a transcript copy.
+pub const TRANSCRIPT_RECORD: &str = "transcript";
+
+/// A replicated copy, as the record's fields carry it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptRef {
+    /// SHA-256 of the compressed file: the blob's name.
+    pub blob: String,
+    /// Size of the compressed file.
+    pub bytes: u64,
+    /// Size of the transcript.
+    pub original_bytes: u64,
+    /// SHA-256 of the transcript.
+    pub sha256: String,
+    pub archived_at: DateTime<Utc>,
+}
+
+impl TranscriptRef {
+    /// The reference of a local copy; `None` for one recorded before copies
+    /// had a blob digest.
+    pub fn of(archive: &ArchiveRef) -> Option<Self> {
+        Some(Self {
+            blob: archive.blob_sha256.clone()?,
+            bytes: archive.bytes,
+            original_bytes: archive.original_bytes,
+            sha256: archive.sha256.clone(),
+            archived_at: archive.archived_at,
+        })
+    }
+
+    fn fields(&self) -> Map<String, Value> {
+        match serde_json::to_value(self) {
+            Ok(Value::Object(m)) => m,
+            _ => Map::new(),
+        }
+    }
+
+    /// The reference in a record's fields, when they are well formed.
+    pub fn from_fields(fields: &Map<String, Value>) -> Option<Self> {
+        let r: Self = serde_json::from_value(Value::Object(fields.clone())).ok()?;
+        is_sha256(&r.blob).then_some(r)
+    }
+}
+
+/// Whether `s` is a lowercase hex SHA-256: the only names a blob has.
+pub fn is_sha256(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Record the copy of `session_id` just archived for the root project
+/// `project_id` (whose directory is `project_dir`), when sync is on for it
+/// and `[sync] transcripts` is set. Best-effort: failures are warned.
+pub fn record(project_id: &str, session_id: &str, archive: &ArchiveRef) {
+    let Some(r) = TranscriptRef::of(archive) else {
+        return;
+    };
+    append(
+        project_id,
+        session_id,
+        OpBody::Record {
+            ns: TRANSCRIPT_RECORD.into(),
+            key: session_id.into(),
+            at: tick(),
+            fields: r.fields(),
+            remove: false,
+        },
+    );
+}
+
+/// Record that the copy of `session_id` was removed on purpose.
+pub fn record_removed(project_id: &str, session_id: &str) {
+    append(
+        project_id,
+        session_id,
+        OpBody::Record {
+            ns: TRANSCRIPT_RECORD.into(),
+            key: session_id.into(),
+            at: tick(),
+            fields: Map::new(),
+            remove: true,
+        },
+    );
+}
+
+/// A record's own clock reading: this device's HLC now.
+fn tick() -> engram_types::sync::Hlc {
+    crate::harvest_state::next_hlc()
+}
+
+fn append(project_id: &str, session_id: &str, body: OpBody) {
+    if !crate::transcripts::is_valid_session_id(session_id) {
+        return;
+    }
+    let global = crate::config::load_global_config_or_default_sync();
+    let server = crate::config::security_profile() == engram_types::SecurityProfile::Server;
+    if !global.sync.transcripts || (!server && !global.sync.is_enabled(&global.remote)) {
+        return;
+    }
+    match crate::store::sync::open_for(project_id, &global) {
+        Ok(Some(sync)) => {
+            if let Err(e) = sync.log().append_local(vec![body]) {
+                tracing::warn!(
+                    "transcript copy: the op log refused the record ({e}); it stays on this device"
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!(
+            "transcript copy: the op log did not open ({e}); it stays on this device"
+        ),
+    }
+}
+
+/// What the fold of `project_id`'s op log says about `session_id`'s copy:
+/// `None` when sync is off, nothing was recorded, or it was removed.
+pub fn lookup(project_id: &str, session_id: &str) -> Result<Option<TranscriptRef>> {
+    let global = crate::config::load_global_config_or_default_sync();
+    let Some(sync) = crate::store::sync::open_for(project_id, &global)? else {
+        return Ok(None);
+    };
+    sync.with_fold(|c| {
+        Ok(c.state()
+            .records
+            .get(TRANSCRIPT_RECORD)
+            .and_then(|m| m.get(session_id))
+            .filter(|r| r.removed.is_none() || !r.fields.is_empty())
+            .and_then(|r| {
+                let fields: Map<String, Value> = r
+                    .fields
+                    .iter()
+                    .map(|(k, f)| (k.clone(), f.val.clone()))
+                    .collect();
+                TranscriptRef::from_fields(&fields)
+            }))
+    })
+}
+
+/// The transcript records among received ops: session and reference, or
+/// `None` for a removal.
+pub fn received(ops: &[engram_types::sync::Op]) -> Vec<(String, Option<TranscriptRef>)> {
+    ops.iter()
+        .filter_map(|op| match &op.body {
+            OpBody::Record {
+                ns,
+                key,
+                fields,
+                remove,
+                ..
+            } if ns == TRANSCRIPT_RECORD => Some((
+                key.clone(),
+                if *remove && fields.is_empty() {
+                    None
+                } else {
+                    TranscriptRef::from_fields(fields)
+                },
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Install a received copy as the project's copy of the session and record
+/// it in the root project's ledger (at `project_dir`) without replicating
+/// it again.
+pub fn install(
+    project_id: &str,
+    project_dir: &Path,
+    session_id: &str,
+    r: &TranscriptRef,
+    compressed: &[u8],
+) -> Result<ArchiveRef> {
+    let archive = crate::transcript_archive::install_blob(
+        project_id,
+        session_id,
+        compressed,
+        &crate::transcript_archive::BlobExpect {
+            blob_sha256: &r.blob,
+            sha256: &r.sha256,
+            original_bytes: r.original_bytes,
+        },
+    )?;
+    crate::harvest_state::set_archive(project_dir, session_id, archive.clone())
+        .map_err(|e| StorageError::Validation(format!("ledger: {e}")))?;
+    Ok(archive)
+}
+
+/// Fetches a session's copy from another replica: `(project id, project
+/// directory, session id) -> fetched`.
+pub type Fetcher = Box<dyn Fn(&str, &Path, &str) -> bool + Send + Sync>;
+
+static FETCHER: std::sync::OnceLock<Fetcher> = std::sync::OnceLock::new();
+
+/// Register this process's fetcher (once; a second call is ignored).
+pub fn set_fetcher(f: Fetcher) {
+    let _ = FETCHER.set(f);
+}
+
+/// Fetch the copy of `session_id` when this replica lacks it and a fetcher
+/// is registered: whether a copy was installed.
+pub fn fetch_missing(project_id: &str, project_dir: &Path, session_id: &str) -> bool {
+    if !crate::transcripts::is_valid_session_id(session_id) {
+        return false;
+    }
+    match FETCHER.get() {
+        Some(f) => f(project_id, project_dir, session_id),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcript_archive::{install_blob, sha256_hex, BlobExpect};
+
+    fn compressed(plain: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(plain, 3).unwrap()
+    }
+
+    #[test]
+    fn a_reference_round_trips_and_a_bad_blob_name_is_refused() {
+        let r = TranscriptRef {
+            blob: "a".repeat(64),
+            bytes: 10,
+            original_bytes: 100,
+            sha256: "b".repeat(64),
+            archived_at: Utc::now(),
+        };
+        assert_eq!(TranscriptRef::from_fields(&r.fields()), Some(r.clone()));
+        let mut bad = r.fields();
+        bad.insert("blob".into(), Value::String("../x".into()));
+        assert_eq!(TranscriptRef::from_fields(&bad), None);
+        assert!(!is_sha256(&"A".repeat(64)));
+    }
+
+    #[test]
+    fn a_received_copy_is_installed_only_when_both_digests_match() {
+        let project = "00000000000000c1";
+        let plain = b"{\"type\":\"user\"}\n".repeat(50);
+        let blob = compressed(&plain);
+        fn expect<'a>(blob_sha: &'a str, sha: &'a str, n: u64) -> BlobExpect<'a> {
+            BlobExpect {
+                blob_sha256: blob_sha,
+                sha256: sha,
+                original_bytes: n,
+            }
+        }
+        let (bsha, psha) = (sha256_hex(&blob), sha256_hex(&plain));
+        let n = plain.len() as u64;
+        // Wrong blob digest, wrong plaintext digest: refused, nothing written.
+        assert!(install_blob(project, "s1", &blob, &expect(&psha, &psha, n)).is_err());
+        assert!(install_blob(project, "s1", &blob, &expect(&bsha, &bsha, n)).is_err());
+        let path = crate::transcript_archive::archive_path(project, "s1").unwrap();
+        assert!(!path.exists());
+        // A copy that expands past its recorded size is refused, even with
+        // both digests right.
+        let big_plain = vec![b'x'; 1 << 20];
+        let big = compressed(&big_plain);
+        let (big_sha, big_psha) = (sha256_hex(&big), sha256_hex(&big_plain));
+        assert!(install_blob(project, "s2", &big, &expect(&big_sha, &big_psha, 10)).is_err());
+        assert!(install_blob(project, "s2", &big, &expect(&big_sha, &big_psha, 1 << 20)).is_ok());
+        let r = install_blob(project, "s1", &blob, &expect(&bsha, &psha, n)).unwrap();
+        assert_eq!(r.blob_sha256.as_deref(), Some(bsha.as_str()));
+        assert_eq!(std::fs::read(&path).unwrap(), blob);
+    }
+}

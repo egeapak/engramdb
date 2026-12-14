@@ -474,16 +474,46 @@ pub fn restore_archived_session(
 ) -> Result<Option<(tempfile::TempDir, PathBuf)>> {
     let dir = scope.root_dir.as_path();
     let project_id = scope.root_project_id.as_str();
-    let Ok(key) = resolve_ledger_key(dir, prefix) else {
-        return Ok(None);
+    let held = |key: &str| -> Result<Option<crate::storage::transcript_archive::ArchiveRef>> {
+        let ledger = harvest_state::read_harvested(dir);
+        let Some(archive) = ledger.get(key).and_then(|e| e.archive.clone()) else {
+            return Ok(None);
+        };
+        if !crate::storage::transcript_archive::archive_path(project_id, key)?.exists() {
+            return Ok(None);
+        }
+        Ok(Some(archive))
     };
-    let ledger = harvest_state::read_harvested(dir);
-    let Some(archive) = ledger.get(&key).and_then(|e| e.archive.clone()) else {
-        return Ok(None);
+    // A session another device archived has no copy here until one is
+    // fetched (lazily, when sync is on and a server holds it). A full id
+    // works even when the ledger does not know the session yet.
+    let key = resolve_ledger_key(dir, prefix).unwrap_or_else(|_| prefix.to_string());
+    // A copy here is stale when another replica recorded a newer one (the
+    // session was resumed and archived again there).
+    let stale = |a: &crate::storage::transcript_archive::ArchiveRef| {
+        crate::storage::transcript_sync::lookup(project_id, &key)
+            .ok()
+            .flatten()
+            .is_some_and(|r| {
+                a.blob_sha256.as_deref() != Some(r.blob.as_str()) && r.archived_at > a.archived_at
+            })
     };
-    if !crate::storage::transcript_archive::archive_path(project_id, &key)?.exists() {
-        return Ok(None);
-    }
+    let archive = match held(&key)? {
+        Some(a) if !stale(&a) => a,
+        here => {
+            if crate::storage::transcript_sync::fetch_missing(project_id, dir, &key) {
+                match held(&key)?.or(here) {
+                    Some(a) => a,
+                    None => return Ok(None),
+                }
+            } else {
+                match here {
+                    Some(a) => a,
+                    None => return Ok(None),
+                }
+            }
+        }
+    };
 
     // Restore under the session's real name, not a random temp name:
     // `parse_session` derives `session_id` from the file stem, so a
@@ -2689,6 +2719,7 @@ mod tests {
                 original_bytes: 100,
                 sha256: "deadbeef".into(),
                 archived_at: Utc::now(),
+                blob_sha256: None,
             },
         )
         .unwrap();

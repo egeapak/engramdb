@@ -234,6 +234,8 @@ and `oplog::feed::tests`.
 | `POST /sync/v1/stores/{store}/ops` | A push (at most 1,000 ops, body at most `server.max_sync_body_bytes`). |
 | `GET /sync/v1/stores/{store}/ops?after=&limit=` | The ops after a sequence (default 1,000, at most 5,000), or 410 `snapshot_required`. |
 | `GET /sync/v1/stores/{store}/snapshot` | The fold, the sequence it covers and the epoch. |
+| `PUT /sync/v1/blobs/{sha256}` | Store a transcript copy's compressed bytes. 422 when they do not hash to the name; storing a held blob is a no-op (`stored: false`). |
+| `GET /sync/v1/blobs/{sha256}` | The bytes, or 404 `unknown_blob`. |
 
 A store key that is not `global`, `p:<canonical project id>` or
 `g:<canonical group id>` is a 400 and creates nothing
@@ -508,6 +510,69 @@ ledger step of `MemoryStore::{apply_remote, rebootstrap_remote}`
   - Adopting a sub-project's ledger records its lines again, including lines
     that arrived from another device. The fold makes this harmless; it costs
     ops.
+
+## Transcript copies (Phase 3.4)
+
+Code: `engram-storage/src/transcript_sync.rs` (the record, the fetcher
+hook, `install`), `transcript_archive::{install_blob, ArchiveRef::blob_sha256}`,
+`src/sync/blobs.rs` (upload, the server's blob directory, eager and lazy
+fetch), the blob routes in `engram-server/src/sync.rs`. Tests:
+`transcript_sync::tests`, `sync_routes::blobs_are_stored_under_their_digest_and_served_back`,
+the transcript step of the two-device e2e test.
+
+- **Two halves.** A `transcript` record op (key: the session id; fields
+  `blob`, the SHA-256 of the compressed file, `bytes`, `original_bytes`,
+  `sha256` of the transcript, `archived_at`) in the root project's log, and
+  the compressed file as a content-addressed blob. The record folds into
+  `StoreState::records`, so it survives compaction.
+- **Production.** The SessionEnd hook records the copy it just took, when
+  sync is on for the root project and `[sync] transcripts` is set
+  (best-effort). A copy taken before this version has no blob digest and is
+  not recorded. A full `harvest ledger rm` records a removal;
+  `--archive-only` and retention eviction are local and record nothing.
+- **Upload.** Before a device pushes a batch, it uploads the blob of each of
+  its own transcript records in the batch from its copy (blob requests have
+  their own 10-minute timeout). A copy evicted or rewritten here before the
+  push is not uploaded, and a failed upload (an older server without the
+  route, a copy over the server's body limit, a broken link) is warned; in
+  both cases the record goes without its blob, so the store's other ops
+  are never held back (declared: other replicas cannot fetch that copy).
+  A retried or halved batch uploads its blobs again; the server ignores a
+  blob it holds.
+- **The server** keeps every blob in `<data dir>/sync_blobs/` (0700, files
+  0600, never pruned: the server is the archive of record), and as it
+  applies a push it installs each announced copy it lacks into its own
+  transcript directory and ledger, so its conversation search can index it.
+  What to install is read from the fold, not the raw ops, so a record a
+  later op removed installs nothing. A received removal retracts the
+  server's copy, its ledger reference and its blob. File reads and hashes
+  run on the blocking pool. Declared: the server holds each copy twice; an
+  install that fails is not retried (the push is numbered, and a retry of
+  it applies nothing); an uploaded blob no record names (a push that then
+  failed) is never deleted; a removal leaves the server's `conversations`
+  row of the session.
+- **A device** fetches a copy it lacks either as the record arrives
+  (`[sync] transcripts_fetch = "eager"`) or when a harvest command needs it
+  (`lazy`, the default on a device): `harvest::restore_archived_session`
+  calls `transcript_sync::fetch_missing`, whose fetcher (`blobs::install_fetcher`,
+  registered by every CLI run) looks the session up in the fold, downloads
+  the blob on its own thread and runtime, and installs it. On a
+  multi-thread runtime the waiting caller is moved off its worker
+  (`block_in_place`). A copy here is replaced the same way when the fold
+  names a newer one (the session was resumed and archived again
+  elsewhere). Nothing is fetched when `[sync] transcripts` is off.
+- **Install** checks the blob's digest, then decompresses within the
+  recorded size (the bounded decoder) and checks the transcript's digest,
+  before it writes the copy (temp file and rename, 0600) and records it in
+  the ledger (`set_archive`, which makes no op, so nothing echoes).
+- **Declared gaps.**
+  - A removal stops later fetches; a copy another device already holds
+    stays there until its own eviction or `ledger rm`.
+  - A copy a device lacks is fetched only by `harvest show` and the commands
+    that index (the `restore_archived_session` path); a re-bootstrap fetches
+    nothing eagerly.
+  - Retention (`archive_max_bytes`, `archive_retention_days`) stays local
+    cache policy; a fetched copy counts toward it like any other.
 
 ## Telemetry: usage events and hook stats (Phase 3.4)
 

@@ -624,6 +624,12 @@ fn wall_ms() -> u64 {
     Utc::now().timestamp_millis().max(0) as u64
 }
 
+/// The next reading of this process's ledger clock, for a record that
+/// travels with the ledger (a transcript copy).
+pub fn next_hlc() -> Hlc {
+    tick()
+}
+
 /// The next HLC. Never panics: if the clock has no next value (it cannot
 /// get there through [`observe`], which refuses far-future stamps), the
 /// line is stamped with the wall clock instead and a warning is logged.
@@ -1837,6 +1843,7 @@ mod tests {
             original_bytes: 100,
             sha256: "deadbeef".into(),
             archived_at: Utc::now(),
+            blob_sha256: None,
         }
     }
 
@@ -3300,6 +3307,7 @@ mod tests {
                     original_bytes: g.below(10_000),
                     sha256: format!("{:064x}", g.next()),
                     archived_at: at(g),
+                    blob_sha256: None,
                 };
                 line.insert("archive".into(), serde_json::to_value(archive).unwrap());
             }

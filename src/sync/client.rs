@@ -98,6 +98,10 @@ fn check_private_file(_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A blob (a transcript copy, up to tens of MB) gets longer than a plain
+/// request's `[remote] request_timeout_secs`.
+const BLOB_TIMEOUT: Duration = Duration::from_secs(600);
+
 impl RemoteClient {
     /// A client for `[remote]`. Errors when no URL is set or the headers
     /// file is not private.
@@ -237,6 +241,63 @@ impl RemoteClient {
             store_path(store)
         ))))
         .await
+    }
+
+    /// Upload a transcript copy's compressed bytes under their SHA-256.
+    /// The server checks the digest; uploading a blob it holds is a no-op.
+    pub async fn put_blob(&self, sha256: &str, bytes: Vec<u8>) -> Result<(), CallError> {
+        let _: serde_json::Value = self
+            .send(
+                self.http
+                    .put(self.url_of(&format!("{SYNC_PREFIX}/blobs/{sha256}")))
+                    .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                    .timeout(BLOB_TIMEOUT)
+                    .body(bytes),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Download a blob. `Ok(None)`: the server does not hold it. A body over
+    /// `max_bytes` is refused.
+    pub async fn get_blob(
+        &self,
+        sha256: &str,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, CallError> {
+        let resp = self
+            .http
+            .get(self.url_of(&format!("{SYNC_PREFIX}/blobs/{sha256}")))
+            .timeout(BLOB_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| CallError::Transport(e.without_url().to_string()))?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(CallError::Server {
+                status: status.as_u16(),
+                code: "http".into(),
+                message: format!("blob download failed with {status}"),
+            });
+        }
+        if resp.content_length().is_some_and(|n| n > max_bytes) {
+            return Err(CallError::Transport(format!(
+                "the blob is larger than {max_bytes} bytes"
+            )));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| CallError::Transport(e.without_url().to_string()))?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(CallError::Transport(format!(
+                "the blob is larger than {max_bytes} bytes"
+            )));
+        }
+        Ok(Some(bytes.to_vec()))
     }
 
     pub async fn snapshot(&self, store: &StoreKey) -> Result<SnapshotReply<Snapshot>, CallError> {
