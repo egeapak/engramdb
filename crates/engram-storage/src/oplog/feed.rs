@@ -138,6 +138,20 @@ pub struct FeedCompactReport {
     pub floor: u64,
 }
 
+/// The file in a feed's directory that names the epoch devices follow.
+const FOLLOW_FILE: &str = "follow";
+/// Its content before the next numbering exists.
+const FOLLOW_NEXT: &str = "next";
+
+/// Ask that the next numbering of the feed beside `oplog_dir` be followed
+/// (a restore to a point in time). Only a feed with no numbering yet
+/// starts one, so this is for a log whose feed was not restored.
+pub fn request_follow(oplog_dir: &Path) -> Result<()> {
+    let dir = oplog_dir.join("feed");
+    paths::ensure_private_dir(&dir)?;
+    state_file::write_state_file(&dir.join(FOLLOW_FILE), &format!("{FOLLOW_NEXT}\n"))
+}
+
 /// One store's feed. Not shared between threads by itself: the server
 /// wraps it in a mutex.
 #[derive(Debug)]
@@ -148,6 +162,9 @@ pub struct Feed {
     /// Held for the feed's lifetime: one server process per data dir.
     _lock: std::fs::File,
     epoch: String,
+    /// Devices take this feed's state as it is (a restore to a point in
+    /// time): see [`Self::follows`].
+    follow: bool,
     floor: u64,
     head: u64,
     /// Every kept op id, with its sequence.
@@ -223,20 +240,39 @@ impl Feed {
         // (the feed was deleted, or the server restored from a backup)
         // re-bootstraps rather than trust its cursor.
         let epoch_path = dir.join("epoch");
+        let follow_path = dir.join(FOLLOW_FILE);
         let epoch = match state_file::read_state_file(&epoch_path)? {
             Some(t) if !t.trim().is_empty() => t.trim().to_string(),
             _ => {
-                let e = format!("{:016x}", uuid::Uuid::now_v7().as_u128() as u64);
+                // A restore to a point in time asked the next numbering to
+                // be followed: it is this one. The follow file names the
+                // epoch before the epoch file is written; after a crash
+                // between the two, the epoch the follow file names is
+                // taken, so the request is not lost.
+                let follow = state_file::read_state_file(&follow_path)?
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty());
+                let e = match follow.as_deref() {
+                    Some(f) if f != FOLLOW_NEXT && f.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                        f.to_string()
+                    }
+                    _ => format!("{:016x}", uuid::Uuid::now_v7().as_u128() as u64),
+                };
+                if follow.as_deref() == Some(FOLLOW_NEXT) {
+                    state_file::write_state_file(&follow_path, &format!("{e}\n"))?;
+                }
                 state_file::write_state_file(&epoch_path, &format!("{e}\n"))?;
                 e
             }
         };
+        let follow = state_file::read_state_file(&follow_path)?.is_some_and(|t| t.trim() == epoch);
         let mut feed = Feed {
             dir,
             segment_bytes,
             keep_ops_days,
             _lock: lock,
             epoch,
+            follow,
             floor,
             head: floor,
             ids: HashMap::new(),
@@ -259,7 +295,7 @@ impl Feed {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name.starts_with('.') || matches!(name, "lock" | "floor" | "epoch") {
+            if name.starts_with('.') || matches!(name, "lock" | "floor" | "epoch" | FOLLOW_FILE) {
                 continue;
             }
             if let Some((first, last, newest_at)) = parse_closed(name) {
@@ -348,6 +384,13 @@ impl Feed {
     /// The random id of this feed's numbering.
     pub fn epoch(&self) -> &str {
         &self.epoch
+    }
+
+    /// Whether devices should take this feed's state as it is, without
+    /// pushing back what it lacks: true for the numbering a restore to a
+    /// point in time started ([`request_follow`]), and for no later one.
+    pub fn follows(&self) -> bool {
+        self.follow
     }
 
     /// Whether the feed holds an op with this id.
@@ -562,6 +605,27 @@ mod tests {
             Pulled::Ops { ops, more } => (ops.into_iter().map(|(s, _)| s).collect(), more),
             Pulled::SnapshotRequired { .. } => panic!("unexpected 410"),
         }
+    }
+
+    #[test]
+    fn a_follow_request_survives_a_crash_before_the_epoch_is_written() {
+        let tmp = TempDir::new().unwrap();
+        request_follow(tmp.path()).unwrap();
+        // The crash: the follow file names the new epoch, the epoch file
+        // was never written.
+        let follow = tmp.path().join("feed").join(FOLLOW_FILE);
+        state_file::write_state_file(&follow, "0123456789abcdef\n").unwrap();
+        let feed = Feed::open(tmp.path(), 300, 30).unwrap();
+        assert_eq!(feed.epoch(), "0123456789abcdef");
+        assert!(feed.follows());
+        drop(feed);
+        // A new numbering after that (a lost epoch file and follow file)
+        // does not follow.
+        std::fs::remove_file(tmp.path().join("feed").join("epoch")).unwrap();
+        std::fs::remove_file(&follow).unwrap();
+        let feed = Feed::open(tmp.path(), 300, 30).unwrap();
+        assert_ne!(feed.epoch(), "0123456789abcdef");
+        assert!(!feed.follows());
     }
 
     #[test]

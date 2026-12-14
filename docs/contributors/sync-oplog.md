@@ -376,8 +376,26 @@ lost cursor and `remote detach`).
   the same way (declared). A server that sets `follow: true` in its snapshot
   gets nothing back: its devices take its state as it is and send only their
   own unsent edits (ops merged back for an earlier restore are dropped).
-  Nothing sets it yet; the point-in-time restore (`sync restore --until`)
-  will.
+  `sync restore --until` sets it: the restore writes `feed/follow` = `next`
+  (`oplog::feed::request_follow`), the server's next new feed epoch claims
+  it (the file then names that epoch), and `Feed::follows` is true only while
+  the file names the current epoch, so a later new epoch (a lost feed) stops
+  following. The restore first rewinds each log (`OpLog::rewind_to`: a new
+  snapshot generation folding the old snapshot and every memory op at or
+  before the cut, memory segments removed, pull cursors cleared) and writes
+  the files and index from it. `Record` ops are kept whatever their time
+  (the ledger file, summaries and transcript copies they describe are not
+  rewound either), and the new snapshot's cut covers every op it folds.
+  The restore refuses before writing when `--until` is after the backup
+  (`Manifest::created_at`: later device pushes are in no log here) or when
+  a backed-up snapshot passed the cut (`oplog::snapshot_cut_in`). A store
+  with no log or no checkout here is not rewound (warned). Telemetry and
+  foreign families are not rewound. Declared: `rewind_to` writes the new
+  snapshot before it removes the old segments, so a crash between folds
+  the dropped ops back (the restore is then done again); the cut is HLC
+  time, not wall time; and `follow` lasts as long as the epoch, so a device
+  that re-bootstraps later follows too (and deletes files of memories the
+  server's fold lacks, `replace_log`).
 - **Settings writes.** `remote attach` / `detach` edit keys of the global
   config (`storage::config::set_global_keys`), keeping every other line and
   comment, and refuse an edit whose result would not load.

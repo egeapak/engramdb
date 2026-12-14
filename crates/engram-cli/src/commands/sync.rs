@@ -132,10 +132,11 @@ pub async fn run_sync(command: Option<SyncCommand>, formatter: &OutputFormatter)
             }
             Ok(())
         }
-        Some(SyncCommand::Restore { from }) => {
+        Some(SyncCommand::Restore { from, until }) => {
             let cache = engramdb::ops::ProviderCache::new();
             let report =
-                engramdb::sync::backup::restore(registry()?.as_ref(), &from, Some(&cache)).await?;
+                engramdb::sync::backup::restore(registry()?.as_ref(), &from, Some(&cache), until)
+                    .await?;
             engramdb::retrieval::drain_ingests(EMBED_WAIT).await;
             if formatter.is_json() {
                 outln!(formatter, "{}", serde_json::to_string(&report)?);
@@ -145,6 +146,15 @@ pub async fn run_sync(command: Option<SyncCommand>, formatter: &OutputFormatter)
                 }
                 for c in &report.checkouts_skipped {
                     formatter.print_warning(&format!("checkout not restored: {c}"));
+                }
+                if let Some(until) = until {
+                    let changed: usize = report.rewound.iter().map(|(_, n)| n).sum();
+                    formatter.print_success(&format!(
+                        "Went back to {}: {} store(s), {changed} memory file(s) changed; \
+                         devices follow this state on their next sync",
+                        until.to_rfc3339(),
+                        report.rewound.len()
+                    ));
                 }
                 let memories: usize = report.reindexed.iter().map(|(_, n)| n).sum();
                 formatter.print_success(&format!(

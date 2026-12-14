@@ -262,6 +262,31 @@ records), at the time it was first made. When the server and a device both
 changed the same field, the newer change wins. A change only the server had
 is lost.
 
+To go back to an earlier time, add `--until` with an RFC 3339 time:
+
+```bash
+engramdb sync restore --from /backups/engramdb-2026-12-14 \
+  --until 2026-12-14T09:30:00Z
+```
+
+The restore then replays each store's op log only up to that time. Memory
+files and the index show each memory as it was at that time; a memory made
+later is gone. The time must be before the backup was taken and after the
+last compaction in the backup's logs (`[sync] keep_ops_days` back at most);
+otherwise the restore refuses and writes nothing. Only memories go back:
+the harvest ledger, summaries, usage and hook statistics, and transcript
+copies stay as they were in the backup. A store with no op log (sync was
+off) or with no checkout on this machine is restored as it was in the
+backup, with a warning. The time is the time the server's clock gave each
+change, so a change from a device whose clock ran ahead can fall on the
+wrong side of it.
+
+After such a restore the server tells every device to follow it: devices
+take the server's state and push back nothing they had from after that
+time, only their own unsent changes. This lasts until the server's feed
+starts again (a later restore), so a device that joins later also takes the
+server's state as it is.
+
 ## The dashboard behind the proxy
 
 The dashboard is its own process, on its own host name:

@@ -593,6 +593,10 @@ pub enum SyncCommand {
         /// The directory `sync backup` wrote
         #[arg(long)]
         from: std::path::PathBuf,
+        /// Go back to this time (RFC 3339, e.g. 2026-12-01T09:00:00Z): the
+        /// op logs drop every change after it, and devices follow
+        #[arg(long, value_parser = parse_until)]
+        until: Option<chrono::DateTime<chrono::Utc>>,
     },
 }
 
@@ -1777,6 +1781,13 @@ pub struct ReviewArgs {
     /// Review the global (cross-project) memory store instead of the current project
     #[arg(long)]
     pub global: bool,
+}
+
+/// An RFC 3339 time for `sync restore --until`.
+fn parse_until(value: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    chrono::DateTime::parse_from_rfc3339(value.trim())
+        .map(|t| t.with_timezone(&chrono::Utc))
+        .map_err(|e| format!("not an RFC 3339 time ({e}); for example 2026-12-01T09:00:00Z"))
 }
 
 #[cfg(test)]

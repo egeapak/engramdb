@@ -1928,6 +1928,7 @@ plain\:"Plain text output without colors"))' \
 (restore)
 _arguments "${_arguments_options[@]}" : \
 '--from=[The directory \`sync backup\` wrote]:FROM:_files' \
+'--until=[Go back to this time (RFC 3339, e.g. [DATE]T09\:00\:00Z)\: the op logs drop every change after it, and devices follow]:UNTIL:_default' \
 '--url=[The server to sync with \[config\: remote.url; env\: ENGRAMDB_REMOTE_URL\]]:URL:_default' \
 '--headers-file=[File of extra request headers, mode 0600 \[config\: remote.headers_file; env\: ENGRAMDB_REMOTE_HEADERS_FILE\]]:PATH:_files' \
 '--request-timeout-secs=[Seconds before a request to the server times out \[config\: remote.request_timeout_secs; default\: 30\]]:SECS:_default' \

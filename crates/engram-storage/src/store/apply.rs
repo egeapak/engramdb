@@ -105,6 +105,22 @@ impl MemoryStore {
         }
     }
 
+    /// Rewind `sync`'s log to its state at `cut` and write every memory's
+    /// file as that state has it (a restore to a point in time). `sync` is
+    /// passed in, so a store opened with sync off (the restore command) can
+    /// rewind its log too. The caller reindexes afterwards.
+    pub async fn rewind_to(
+        &self,
+        sync: std::sync::Arc<super::sync::StoreSync>,
+        cut: engram_types::sync::Hlc,
+    ) -> Result<ApplyOutcome> {
+        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let applied = tokio::task::spawn_blocking(move || sync.rewind(cut))
+            .await
+            .map_err(|e| StorageError::Validation(format!("op log rewind: {e}")))??;
+        self.write_applied_locked(applied).await
+    }
+
     /// Re-bootstrap this store from the server's snapshot (§6.11 of the
     /// plan): the log becomes the snapshot plus this device's
     /// unacknowledged ops, and the files, index rows and edges follow the

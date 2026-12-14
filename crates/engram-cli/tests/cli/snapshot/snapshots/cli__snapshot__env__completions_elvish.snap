@@ -1483,6 +1483,7 @@ set edit:completion:arg-completer[engramdb] = {|@words|
         }
         &'engramdb;sync;restore'= {
             cand --from 'The directory `sync backup` wrote'
+            cand --until 'Go back to this time (RFC 3339, e.g. [TIMESTAMP]): the op logs drop every change after it, and devices follow'
             cand --url 'The server to sync with [config: remote.url; env: ENGRAMDB_REMOTE_URL]'
             cand --headers-file 'File of extra request headers, mode 0600 [config: remote.headers_file; env: ENGRAMDB_REMOTE_HEADERS_FILE]'
             cand --request-timeout-secs 'Seconds before a request to the server times out [config: remote.request_timeout_secs; default: 30]'
