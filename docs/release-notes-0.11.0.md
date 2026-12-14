@@ -93,8 +93,17 @@ runs one push and pull, `engramdb sync status` shows each store's pending
 changes and cursor, and `engramdb remote detach` stops syncing and keeps every
 memory. A device that was away longer than `[sync] keep_ops_days` re-bootstraps
 from the server's snapshot and keeps the changes it had not sent. Proxy
-headers go in a 0600 file (`--headers-file`), never on the command line. The
-daemon's background sync loop comes in a later change of this release.
+headers go in a 0600 file (`--headers-file`), never on the command line.
+
+While a server is attached, the shared daemon syncs in the background: a full
+sync when it starts and every `[remote] pull_interval_secs`, a pull when a
+Claude Code session starts, and a push shortly after any `engramdb` process
+writes a memory. When sync is on and no daemon runs, the SessionStart hook
+starts one. `engramdb sync attach-project <id>` replicates a project that has
+no checkout on this machine (into the data directory's `hosted/<id>`), and
+`engramdb sync verify` compares each store with the server's copy. `sync` and
+`daemon run` take every `[remote]` and `[sync]` setting as a flag. The daemon
+protocol is now 7: an older daemon is replaced as before.
 
 `serve --transport sse [--port <N>]` still works for this release, as an alias
 of `--listen 127.0.0.1:<N>`, and prints a deprecation warning. The alias keeps

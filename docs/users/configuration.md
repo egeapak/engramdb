@@ -360,7 +360,7 @@ Every key of the global sections, its environment variable and its flag. Precede
 
 - `ENGRAMDB_SECURITY_*` and the `serve --allow-*` flags apply only in a `serve --listen` process.
 - A daemon that EngramDB starts for you does not inherit `ENGRAMDB_REMOTE_*`, `ENGRAMDB_SYNC_*`, `ENGRAMDB_DAEMON_ENABLED`, `ENGRAMDB_DAEMON_IDLE_TIMEOUT_SECS` or `ENGRAMDB_DAEMON_USE_FOR_CLI`: it reads those settings from the global config file only, because it serves every session and one session's value must not decide them for the others. A daemon you start yourself with `engramdb daemon run` keeps its environment.
-- The `[remote]` and `[sync]` flags belong to commands that later releases add (`remote attach`, `sync`); today these settings come from the file and the environment.
+- The `[remote]` and `[sync]` flags are taken by `sync` (and its subcommands) and `daemon run`. They apply to everything that process does: the stores it opens and the sync it runs. `--sync-kinds` names the kinds to replicate; every kind it does not name is off.
 
 | Key | Environment variable | Flag | Default |
 |-----|----------------------|------|---------|
@@ -383,26 +383,26 @@ Every key of the global sections, its environment variable and its flag. Precede
 | `server.fan_in_max_stores` | `ENGRAMDB_SERVER_FAN_IN_MAX_STORES` | `serve --fan-in-max-stores` | `1000` |
 | `server.keep_all_transcripts` | `ENGRAMDB_SERVER_KEEP_ALL_TRANSCRIPTS` | `serve --keep-all-transcripts` | `true` |
 | `server.local_daemon` | `ENGRAMDB_SERVER_LOCAL_DAEMON` | `serve --local-daemon` | `false` |
-| `remote.url` | `ENGRAMDB_REMOTE_URL` | `remote attach <url>, sync --url` | unset |
-| `remote.headers_file` | `ENGRAMDB_REMOTE_HEADERS_FILE` | `--headers-file` | unset |
-| `remote.pull_interval_secs` | `ENGRAMDB_REMOTE_PULL_INTERVAL_SECS` | `--pull-interval-secs` | `60` |
-| `remote.push_debounce_ms` | `ENGRAMDB_REMOTE_PUSH_DEBOUNCE_MS` | `--push-debounce-ms` | `1000` |
-| `remote.request_timeout_secs` | `ENGRAMDB_REMOTE_REQUEST_TIMEOUT_SECS` | `--request-timeout-secs` | `30` |
-| `remote.keep_daemon_for_sync` | `ENGRAMDB_REMOTE_KEEP_DAEMON_FOR_SYNC` | `daemon run --keep-for-sync` | `false` |
-| `sync.enabled` | `ENGRAMDB_SYNC_ENABLED` | `--sync / --no-sync` | on when `remote.url` is set |
-| `sync.keep_ops_days` | `ENGRAMDB_SYNC_KEEP_OPS_DAYS` | `--keep-ops-days` | `30` |
-| `sync.segment_bytes` | `ENGRAMDB_SYNC_SEGMENT_BYTES` | `--segment-bytes` | 4 MiB |
-| `sync.device_label` | `ENGRAMDB_SYNC_DEVICE_LABEL` | `--device-label` | host name |
-| `sync.shared` | `ENGRAMDB_SYNC_SHARED` | `--sync-kinds` | `true` |
-| `sync.personal` | `ENGRAMDB_SYNC_PERSONAL` | `--sync-kinds` | `true` |
-| `sync.global` | `ENGRAMDB_SYNC_GLOBAL` | `--sync-kinds` | `true` |
-| `sync.groups` | `ENGRAMDB_SYNC_GROUPS` | `--sync-kinds` | `true` |
-| `sync.transcripts` | `ENGRAMDB_SYNC_TRANSCRIPTS` | `--sync-kinds` | `true` |
-| `sync.usage` | `ENGRAMDB_SYNC_USAGE` | `--sync-kinds` | `true` |
-| `sync.hook_stats` | `ENGRAMDB_SYNC_HOOK_STATS` | `--sync-kinds` | `true` |
-| `sync.ledger` | `ENGRAMDB_SYNC_LEDGER` | `--sync-kinds` | `true` |
-| `sync.summaries` | `ENGRAMDB_SYNC_SUMMARIES` | `--sync-kinds` | `true` |
-| `sync.transcripts_fetch` | `ENGRAMDB_SYNC_TRANSCRIPTS_FETCH` | `--transcripts-fetch` | lazy (server: eager) |
+| `remote.url` | `ENGRAMDB_REMOTE_URL` | `remote attach <url>`; `sync` / `daemon run --url` | unset |
+| `remote.headers_file` | `ENGRAMDB_REMOTE_HEADERS_FILE` | `remote attach --headers-file`; `sync` / `daemon run --headers-file` | unset |
+| `remote.pull_interval_secs` | `ENGRAMDB_REMOTE_PULL_INTERVAL_SECS` | `sync` / `daemon run --pull-interval-secs` | `60` |
+| `remote.push_debounce_ms` | `ENGRAMDB_REMOTE_PUSH_DEBOUNCE_MS` | `sync` / `daemon run --push-debounce-ms` | `1000` |
+| `remote.request_timeout_secs` | `ENGRAMDB_REMOTE_REQUEST_TIMEOUT_SECS` | `sync` / `daemon run --request-timeout-secs` | `30` |
+| `remote.keep_daemon_for_sync` | `ENGRAMDB_REMOTE_KEEP_DAEMON_FOR_SYNC` | `sync` / `daemon run --keep-for-sync` | `false` |
+| `sync.enabled` | `ENGRAMDB_SYNC_ENABLED` | `sync` / `daemon run --sync / --no-sync` | on when `remote.url` is set |
+| `sync.keep_ops_days` | `ENGRAMDB_SYNC_KEEP_OPS_DAYS` | `sync` / `daemon run --keep-ops-days` | `30` |
+| `sync.segment_bytes` | `ENGRAMDB_SYNC_SEGMENT_BYTES` | `sync` / `daemon run --segment-bytes` | 4 MiB |
+| `sync.device_label` | `ENGRAMDB_SYNC_DEVICE_LABEL` | `sync` / `daemon run --device-label` | host name |
+| `sync.shared` | `ENGRAMDB_SYNC_SHARED` | `sync` / `daemon run --sync-kinds` | `true` |
+| `sync.personal` | `ENGRAMDB_SYNC_PERSONAL` | `sync` / `daemon run --sync-kinds` | `true` |
+| `sync.global` | `ENGRAMDB_SYNC_GLOBAL` | `sync` / `daemon run --sync-kinds` | `true` |
+| `sync.groups` | `ENGRAMDB_SYNC_GROUPS` | `sync` / `daemon run --sync-kinds` | `true` |
+| `sync.transcripts` | `ENGRAMDB_SYNC_TRANSCRIPTS` | `sync` / `daemon run --sync-kinds` | `true` |
+| `sync.usage` | `ENGRAMDB_SYNC_USAGE` | `sync` / `daemon run --sync-kinds` | `true` |
+| `sync.hook_stats` | `ENGRAMDB_SYNC_HOOK_STATS` | `sync` / `daemon run --sync-kinds` | `true` |
+| `sync.ledger` | `ENGRAMDB_SYNC_LEDGER` | `sync` / `daemon run --sync-kinds` | `true` |
+| `sync.summaries` | `ENGRAMDB_SYNC_SUMMARIES` | `sync` / `daemon run --sync-kinds` | `true` |
+| `sync.transcripts_fetch` | `ENGRAMDB_SYNC_TRANSCRIPTS_FETCH` | `sync` / `daemon run --transcripts-fetch` | lazy (server: eager) |
 | `dashboard.public_origin` | `ENGRAMDB_DASHBOARD_PUBLIC_ORIGIN` | `dashboard --public-origin` | unset |
 | `dashboard.bind` | `ENGRAMDB_DASHBOARD_BIND` | `dashboard --bind` | 127.0.0.1 |
 | `dashboard.port` | `ENGRAMDB_DASHBOARD_PORT` | `dashboard --port` | 7341, or a free port |

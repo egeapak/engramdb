@@ -2196,6 +2196,7 @@ fn spawn_fake_daemon(
         DaemonOptions {
             idle_timeout: Duration::from_secs(3600),
             bundle_idle_timeout: window,
+            sync_loop: false,
         },
         cache,
         None,

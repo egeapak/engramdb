@@ -538,13 +538,15 @@ The URL carries a token that is new on every run, after `#` (`http://127.0.0.1:7
 ## `daemon` — shared embedding daemon
 
 ```bash
-engramdb daemon run     [--socket <path>] [--idle-timeout <secs>]
+engramdb daemon run     [--socket <path>] [--idle-timeout <secs>] [<[remote]/[sync] flags>]
 engramdb daemon status  [--socket <path>]
 engramdb daemon stop    [--socket <path>]
 engramdb daemon restart [--socket <path>] [--idle-timeout <secs>]
 ```
 
-Normally auto-spawned by MCP. See [daemon.md](./daemon.md).
+Normally auto-spawned by MCP. See [daemon.md](./daemon.md). While a server is
+attached, `daemon run` also runs the background sync (see
+[`remote` / `sync`](#remote--sync--replicate-with-a-self-hosted-server)).
 
 ## `setup` — Claude Code integration
 
@@ -834,6 +836,8 @@ engramdb remote attach <url> [--headers-file <path>] [--no-sync]
 engramdb remote detach
 engramdb sync
 engramdb sync status
+engramdb sync attach-project <id>
+engramdb sync verify
 ```
 
 A device replicates its memories with a server that runs
@@ -845,6 +849,8 @@ A device replicates its memories with a server that runs
 | `remote detach` | Removes `[remote] url` (`headers_file` stays). Sync stops; every memory stays on this device. While `ENGRAMDB_REMOTE_URL` is set, it still names the server; the command warns. |
 | `sync` | One push and pull with the server, in the foreground. Exits 1 when a store fails. |
 | `sync status` | Per store: local changes not sent yet, the last server sequence pulled, and when this device last pushed and pulled. Reads the local op logs only; no network. |
+| `sync attach-project <id>` | Replicates a project that has no checkout on this machine. The project's memories go to `hosted/<id>` in the data directory, and `engramdb --dir <data dir>/hosted/<id> …` opens them. Fails when the server does not hold the project. |
+| `sync verify` | Syncs, then compares each store with the server's copy, memory by memory. Exits 1 when a store differs; the output names the memories. A store whose server copy changed during the check is reported as "not compared": run it again. |
 
 The stores a device replicates are the global store, every group in its
 registry, and every registered project whose store is on this machine. A
@@ -857,6 +863,19 @@ it with `--headers-file`. The values never appear on the command line, in a
 URL or in a log. Use `https`: the client warns when the headers would go
 over plain `http` to another machine. The server URL cannot hold a user name
 or password, and the client follows no redirect.
+
+**Background sync.** While a server is attached, the shared daemon (see
+[`daemon`](#daemon--shared-embedding-daemon)) syncs on its own: a full
+sync when it starts and every `[remote] pull_interval_secs`, a pull when a
+Claude Code session starts, and a push `[remote] push_debounce_ms` after any
+`engramdb` process writes a memory. When sync is on and no daemon runs, the
+SessionStart hook starts one. With `[remote] keep_daemon_for_sync`, the daemon
+does not exit on idle while a server is attached. `sync` is still there for a
+sync in the foreground.
+
+`sync`, its subcommands and `daemon run` take every `[remote]` and `[sync]`
+setting as a flag (`--url`, `--pull-interval-secs`, `--sync-kinds`, …); see
+the [Global settings reference](./configuration.md#global-settings-reference).
 
 Memories pulled from the server get their vectors in the background, like an
 edit. `sync` waits up to two minutes for them before it exits.

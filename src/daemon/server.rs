@@ -41,6 +41,9 @@ pub struct DaemonOptions {
     /// this, every selection ever served stayed loaded until the daemon
     /// exited — and the heartbeats of any other session kept it from exiting.
     pub bundle_idle_timeout: Duration,
+    /// Run the device sync loop (`crate::sync::agent`) while `[remote] url`
+    /// is set. On for `engramdb daemon run`; off in tests.
+    pub sync_loop: bool,
 }
 
 impl DaemonOptions {
@@ -52,6 +55,7 @@ impl DaemonOptions {
         Self {
             idle_timeout,
             bundle_idle_timeout: idle_timeout,
+            sync_loop: false,
         }
     }
 }
@@ -264,6 +268,7 @@ pub(crate) async fn run_daemon_with_cache(
     let DaemonOptions {
         idle_timeout,
         bundle_idle_timeout,
+        sync_loop,
     } = options;
     // Before any model loads: see `tune_allocator`. The sweeper spawned
     // below sets it too; setting it first keeps the bind path unchanged.
@@ -338,6 +343,23 @@ pub(crate) async fn run_daemon_with_cache(
     // `bundle_idle_timeout`, shrink shared pools whose largest request went
     // away, then give the freed memory back to the OS.
     spawn_model_sweeper(ctx.cache.clone(), bundle_idle_timeout, shutdown_rx.clone());
+
+    // The device sync loop: idle until `[remote] url` is set.
+    if sync_loop {
+        let activity_ctx = Arc::clone(&ctx);
+        crate::sync::agent::spawn_sync_loop(
+            ctx.cache.clone(),
+            Arc::new(move || {
+                if let Ok(mut t) = activity_ctx.last_activity.lock() {
+                    *t = Instant::now();
+                }
+            }),
+            // A running cycle counts as a connection in flight: the idle
+            // watchdog does not reap it, and shutdown waits for it below.
+            Arc::clone(&active),
+            shutdown_rx.clone(),
+        );
+    }
 
     // Idle watchdog: persist a final snapshot, then signal shutdown (which
     // makes `run_daemon` return, and the daemon binary exit — leaving the
@@ -497,6 +519,18 @@ pub(crate) async fn run_daemon_with_cache(
     // bounded window to finish before the front-end exits the process.
     drop(listener);
     drain_connections(&active, Duration::from_secs(30)).await;
+    // The embeds a sync cycle's applies started: give them a bounded window,
+    // so a pull just before an idle exit does not leave memories without
+    // vectors. Declared: what is still running after it is embedded by the
+    // next `reindex` (doctor's "Memory vectors" check names it).
+    if sync_loop {
+        let left = crate::retrieval::drain_ingests(Duration::from_secs(30)).await;
+        if left > 0 {
+            tracing::warn!(
+                "daemon shutdown: {left} sync embedding(s) still running; exiting anyway"
+            );
+        }
+    }
     // Persist once more AFTER the drain: the Shutdown handler's persist ran
     // while other connections could still be finishing, so counter
     // increments from connections that finished during the drain would
@@ -678,6 +712,17 @@ async fn dispatch(req: DaemonRequest, ctx: &Ctx) -> DaemonResponse {
                 build: Some(env!("CARGO_PKG_VERSION").to_string()),
             };
         }
+        DaemonOp::SyncHint { stores } => {
+            let keys: Vec<_> = stores.iter().filter_map(|s| s.parse().ok()).collect();
+            // An empty list means "every store": only when the hint sent one.
+            if !keys.is_empty() || stores.is_empty() {
+                crate::sync::agent::poke(crate::sync::agent::Poke::Push(keys));
+            }
+            return DaemonResponse::Pong {
+                version: PROTOCOL_VERSION.to_string(),
+                build: Some(env!("CARGO_PKG_VERSION").to_string()),
+            };
+        }
         DaemonOp::Version => {
             return DaemonResponse::Pong {
                 version: PROTOCOL_VERSION.to_string(),
@@ -729,6 +774,11 @@ async fn dispatch(req: DaemonRequest, ctx: &Ctx) -> DaemonResponse {
                 return DaemonResponse::Error {
                     message: format!("the daemon's {key} differs from this session's"),
                 };
+            }
+            // A session starts: pull now rather than at the next interval,
+            // in the background (§6.10).
+            if matches!(call, super::HookCall::SessionStart { .. }) {
+                crate::sync::agent::poke(crate::sync::agent::Poke::Pull);
             }
             let started = Instant::now();
             let run = hooks.run(&call, &dir, &stdin, &ctx.cache).await;
@@ -786,7 +836,8 @@ async fn serve_model_op(op: DaemonOp, providers: EngineProviders, ctx: &Ctx) -> 
         | DaemonOp::Version
         | DaemonOp::Status
         | DaemonOp::Shutdown
-        | DaemonOp::Hook { .. } => {
+        | DaemonOp::Hook { .. }
+        | DaemonOp::SyncHint { .. } => {
             unreachable!("handled above")
         }
         // Per-op counters are incremented only on a *successful* response, so

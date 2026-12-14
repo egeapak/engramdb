@@ -34,7 +34,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 /// for that one op it does read the named project (see `daemon::hooks`). A
 /// v5 daemon cannot parse the op, so a client must know it speaks to `6`
 /// before it sends one.
-pub const PROTOCOL_VERSION: &str = "6";
+///
+/// `7` added [`DaemonOp::SyncHint`]: a process that wrote memories tells the
+/// daemon's sync loop to push. A v6 daemon cannot parse it and closes the
+/// connection; the hint is dropped, and the next pull interval pushes.
+pub const PROTOCOL_VERSION: &str = "7";
 
 /// A request frame: which models to use (for model ops) and the operation.
 ///
@@ -204,6 +208,13 @@ pub enum DaemonOp {
         stdin: String,
         #[serde(default)]
         env: std::collections::BTreeMap<String, String>,
+    },
+    /// Tell the daemon's sync loop that these stores (`global`, `p:<id>`,
+    /// `g:<id>`) have new local ops to push. Answered with `Pong`; never
+    /// waits for the push. An empty list means every store.
+    SyncHint {
+        #[serde(default)]
+        stores: Vec<String>,
     },
     /// Ask the daemon to exit. It acks, finishes flushing the response, then
     /// terminates (a fresh one is auto-spawned by the next MCP run).

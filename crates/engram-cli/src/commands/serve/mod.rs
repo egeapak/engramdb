@@ -63,6 +63,9 @@ impl ServeMode {
     }
 }
 
+/// How often a stdio session hands the stores it wrote to the daemon.
+const STDIO_HINT_PERIOD: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Start the MCP server in `mode`. `server_args` are the network-server
 /// flags; a stdio session refuses them rather than ignoring them.
 pub async fn run_serve(
@@ -87,7 +90,21 @@ pub async fn run_serve(
     let (global, entries) = match mode {
         ServeMode::Stdio => {
             refuse_server_flags("a stdio session")?;
-            server::run_stdio(dir, embedding_backend).await?;
+            // Tell the daemon's sync loop which stores this session wrote,
+            // every few seconds and once at the end.
+            let global = engramdb::storage::config::load_global_config_or_default().await;
+            let flusher = engramdb::sync::agent::install_hint_collector(
+                &global,
+                !engramdb::types::in_process_override(),
+            )
+            .then(|| engramdb::sync::agent::spawn_hint_flusher(STDIO_HINT_PERIOD))
+            .flatten();
+            let result = server::run_stdio(dir, embedding_backend).await;
+            if let Some(flusher) = flusher {
+                flusher.abort();
+                engramdb::sync::agent::flush_hints(engramdb::sync::agent::HINT_TIMEOUT).await;
+            }
+            result?;
             return Ok(());
         }
         ServeMode::LegacySse(port) => {

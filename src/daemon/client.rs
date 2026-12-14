@@ -32,6 +32,40 @@ async fn oneshot(socket: &Path, op: DaemonOp) -> anyhow::Result<DaemonResponse> 
         .unwrap_or_else(|_| Err(anyhow::anyhow!("daemon request timed out")))
 }
 
+/// Tell a running daemon's sync loop that `stores` have ops to push
+/// (protocol 7). Connects only: never spawns a daemon. An older daemon
+/// cannot parse the op and closes the connection, which is an error here,
+/// and the hint is dropped.
+pub async fn send_sync_hint(
+    socket: &Path,
+    stores: Vec<String>,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let fut = async {
+        let stream = super::transport::connect(socket).await?;
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        write_msg(
+            &mut write_half,
+            &DaemonRequest {
+                models: None,
+                op: DaemonOp::SyncHint { stores },
+            },
+        )
+        .await?;
+        let mut reader = BufReader::new(read_half);
+        match read_msg::<_, DaemonResponse>(&mut reader).await? {
+            Some(DaemonResponse::Pong { .. }) => Ok(()),
+            Some(other) => Err(anyhow::anyhow!(
+                "unexpected reply to a sync hint: {other:?}"
+            )),
+            None => Err(anyhow::anyhow!("the daemon closed the connection")),
+        }
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the sync hint timed out")))
+}
+
 /// Outcome of offering a hook to a running daemon.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HookDelegation {
@@ -44,6 +78,25 @@ pub enum HookDelegation {
     /// dropped). The daemon may have run the hook, so running it again
     /// in-process could repeat its side effects; print nothing.
     Lost(String),
+}
+
+/// The [`HookDelegation::NotSent`] reason prefix for "no daemon accepted the
+/// connection".
+const NOT_LISTENING: &str = "connect: ";
+
+impl HookDelegation {
+    /// Whether no daemon was listening at all (not an older one, not a
+    /// refusal): the case where starting one cannot collide with another.
+    pub fn no_daemon_listening(&self) -> bool {
+        matches!(self, Self::NotSent(why) if why.starts_with(NOT_LISTENING))
+    }
+}
+
+/// Start a detached daemon on `socket` without waiting for it (the sync
+/// loop's start at SessionStart, plan §6.10). Best-effort: a failure is
+/// logged, and a daemon that loses the bind race to another exits.
+pub fn spawn_detached(socket: &Path) {
+    DaemonHandle::spawn_daemon(socket, None);
 }
 
 /// Upper bound on a hook round trip. Claude Code's own hook timeout is 60 s
@@ -67,7 +120,7 @@ pub async fn delegate_hook(
 ) -> HookDelegation {
     let stream = match super::transport::connect(socket).await {
         Ok(s) => s,
-        Err(e) => return HookDelegation::NotSent(format!("connect: {e}")),
+        Err(e) => return HookDelegation::NotSent(format!("{NOT_LISTENING}{e}")),
     };
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);

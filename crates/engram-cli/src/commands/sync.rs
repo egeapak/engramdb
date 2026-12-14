@@ -97,6 +97,78 @@ pub async fn run_remote(command: RemoteCommand, formatter: &OutputFormatter) -> 
 pub async fn run_sync(command: Option<SyncCommand>, formatter: &OutputFormatter) -> Result<()> {
     match command {
         None => run_cycle(formatter, None).await,
+        Some(SyncCommand::AttachProject { id }) => {
+            let sync = device().await?;
+            let report = sync.attach_project(&id).await?;
+            let left = engramdb::retrieval::drain_ingests(EMBED_WAIT).await;
+            print_report(&report, left, None, formatter);
+            if report.failed() {
+                anyhow::bail!("the project did not sync");
+            }
+            if !formatter.is_json() {
+                formatter.print_success(&format!(
+                    "{id} is replicated here; `engramdb sync` keeps it current"
+                ));
+            }
+            Ok(())
+        }
+        Some(SyncCommand::Verify) => {
+            let sync = device().await?;
+            let (cycle, stores) = sync.verify(None).await?;
+            let left = engramdb::retrieval::drain_ingests(EMBED_WAIT).await;
+            let differ = stores
+                .iter()
+                .filter(|s| !s.same && s.error.is_none())
+                .count();
+            let unchecked = stores.iter().filter(|s| s.error.is_some()).count();
+            if formatter.is_json() {
+                outln!(
+                    formatter,
+                    "{}",
+                    serde_json::json!({
+                        "server": cycle.server,
+                        "stores": stores,
+                        "embeds_left": left,
+                    })
+                );
+            } else {
+                outln!(formatter, "Compared with {}", cycle.server);
+                for s in &stores {
+                    if let Some(e) = &s.error {
+                        outln!(formatter, "  {}: not compared: {e}", s.store);
+                    } else if s.same {
+                        outln!(formatter, "  {}: same", s.store);
+                    } else {
+                        outln!(
+                            formatter,
+                            "  {}: differs ({} only here, {} only on the server, {} different)",
+                            s.store,
+                            s.only_here.len(),
+                            s.only_server.len(),
+                            s.differ.len()
+                        );
+                        for (label, ids) in [
+                            ("only here", &s.only_here),
+                            ("only on the server", &s.only_server),
+                            ("different", &s.differ),
+                        ] {
+                            for id in ids.iter().take(20) {
+                                outln!(formatter, "    {label}: {id}");
+                            }
+                        }
+                    }
+                }
+            }
+            if differ > 0 {
+                anyhow::bail!("{differ} store(s) are not the same as on the server");
+            }
+            if unchecked > 0 {
+                anyhow::bail!(
+                    "{unchecked} store(s) could not be compared; run `sync verify` again"
+                );
+            }
+            Ok(())
+        }
         Some(SyncCommand::Status) => {
             let global = load_global_config_or_default().await;
             let stores = engramdb::sync::device::status(registry()?.as_ref(), &global).await?;
@@ -158,19 +230,28 @@ fn warn_env_url(formatter: &OutputFormatter) {
     }
 }
 
-async fn run_cycle(formatter: &OutputFormatter, attached: Option<String>) -> Result<()> {
+/// How long a sync command waits for the embeds its applies started, so
+/// the process does not exit with memories that have no vectors.
+const EMBED_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+async fn device() -> Result<DeviceSync> {
     let global = load_global_config_or_default().await;
+    if global.remote.url.is_none() {
+        anyhow::bail!("no server is attached: run `engramdb remote attach <url>` first");
+    }
     let client = RemoteClient::from_config(&global.remote)?;
-    let sync = DeviceSync::new(
+    Ok(DeviceSync::new(
         client,
         global,
         registry()?,
         engramdb::ops::ProviderCache::new(),
-    );
+    ))
+}
+
+async fn run_cycle(formatter: &OutputFormatter, attached: Option<String>) -> Result<()> {
+    let sync = device().await?;
     let report = sync.cycle(None).await?;
-    // Wait for the embeds the applies started, so the process does not
-    // exit with memories that have no vectors.
-    let left = engramdb::retrieval::drain_ingests(std::time::Duration::from_secs(120)).await;
+    let left = engramdb::retrieval::drain_ingests(EMBED_WAIT).await;
     print_report(&report, left, attached.as_deref(), formatter);
     if report.failed() {
         anyhow::bail!("some stores did not sync");

@@ -40,6 +40,19 @@ When a daemon is running, the Claude Code hooks (`engramdb hook <event>`) run **
 
 The daemon also records every hook it serves for `engramdb stats` (see [cli-reference](./cli-reference.md#stats--store-statistics)), and in the background keeps the project's tables compact.
 
+## Sync
+
+When a server is attached (`engramdb remote attach <url>`), the daemon
+replicates in the background. It syncs every store when it starts and every
+`[remote] pull_interval_secs` (60 s), pulls when a Claude Code session starts,
+and pushes `[remote] push_debounce_ms` (1 s) after any `engramdb` process
+writes a memory. That process tells a running daemon which stores it wrote;
+it never starts one for this. When sync is on and no daemon runs, the
+SessionStart hook starts one. A daemon normally exits when idle; with
+`[remote] keep_daemon_for_sync = true` (or `daemon run --keep-for-sync`) it
+stays while a server is attached. Sync problems go to the daemon log. See
+[`remote` / `sync`](./cli-reference.md#remote--sync--replicate-with-a-self-hosted-server).
+
 ## Commands
 
 ```bash

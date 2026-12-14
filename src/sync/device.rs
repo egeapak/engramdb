@@ -41,7 +41,7 @@ use super::client::{CallError, RemoteClient};
 const PULL_PAGE: usize = 1000;
 
 /// Bytes of serialized ops per push, well under the server's default body
-/// limit (`server.max_sync_body_bytes`, 16 MiB). A batch the server still
+/// limit (`server.max_sync_body_bytes`, 64 MiB). A batch the server still
 /// refuses as too large is halved.
 const PUSH_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
@@ -120,8 +120,16 @@ pub struct DeviceSync {
     global: GlobalConfig,
     registry: Arc<dyn RegistryBackend>,
     cache: ProviderCache,
-    /// Stores this process already scanned in full.
-    full_scanned: Mutex<HashSet<StoreKey>>,
+}
+
+/// Stores this process already scanned in full (process-wide: the daemon's
+/// loop builds a `DeviceSync` per cycle).
+static FULL_SCANNED: Mutex<Option<HashSet<StoreKey>>> = Mutex::new(None);
+
+/// Make the next scan of every store a full one (sync was turned back on
+/// in a long-lived process).
+pub fn reset_full_scans() {
+    *FULL_SCANNED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn now_ms() -> u64 {
@@ -145,7 +153,6 @@ impl DeviceSync {
             global,
             registry,
             cache,
-            full_scanned: Mutex::new(HashSet::new()),
         }
     }
 
@@ -214,13 +221,21 @@ impl DeviceSync {
         // The first scan of a store in this process compares every file
         // with the fold: an edit made while sync was off refreshed its index
         // row but wrote no op, and the cheap scan would miss it.
-        let full = self
-            .full_scanned
+        // A store is marked only after its full scan succeeded, so a failed
+        // one is tried again next cycle.
+        let full = !FULL_SCANNED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key.clone());
+            .as_ref()
+            .is_some_and(|set| set.contains(key));
         let (scan, _embeds) = if full {
-            crate::ops::sync_apply::scan_external_full(&engine).await?
+            let done = crate::ops::sync_apply::scan_external_full(&engine).await?;
+            FULL_SCANNED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashSet::new)
+                .insert(key.clone());
+            done
         } else {
             crate::ops::sync_apply::scan_external(&engine).await?
         };
@@ -240,7 +255,9 @@ impl DeviceSync {
         let mut after = cursors.pulled_seq.unwrap_or(0);
         if !same_epoch {
             after = self.rebootstrap(key, &store, &engine, &log, r).await?;
-        } else if head == Some(after) || (head.is_none() && after == 0) {
+        } else if r.pushed == 0 && (head == Some(after) || (head.is_none() && after == 0)) {
+            // `head` was read before the push; after a push the server's head
+            // moved by our own ops, so pull them back to keep the cursor current.
             log.update_cursors(|c| c.last_pull_ms = Some(now_ms()))?;
             return Ok(());
         }
@@ -347,6 +364,125 @@ impl DeviceSync {
         })?;
         r.pushed += self.push_unacked(key, log).await?;
         Ok(snap.seq)
+    }
+}
+
+/// How one store compares with the server (`sync verify`).
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifyReport {
+    pub store: StoreKey,
+    /// Whether the local fold equals the server's.
+    pub same: bool,
+    /// Memories this device has and the server does not.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub only_here: Vec<String>,
+    /// Memories the server has and this device does not.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub only_server: Vec<String>,
+    /// Memories both have, with different state.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub differ: Vec<String>,
+    /// Why the store could not be compared, when it could not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl DeviceSync {
+    /// Replicate a project this machine has no checkout of into
+    /// `<data>/hosted/<id>` (`sync attach-project`): check the server holds
+    /// it, create the hosted store (`hosted/` 0700), and sync that store.
+    pub async fn attach_project(&self, id: &str) -> anyhow::Result<CycleReport> {
+        let key = StoreKey::project(id).map_err(|e| anyhow::anyhow!("{id}: {e}"))?;
+        if !super::stores::is_valid_key(&key) {
+            anyhow::bail!("{id} is not a project id (16 hex characters)");
+        }
+        let heads = self.client.heads().await?;
+        if !heads.heads.contains_key(&key) {
+            anyhow::bail!("{} holds no project {id}", self.client.url());
+        }
+        super::stores::open_or_create(&key, self.registry.as_ref()).await?;
+        self.cycle(Some(std::slice::from_ref(&key))).await
+    }
+
+    /// Sync, then compare each store's fold with the server's snapshot.
+    /// A store whose server feed moved between the two reads is reported
+    /// as an error (run the check again), never as a difference.
+    pub async fn verify(
+        &self,
+        only: Option<&[StoreKey]>,
+    ) -> anyhow::Result<(CycleReport, Vec<VerifyReport>)> {
+        let cycle = self.cycle(only).await?;
+        let mut out = Vec::new();
+        for s in &cycle.stores {
+            let mut v = VerifyReport {
+                store: s.store.clone(),
+                same: false,
+                only_here: Vec::new(),
+                only_server: Vec::new(),
+                differ: Vec::new(),
+                error: None,
+            };
+            if let Some(e) = &s.error {
+                v.error = Some(format!("did not sync: {e}"));
+            } else {
+                match self.compare(&s.store, &mut v).await {
+                    // Sync is off for the store here: nothing to compare.
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(e) => v.error = Some(format!("{e:#}")),
+                }
+            }
+            out.push(v);
+        }
+        Ok((cycle, out))
+    }
+
+    /// Fill `v`; `false` when sync is off for the store on this device.
+    async fn compare(&self, key: &StoreKey, v: &mut VerifyReport) -> anyhow::Result<bool> {
+        let Some(target) = super::stores::target_for(key, self.registry.as_ref()).await? else {
+            anyhow::bail!("this device does not have the store");
+        };
+        let store = MemoryStore::open_target(&target, OpenMode::ReadWrite).await?;
+        let Some(sync) = store.sync().cloned() else {
+            return Ok(false);
+        };
+        let log = sync.log().clone();
+        let snap = self.client.snapshot(key).await?;
+        let l = log.clone();
+        let (mine, cursors) = tokio::task::spawn_blocking(move || -> crate::storage::Result<_> {
+            Ok((l.fold()?, l.cursors()?))
+        })
+        .await??;
+        // A store never pulled (an empty feed) has no cursor and no epoch.
+        let epoch_moved = matches!(
+            (&cursors.pulled_epoch, &snap.epoch),
+            (Some(mine), Some(theirs)) if mine != theirs
+        );
+        if cursors.pulled_seq.unwrap_or(0) != snap.seq || epoch_moved {
+            anyhow::bail!(
+                "the server's feed moved during the check (here {}, server {}); run it again",
+                cursors.pulled_seq.unwrap_or(0),
+                snap.seq
+            );
+        }
+        if !log.unacked_local()?.is_empty() {
+            anyhow::bail!("this device wrote during the check; run it again");
+        }
+        let theirs = snap.snapshot.state;
+        for (id, m) in &mine.memories {
+            match theirs.memories.get(id) {
+                None => v.only_here.push(id.clone()),
+                Some(t) if t != m => v.differ.push(id.clone()),
+                Some(_) => {}
+            }
+        }
+        for id in theirs.memories.keys() {
+            if !mine.memories.contains_key(id) {
+                v.only_server.push(id.clone());
+            }
+        }
+        v.same = v.only_here.is_empty() && v.only_server.is_empty() && v.differ.is_empty();
+        Ok(true)
     }
 }
 
