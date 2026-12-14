@@ -3,6 +3,31 @@
 use super::*;
 
 impl MemoryStore {
+    /// Append the ops for `posts` to the attached op log (no log: nothing).
+    /// Called under the write lock, before any file of the write changes.
+    async fn record_writes_locked(&self, posts: &[Memory]) -> Result<()> {
+        let Some(sync) = self.sync.clone() else {
+            return Ok(());
+        };
+        let posts = posts.to_vec();
+        tokio::task::spawn_blocking(move || sync.record_writes(&posts))
+            .await
+            .map_err(|e| StorageError::Validation(format!("op log append: {e}")))??;
+        Ok(())
+    }
+
+    /// Append a `delete` per id to the attached op log (no log: nothing).
+    async fn record_deletes_locked(&self, ids: &[String]) -> Result<()> {
+        let Some(sync) = self.sync.clone() else {
+            return Ok(());
+        };
+        let ids = ids.to_vec();
+        tokio::task::spawn_blocking(move || sync.record_deletes(&ids))
+            .await
+            .map_err(|e| StorageError::Validation(format!("op log append: {e}")))??;
+        Ok(())
+    }
+
     /// Create a new memory.
     pub async fn create(&self, memory: &Memory) -> Result<String> {
         self.create_inner(memory, None).await
@@ -50,6 +75,8 @@ impl MemoryStore {
         // re-serialization, and no re-read. `atomic_write` writes `content`
         // verbatim, so this IS the on-disk identity.
         let digest = crate::digest::FileDigest::of(content.as_bytes());
+        self.record_writes_locked(std::slice::from_ref(memory))
+            .await?;
         atomic_write(&file_path, &content).await?;
 
         // Sweep up any pre-existing file(s) for this exact ID — in BOTH
@@ -184,6 +211,7 @@ impl MemoryStore {
         // batch would trivially "exist".
         let ids: Vec<&str> = memories.iter().map(|m| m.id.as_str()).collect();
         let preexisting = self.batch_exists(&ids).await?;
+        self.record_writes_locked(memories).await?;
 
         // The index rows are built in a SECOND pass below (after one batched
         // chunk-presence probe), by which point each `content` string is long
@@ -391,6 +419,9 @@ impl MemoryStore {
         let mut written: Vec<Memory> = Vec::new();
         let mut probe_error: Option<StorageError> = None;
 
+        // Every mutation first, so the op log gets the whole batch in one
+        // append (one fsync) before any file changes.
+        let mut pending: Vec<(&String, String, Visibility, Memory)> = Vec::new();
         for given in ids {
             let key = aliases.get(given).unwrap_or(given);
             let Some(mut memory) = current.remove(key) else {
@@ -406,7 +437,14 @@ impl MemoryStore {
                 continue;
             }
             memory.mark_updated();
+            pending.push((given, canonical, old_visibility, memory));
+        }
+        if self.sync.is_some() {
+            let posts: Vec<Memory> = pending.iter().map(|p| p.3.clone()).collect();
+            self.record_writes_locked(&posts).await?;
+        }
 
+        for (given, canonical, old_visibility, memory) in pending {
             // File writes stay per-memory: each is an atomic rename to its own
             // path, and the rename-on-title-change cleanup is inherently
             // per-file. It is the LanceDB commits and the manifest scan that
@@ -492,6 +530,8 @@ impl MemoryStore {
         memory: &Memory,
         old_visibility: Visibility,
     ) -> Result<()> {
+        self.record_writes_locked(std::slice::from_ref(memory))
+            .await?;
         let digest = self
             .write_updated_file_locked(id, memory, old_visibility)
             .await?;
@@ -709,6 +749,8 @@ impl MemoryStore {
             return Ok((Vec::new(), skipped));
         }
 
+        self.record_deletes_locked(&to_delete).await?;
+
         // Files first: the index row is the recovery hint if we crash midway
         // (a reindex rebuilds the row from the file, so an orphaned row is
         // repairable while an orphaned file would resurrect on reindex).
@@ -737,6 +779,7 @@ impl MemoryStore {
     /// not (re-)acquire the lock (`flock(2)` on a second fd in the same
     /// process would deadlock).
     async fn delete_locked(&self, full_id: &str) -> Result<()> {
+        self.record_deletes_locked(&[full_id.to_string()]).await?;
         // Try to delete file from shared. Only a NotFound falls through to
         // the personal dir — a real I/O error must propagate as-is, not be
         // masked by the personal lookup's NotFound.

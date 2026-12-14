@@ -41,6 +41,7 @@ mod list;
 mod open;
 mod reindex;
 mod staleness;
+pub mod sync;
 mod write;
 
 /// How many memory-file reads may be in flight at once.
@@ -137,6 +138,9 @@ pub struct MemoryStore {
     pub project_id: String,
     /// Unified LanceDB index (metadata + optional vectors)
     lance_index: LanceIndex,
+    /// The store's op log, when sync is on for it ([`sync`]). Only writable
+    /// opens attach one.
+    sync: Option<std::sync::Arc<sync::StoreSync>>,
 }
 
 /// Keep `.engramdb/state/` out of version control.
@@ -1181,5 +1185,7 @@ async fn collect_stems(dir: &Path, stems: &mut HashSet<String>) {
     }
 }
 
+#[cfg(test)]
+mod sync_tests;
 #[cfg(test)]
 mod tests;

@@ -1004,6 +1004,9 @@ pub async fn build_engine_without_providers(
 }
 
 #[cfg(test)]
+mod sync_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

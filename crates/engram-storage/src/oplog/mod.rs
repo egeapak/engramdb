@@ -79,11 +79,14 @@
 //! All calls are blocking file IO. From async code, run them on the blocking
 //! pool.
 
+mod cache;
+pub mod convert;
 mod state;
 
 #[cfg(test)]
 mod tests;
 
+pub use cache::FoldCache;
 pub use state::{ChallengeState, LinkState, Lww, MemoryState, OrElem, Proposal, StoreState};
 
 use crate::error::{Result, StorageError};

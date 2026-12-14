@@ -2,10 +2,9 @@
 
 This page describes the per-store op log that replication is built on. It is
 Phase 0.6 of the self-hosted server plan (§6.2–§6.4, §6.8 and §6.11 of that
-plan). In this version the log is storage only: no write path produces ops
-and nothing ships them. Phase 1 adds op production at the store write
-chokepoints and the apply path, and Phase 3 adds the sync loop and the
-server endpoints.
+plan). Phase 1.1 produces ops at the store write chokepoints (below); nothing
+ships them yet. Phase 1.2 adds the apply path, and Phase 3 adds the sync loop
+and the server endpoints.
 
 Code:
 
@@ -17,6 +16,54 @@ Code:
 - `crates/engram-storage/src/oplog/tests.rs`: unit, property and
   convergence tests.
 - `fuzz/fuzz_targets/sync_op.rs`: the `sync_op` fuzz target.
+
+## Op production (Phase 1.1)
+
+Code: `crates/engram-storage/src/store/sync.rs` (`StoreSync`),
+`crates/engram-storage/src/oplog/convert.rs` (`diff_ops`,
+`memory_from_state`), `crates/engram-storage/src/oplog/cache.rs`
+(`FoldCache`).
+
+- **When.** A writable open (`init`, `open`, `open_global`, `open_group`
+  and their lazy-create paths) attaches the store's log when sync is on for
+  it (`store::sync::sync_options`): `[sync] enabled`, else `[remote] url`
+  set, and always in a `serve --listen` process; then `[sync] shared` or
+  `personal` for a project, `global` for the global store, `groups` for a
+  group, and `[sync.projects."<id>"] enabled`. Sync is off by default, so
+  nothing changes for a store that does not turn it on. Read-only opens never
+  attach a log.
+- **Where.** Every memory write in `store/write.rs` (`create`,
+  `create_with_chunks`, `create_batch`, `update`, `update_with`,
+  `update_batch_with`, `invalidate_with`, `delete`, `delete_if`,
+  `delete_batch_if`) appends its ops under the store's write lock, **before**
+  the file changes. A failed append fails the write and changes nothing.
+- **What.** `diff_ops` compares the memory as it will be written with the
+  fold's view of it, value by value. A memory the fold does not know gets a
+  `create` (so a memory written before sync was turned on gets one on its
+  first write). An unchanged memory gets nothing, so `migrate`, `rollback`
+  and a consolidation of unchanged memories produce no op. Only the fields
+  this binary knows (`convert::KNOWN_FIELDS`) are diffed: a field a newer
+  binary wrote is never cleared. A write to an id the fold holds as deleted
+  appends nothing and warns (deletes are final).
+- **Links.** A `proposed` link on a key the fold has not decided becomes
+  `link_propose`; the diff reads that from the link's status, so no caller
+  passes a "this is a proposal" flag. A proposed link on a key the fold has
+  removed produces no op. Any other new link, and the first put on a key that
+  only had a proposal, is a `link_put` with every attribute; a later change
+  carries only the changed attributes (a removed one as `null`).
+- **The fold per write.** `StoreSync` keeps a `FoldCache` per log directory
+  and per process. A refresh reads only the bytes appended to open segments
+  since the last read and closed segments it has not read; it folds from
+  scratch when the snapshot generation changed or a closed segment it read
+  is gone (a compaction or re-bootstrap). Reading an op twice never changes
+  the fold, so every unclear case reads again. A one-shot CLI process folds
+  the log once; the MCP server and the daemon read only the tail.
+- **Declared.** A crash after the append and before the file write leaves the
+  fold ahead of the file. The next write of that memory diffs against the
+  fold, so nothing is appended twice; Phase 1.2 materializes such ops at
+  open. `[sync] shared`/`personal` and `[sync.projects."<id>"] shared =
+  "git-only"` decide what is pushed (Phase 3); the log holds every memory of
+  the store.
 
 ## Clock
 

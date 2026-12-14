@@ -1,0 +1,352 @@
+//! Every `ops::*` memory write produces the ops that describe it (server
+//! plan §6.5, Phase 1.1), and the fold always equals the files.
+
+use crate::ops::usage::Surface;
+use crate::ops::{self, EdgeRef, LinkParams};
+use crate::storage::oplog::convert::{challenge_id, link_key, memory_from_state};
+use crate::storage::oplog::{OpLog, OplogOptions};
+use crate::storage::store::sync::StoreSync;
+use crate::storage::{InMemoryRegistry, MemoryStore};
+use crate::types::{LinkKind, LinkOrigin, LinkStatus, MemoryType, Provenance, Visibility};
+use engram_types::sync::{DeviceId, Family, Op, OpBody, StoreKey};
+use std::sync::Arc;
+use tempfile::TempDir;
+
+struct Synced {
+    _tmp: TempDir,
+    store: MemoryStore,
+    sync: Arc<StoreSync>,
+    seen: usize,
+}
+
+async fn synced() -> Synced {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut store = MemoryStore::init(&project, &InMemoryRegistry::new())
+        .await
+        .unwrap();
+    let log = OpLog::open(
+        &tmp.path().join("oplog"),
+        "p:test".parse::<StoreKey>().unwrap(),
+        DeviceId::random(),
+        OplogOptions::default(),
+    )
+    .unwrap();
+    let sync = StoreSync::shared(log);
+    store.attach_sync(sync.clone());
+    Synced {
+        _tmp: tmp,
+        store,
+        sync,
+        seen: 0,
+    }
+}
+
+impl Synced {
+    fn ops(&self) -> Vec<Op> {
+        self.sync.log().read_family(Family::Memory).unwrap().ops
+    }
+
+    /// The op kinds appended since the last call (`set:<field>` for sets),
+    /// sorted, since the order inside one write does not matter.
+    fn new_kinds(&mut self) -> Vec<String> {
+        let ops = self.ops();
+        let mut got: Vec<String> = ops[self.seen..]
+            .iter()
+            .map(|o| match &o.body {
+                OpBody::Set { field, .. } => format!("set:{field}"),
+                b => b.kind().to_string(),
+            })
+            .collect();
+        self.seen = ops.len();
+        got.sort();
+        got
+    }
+
+    async fn assert_fold_matches_files(&self) {
+        let fold = self.sync.log().fold().unwrap();
+        let mut ids = self.store.list_ids().await.unwrap();
+        ids.sort();
+        let live: Vec<String> = fold.live().map(|(id, _)| id.clone()).collect();
+        assert_eq!(live, ids);
+        for id in ids {
+            let norm = |mut m: crate::types::Memory| {
+                m.links.sort_by_key(link_key);
+                m.supersedes.sort();
+                m.source_sessions.sort();
+                m.challenges.sort_by_key(challenge_id);
+                serde_json::to_value(m).unwrap()
+            };
+            let file = self.store.get(&id).await.unwrap();
+            let folded = memory_from_state(&id, &fold.memories[&id]).unwrap();
+            assert_eq!(norm(folded), norm(file), "memory {id}");
+        }
+    }
+}
+
+fn create_params(summary: &str) -> ops::CreateParams {
+    ops::CreateParams {
+        type_: MemoryType::Decision,
+        content: "content".to_string(),
+        summary: summary.to_string(),
+        title: None,
+        physical: vec!["/".to_string()],
+        logical: vec![],
+        tags: vec![],
+        criticality: 0.5,
+        confidence: 0.8,
+        details: None,
+        visibility: Visibility::Shared,
+        provenance: Provenance::human(),
+        supersedes: vec![],
+        audience: None,
+        epistemic: None,
+        premise: None,
+        invalidated_by: vec![],
+        origin_task: None,
+        generality: None,
+        valid_from: None,
+        decay_strategy: None,
+        decay_half_life: None,
+        decay_ttl: None,
+        decay_floor: None,
+        title_strategy: crate::title::TitleStrategy::None,
+        embed_async: false,
+    }
+}
+
+fn update_params() -> ops::UpdateParams {
+    ops::UpdateParams {
+        type_: None,
+        content: None,
+        summary: None,
+        title: None,
+        physical: None,
+        logical: None,
+        tags: None,
+        tags_add: None,
+        tags_remove: None,
+        criticality: None,
+        confidence: None,
+        details: None,
+        visibility: None,
+        status: None,
+        supersedes: None,
+        audience: None,
+        epistemic: None,
+        premise: None,
+        invalidated_by: None,
+        origin_task: None,
+        generality: None,
+        valid_from: None,
+        clear_validity: false,
+        clear_invalidated: false,
+        decay_strategy: None,
+        decay_half_life: None,
+        decay_ttl: None,
+        decay_floor: None,
+        embed_async: false,
+    }
+}
+
+fn link_params(src: &str, kind: LinkKind, dst: &str, status: Option<LinkStatus>) -> LinkParams {
+    LinkParams {
+        src: src.into(),
+        kind,
+        dst: dst.into(),
+        dst_store: None,
+        confidence: None,
+        origin: LinkOrigin::Human,
+        status,
+        note: None,
+    }
+}
+
+fn eref(src: &str, kind: LinkKind, dst: &str) -> EdgeRef {
+    EdgeRef {
+        src: src.into(),
+        kind,
+        dst: dst.into(),
+        dst_store: None,
+    }
+}
+
+fn s(v: &[&str]) -> Vec<String> {
+    let mut v: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+    v.sort();
+    v
+}
+
+#[tokio::test]
+async fn every_ops_write_produces_its_ops() {
+    let mut t = synced().await;
+    let st = t.store.clone();
+    let st = &st;
+
+    // (what, expected op kinds) for each write, in order.
+    let a = ops::create_memory(st, create_params("first"), None, Surface::Cli)
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(t.new_kinds(), s(&["create"]), "create");
+    let b = ops::create_memory(st, create_params("second"), None, Surface::Cli)
+        .await
+        .unwrap()
+        .id;
+    let c = ops::create_memory(st, create_params("third"), None, Surface::Cli)
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(t.new_kinds(), s(&["create", "create"]));
+
+    let mut up = update_params();
+    up.summary = Some("first, changed".into());
+    up.tags = Some(vec!["x".into()]);
+    ops::update_memory(st, &a, up, None, Surface::Cli)
+        .await
+        .unwrap();
+    assert_eq!(
+        t.new_kinds(),
+        s(&["set:summary", "set:tags", "set:updated_at"]),
+        "update"
+    );
+
+    ops::link(
+        st,
+        link_params(&a, LinkKind::Supports, &b, None),
+        Surface::Cli,
+    )
+    .await
+    .unwrap();
+    assert_eq!(t.new_kinds(), s(&["link_put", "set:updated_at"]), "link");
+
+    ops::link(
+        st,
+        link_params(&a, LinkKind::RelatedTo, &c, Some(LinkStatus::Proposed)),
+        Surface::Cli,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        t.new_kinds(),
+        s(&["link_propose", "set:updated_at"]),
+        "a proposal"
+    );
+
+    ops::set_link_status(
+        st,
+        eref(&a, LinkKind::RelatedTo, &c),
+        LinkStatus::Confirmed,
+        Some("checked".into()),
+        Surface::Cli,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        t.new_kinds(),
+        s(&["link_put", "set:updated_at"]),
+        "confirming a proposal"
+    );
+
+    ops::unlink(st, eref(&a, LinkKind::Supports, &b), Surface::Cli)
+        .await
+        .unwrap();
+    assert_eq!(t.new_kinds(), s(&["link_del", "set:updated_at"]), "unlink");
+
+    ops::challenge_memory(st, &b, "it is wrong", None, Surface::Cli)
+        .await
+        .unwrap();
+    assert_eq!(
+        t.new_kinds(),
+        s(&["challenge_add", "set:status", "set:updated_at"]),
+        "challenge"
+    );
+
+    ops::resolve_memory(
+        st,
+        ops::ResolveParams {
+            id: b.clone(),
+            action: ops::ResolveAction::Keep,
+            updated_content: None,
+            updated_summary: None,
+            superseded_by: None,
+        },
+        Surface::Cli,
+    )
+    .await
+    .unwrap();
+    let kinds = t.new_kinds();
+    assert!(
+        kinds.contains(&"challenge_clear".to_string()) && kinds.contains(&"set:status".to_string()),
+        "resolve keep: {kinds:?}"
+    );
+
+    ops::verify_memory(st, &c, Surface::Cli).await.unwrap();
+    assert!(
+        t.new_kinds().contains(&"set:verified_at".to_string()),
+        "verify"
+    );
+
+    ops::link_memories(st, "session-1", std::slice::from_ref(&c))
+        .await
+        .unwrap();
+    assert!(
+        t.new_kinds().contains(&"elem_add".to_string()),
+        "harvest provenance"
+    );
+
+    ops::link(
+        st,
+        link_params(&a, LinkKind::Supersedes, &c, None),
+        Surface::Cli,
+    )
+    .await
+    .unwrap();
+    let kinds = t.new_kinds();
+    for k in ["elem_add", "set:invalidated_at", "set:superseded_by"] {
+        assert!(kinds.contains(&k.to_string()), "supersedes: {kinds:?}");
+    }
+
+    ops::delete_memory(st, &b, Surface::Cli).await.unwrap();
+    assert_eq!(t.new_kinds(), s(&["delete"]), "delete");
+
+    t.assert_fold_matches_files().await;
+}
+
+#[tokio::test]
+async fn a_visibility_change_is_one_field() {
+    let mut t = synced().await;
+    let st = t.store.clone();
+    let id = ops::create_memory(&st, create_params("p"), None, Surface::Cli)
+        .await
+        .unwrap()
+        .id;
+    t.new_kinds();
+    let mut up = update_params();
+    up.visibility = Some(Visibility::Personal);
+    ops::update_memory(&st, &id, up, None, Surface::Cli)
+        .await
+        .unwrap();
+    assert_eq!(t.new_kinds(), s(&["set:updated_at", "set:visibility"]));
+    t.assert_fold_matches_files().await;
+}
+
+#[tokio::test]
+async fn a_store_with_sync_off_has_no_log() {
+    let tmp = TempDir::new().unwrap();
+    let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+        .await
+        .unwrap();
+    assert!(store.sync().is_none());
+    let id = ops::create_memory(&store, create_params("x"), None, Surface::Cli)
+        .await
+        .unwrap()
+        .id;
+    assert!(!id.is_empty());
+    let dir = crate::storage::oplog::oplog_dir(
+        &crate::storage::store::sync::store_key(&store.project_id).unwrap(),
+    )
+    .unwrap();
+    assert!(!dir.exists(), "no op log is created while sync is off");
+}

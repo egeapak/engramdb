@@ -104,10 +104,12 @@ impl MemoryStore {
             }
         }
 
+        let sync = Self::open_sync(&project_id).await?;
         let store = Self {
             project_dir: dir.to_path_buf(),
             project_id,
             lance_index,
+            sync,
         };
         // Release the init lock before migrating: the schema migration runs a
         // reindex, which re-acquires the per-project write lock (a second
@@ -355,14 +357,41 @@ impl MemoryStore {
         let lance_index = LanceIndex::new(lance_path, config.embeddings.dimensions)
             .await
             .map_err(StorageError::index(what))?;
+        let sync = Self::open_sync(&project_id).await?;
         let store = Self {
             project_dir,
             project_id,
             lance_index,
+            sync,
         };
         drop(lock);
         store.migrate_schema_if_needed().await?;
         Ok(store)
+    }
+
+    /// The op log of a writable open, when the global settings turn sync on
+    /// for this store ([`sync::open_for`]). Blocking file IO, run on the
+    /// blocking pool.
+    async fn open_sync(project_id: &str) -> Result<Option<std::sync::Arc<sync::StoreSync>>> {
+        let global = sync_settings().await;
+        if sync::sync_options(project_id, &global).is_none() {
+            return Ok(None);
+        }
+        let id = project_id.to_string();
+        tokio::task::spawn_blocking(move || sync::open_for(&id, &global))
+            .await
+            .map_err(|e| StorageError::Validation(format!("opening the op log: {e}")))?
+    }
+
+    /// Attach an op log to this store, whatever the settings say (tests, and
+    /// processes that manage their own logs).
+    pub fn attach_sync(&mut self, sync: std::sync::Arc<sync::StoreSync>) {
+        self.sync = Some(sync);
+    }
+
+    /// The attached op log, if any.
+    pub fn sync(&self) -> Option<&std::sync::Arc<sync::StoreSync>> {
+        self.sync.as_ref()
     }
 
     /// Open an existing project store for reading only, with no side effects.
@@ -444,6 +473,7 @@ impl MemoryStore {
             project_dir,
             project_id,
             lance_index,
+            sync: None,
         })
     }
 
@@ -473,4 +503,39 @@ impl MemoryStore {
             needs_migration: schema_stale || normalizer_stale,
         }
     }
+}
+
+/// The global settings the op-log attach reads, cached per process and
+/// re-read only when the global config file's size or mtime, the process's
+/// `ENGRAMDB_SYNC_*` / `ENGRAMDB_REMOTE_*` variables or its security
+/// profile change. A writable open (hooks included) then costs one `stat`
+/// here instead of a read and a TOML parse.
+async fn sync_settings() -> engram_types::GlobalConfig {
+    use std::sync::{Mutex, OnceLock};
+    type Key = (
+        Option<(u64, std::time::SystemTime)>,
+        Vec<(String, String)>,
+        engram_types::SecurityProfile,
+    );
+    static CACHE: OnceLock<Mutex<Option<(Key, engram_types::GlobalConfig)>>> = OnceLock::new();
+    let stamp = match crate::paths::global_config_path() {
+        Ok(path) => tokio::fs::metadata(&path)
+            .await
+            .ok()
+            .and_then(|m| Some((m.len(), m.modified().ok()?))),
+        Err(_) => None,
+    };
+    let env: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| k.starts_with("ENGRAMDB_SYNC_") || k.starts_with("ENGRAMDB_REMOTE_"))
+        .collect();
+    let key: Key = (stamp, env, crate::config::security_profile());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((k, g)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if *k == key {
+            return g.clone();
+        }
+    }
+    let global = crate::config::load_global_config_or_default().await;
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, global.clone()));
+    global
 }
