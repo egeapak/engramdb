@@ -367,7 +367,7 @@ pub async fn delegate_to_daemon(call: &HookCall, dir: &Path, input: &str) -> Del
             // this hook still runs here.
             if delegation.no_daemon_listening()
                 && matches!(call, HookCall::SessionStart { .. })
-                && engramdb::sync::agent::sync_active(&global)
+                && engramdb::sync::agent::spawned_daemon_would_sync(&global)
             {
                 engramdb::daemon::spawn_detached(&socket);
             }

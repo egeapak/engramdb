@@ -126,6 +126,12 @@ pub struct DeviceSync {
 /// loop builds a `DeviceSync` per cycle).
 static FULL_SCANNED: Mutex<Option<HashSet<StoreKey>>> = Mutex::new(None);
 
+/// Make the next scan of every store a full one (sync was turned back on
+/// in a long-lived process).
+pub fn reset_full_scans() {
+    *FULL_SCANNED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -215,13 +221,21 @@ impl DeviceSync {
         // The first scan of a store in this process compares every file
         // with the fold: an edit made while sync was off refreshed its index
         // row but wrote no op, and the cheap scan would miss it.
-        let full = FULL_SCANNED
+        // A store is marked only after its full scan succeeded, so a failed
+        // one is tried again next cycle.
+        let full = !FULL_SCANNED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(HashSet::new)
-            .insert(key.clone());
+            .as_ref()
+            .is_some_and(|set| set.contains(key));
         let (scan, _embeds) = if full {
-            crate::ops::sync_apply::scan_external_full(&engine).await?
+            let done = crate::ops::sync_apply::scan_external_full(&engine).await?;
+            FULL_SCANNED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashSet::new)
+                .insert(key.clone());
+            done
         } else {
             crate::ops::sync_apply::scan_external(&engine).await?
         };
@@ -241,7 +255,9 @@ impl DeviceSync {
         let mut after = cursors.pulled_seq.unwrap_or(0);
         if !same_epoch {
             after = self.rebootstrap(key, &store, &engine, &log, r).await?;
-        } else if head == Some(after) || (head.is_none() && after == 0) {
+        } else if r.pushed == 0 && (head == Some(after) || (head.is_none() && after == 0)) {
+            // `head` was read before the push; after a push the server's head
+            // moved by our own ops, so pull them back to keep the cursor current.
             log.update_cursors(|c| c.last_pull_ms = Some(now_ms()))?;
             return Ok(());
         }
@@ -408,21 +424,27 @@ impl DeviceSync {
             };
             if let Some(e) = &s.error {
                 v.error = Some(format!("did not sync: {e}"));
-            } else if let Err(e) = self.compare(&s.store, &mut v).await {
-                v.error = Some(format!("{e:#}"));
+            } else {
+                match self.compare(&s.store, &mut v).await {
+                    // Sync is off for the store here: nothing to compare.
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(e) => v.error = Some(format!("{e:#}")),
+                }
             }
             out.push(v);
         }
         Ok((cycle, out))
     }
 
-    async fn compare(&self, key: &StoreKey, v: &mut VerifyReport) -> anyhow::Result<()> {
+    /// Fill `v`; `false` when sync is off for the store on this device.
+    async fn compare(&self, key: &StoreKey, v: &mut VerifyReport) -> anyhow::Result<bool> {
         let Some(target) = super::stores::target_for(key, self.registry.as_ref()).await? else {
             anyhow::bail!("this device does not have the store");
         };
         let store = MemoryStore::open_target(&target, OpenMode::ReadWrite).await?;
         let Some(sync) = store.sync().cloned() else {
-            anyhow::bail!("sync is off for this store here");
+            return Ok(false);
         };
         let log = sync.log().clone();
         let snap = self.client.snapshot(key).await?;
@@ -460,7 +482,7 @@ impl DeviceSync {
             }
         }
         v.same = v.only_here.is_empty() && v.only_server.is_empty() && v.differ.is_empty();
-        Ok(())
+        Ok(true)
     }
 }
 

@@ -543,16 +543,23 @@ pub async fn run(cli: Cli) -> Result<()> {
 
     let global = engramdb::storage::config::load_global_config_or_default().await;
     // A command that writes memories tells the daemon's sync loop which
-    // stores to push, once, when it ends. The daemon, the servers and the
-    // sync commands push themselves; a stdio MCP session flushes on a timer.
+    // stores to push, when it ends (the dashboard, which runs long, every
+    // few seconds too). The daemon and the sync commands push themselves;
+    // `serve` installs its own for a stdio session. Like any CLI contact
+    // with the daemon, not with `--in-process` or `use_for_cli = false`.
     let collects_hints = !matches!(
         cli.command,
         Command::Daemon { .. }
             | Command::Serve { .. }
-            | Command::Dashboard(_)
             | Command::Remote { .. }
             | Command::Sync { .. }
-    ) && engramdb::sync::agent::install_hint_collector(&global);
+    ) && engramdb::sync::agent::install_hint_collector(
+        &global,
+        !in_process_flag && global.daemon.use_for_cli,
+    );
+    if collects_hints && matches!(cli.command, Command::Dashboard(_)) {
+        engramdb::sync::agent::spawn_hint_flusher(std::time::Duration::from_secs(2));
+    }
 
     run_auto_maintenance(
         &dir,

@@ -403,17 +403,31 @@ Code: `src/sync/agent.rs` (`spawn_sync_loop`, `install_hint_collector`,
   `push_debounce_ms` after the first hint; a push cycle pulls those stores
   too. A failed cycle is retried with backoff (from the debounce, at least
   1 s, doubling up to the pull interval).
+- **Shutdown.** A running cycle counts as a connection in flight, so the
+  idle watchdog does not reap the daemon mid-cycle and the shutdown drain
+  waits for it (30 s); then the embeds its applies started get 30 s
+  (`drain_ingests`). Declared: what is still embedding after that has no
+  vectors until `reindex` (doctor's "Memory vectors" check names it).
+- **Full scans.** A store is marked "scanned in full" only after its full
+  scan succeeded, and the marks are cleared whenever the loop sees sync turn
+  on, so an edit made while sync was off is found.
 - **Hints (protocol 7).** A process that writes memories (the CLI, a stdio
   MCP session) records the stores it appended ops to
   (`oplog::set_local_append_hook`) and sends them as one
   `DaemonOp::SyncHint { stores }`: the CLI when its command ends, a stdio
   session every 2 s and at the end. The hint connects only (never spawns a
   daemon), waits at most 500 ms for the `Pong`, and never waits for the
-  push. Declared: a hint that finds no daemon, or an older one, is dropped;
+  push. Like any CLI contact with the daemon, no hint is collected under
+  `--in-process` / `ENGRAMDB_IN_PROCESS` or (for the CLI) `[daemon]
+  use_for_cli = false`. The dashboard flushes every 2 s as well. A hint
+  whose store keys all fail to parse is dropped (an empty list means every
+  store). Declared: a hint that finds no daemon, or an older one, is dropped;
   the next full cycle pushes the ops. The daemon's own appends are hints
   too. `SyncHint` reads no project directory: the stores are keys.
-- **Starting the daemon.** When sync is on and no daemon listens, the
-  SessionStart hook starts a detached one (`daemon::spawn_detached`) and
+- **Starting the daemon.** When sync is on in the global file (a URL or
+  `[sync] enabled` from the environment or a flag does not count: a spawned
+  daemon drops `ENGRAMDB_REMOTE_*` / `ENGRAMDB_SYNC_*`, so it would not
+  sync) and no daemon listens, the SessionStart hook starts a detached one (`daemon::spawn_detached`) and
   runs itself in-process; it does not wait. A daemon that answers but is
   older is left to the MCP client's eviction. With `[remote]
   keep_daemon_for_sync`, the loop counts as activity, so the daemon does not
@@ -430,7 +444,11 @@ Code: `src/sync/agent.rs` (`spawn_sync_loop`, `install_hint_collector`,
   snapshot and compares its fold with the local fold, memory by memory
   (`only_here`, `only_server`, `differ`). A store whose cursor is not the
   snapshot's sequence and epoch (the server moved during the check), or
-  that got a local write meanwhile, is "not compared" rather than different.
+  that got a local write meanwhile, is "not compared" rather than different;
+  the command fails with its own message for each case. A store whose sync
+  is off here is left out. A cycle that pushed always pulls afterwards (the
+  head it read in `hello` predates its own push), so the cursor ends at the
+  server's head.
 - **Flags.** `sync` (with its subcommands) and `daemon run` take every
   `[remote]` and `[sync]` key as a flag. They are kept for the process
   (`storage::config::set_sync_flags`) before anything reads the config, so

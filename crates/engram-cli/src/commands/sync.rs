@@ -116,7 +116,11 @@ pub async fn run_sync(command: Option<SyncCommand>, formatter: &OutputFormatter)
             let sync = device().await?;
             let (cycle, stores) = sync.verify(None).await?;
             let left = engramdb::retrieval::drain_ingests(EMBED_WAIT).await;
-            let bad = stores.iter().filter(|s| !s.same).count();
+            let differ = stores
+                .iter()
+                .filter(|s| !s.same && s.error.is_none())
+                .count();
+            let unchecked = stores.iter().filter(|s| s.error.is_some()).count();
             if formatter.is_json() {
                 outln!(
                     formatter,
@@ -155,8 +159,13 @@ pub async fn run_sync(command: Option<SyncCommand>, formatter: &OutputFormatter)
                     }
                 }
             }
-            if bad > 0 {
-                anyhow::bail!("{bad} store(s) are not the same as on the server");
+            if differ > 0 {
+                anyhow::bail!("{differ} store(s) are not the same as on the server");
+            }
+            if unchecked > 0 {
+                anyhow::bail!(
+                    "{unchecked} store(s) could not be compared; run `sync verify` again"
+                );
             }
             Ok(())
         }

@@ -93,9 +93,12 @@ pub async fn run_serve(
             // Tell the daemon's sync loop which stores this session wrote,
             // every few seconds and once at the end.
             let global = engramdb::storage::config::load_global_config_or_default().await;
-            let flusher = engramdb::sync::agent::install_hint_collector(&global)
-                .then(|| engramdb::sync::agent::spawn_hint_flusher(STDIO_HINT_PERIOD))
-                .flatten();
+            let flusher = engramdb::sync::agent::install_hint_collector(
+                &global,
+                !engramdb::types::in_process_override(),
+            )
+            .then(|| engramdb::sync::agent::spawn_hint_flusher(STDIO_HINT_PERIOD))
+            .flatten();
             let result = server::run_stdio(dir, embedding_backend).await;
             if let Some(flusher) = flusher {
                 flusher.abort();

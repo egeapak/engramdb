@@ -368,7 +368,9 @@ fn two_devices_converge_through_the_server_and_a_lost_cursor_rebootstraps() {
         Some("Edited while detached")
     );
 
-    // Both devices hold what the server holds.
+    // Both devices hold what the server holds, also right after a write
+    // (the verify's own push must not read as the server moving).
+    add(&a, &repo_a, "Written just before verifying");
     for (m, dir) in [(&a, &repo_a), (&b, &repo_b)] {
         let v = m.json(dir, &["sync", "verify"]);
         let stores = v["stores"].as_array().unwrap();
@@ -471,8 +473,34 @@ fn the_daemon_pushes_on_a_hint_and_pulls_at_session_start() {
     let socket = a.runtime.path().join("d.sock");
     assert!(eventually(30, || socket.exists()), "the daemon never bound");
 
-    // A writes in its own process; the hint makes the daemon push.
-    let from_a = add(&a, &repo_a, "Pushed by the daemon after a hint");
+    // A writes in its own process; the hint makes the daemon push. Hints
+    // are a daemon contact, so this run is not `--in-process`.
+    let out = a
+        .cmd()
+        .env_remove("ENGRAMDB_IN_PROCESS")
+        .arg("--dir")
+        .arg(&repo_a)
+        .args([
+            "--format",
+            "json",
+            "add",
+            "-t",
+            "decision",
+            "-s",
+            "Pushed by the daemon after a hint",
+            "-c",
+            "Pushed by the daemon after a hint.",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let from_a = v["message"]
+        .as_str()
+        .and_then(|m| m.strip_prefix("Created memory "))
+        .unwrap()
+        .trim()
+        .to_string();
     assert!(
         eventually(30, || {
             b.json(&repo_b, &["sync"]);

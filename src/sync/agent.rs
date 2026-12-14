@@ -19,6 +19,7 @@
 //! [`DaemonOp::SyncHint`]: crate::daemon::protocol::DaemonOp::SyncHint
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -54,12 +55,28 @@ pub fn sync_active(global: &GlobalConfig) -> bool {
     global.remote.url.is_some() && global.sync.is_enabled(&global.remote)
 }
 
+/// Whether a daemon started by this process would sync: the spawned daemon
+/// reads `[remote] url` and `[sync] enabled` from the global file only
+/// (`ENGRAMDB_REMOTE_*` / `ENGRAMDB_SYNC_*` are dropped), so a value from
+/// the environment or a flag does not count.
+pub fn spawned_daemon_would_sync(global: &GlobalConfig) -> bool {
+    use engram_types::config::SettingSource;
+    let from_file = |key: &str| {
+        !matches!(
+            global.sources.get(key),
+            Some(SettingSource::Env | SettingSource::Flag)
+        )
+    };
+    sync_active(global) && from_file("remote.url") && from_file("sync.enabled")
+}
+
 /// Start the sync loop. `activity` is called while the loop keeps the
 /// daemon alive (`keep_daemon_for_sync`). One loop per process: a second
 /// call returns `None`.
 pub fn spawn_sync_loop(
     cache: ProviderCache,
     activity: Arc<dyn Fn() + Send + Sync>,
+    busy: Arc<AtomicUsize>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -72,9 +89,17 @@ pub fn spawn_sync_loop(
         let mut pending: HashSet<StoreKey> = HashSet::new();
         let mut push_all = false;
         let mut backoff: Option<Duration> = None;
+        let mut was_active = false;
         loop {
             let global = crate::storage::config::load_global_config_or_default().await;
             let active = sync_active(&global);
+            if active && !was_active {
+                // Sync (re)starts: edits made while it was off wrote no op,
+                // so the first scan of each store is a full one again.
+                super::device::reset_full_scans();
+                next_pull = Instant::now();
+            }
+            was_active = active;
             let interval = Duration::from_secs(global.remote.pull_interval_secs.max(1));
             let debounce = Duration::from_millis(global.remote.push_debounce_ms);
             if active && global.remote.keep_daemon_for_sync {
@@ -82,7 +107,7 @@ pub fn spawn_sync_loop(
             }
             let now = Instant::now();
             if active && now >= next_pull {
-                let ok = run_cycle(&global, &cache, None).await;
+                let ok = run_cycle(&global, &cache, None, &busy).await;
                 pending.clear();
                 push_all = false;
                 push_due = None;
@@ -93,7 +118,7 @@ pub fn spawn_sync_loop(
             if active && push_due.is_some_and(|d| now >= d) {
                 let only: Option<Vec<StoreKey>> =
                     (!push_all).then(|| pending.iter().cloned().collect());
-                let ok = run_cycle(&global, &cache, only.as_deref()).await;
+                let ok = run_cycle(&global, &cache, only.as_deref(), &busy).await;
                 backoff = next_backoff(ok, backoff, debounce, interval);
                 match backoff {
                     None => {
@@ -146,12 +171,24 @@ fn next_backoff(
     Some(backoff.map_or(base, |b| (b * 2).min(interval)))
 }
 
+/// Counts a running cycle in `busy` while it lives.
+struct Busy(Arc<AtomicUsize>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// One cycle with the configured server; whether every store synced.
 async fn run_cycle(
     global: &GlobalConfig,
     cache: &ProviderCache,
     only: Option<&[StoreKey]>,
+    busy: &Arc<AtomicUsize>,
 ) -> bool {
+    busy.fetch_add(1, Ordering::SeqCst);
+    let _busy = Busy(Arc::clone(busy));
     let client = match RemoteClient::from_config(&global.remote) {
         Ok(c) => c,
         Err(e) => {
@@ -195,9 +232,11 @@ static HINTS: Mutex<Option<HashSet<StoreKey>>> = Mutex::new(None);
 
 /// In a process that writes memories (CLI, stdio MCP), collect the stores
 /// it appends ops to, for [`flush_hints`]. Only when sync is on with a
-/// remote and the daemon is enabled. Returns whether it was installed.
-pub fn install_hint_collector(global: &GlobalConfig) -> bool {
-    if !sync_active(global) || !global.daemon.enabled {
+/// remote, the daemon is enabled and the caller may contact it
+/// (`may_contact_daemon`: not `--in-process`, and for the CLI
+/// `[daemon] use_for_cli`). Returns whether it was installed.
+pub fn install_hint_collector(global: &GlobalConfig, may_contact_daemon: bool) -> bool {
+    if !may_contact_daemon || !sync_active(global) || !global.daemon.enabled {
         return false;
     }
     let installed = crate::storage::oplog::set_local_append_hook(|key| {

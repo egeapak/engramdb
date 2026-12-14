@@ -354,6 +354,9 @@ pub(crate) async fn run_daemon_with_cache(
                     *t = Instant::now();
                 }
             }),
+            // A running cycle counts as a connection in flight: the idle
+            // watchdog does not reap it, and shutdown waits for it below.
+            Arc::clone(&active),
             shutdown_rx.clone(),
         );
     }
@@ -516,6 +519,18 @@ pub(crate) async fn run_daemon_with_cache(
     // bounded window to finish before the front-end exits the process.
     drop(listener);
     drain_connections(&active, Duration::from_secs(30)).await;
+    // The embeds a sync cycle's applies started: give them a bounded window,
+    // so a pull just before an idle exit does not leave memories without
+    // vectors. Declared: what is still running after it is embedded by the
+    // next `reindex` (doctor's "Memory vectors" check names it).
+    if sync_loop {
+        let left = crate::retrieval::drain_ingests(Duration::from_secs(30)).await;
+        if left > 0 {
+            tracing::warn!(
+                "daemon shutdown: {left} sync embedding(s) still running; exiting anyway"
+            );
+        }
+    }
     // Persist once more AFTER the drain: the Shutdown handler's persist ran
     // while other connections could still be finishing, so counter
     // increments from connections that finished during the drain would
@@ -699,7 +714,10 @@ async fn dispatch(req: DaemonRequest, ctx: &Ctx) -> DaemonResponse {
         }
         DaemonOp::SyncHint { stores } => {
             let keys: Vec<_> = stores.iter().filter_map(|s| s.parse().ok()).collect();
-            crate::sync::agent::poke(crate::sync::agent::Poke::Push(keys));
+            // An empty list means "every store": only when the hint sent one.
+            if !keys.is_empty() || stores.is_empty() {
+                crate::sync::agent::poke(crate::sync::agent::Poke::Push(keys));
+            }
             return DaemonResponse::Pong {
                 version: PROTOCOL_VERSION.to_string(),
                 build: Some(env!("CARGO_PKG_VERSION").to_string()),
