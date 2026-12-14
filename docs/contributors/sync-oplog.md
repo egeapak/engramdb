@@ -124,6 +124,100 @@ hold the same ops write byte-equal files, whatever order the ops came in.
   mirrors, duplicates in any order) and asserts equal folds, byte-equal
   files, an index that matches, and that applying produced no ops.
 
+## External changes and the git rule (Phase 1.3)
+
+A memory file changed outside EngramDB (an editor, `git checkout`, a
+restore) has no op. `MemoryStore::scan_external` (`store/scan.rs`) finds
+those changes and turns them into ops, under the write lock. `reindex`
+runs it first when sync is on, and `ops::sync_apply::scan_external` is the
+entry point the Phase 3 sync loop will call (it also embeds what changed).
+
+- **Detection.** Every file is read, hashed and parsed (the `reindex`
+  walk). A file is a candidate when its SHA-256 differs from its index
+  row's `content_sha256` (every EngramDB write stamps the row from the
+  bytes it wrote), or when the fold does not know its id (memories from
+  before sync was turned on: the first scan creates them). A live memory
+  of the fold with no file is a candidate delete.
+- **Unparseable files** (merge conflicts) are reported, produce no ops and
+  are never deletes.
+- **Deleted memories stay deleted.** A file for an id the fold holds as
+  deleted is ignored.
+- **Replicated changes** are diffed against the fold with a fresh HLC. The
+  index row follows the file. A file the fold would write differently (a
+  hand edit that names a personal memory from a shared file) is rewritten
+  as the fold materializes it.
+
+**The git rule** (`store/git_rule.rs`, plan §6.7) applies only to the
+committed shared directory of a project store in a git checkout. A
+candidate is **skipped** when both hold:
+
+1. git lists the file as clean: `git status --porcelain=v2 -z
+   --untracked-files=all --ignored=matching -- .engramdb/memories` does
+   not name it (2 s timeout, no stdin, `GIT_*` location variables
+   removed);
+2. HEAD moved since the last scan: the HEAD reflog (`<gitdir>/logs/HEAD`)
+   has a new entry that starts with `checkout:`, `pull`, `merge`,
+   `rebase`, `reset:`, `cherry-pick`, `revert:`, `am`, or `commit (merge)`.
+   Entries that are only `commit`, `commit (amend)` or `commit (initial)`
+   are the user's own edits. Where the reflog ended (its length and last
+   line) is kept in `oplog/git_reflog`; a reflog that no longer ends there
+   with that line (expired or rewritten) counts as unknown.
+
+A **removed** file is git's doing only when, in addition, the file was in
+the commit HEAD pointed at before the move (`git ls-tree` on the first new
+reflog entry's old id): a checkout never removes a file git did not track,
+so deleting a never-committed file by hand is a real delete.
+
+A memory the fold has never seen (a teammate's memory on a branch) that
+git brought is skipped like any other; on later scans it is not a
+candidate while its file is still its baseline, and once the user edits
+it, it is sent whole.
+
+When git cannot answer (no binary, a timeout, no reflog), the change
+replicates. On the first scan there is no recorded reflog position, so
+nothing counts as moved.
+
+**Git baselines** (`oplog/git_baseline/<id>.json`, or `<id>.absent` when
+git removed the file). A skipped change records the file as the memory's
+baseline, and the index follows the file. From then on:
+
+- a local write (a store write or a scanned edit) is rebased from the
+  baseline onto the fold's view (`convert::rebase_edit`) before it is
+  diffed, so only the fields the user changed become ops; the file keeps
+  the branch's content plus the edit, which becomes the new baseline;
+- an applied remote change is rebased from the fold's old view onto the
+  current file, so only the fields the change touched are patched in;
+- a file git removed sends no tombstone and stays absent on later scans;
+  a remote change writes it back and clears the baseline;
+- a remote delete deletes the file (deletes are final).
+
+Declared limits:
+
+- Every file is read and parsed on every scan; there is no stat cache yet
+  (about 20 ms per 1,000 memories for the parse).
+- The fold can be ahead of a file after a crash between the append and the
+  file write; the scan does not repair that (Phase 3
+  `replay_unmaterialized`).
+- "HEAD moved" covers the whole window since the last scan, so a user edit
+  committed in the same window as a checkout, and clean afterwards, is
+  skipped with it.
+- A memory id that is not a plain identifier cannot name a baseline file;
+  its change replicates, with a warning.
+- The scan reads files through the `reindex` walk, which renames a file
+  whose name hides its id and removes the losing copy of a duplicate id;
+  inside a git checkout those show as changes in `git status`.
+- A received change for a baselined memory whose file does not parse (a
+  merge conflict) is not written to that file; the rest of the batch is.
+  The fold is ahead of that file until its next change.
+- A baselined shared file is stripped of names of personal or deleted
+  memories (`convert::strip_hidden`) when EngramDB writes it, like a file
+  written from the fold.
+
+Tests: `store/scan_tests.rs` (a real git repository: checkout, pull,
+rebase and reset produce no ops; editor edits and quick commits do; git
+missing replicates; a merge conflict produces nothing; baselines in both
+directions) and `store/git_rule.rs` (reflog messages, status parsing).
+
 ## Clock
 
 An `Hlc` is `(physical_ms, counter, device)`, ordered as a tuple. Its text

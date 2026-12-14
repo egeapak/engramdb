@@ -35,11 +35,12 @@
 use crate::error::Result;
 use crate::oplog::{convert, FoldCache, OpLog, OplogOptions, StoreState};
 use crate::paths;
+use crate::state_file;
 use engram_types::sync::{Op, OpBody, StoreKey};
 use engram_types::Memory;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// One store's op log and its cached fold.
@@ -118,6 +119,7 @@ impl StoreSync {
                 .map(|(i, p)| (p.id.as_str(), i))
                 .collect();
             let mut moved: BTreeSet<String> = BTreeSet::new();
+            let mut baselined: BTreeSet<String> = BTreeSet::new();
             for (i, post) in posts.iter().enumerate() {
                 if last.get(post.id.as_str()) != Some(&i) {
                     continue;
@@ -132,12 +134,33 @@ impl StoreSync {
                     );
                     continue;
                 }
+                // A git-baselined memory (§6.7): the file is the branch's
+                // version, so only what this write changed from it is sent.
+                let target = match self.baseline(&post.id)? {
+                    Some(Baseline::File(base)) => {
+                        baselined.insert(post.id.clone());
+                        match convert::materialize(cache.state(), &post.id) {
+                            Ok(onto) => convert::rebase_edit(Some(&base), post, &onto)?,
+                            // A memory only the branch has (the fold never
+                            // saw it): nothing is sent while the file is
+                            // the branch's. Once the user changes it, it is
+                            // theirs and is sent whole.
+                            Err(_) if same_memory(&base, post) => continue,
+                            Err(_) => post.clone(),
+                        }
+                    }
+                    Some(Baseline::Absent) => {
+                        self.clear_baseline(&post.id)?;
+                        post.clone()
+                    }
+                    None => post.clone(),
+                };
                 if let Some(v) = visibility_of(cache.state(), &post.id) {
-                    if serde_json::to_value(post.visibility).ok().as_ref() != Some(&v) {
+                    if serde_json::to_value(target.visibility).ok().as_ref() != Some(&v) {
                         moved.insert(post.id.clone());
                     }
                 }
-                bodies.extend(convert::write_ops(cache.state(), post)?);
+                bodies.extend(convert::write_ops(cache.state(), &target)?);
             }
             let neighbours = if moved.is_empty() {
                 self.append(cache, bodies)?;
@@ -149,10 +172,26 @@ impl StoreSync {
                     .filter(|a| !written.contains(a.id.as_str()))
                     .collect()
             };
+            // A baselined memory's file stays the branch's version plus
+            // this write, and becomes the new baseline.
+            for post in posts {
+                if baselined.contains(&post.id) {
+                    let written = convert::strip_hidden(cache.state(), post.clone());
+                    self.set_baseline(&post.id, &Baseline::File(Box::new(written)))?;
+                }
+            }
             Ok(Recorded {
                 posts: posts
                     .iter()
-                    .map(|post| canonical(cache.state(), post))
+                    .map(|post| {
+                        if baselined.contains(&post.id) {
+                            // The branch's file plus this write, without a
+                            // name the shared file may not carry.
+                            convert::strip_hidden(cache.state(), post.clone())
+                        } else {
+                            canonical(cache.state(), post)
+                        }
+                    })
                     .collect(),
                 neighbours,
             })
@@ -198,6 +237,9 @@ impl StoreSync {
             if bodies.is_empty() {
                 return Ok(Vec::new());
             }
+            for id in ids {
+                self.clear_baseline(id)?;
+            }
             let touched: BTreeSet<String> = ids.iter().cloned().collect();
             Ok(changed_files(cache, touched.clone(), |cache| {
                 self.append(cache, bodies).map(|_| ())
@@ -205,6 +247,96 @@ impl StoreSync {
             .into_iter()
             .filter(|a| !touched.contains(&a.id))
             .collect())
+        })
+    }
+
+    fn baseline_path(&self, id: &str, ext: &str) -> Option<PathBuf> {
+        let ok = !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        ok.then(|| {
+            self.log
+                .dir()
+                .join("git_baseline")
+                .join(format!("{id}.{ext}"))
+        })
+    }
+
+    /// The git baseline of a memory (§6.7), if the scan recorded one.
+    pub fn baseline(&self, id: &str) -> Result<Option<Baseline>> {
+        let (Some(file), Some(absent)) = (
+            self.baseline_path(id, "json"),
+            self.baseline_path(id, "absent"),
+        ) else {
+            return Ok(None);
+        };
+        if let Some(text) = state_file::read_state_file(&file)? {
+            return Ok(Some(Baseline::File(Box::new(serde_json::from_str(&text)?))));
+        }
+        if state_file::read_state_bytes(&absent)?.is_some() {
+            return Ok(Some(Baseline::Absent));
+        }
+        Ok(None)
+    }
+
+    /// Record a memory's git baseline.
+    pub fn set_baseline(&self, id: &str, baseline: &Baseline) -> Result<()> {
+        let (Some(file), Some(absent)) = (
+            self.baseline_path(id, "json"),
+            self.baseline_path(id, "absent"),
+        ) else {
+            tracing::warn!("memory id {id:?} cannot name a baseline file; its change replicates");
+            return Ok(());
+        };
+        if let Some(dir) = file.parent() {
+            paths::ensure_private_dir(dir)?;
+        }
+        match baseline {
+            Baseline::File(m) => {
+                state_file::write_state_file(&file, &serde_json::to_string(m)?)?;
+                remove_if_present(&absent)
+            }
+            Baseline::Absent => {
+                state_file::write_state_file(&absent, "")?;
+                remove_if_present(&file)
+            }
+        }
+    }
+
+    /// Forget a memory's git baseline: its file follows the fold again.
+    pub fn clear_baseline(&self, id: &str) -> Result<()> {
+        for ext in ["json", "absent"] {
+            if let Some(p) = self.baseline_path(id, ext) {
+                remove_if_present(&p)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the HEAD reflog ended at the last scan (its length and last
+    /// line; see `git_rule::reflog_check`).
+    pub fn reflog_position(&self) -> Result<Option<String>> {
+        state_file::read_state_file(&self.log.dir().join("git_reflog"))
+    }
+
+    /// Record where the HEAD reflog ends, for the next scan.
+    pub fn set_reflog_position(&self, position: &str) -> Result<()> {
+        state_file::write_state_file(&self.log.dir().join("git_reflog"), position)
+    }
+
+    /// Which memories the fold holds live (with whether each is shared) and
+    /// which as deleted.
+    pub fn fold_summary(&self) -> Result<FoldSummary> {
+        self.with_fold(|cache| {
+            let state = cache.state();
+            Ok(FoldSummary {
+                live: state
+                    .live()
+                    .map(|(id, st)| (id.clone(), convert::is_shared(st)))
+                    .collect(),
+                deleted: state.deleted.keys().cloned().collect(),
+            })
         })
     }
 
@@ -216,6 +348,40 @@ impl StoreSync {
         cache.apply_all(&ops);
         Ok(ops)
     }
+}
+
+/// Two memories with the same JSON form.
+fn same_memory(a: &Memory, b: &Memory) -> bool {
+    serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+}
+
+/// A memory's git baseline (§6.7): the version git put on disk, which the
+/// scan skipped. Local edits are diffed against it and remote changes are
+/// patched into the file by field, so neither side's branch content leaks
+/// into the other.
+#[derive(Debug, Clone)]
+pub enum Baseline {
+    /// The file as git left it.
+    File(Box<Memory>),
+    /// Git removed the file (a checkout to a branch without it): no
+    /// tombstone was sent.
+    Absent,
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// [`StoreSync::fold_summary`].
+#[derive(Debug, Default)]
+pub struct FoldSummary {
+    /// Live memories, with whether each is shared.
+    pub live: HashMap<String, bool>,
+    pub deleted: std::collections::HashSet<String>,
 }
 
 /// What [`StoreSync::record_writes`] returns.
@@ -261,12 +427,21 @@ fn changed_files(
         if before == after {
             continue;
         }
+        let before = match before {
+            View::Live(m) => Some(*m),
+            _ => None,
+        };
         match after {
             View::Live(m) => out.push(Applied {
                 id,
+                before,
                 memory: Some(*m),
             }),
-            View::Deleted => out.push(Applied { id, memory: None }),
+            View::Deleted => out.push(Applied {
+                id,
+                before,
+                memory: None,
+            }),
             // No create yet, or a field that does not parse: the file stays
             // as it is.
             View::Absent => {}
@@ -279,6 +454,9 @@ fn changed_files(
 #[derive(Debug)]
 pub struct Applied {
     pub id: String,
+    /// The memory as the fold materialized it before the change, when it
+    /// was live: what a git-baselined file is patched from.
+    pub before: Option<Memory>,
     /// The memory to write, or `None`: the memory is deleted.
     pub memory: Option<Memory>,
 }

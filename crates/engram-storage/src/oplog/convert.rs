@@ -478,7 +478,7 @@ fn mirrors_of(state: &super::StoreState, id: &str) -> BTreeMap<LinkKey, Map<Stri
     out
 }
 
-fn is_shared(st: &MemoryState) -> bool {
+pub(crate) fn is_shared(st: &MemoryState) -> bool {
     st.fields
         .get("visibility")
         .is_some_and(|v| visibility_is(&v.val, engram_types::Visibility::Shared))
@@ -627,4 +627,106 @@ pub fn suppressed(state: &super::StoreState) -> Vec<(String, String)> {
         out.extend(targets.into_iter().map(|t| (id.clone(), t)));
     }
     out
+}
+
+/// Apply the edit `base → new` onto `onto`: every known field that differs
+/// between `base` and `new` takes `new`'s value, and the element sets
+/// (links by key, `supersedes`, `source_sessions`, challenges by id) gain
+/// what `new` added and lose what it removed. Everything else stays as
+/// `onto` has it. With no `base`, the whole of `new` is the edit.
+///
+/// This is how a git-baselined memory (server plan §6.7) is reconciled in
+/// both directions: a local edit of the branch's file is rebased onto the
+/// fold's view before it is diffed (so only what the user changed becomes
+/// ops), and a remote change is rebased onto the branch's file (so only the
+/// fields the ops won are patched in).
+pub fn rebase_edit(base: Option<&Memory>, new: &Memory, onto: &Memory) -> Result<Memory> {
+    let Some(base) = base else {
+        let mut out = new.clone();
+        out.id = onto.id.clone();
+        return Ok(out);
+    };
+    let b = memory_fields(base)?;
+    let n = memory_fields(new)?;
+    let Value::Object(mut o) = serde_json::to_value(onto)? else {
+        return Err(StorageError::Validation(
+            "a memory did not serialize to an object".into(),
+        ));
+    };
+    for f in KNOWN_FIELDS {
+        if b.get(f) != n.get(f) {
+            match n.get(f) {
+                Some(v) => o.insert(f.to_string(), v.clone()),
+                None => o.remove(f),
+            };
+        }
+    }
+    let mut out: Memory = serde_json::from_value(Value::Object(o))?;
+    out.links = merge_elems(&base.links, &new.links, &onto.links, link_key);
+    out.supersedes = merge_elems(&base.supersedes, &new.supersedes, &onto.supersedes, |s| {
+        s.clone()
+    });
+    out.source_sessions = merge_elems(
+        &base.source_sessions,
+        &new.source_sessions,
+        &onto.source_sessions,
+        |s| s.clone(),
+    );
+    out.challenges = merge_elems(&base.challenges, &new.challenges, &onto.challenges, |c| {
+        challenge_id(c)
+    });
+    Ok(out)
+}
+
+/// Three-way merge of a list keyed by `key`: start from `onto`, drop the
+/// keys `new` removed from `base`, and put every element `new` added or
+/// changed (in `new`'s order, after `onto`'s own).
+fn merge_elems<T: Clone + serde::Serialize, K: Ord>(
+    base: &[T],
+    new: &[T],
+    onto: &[T],
+    key: impl Fn(&T) -> K,
+) -> Vec<T> {
+    let same = |a: &T, b: &T| serde_json::to_value(a).ok() == serde_json::to_value(b).ok();
+    let base_by: BTreeMap<K, &T> = base.iter().map(|e| (key(e), e)).collect();
+    let new_keys: BTreeSet<K> = new.iter().map(&key).collect();
+    let mut out: Vec<T> = onto
+        .iter()
+        .filter(|e| {
+            let k = key(e);
+            !(base_by.contains_key(&k) && !new_keys.contains(&k))
+        })
+        .cloned()
+        .collect();
+    for e in new {
+        let k = key(e);
+        if base_by.get(&k).is_some_and(|b| same(b, e)) {
+            continue;
+        }
+        match out.iter().position(|o| key(o) == k) {
+            Some(i) => out[i] = e.clone(),
+            None => out.push(e.clone()),
+        }
+    }
+    out
+}
+
+/// Remove from a shared memory every same-store reference to a memory the
+/// fold holds as personal or deleted: what [`materialize`] leaves out of a
+/// shared file, applied to a file that is not written from the fold (a
+/// git-baselined memory, §6.7). A personal memory is returned unchanged.
+pub fn strip_hidden(state: &super::StoreState, mut m: Memory) -> Memory {
+    if m.visibility != engram_types::Visibility::Shared {
+        return m;
+    }
+    m.links
+        .retain(|l| l.store.is_some() || !is_hidden(state, &l.to));
+    m.supersedes.retain(|s| !is_hidden(state, s));
+    if m.superseded_by
+        .as_deref()
+        .is_some_and(|s| is_hidden(state, s))
+    {
+        m.superseded_by = None;
+    }
+    m
 }

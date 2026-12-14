@@ -1,0 +1,531 @@
+//! The external-change scan and the git rule (server plan §6.6–6.7,
+//! Phase 1.3), with a real git repository.
+
+use super::git_rule::GitProbe;
+use super::sync::{Baseline, StoreSync};
+use super::*;
+use crate::oplog::{OpLog, OplogOptions};
+use crate::registry::InMemoryRegistry;
+use engram_types::sync::{DeviceId, Family, Op, OpBody, StoreKey};
+use engram_types::{MemoryType, Provenance};
+use std::process::Command;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+struct Fixture {
+    tmp: TempDir,
+    store: MemoryStore,
+    sync: Arc<StoreSync>,
+}
+
+async fn fixture_at(project: &Path, oplog: &Path) -> (MemoryStore, Arc<StoreSync>) {
+    std::fs::create_dir_all(project).unwrap();
+    let mut store = MemoryStore::init(project, &InMemoryRegistry::new())
+        .await
+        .unwrap();
+    let log = OpLog::open(
+        oplog,
+        "p:shared".parse::<StoreKey>().unwrap(),
+        DeviceId::random(),
+        OplogOptions::default(),
+    )
+    .unwrap();
+    let sync = StoreSync::unshared(log);
+    store.attach_sync(sync.clone());
+    (store, sync)
+}
+
+async fn fixture() -> Fixture {
+    let tmp = TempDir::new().unwrap();
+    let (store, sync) = fixture_at(&tmp.path().join("project"), &tmp.path().join("oplog")).await;
+    Fixture { tmp, store, sync }
+}
+
+fn memory(summary: &str) -> Memory {
+    Memory::new(
+        MemoryType::Decision,
+        summary,
+        "content",
+        Provenance::human(),
+    )
+}
+
+impl Fixture {
+    fn project(&self) -> PathBuf {
+        self.tmp.path().join("project")
+    }
+
+    fn ops(&self) -> Vec<Op> {
+        self.sync.log().read_family(Family::Memory).unwrap().ops
+    }
+
+    async fn path_of(&self, id: &str) -> PathBuf {
+        let dir = paths::memories_dir(&self.project());
+        find_memory_files(&dir, id).await.unwrap().remove(0)
+    }
+
+    /// Edit a memory's file the way an editor would.
+    async fn edit(&self, id: &str, f: impl FnOnce(&mut Memory)) {
+        let path = self.path_of(id).await;
+        let mut m =
+            memory_file::parse_memory_file(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        f(&mut m);
+        std::fs::write(&path, memory_file::write_memory_file(&m).unwrap()).unwrap();
+    }
+
+    async fn file(&self, id: &str) -> Memory {
+        let path = self.path_of(id).await;
+        memory_file::parse_memory_file(&std::fs::read_to_string(&path).unwrap()).unwrap()
+    }
+
+    fn folded(&self, id: &str) -> Memory {
+        let state = self.sync.log().fold().unwrap();
+        crate::oplog::convert::materialize(&state, id).unwrap()
+    }
+
+    fn git(&self, args: &[&str]) {
+        git_in(&self.project(), args);
+    }
+
+    async fn scan(&self) -> super::scan::ScanReport {
+        self.store.scan_external().await.unwrap()
+    }
+}
+
+fn git_in(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn have_git() -> bool {
+    Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// A store with one shared memory, committed on `main`, scanned once.
+async fn committed() -> Option<(Fixture, String)> {
+    if !have_git() {
+        eprintln!("git is not installed; skipping");
+        return None;
+    }
+    let f = fixture().await;
+    let m = memory("summary A");
+    f.store.create(&m).await.unwrap();
+    f.git(&["init", "-q"]);
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "init"]);
+    assert!(f.scan().await.is_empty());
+    Some((f, m.id))
+}
+
+#[tokio::test]
+async fn an_editor_edit_becomes_ops_once() {
+    let f = fixture().await;
+    let m = memory("before");
+    f.store.create(&m).await.unwrap();
+    let before = f.ops().len();
+    f.edit(&m.id, |m| m.summary = "after".into()).await;
+
+    let report = f.scan().await;
+    assert_eq!(report.replicated, vec![m.id.clone()]);
+    assert_eq!(f.folded(&m.id).summary, "after");
+    assert!(f.ops().len() > before);
+    assert_eq!(f.store.get(&m.id).await.unwrap().summary, "after");
+
+    let after = f.ops().len();
+    assert!(f.scan().await.is_empty(), "a second scan finds nothing");
+    assert_eq!(f.ops().len(), after);
+}
+
+#[tokio::test]
+async fn a_new_file_creates_and_a_removed_file_deletes() {
+    let f = fixture().await;
+    let m = memory("by hand");
+    let dir = paths::memories_dir(&f.project());
+    std::fs::write(
+        dir.join(format!("by-hand_{}.md", m.id)),
+        memory_file::write_memory_file(&m).unwrap(),
+    )
+    .unwrap();
+    let report = f.scan().await;
+    assert_eq!(report.replicated, vec![m.id.clone()]);
+    assert!(f
+        .ops()
+        .iter()
+        .any(|o| matches!(&o.body, OpBody::Create { mem, .. } if *mem == m.id)));
+
+    std::fs::remove_file(f.path_of(&m.id).await).unwrap();
+    let report = f.scan().await;
+    assert_eq!(report.deleted, vec![m.id.clone()]);
+    assert!(f.sync.log().fold().unwrap().deleted.contains_key(&m.id));
+    assert!(f.store.list_ids().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn memories_from_before_sync_are_created_by_the_first_scan() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut store = MemoryStore::init(&project, &InMemoryRegistry::new())
+        .await
+        .unwrap();
+    let m = memory("old");
+    store.create(&m).await.unwrap();
+    let log = OpLog::open(
+        &tmp.path().join("oplog"),
+        "p:shared".parse::<StoreKey>().unwrap(),
+        DeviceId::random(),
+        OplogOptions::default(),
+    )
+    .unwrap();
+    let sync = StoreSync::unshared(log);
+    store.attach_sync(sync.clone());
+    let report = store.scan_external().await.unwrap();
+    assert_eq!(report.replicated, vec![m.id.clone()]);
+    assert!(sync.log().fold().unwrap().memories[&m.id].exists());
+}
+
+#[tokio::test]
+async fn a_merge_conflict_produces_no_ops_and_no_delete() {
+    let f = fixture().await;
+    let m = memory("conflicted");
+    f.store.create(&m).await.unwrap();
+    let path = f.path_of(&m.id).await;
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!("<<<<<<< HEAD\n{text}=======\n{text}>>>>>>> other\n"),
+    )
+    .unwrap();
+    let before = f.ops().len();
+
+    let report = f.scan().await;
+    assert_eq!(report.unparseable.len(), 1);
+    assert!(report.replicated.is_empty() && report.deleted.is_empty());
+    assert_eq!(f.ops().len(), before);
+    assert!(f.sync.log().fold().unwrap().memories[&m.id].exists());
+}
+
+#[tokio::test]
+async fn a_checkout_produces_no_ops_and_a_later_edit_sends_only_its_fields() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    assert!(f.scan().await.is_empty());
+    // An edit on the branch, uncommitted when scanned: it replicates.
+    f.edit(&id, |m| m.summary = "summary B".into()).await;
+    assert_eq!(f.scan().await.replicated, vec![id.clone()]);
+    f.git(&["commit", "-q", "-am", "edit on feature"]);
+    assert!(f.scan().await.is_empty());
+
+    // Back to main: git changed the file. No ops; the file is the baseline.
+    f.git(&["checkout", "-q", "main"]);
+    let before = f.ops().len();
+    let report = f.scan().await;
+    assert_eq!(report.git_skipped, vec![id.clone()]);
+    assert_eq!(f.ops().len(), before, "a checkout produced ops");
+    assert_eq!(f.folded(&id).summary, "summary B");
+    assert_eq!(f.store.get(&id).await.unwrap().summary, "summary A");
+    assert!(matches!(
+        f.sync.baseline(&id).unwrap(),
+        Some(Baseline::File(_))
+    ));
+
+    // An editor edit of another field on main: only that field is sent.
+    f.edit(&id, |m| m.criticality = 0.9).await;
+    let report = f.scan().await;
+    assert_eq!(report.replicated, vec![id.clone()]);
+    let folded = f.folded(&id);
+    assert_eq!(folded.summary, "summary B", "the branch's summary leaked");
+    assert_eq!(folded.criticality, 0.9);
+    assert_eq!(
+        f.file(&id).await.summary,
+        "summary A",
+        "the file was rewritten"
+    );
+}
+
+#[tokio::test]
+async fn a_store_write_on_a_baselined_memory_sends_only_its_change() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    f.edit(&id, |m| m.summary = "summary B".into()).await;
+    f.scan().await;
+    f.git(&["commit", "-q", "-am", "edit"]);
+    f.git(&["checkout", "-q", "main"]);
+    assert_eq!(f.scan().await.git_skipped, vec![id.clone()]);
+
+    f.store
+        .update(
+            &id,
+            MemoryUpdate {
+                tags: Some(vec!["t".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let folded = f.folded(&id);
+    assert_eq!(folded.summary, "summary B");
+    assert_eq!(folded.tags, vec!["t".to_string()]);
+    let file = f.file(&id).await;
+    assert_eq!(file.summary, "summary A");
+    assert_eq!(file.tags, vec!["t".to_string()]);
+}
+
+#[tokio::test]
+async fn a_quick_commit_replicates() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.edit(&id, |m| m.summary = "edited and committed".into())
+        .await;
+    f.git(&["commit", "-q", "-am", "quick"]);
+    let report = f.scan().await;
+    assert_eq!(report.replicated, vec![id.clone()]);
+    assert_eq!(f.folded(&id).summary, "edited and committed");
+}
+
+#[tokio::test]
+async fn a_reset_produces_no_ops() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.edit(&id, |m| m.summary = "second".into()).await;
+    f.git(&["commit", "-q", "-am", "second"]);
+    assert_eq!(f.scan().await.replicated, vec![id.clone()]);
+    f.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    let before = f.ops().len();
+    assert_eq!(f.scan().await.git_skipped, vec![id.clone()]);
+    assert_eq!(f.ops().len(), before);
+    assert_eq!(f.folded(&id).summary, "second");
+}
+
+#[tokio::test]
+async fn a_pull_and_a_rebase_produce_no_ops() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    // Another clone changes the memory and commits.
+    let other = f.tmp.path().join("other");
+    git_in(
+        f.tmp.path(),
+        &["clone", "-q", f.project().to_str().unwrap(), "other"],
+    );
+    let dir = other.join(".engramdb").join("memories");
+    let path = find_memory_files(&dir, &id).await.unwrap().remove(0);
+    let mut m = memory_file::parse_memory_file(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    m.summary = "from the other clone".into();
+    std::fs::write(&path, memory_file::write_memory_file(&m).unwrap()).unwrap();
+    git_in(&other, &["commit", "-q", "-am", "other"]);
+
+    f.git(&["pull", "-q", "--no-rebase", other.to_str().unwrap(), "main"]);
+    let before = f.ops().len();
+    assert_eq!(f.scan().await.git_skipped, vec![id.clone()]);
+    assert_eq!(f.ops().len(), before, "a pull produced ops");
+    assert_eq!(f.folded(&id).summary, "summary A");
+
+    // A second change upstream, brought in by a rebase over a local commit.
+    m.summary = "rebased in".into();
+    std::fs::write(&path, memory_file::write_memory_file(&m).unwrap()).unwrap();
+    git_in(&other, &["commit", "-q", "-am", "other 2"]);
+    std::fs::write(f.project().join("README"), "x").unwrap();
+    f.git(&["add", "README"]);
+    f.git(&["commit", "-q", "-m", "local"]);
+    f.git(&["pull", "-q", "--rebase", other.to_str().unwrap(), "main"]);
+    let before = f.ops().len();
+    let report = f.scan().await;
+    assert_eq!(report.git_skipped, vec![id.clone()]);
+    assert_eq!(f.ops().len(), before, "a rebase produced ops");
+}
+
+#[tokio::test]
+async fn a_checkout_that_removes_a_file_sends_no_delete() {
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    let m = memory("only on feature");
+    f.store.create(&m).await.unwrap();
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "add"]);
+    assert!(f.scan().await.is_empty());
+    f.git(&["checkout", "-q", "main"]);
+    let report = f.scan().await;
+    assert_eq!(report.git_skipped, vec![m.id.clone()]);
+    assert!(!f.sync.log().fold().unwrap().deleted.contains_key(&m.id));
+    assert!(matches!(
+        f.sync.baseline(&m.id).unwrap(),
+        Some(Baseline::Absent)
+    ));
+    // It stays absent on later scans, with no tombstone.
+    assert!(f.scan().await.is_empty());
+}
+
+#[tokio::test]
+async fn without_git_a_checkout_replicates() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    f.edit(&id, |m| m.summary = "summary B".into()).await;
+    f.scan().await;
+    f.git(&["commit", "-q", "-am", "edit"]);
+    f.git(&["checkout", "-q", "main"]);
+    let missing = GitProbe {
+        program: f.tmp.path().join("no-such-git"),
+        ..GitProbe::default()
+    };
+    let report = f.store.scan_external_with(&missing).await.unwrap();
+    assert_eq!(report.replicated, vec![id.clone()]);
+    assert_eq!(f.folded(&id).summary, "summary A");
+}
+
+#[tokio::test]
+async fn a_remote_change_patches_only_its_fields_into_a_baselined_file() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    f.edit(&id, |m| m.summary = "summary B".into()).await;
+    f.scan().await;
+    f.git(&["commit", "-q", "-am", "edit"]);
+    f.git(&["checkout", "-q", "main"]);
+    assert_eq!(f.scan().await.git_skipped, vec![id.clone()]);
+
+    // A second replica gets every op, changes the confidence, sends it back.
+    let tmp = TempDir::new().unwrap();
+    let (other, other_sync) =
+        fixture_at(&tmp.path().join("project"), &tmp.path().join("oplog")).await;
+    other.apply_remote(&f.ops()).await.unwrap();
+    let seen = other_sync
+        .log()
+        .read_family(Family::Memory)
+        .unwrap()
+        .ops
+        .len();
+    other
+        .update(
+            &id,
+            MemoryUpdate {
+                confidence: Some(0.25),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut new_ops = other_sync.log().read_family(Family::Memory).unwrap().ops;
+    let new_ops = new_ops.split_off(seen);
+    f.store.apply_remote(&new_ops).await.unwrap();
+
+    let file = f.file(&id).await;
+    assert_eq!(
+        file.summary, "summary A",
+        "the branch's file lost its content"
+    );
+    assert_eq!(file.confidence, 0.25);
+    assert_eq!(f.folded(&id).summary, "summary B");
+}
+
+#[tokio::test]
+async fn a_memory_only_a_branch_has_is_not_sent_on_later_scans() {
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    assert!(f.scan().await.is_empty());
+    // A teammate's memory, committed on the branch, never seen by the fold.
+    let m = memory("a teammate's memory");
+    let dir = paths::memories_dir(&f.project());
+    std::fs::write(
+        dir.join(format!("teammate_{}.md", m.id)),
+        memory_file::write_memory_file(&m).unwrap(),
+    )
+    .unwrap();
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "teammate"]);
+    f.git(&["checkout", "-q", "main"]);
+    f.scan().await;
+    f.git(&["checkout", "-q", "feature"]);
+    let before = f.ops().len();
+    assert_eq!(f.scan().await.git_skipped, vec![m.id.clone()]);
+    assert!(
+        f.scan().await.is_empty(),
+        "the next scan sent the branch's memory"
+    );
+    assert_eq!(f.ops().len(), before);
+    assert!(!f.sync.log().fold().unwrap().memories.contains_key(&m.id));
+}
+
+#[tokio::test]
+async fn deleting_a_never_committed_file_after_a_checkout_replicates() {
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    let m = memory("never committed");
+    f.store.create(&m).await.unwrap();
+    f.git(&["checkout", "-q", "-b", "other"]);
+    std::fs::remove_file(f.path_of(&m.id).await).unwrap();
+    let report = f.scan().await;
+    assert_eq!(report.deleted, vec![m.id.clone()]);
+    assert!(f.sync.log().fold().unwrap().deleted.contains_key(&m.id));
+}
+
+#[tokio::test]
+async fn a_baselined_shared_file_never_names_a_personal_memory() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    let mut personal = memory("private");
+    personal.visibility = Visibility::Personal;
+    f.store.create(&personal).await.unwrap();
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    f.edit(&id, |m| m.summary = "summary B".into()).await;
+    f.scan().await;
+    f.git(&["commit", "-q", "-am", "edit"]);
+    f.git(&["checkout", "-q", "main"]);
+    assert_eq!(f.scan().await.git_skipped, vec![id.clone()]);
+
+    // A hand edit names the personal memory from the baselined shared file.
+    f.edit(&id, |m| {
+        m.links.push(engram_types::Link::new(
+            personal.id.clone(),
+            engram_types::LinkKind::Supports,
+            engram_types::LinkOrigin::Human,
+        ))
+    })
+    .await;
+    f.scan().await;
+    let file = f.file(&id).await;
+    assert!(
+        file.links.iter().all(|l| l.to != personal.id),
+        "the shared file still names the personal memory"
+    );
+}

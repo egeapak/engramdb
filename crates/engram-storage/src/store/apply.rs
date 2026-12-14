@@ -17,7 +17,9 @@
 //! proposals, NLI challenges or usage events (§6.8: those happen once, on
 //! the replica of the original write).
 
+use super::sync::Baseline;
 use super::*;
+use crate::oplog::convert::rebase_edit;
 use engram_types::sync::Op;
 
 /// What an apply changed.
@@ -55,8 +57,55 @@ impl MemoryStore {
         let mut out = ApplyOutcome::default();
         let mut digests: HashMap<String, crate::digest::FileDigest> = HashMap::new();
         let shared_dir = self.get_memories_dir(&Visibility::Shared)?;
+        let sync = self.sync.clone();
         for a in applied {
-            match a.memory {
+            let baseline = match &sync {
+                Some(sync) => sync.baseline(&a.id)?,
+                None => None,
+            };
+            let memory = match (a.memory, baseline) {
+                // A git-baselined file (§6.7) keeps the branch's content:
+                // only the fields this change touched are patched in, and
+                // the result is the new baseline.
+                (Some(after), Some(Baseline::File(_))) => match self.get(&a.id).await {
+                    Ok(current) => {
+                        let patched = rebase_edit(a.before.as_ref(), &after, &current)?;
+                        if let Some(sync) = &sync {
+                            sync.set_baseline(&a.id, &Baseline::File(Box::new(patched.clone())))?;
+                        }
+                        Some(patched)
+                    }
+                    Err(StorageError::NotFound(_)) => {
+                        if let Some(sync) = &sync {
+                            sync.clear_baseline(&a.id)?;
+                        }
+                        Some(after)
+                    }
+                    // An unreadable file (a merge conflict): it is left as
+                    // it is, with its baseline, until it parses again; the
+                    // rest of the batch is written. Declared: the fold is
+                    // ahead of that file until the next change to it.
+                    Err(e) => {
+                        tracing::warn!(
+                            "memory {}: its file cannot be read ({e}); the received \
+                             change is in the op log but not written to it",
+                            a.id
+                        );
+                        continue;
+                    }
+                },
+                // Git removed the file and sent no tombstone; a remote
+                // change writes it back (untracked), and it follows the
+                // fold from then on.
+                (memory, Some(_)) => {
+                    if let Some(sync) = &sync {
+                        sync.clear_baseline(&a.id)?;
+                    }
+                    memory
+                }
+                (memory, None) => memory,
+            };
+            match memory {
                 Some(memory) => {
                     // Whichever directory holds the file now is the "old"
                     // one, so a visibility change moves it without the

@@ -38,9 +38,11 @@ pub mod apply;
 mod chunks;
 mod edges;
 mod fingerprint;
+pub mod git_rule;
 mod list;
 mod open;
 mod reindex;
+pub mod scan;
 mod staleness;
 pub mod sync;
 mod write;
@@ -1188,6 +1190,8 @@ async fn collect_stems(dir: &Path, stems: &mut HashSet<String>) {
 
 #[cfg(test)]
 mod apply_tests;
+#[cfg(test)]
+mod scan_tests;
 #[cfg(test)]
 mod sync_tests;
 #[cfg(test)]

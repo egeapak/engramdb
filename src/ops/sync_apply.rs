@@ -13,6 +13,7 @@
 
 use crate::retrieval::RetrievalEngine;
 use crate::storage::store::apply::ApplyOutcome;
+use crate::storage::store::scan::ScanReport;
 use engram_types::sync::Op;
 
 /// Apply `ops` to the engine's store and spawn the embeds of the memories
@@ -27,4 +28,16 @@ pub async fn apply_remote(
     let outcome = engine.store().apply_remote(ops).await?;
     let embeds = engine.spawn_embed_applied(outcome.written.clone());
     Ok((outcome, embeds))
+}
+
+/// Run the external-change scan (server plan §6.6) on the engine's store
+/// and spawn the embeds of the memories whose index row it changed, with
+/// no follow-ups (as for applied ops). The sync loop calls this before each
+/// push; `reindex` scans on its own.
+pub async fn scan_external(
+    engine: &RetrievalEngine,
+) -> anyhow::Result<(ScanReport, Option<tokio::task::JoinHandle<()>>)> {
+    let report = engine.store().scan_external().await?;
+    let embeds = engine.spawn_embed_applied(report.changed.clone());
+    Ok((report, embeds))
 }
