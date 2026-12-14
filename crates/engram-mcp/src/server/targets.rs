@@ -39,7 +39,11 @@ impl EngramDbServer {
     fn own_project_id(&self) -> String {
         if self.network.is_some() {
             if let Some(r) = super::network::RequestScope::current() {
-                if !r.all_projects && StoreSpec::parse(Some(&r.default)) != StoreSpec::Global {
+                // Only a project route names a project id; `group:<name>`
+                // and `global` routes fall through like `/mcp`.
+                let is_project_id =
+                    r.default.len() == 16 && r.default.chars().all(|c| c.is_ascii_hexdigit());
+                if !r.all_projects && is_project_id {
                     return r.default.clone();
                 }
             }

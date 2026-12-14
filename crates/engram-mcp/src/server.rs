@@ -675,7 +675,7 @@ impl EngramDbServer {
         ops::assemble_engine(store, config, providers)
             .with_stats(self.stats.clone())
             .with_project_id(pid)
-            .with_session_id(Some(self.call_session_id()))
+            .with_session_id(self.call_session())
     }
 
     /// Build a retrieval engine for a subscribed **group store**, identified by
@@ -946,7 +946,7 @@ impl EngramDbServer {
             self.stats.clone(),
             tool,
             self.pid_for_input(project),
-            self.call_session_id(),
+            self.stats_session(),
         )
     }
 
@@ -962,7 +962,7 @@ impl EngramDbServer {
             self.stats.clone(),
             tool,
             SYSTEM_PROJECT_ID.to_string(),
-            self.call_session_id(),
+            self.stats_session(),
         )
     }
 
@@ -1194,6 +1194,9 @@ impl EngramDbServer {
         .await
         .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))?;
 
+        if let Some(net) = &self.network {
+            net.remember_store(&result.id, store).await;
+        }
         let link_errors = apply_links(store, &result.id, links).await;
         let r = serde_json::to_string(&CreateOutput {
             id: result.id,
@@ -1331,7 +1334,7 @@ impl EngramDbServer {
             &owners,
             mode,
             ops::Surface::Mcp,
-            Some(&self.call_session_id()),
+            self.call_session().as_deref(),
         );
 
         let memories: Vec<ScoredMemoryOutput> = result
@@ -1434,7 +1437,7 @@ impl EngramDbServer {
             &store,
             &memory.id,
             ops::Surface::Mcp,
-            Some(&self.call_session_id()),
+            self.call_session().as_deref(),
         )
         .await;
         let mut out = serde_json::to_value(memory_to_output(&memory, true))
@@ -1981,7 +1984,14 @@ impl EngramDbServer {
         let _scope = self.scope("task_current", input.project.as_deref());
         let dir = self.resolve_dir(input.project.as_deref()).await?;
 
-        let result = ops::task_current(&dir, &self.call_session_id(), input.task.as_deref())
+        let session = self.call_session().ok_or_else(|| {
+            error_response(
+                ErrorCode::ValidationError,
+                "task_current needs a session on the network server: send the \
+                 `X-EngramDB-Session` header (or `Mcp-Session-Id`).",
+            )
+        })?;
+        let result = ops::task_current(&dir, &session, input.task.as_deref())
             .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))?;
 
         let r = serde_json::to_string(&serde_json::json!({
@@ -2095,6 +2105,9 @@ impl EngramDbServer {
         .await
         .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))?;
 
+        if let Some(net) = &self.network {
+            net.remember_store(&result.new_id, engine.store()).await;
+        }
         let mut response = serde_json::json!({
             "new_id": result.new_id,
             "superseded_count": result.superseded_count,
@@ -2718,7 +2731,7 @@ impl EngramDbServer {
             limit: input.limit,
             // The caller's own session is still being written; harvesting it
             // is `/engram:reflect`'s job, not this one's.
-            exclude_session: Some(self.call_session_id()),
+            exclude_session: self.call_session(),
             include_harvested: input.include_harvested.unwrap_or(false),
             all_projects,
             skip_empty: true,
@@ -3472,14 +3485,30 @@ impl ServerHandler for EngramDbServer {
                 Err(e) => return Ok(CallToolResult::error(vec![ContentBlock::text(e)]).into()),
             };
             if let Some(args) = request.arguments.as_mut() {
-                for key in ["project", "store", "dst_store"] {
-                    let Some(serde_json::Value::String(given)) = args.get(key) else {
+                // `project` and `dst_store` at the top, `store` in each of
+                // `create` / `update`'s `links`.
+                let mut slots: Vec<&mut serde_json::Value> = Vec::new();
+                let mut links = None;
+                for (key, value) in args.iter_mut() {
+                    match key.as_str() {
+                        "project" | "dst_store" => slots.push(value),
+                        "links" => links = Some(value),
+                        _ => {}
+                    }
+                }
+                if let Some(serde_json::Value::Array(links)) = links {
+                    for link in links {
+                        if let Some(store) = link.get_mut("store") {
+                            slots.push(store);
+                        }
+                    }
+                }
+                for slot in slots {
+                    let serde_json::Value::String(given) = &*slot else {
                         continue;
                     };
                     match net.resolve_project(given).await {
-                        Ok(resolved) => {
-                            args.insert(key.to_string(), serde_json::Value::String(resolved));
-                        }
+                        Ok(resolved) => *slot = serde_json::Value::String(resolved),
                         Err(e) => {
                             return Ok(CallToolResult::error(vec![ContentBlock::text(e)]).into())
                         }
@@ -3663,7 +3692,7 @@ impl ServerHandler for EngramDbServer {
                         &Default::default(),
                         RetrievalMode::Rank,
                         ops::Surface::Mcp,
-                        Some(&self.call_session_id()),
+                        self.call_session().as_deref(),
                     );
 
                     let memories: Vec<serde_json::Value> = result
@@ -3777,7 +3806,7 @@ impl EngramDbServer {
                             &Default::default(),
                             RetrievalMode::Rank,
                             ops::Surface::Mcp,
-                            Some(&self.call_session_id()),
+                            self.call_session().as_deref(),
                         );
                         for sm in &result.memories {
                             let status_marker = match sm.memory.status {

@@ -471,14 +471,14 @@ The server answers on these routes:
 
 | Route | Purpose |
 |---|---|
-| `/mcp` | The MCP endpoint for every project. A tool call with no `project` uses the **global** store. `query` with `all_projects` searches every store and names each result's `store`; `get` finds a memory by id in any store. |
+| `/mcp` | The MCP endpoint for every project. A tool call with no `project` writes to the **global** store. `query` and `get` with no `project` read every store: `query` names each result's `store`, and `get` finds a memory by id in any store. |
 | `/mcp/p/<project>` | The same endpoint with `<project>` as the default for a tool call with no `project`. |
 | `GET /healthz` | `200` while the process runs. |
-| `GET /readyz` | `503` with `{"status":"starting",...}` while the server opens (and migrates) every store at start, then `200` with `{"status":"ready","stores":N,"failed":N}`. |
+| `GET /readyz` | `503` with `{"status":"starting",...}` while the server opens (and migrates) every store at start, then `200` with `{"status":"ready","stores":N,"failed":[...]}`, where `failed` lists the stores that did not open (or did not open within 2 minutes). |
 
-A `project` (in a tool call or in `/mcp/p/<project>`) can be a project id, its git remote URL, the name of its directory, `global`, or `group:<name>`. A path on the server is refused, because the client's paths mean nothing on the server. An unknown name is an error that lists close matches. `query` with `all_projects` searches at most `server.fan_in_max_stores` stores (the global store first, then the stores changed most recently) and says how many it skipped.
+A `project` (in a tool call or in `/mcp/p/<project>`) can be a project id, its git remote URL, the name of its directory, `global`, or `group:<name>`. A path on the server is refused, because the client's paths mean nothing on the server. An unknown name is an error that lists close matches. A `query` on `/mcp` with no `project` searches at most `server.fan_in_max_stores` stores (the global store first, then the stores changed most recently). It reports how many stores it searched, how many it skipped, and which ones it could not read.
 
-The MCP client can send an `X-EngramDB-Session` header (or the standard `Mcp-Session-Id`). Its value is the session id that usage events and memory provenance record.
+The MCP client can send an `X-EngramDB-Session` header (or the standard `Mcp-Session-Id`). Its value is the session id that usage events record. A call with neither header records no session, so repeated calls do not count as separate sessions for promotion; `task_current` needs one of the headers.
 
 The server loads the models itself, once for every store, and unloads one after `[daemon] idle_timeout_secs` unused. At most `server.max_concurrent_ingests` new or changed memories are embedded at once. Each store's housekeeping runs on a timer, because a server has no CLI commands or hooks to start it: a full pass (health check, event drain, compaction, promotion, consolidation, conversation indexing) after the store's own `[maintenance] interval_secs`, a compaction check between passes, and the registry cleanup on the global store's interval. `[maintenance] enabled = false` in a project's config turns its timer off.
 

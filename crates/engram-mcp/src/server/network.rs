@@ -32,6 +32,10 @@ use engramdb::storage::{MemoryStore, OpenMode, RegistryBackend, StoreTarget};
 
 use super::*;
 
+/// The session tool-call statistics record for a network call that names
+/// no session.
+pub const NETWORK_SESSION: &str = "network";
+
 /// Header a client sets to name its session for telemetry and usage
 /// counts. Read before `Mcp-Session-Id`, which a 2026-07-28 client does not
 /// send (that lifecycle has no sessions).
@@ -123,6 +127,8 @@ impl StoreKey {
 struct IdMap {
     ids: BTreeMap<String, StoreKey>,
     built_at: Option<Instant>,
+    /// Ids remembered while a rebuild runs, added to its result.
+    during_build: Option<Vec<(String, StoreKey)>>,
 }
 
 /// State shared by every network request: the registry, the id → store map
@@ -131,6 +137,8 @@ pub struct NetworkState {
     registry: Arc<dyn RegistryBackend>,
     fan_in_max_stores: usize,
     id_map: tokio::sync::Mutex<IdMap>,
+    /// Held by the one rebuild of `id_map` in flight.
+    id_map_build: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for NetworkState {
@@ -217,6 +225,7 @@ impl NetworkState {
             registry,
             fan_in_max_stores: fan_in_max_stores.max(1),
             id_map: tokio::sync::Mutex::new(IdMap::default()),
+            id_map_build: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -444,19 +453,49 @@ impl NetworkState {
     /// The store that holds memory `id` (or the one memory an id prefix
     /// names), for `get` without `project` on `/mcp`.
     ///
-    /// The map is built from every store's ids and rebuilt on a miss (at
-    /// most every [`ID_MAP_REBUILD_AFTER`]), so a memory written by any
-    /// path, this server's tools or not, is found.
+    /// The map is built from every store's ids. This server's own creates
+    /// add to it ([`remember_store`](Self::remember_store)); a miss
+    /// rebuilds it (at most every [`ID_MAP_REBUILD_AFTER`]), so a memory a
+    /// CLI on the server wrote is found too. The build runs outside the map
+    /// lock, so hits never wait for it, and one build at a time.
     pub async fn locate(&self, id: &str) -> Result<StoreKey, String> {
-        let mut map = self.id_map.lock().await;
-        if let Some(found) = Self::lookup(&map, id)? {
-            return Ok(found);
-        }
-        let fresh = map
-            .built_at
-            .is_some_and(|t| t.elapsed() < ID_MAP_REBUILD_AFTER);
+        let fresh = {
+            let map = self.id_map.lock().await;
+            if let Some(found) = Self::lookup(&map, id)? {
+                return Ok(found);
+            }
+            map.built_at
+                .is_some_and(|t| t.elapsed() < ID_MAP_REBUILD_AFTER)
+        };
         if !fresh {
-            *map = self.build_id_map().await?;
+            let _building = self.id_map_build.lock().await;
+            // Another caller may have rebuilt while this one waited.
+            let rebuilt = {
+                let mut map = self.id_map.lock().await;
+                if map
+                    .built_at
+                    .is_some_and(|t| t.elapsed() < ID_MAP_REBUILD_AFTER)
+                {
+                    false
+                } else {
+                    map.during_build = Some(Vec::new());
+                    true
+                }
+            };
+            if rebuilt {
+                let built = self.build_id_map().await;
+                let mut map = self.id_map.lock().await;
+                let during = map.during_build.take().unwrap_or_default();
+                match built {
+                    Ok(mut fresh) => {
+                        // Creates that landed while the build ran.
+                        fresh.ids.extend(during);
+                        *map = fresh;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let map = self.id_map.lock().await;
             if let Some(found) = Self::lookup(&map, id)? {
                 return Ok(found);
             }
@@ -467,9 +506,36 @@ impl NetworkState {
         ))
     }
 
-    /// Record that memory `id` lives in `store` (after a write).
-    pub async fn remember(&self, id: &str, store: StoreKey) {
-        self.id_map.lock().await.ids.insert(id.to_string(), store);
+    /// Record that memory `id` now lives in `store` (after a create).
+    pub async fn remember_store(&self, id: &str, store: &MemoryStore) {
+        let key = if store.project_id == engramdb::storage::paths::GLOBAL_PROJECT_ID {
+            StoreKey::Global
+        } else if engramdb::storage::paths::is_group_id(&store.project_id) {
+            let Ok(registry) = self.registry.load().await else {
+                return;
+            };
+            let Some(g) = registry
+                .groups
+                .iter()
+                .find(|g| g.group_id == store.project_id)
+            else {
+                return;
+            };
+            StoreKey::Group {
+                id: g.group_id.clone(),
+                name: g.name.clone(),
+            }
+        } else {
+            StoreKey::Project {
+                id: store.project_id.clone(),
+                dir: store.project_dir.clone(),
+            }
+        };
+        let mut map = self.id_map.lock().await;
+        if let Some(during) = map.during_build.as_mut() {
+            during.push((id.to_string(), key.clone()));
+        }
+        map.ids.insert(id.to_string(), key);
     }
 
     fn lookup(map: &IdMap, id: &str) -> Result<Option<StoreKey>, String> {
@@ -506,14 +572,18 @@ impl NetworkState {
     async fn build_id_map(&self) -> Result<IdMap, String> {
         // Every store, not only the fan-in's cut.
         let stores = self.all_stores().await?;
-        let lists = futures_util::future::join_all(stores.into_iter().map(|k| async move {
-            let ids = match k.open(OpenMode::ReadOnly).await {
-                Ok(store) => store.list_ids().await.unwrap_or_default(),
-                Err(_) => Vec::new(),
-            };
-            (k, ids)
-        }))
-        .await;
+        use futures_util::StreamExt;
+        let lists: Vec<(StoreKey, Vec<String>)> = futures_util::stream::iter(stores)
+            .map(|k| async move {
+                let ids = match k.open(OpenMode::ReadOnly).await {
+                    Ok(store) => store.list_ids().await.unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                };
+                (k, ids)
+            })
+            .buffer_unordered(FAN_IN_OPEN_CONCURRENCY)
+            .collect()
+            .await;
         let mut ids = BTreeMap::new();
         for (k, list) in lists {
             for id in list {
@@ -523,6 +593,7 @@ impl NetworkState {
         Ok(IdMap {
             ids,
             built_at: Some(Instant::now()),
+            during_build: None,
         })
     }
 }
@@ -571,11 +642,23 @@ impl EngramDbServer {
     }
 
     /// The session this call belongs to: the one the request named in a
-    /// header, else this server's own.
-    pub(super) fn call_session_id(&self) -> String {
-        RequestScope::current()
-            .and_then(|r| r.session_id.clone())
-            .unwrap_or_else(|| self.session_id.clone())
+    /// header, else this server's own. `None` on the network server when the
+    /// request names none: rmcp builds a server per 2026-07-28 request, so
+    /// "this server's own" would be a new session on every call, and each
+    /// call would count as another session for promotion.
+    pub(super) fn call_session(&self) -> Option<String> {
+        if let Some(id) = RequestScope::current().and_then(|r| r.session_id.clone()) {
+            return Some(id);
+        }
+        self.network.is_none().then(|| self.session_id.clone())
+    }
+
+    /// [`call_session`](Self::call_session) for tool-call statistics, which
+    /// need some id: a sessionless network call counts under
+    /// [`NETWORK_SESSION`].
+    pub(super) fn stats_session(&self) -> String {
+        self.call_session()
+            .unwrap_or_else(|| NETWORK_SESSION.to_string())
     }
 }
 
@@ -588,7 +671,8 @@ pub(super) struct AllStoresQuery {
     pub(super) owners: HashMap<String, ops::usage::StoreRef>,
     /// Every result's store, as a client names it (`StoreKey::spec`).
     pub(super) store_of: HashMap<String, String>,
-    /// Stores searched, including the global store.
+    /// Stores searched, including the global store (not those that would
+    /// not open, which are in `unreadable`).
     pub(super) searched: usize,
     /// Stores left out by `[server] fan_in_max_stores`.
     pub(super) skipped: usize,
@@ -623,7 +707,6 @@ impl EngramDbServer {
             .into_iter()
             .filter(|k| *k != StoreKey::Global)
             .collect();
-        let searched = extras.len() + 1;
         let mut spec_of_store: HashMap<String, String> =
             extras.iter().map(|k| (store_id(k), k.spec())).collect();
         spec_of_store.insert(store_id(&StoreKey::Global), StoreKey::Global.spec());
@@ -634,23 +717,28 @@ impl EngramDbServer {
         // fold the same way on every call. Built here, not in the closure:
         // a closure that borrows `self` into its future fails the tool
         // future's higher-ranked `Send` check.
-        let engines: Vec<(String, RetrievalEngine)> = futures_util::stream::iter(extras.clone())
-            .map(|k: StoreKey| {
-                let once = once.clone();
-                async move { (k.spec(), self.fan_in_engine(&k, &once).await) }
-            })
-            .buffered(FAN_IN_OPEN_CONCURRENCY)
-            .filter_map(|(label, built)| async move {
-                match built {
-                    Ok(e) => Some((label, e)),
-                    Err(e) => {
-                        tracing::warn!(store = %label, "fan-in: store skipped: {e}");
-                        None
-                    }
+        let built: Vec<(String, Result<RetrievalEngine, String>)> =
+            futures_util::stream::iter(extras.clone())
+                .map(|k: StoreKey| {
+                    let once = once.clone();
+                    async move { (k.spec(), self.fan_in_engine(&k, &once).await) }
+                })
+                .buffered(FAN_IN_OPEN_CONCURRENCY)
+                .collect()
+                .await;
+        // A store that will not open is reported, not silently left out.
+        let mut unopened = Vec::new();
+        let mut engines: Vec<(String, RetrievalEngine)> = Vec::with_capacity(built.len());
+        for (label, result) in built {
+            match result {
+                Ok(e) => engines.push((label, e)),
+                Err(e) => {
+                    tracing::warn!(store = %label, "fan-in: store not opened: {e}");
+                    unopened.push(label);
                 }
-            })
-            .collect()
-            .await;
+            }
+        }
+        let searched = engines.len() + 1;
         let outcome = ops::query_memories_with_extra_stores(
             &engine,
             query,
@@ -680,9 +768,9 @@ impl EngramDbServer {
             result: outcome.result,
             owners: outcome.owners,
             store_of,
-            searched,
+            searched: searched.saturating_sub(outcome.unreadable.len()),
             skipped,
-            unreadable: outcome.unreadable,
+            unreadable: unopened.into_iter().chain(outcome.unreadable).collect(),
         })
     }
 
@@ -695,8 +783,17 @@ impl EngramDbServer {
         key: &StoreKey,
         once: &EmbedOnce,
     ) -> Result<RetrievalEngine, String> {
+        // Only the global store opens writable (it is created on first use).
+        // The others were opened writable (and migrated) at start; a read
+        // here skips the migration check and the directory mode fix-up that
+        // a writable open makes, once per store per query.
+        let mode = if *key == StoreKey::Global {
+            OpenMode::ReadWrite
+        } else {
+            OpenMode::ReadOnly
+        };
         let store = key
-            .open(OpenMode::ReadWrite)
+            .open(mode)
             .await
             .map_err(|e| error_response(ErrorCode::StoreNotInitialized, &e.to_string()))?;
         let config_path =

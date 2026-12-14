@@ -405,3 +405,96 @@ async fn a_maintenance_tick_runs_each_store_once_per_interval() {
     assert!(second.full.is_empty(), "{second:?}");
     assert!(!second.registry);
 }
+
+/// A memory this server just created is found by `get` on `/mcp` at once,
+/// even right after a miss rebuilt the id map (which a rebuild throttle
+/// would otherwise answer with "not found" for 2 s).
+#[tokio::test]
+async fn get_finds_a_fresh_create_right_after_a_miss() {
+    let f = fixture().await;
+    let c = client(f.port, "/mcp", discover()).await;
+    let miss = call(&c, "get", json!({ "id": "0000000000000000" })).await;
+    assert!(miss.is_err(), "{miss:?}");
+
+    let id = create(&c, "Fresh memory in alpha", Some("alpha")).await;
+    let got = call(&c, "get", json!({ "id": id })).await.expect("get");
+    assert_eq!(got["store"], json!(f.project_id), "{got}");
+}
+
+/// Without a session header a network call has no session: `task_current`
+/// refuses it instead of keeping a task under a session id that only this
+/// one request would ever use. With the header it works.
+#[tokio::test]
+async fn task_current_needs_a_session_on_the_network_server() {
+    let f = fixture().await;
+    let c = client(f.port, "/mcp/p/alpha", discover()).await;
+    let refused = call(&c, "task_current", json!({ "task": "phase-2" })).await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("X-EngramDB-Session")),
+        "{refused:?}"
+    );
+
+    let mut headers = std::collections::HashMap::new();
+    headers.insert(
+        axum::http::HeaderName::from_static("x-engramdb-session"),
+        axum::http::HeaderValue::from_static("session-a"),
+    );
+    let config = StreamableHttpClientTransportConfig::with_uri(format!(
+        "http://127.0.0.1:{}/mcp/p/alpha",
+        f.port
+    ))
+    .custom_headers(headers);
+    let transport = StreamableHttpClientTransport::with_client(http(), config);
+    let c = ().serve_with_lifecycle(transport, discover()).await.unwrap();
+    let set = call(&c, "task_current", json!({ "task": "phase-2" }))
+        .await
+        .expect("task_current with a session");
+    assert_eq!(set["session_id"], "session-a", "{set}");
+    let read = call(&c, "task_current", json!({})).await.unwrap();
+    assert_eq!(read["task"], "phase-2", "{read}");
+}
+
+/// A link's `store` takes the same project names as `project`: a directory
+/// name resolves, a path is refused before anything is written.
+#[tokio::test]
+async fn a_link_store_is_resolved_like_a_project() {
+    let f = fixture().await;
+    let c = client(f.port, "/mcp", legacy()).await;
+    let target = create(&c, "Link target in alpha", Some("alpha")).await;
+    let out = call(
+        &c,
+        "create",
+        json!({
+            "type": "decision",
+            "summary": "Global memory that relates to alpha",
+            "content": "Global memory that relates to alpha.",
+            "title_strategy": "keyword",
+            "links": [{ "to": target, "kind": "related_to", "store": "alpha" }],
+        }),
+    )
+    .await
+    .expect("create with a named link store");
+    assert!(
+        out.get("link_errors")
+            .is_none_or(|e| e.as_array().is_some_and(|a| a.is_empty())),
+        "{out}"
+    );
+
+    let refused = call(
+        &c,
+        "create",
+        json!({
+            "type": "decision",
+            "summary": "Path link",
+            "content": "Path link.",
+            "links": [{ "to": target, "kind": "related_to", "store": "/srv/alpha" }],
+        }),
+    )
+    .await;
+    assert!(
+        refused.as_ref().is_err_and(|e| e.contains("is a path")),
+        "{refused:?}"
+    );
+}

@@ -221,6 +221,9 @@ fn json_response(status: StatusCode, body: serde_json::Value) -> Response {
 /// `/readyz` can say when that is done. Stores open one at a time: a
 /// migration rewrites a table, and the server is not ready until all are
 /// done anyway.
+/// How long readiness waits for one store to open (and migrate) at start.
+const READY_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
+
 fn spawn_readiness(
     state: Arc<NetworkState>,
     tx: tokio::sync::watch::Sender<Readiness>,
@@ -237,9 +240,30 @@ fn spawn_readiness(
         let _ = tx.send(Readiness::Starting { done: 0, total });
         let mut failed = Vec::new();
         for (i, key) in stores.iter().enumerate() {
-            if let Err(e) = key.open(OpenMode::ReadWrite).await {
-                tracing::warn!("engramdb server: store {} did not open: {e}", key.spec());
-                failed.push(key.spec());
+            // Its own task, so a store on a stalled mount cannot hold the
+            // server at "starting" forever: after READY_OPEN_TIMEOUT it counts
+            // as failed and the next store goes on. The open itself is left
+            // running, never cancelled, because it may be inside a migration.
+            let k = key.clone();
+            let open = tokio::spawn(async move { k.open(OpenMode::ReadWrite).await.map(drop) });
+            match tokio::time::timeout(READY_OPEN_TIMEOUT, open).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => {
+                    tracing::warn!("engramdb server: store {} did not open: {e}", key.spec());
+                    failed.push(key.spec());
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!("engramdb server: store {} did not open: {e}", key.spec());
+                    failed.push(key.spec());
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "engramdb server: store {} did not open within {}s; counted as failed",
+                        key.spec(),
+                        READY_OPEN_TIMEOUT.as_secs()
+                    );
+                    failed.push(key.spec());
+                }
             }
             let _ = tx.send(Readiness::Starting { done: i + 1, total });
         }

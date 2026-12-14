@@ -69,10 +69,11 @@ or config value stops the server at start instead of falling back to a
 default. A network-server flag that this release does not read yet prints a
 warning.
 
-At `/mcp`, a tool call with no `project` uses the global store; at
-`/mcp/p/<project>` it uses that project. A project is named by its id, git
-remote URL or directory name, never by a path. `query` with `all_projects`
-searches every store and names each result's `store`. `GET /healthz` and
+At `/mcp`, a write with no `project` goes to the global store, and `query`
+or `get` with no `project` reads every store (each result names its
+`store`). At `/mcp/p/<project>`, a call with no `project` uses that project.
+A project is named by its id, git remote URL or directory name, never by a
+path. `GET /healthz` and
 `GET /readyz` report the process and the opening of the stores at start. The
 server loads the models once, embeds at most `server.max_concurrent_ingests`
 memories at a time, and runs every store's housekeeping on a timer.
