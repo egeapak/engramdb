@@ -1,0 +1,3 @@
+# The system user the EngramDB server runs as (systemd-sysusers format).
+# Install as /usr/lib/sysusers.d/engramdb.conf and run `systemd-sysusers`.
+u engramdb - "EngramDB memory server" /var/lib/engramdb

@@ -265,6 +265,44 @@ pub(crate) async fn run_daemon_with_cache(
     cache: ProviderCache,
     hooks: Option<Arc<dyn HookExecutor>>,
 ) -> anyhow::Result<()> {
+    run_daemon_inner(socket, options, cache, hooks, None).await
+}
+
+/// Serve the daemon socket from another process that hosts its own models:
+/// the network server with `[server] local_daemon`, so CLI runs and hooks on
+/// that host share the server's models instead of spawning a daemon of
+/// their own.
+///
+/// Differences from a spawned daemon: the models come from `cache` (the
+/// host's), and the host's own sweeper unloads them, so this starts none;
+/// it never exits on idle; it stops when `stop` turns `true` (and, like any
+/// daemon, on a client's `Shutdown`, after which the host keeps running and
+/// the next client spawns a daemon of its own). It runs no sync loop.
+///
+/// Returns `Ok(())` without serving when another daemon already answers on
+/// `socket`: that daemon keeps serving.
+pub async fn serve_socket_for(
+    socket: PathBuf,
+    cache: ProviderCache,
+    hooks: Option<Arc<dyn HookExecutor>>,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let options = DaemonOptions {
+        idle_timeout: Duration::MAX,
+        bundle_idle_timeout: Duration::MAX,
+        sync_loop: false,
+    };
+    run_daemon_inner(socket, options, cache, hooks, Some(stop)).await
+}
+
+async fn run_daemon_inner(
+    socket: PathBuf,
+    options: DaemonOptions,
+    cache: ProviderCache,
+    hooks: Option<Arc<dyn HookExecutor>>,
+    host_stop: Option<tokio::sync::watch::Receiver<bool>>,
+) -> anyhow::Result<()> {
+    let embedded = host_stop.is_some();
     let DaemonOptions {
         idle_timeout,
         bundle_idle_timeout,
@@ -280,7 +318,16 @@ pub(crate) async fn run_daemon_with_cache(
             // Benign and expected: a live daemon answered on the socket, so
             // this process loses the race and exits. Stays at debug — several
             // of these happen per session under normal concurrency.
-            tracing::debug!("another engramdb daemon already owns {socket:?}; exiting");
+            if embedded {
+                tracing::warn!(
+                    "another engramdb daemon already serves {}; it keeps serving, and the \
+                     server does not share its models through the socket. Stop it \
+                     (`engramdb daemon stop`) and restart the server to share them.",
+                    socket.display()
+                );
+            } else {
+                tracing::debug!("another engramdb daemon already owns {socket:?}; exiting");
+            }
             return Ok(());
         }
         Err(e) => {
@@ -341,8 +388,34 @@ pub(crate) async fn run_daemon_with_cache(
 
     // Model sweeper: unload models nobody used or leased for
     // `bundle_idle_timeout`, shrink shared pools whose largest request went
-    // away, then give the freed memory back to the OS.
-    spawn_model_sweeper(ctx.cache.clone(), bundle_idle_timeout, shutdown_rx.clone());
+    // away, then give the freed memory back to the OS. A host that serves
+    // the socket for its own cache runs its own sweeper.
+    if !embedded {
+        spawn_model_sweeper(ctx.cache.clone(), bundle_idle_timeout, shutdown_rx.clone());
+    }
+
+    // The host's stop ends this daemon too.
+    if let Some(mut stop) = host_stop {
+        let ctx = Arc::clone(&ctx);
+        let mut shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                if *stop.borrow() {
+                    ctx.request_shutdown();
+                    return;
+                }
+                tokio::select! {
+                    changed = stop.changed() => {
+                        if changed.is_err() {
+                            ctx.request_shutdown();
+                            return;
+                        }
+                    }
+                    _ = shutdown.changed() => return,
+                }
+            }
+        });
+    }
 
     // The device sync loop: idle until `[remote] url` is set.
     if sync_loop {
@@ -364,8 +437,9 @@ pub(crate) async fn run_daemon_with_cache(
     // Idle watchdog: persist a final snapshot, then signal shutdown (which
     // makes `run_daemon` return, and the daemon binary exit — leaving the
     // socket for the next daemon to reclaim) once nothing has used us for
-    // `idle_timeout` and no connection is in flight.
-    {
+    // `idle_timeout` and no connection is in flight. A daemon a host serves
+    // lives as long as the host.
+    if !embedded {
         let ctx = Arc::clone(&ctx);
         let active = Arc::clone(&active);
         let mut shutdown = shutdown_rx.clone();

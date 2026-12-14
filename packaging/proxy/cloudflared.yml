@@ -1,0 +1,23 @@
+# Cloudflare Tunnel in front of the EngramDB server, with Cloudflare Access
+# doing the authentication. See packaging/proxy/README.md for the steps.
+#
+#   cloudflared tunnel --config packaging/proxy/cloudflared.yml run
+#
+# The server listens on loopback (ENGRAMDB_SERVER_LISTEN=127.0.0.1:7443), so
+# only the tunnel reaches it.
+tunnel: engramdb                      # the tunnel's name or id
+credentials-file: /etc/cloudflared/engramdb.json
+
+ingress:
+  - hostname: memory.example.com
+    service: http://127.0.0.1:7443
+    originRequest:
+      # Keep the public Host header and list it on the server:
+      #   ENGRAMDB_SERVER_ALLOWED_HOSTS=memory.example.com
+      # Or rewrite it to the address cloudflared connects to and list nothing:
+      # httpHostHeader: 127.0.0.1:7443
+  # The dashboard, if you run it (`engramdb dashboard --no-open
+  # --public-origin https://dash.example.com`). It has its own sign-in token.
+  # - hostname: dash.example.com
+  #   service: http://127.0.0.1:7341
+  - service: http_status:404

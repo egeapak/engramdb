@@ -114,6 +114,31 @@ pub async fn archive_session_end(
         }
     }
 
+    let Some(scope) = scope else {
+        tracing::warn!(
+            "SessionEnd archive: skipping the retention sweep — the project scope did not \
+             resolve, so pinned transcript copies cannot be identified"
+        );
+        return;
+    };
+    sweep_transcript_copies(&scope, &config, "SessionEnd archive").await;
+}
+
+/// The retention sweep of one root project's transcript copies, under its
+/// `[harvest] archive_retention_days` / `archive_max_bytes`. Copies a memory
+/// cites as evidence are exempt; evicted copies are cleared from the ledger.
+///
+/// Best-effort: every failure is logged (prefixed with `label`) and
+/// swallowed. When the pins cannot be enumerated, nothing is evicted. Used by
+/// SessionEnd and by the network server's maintenance pass (with
+/// `[server] keep_all_transcripts = false`).
+pub async fn sweep_transcript_copies(
+    scope: &crate::ops::harvest::SessionScope,
+    config: &crate::types::EngramConfig,
+    label: &str,
+) {
+    let project_id = &scope.root_project_id;
+    let ledger_dir = &scope.root_dir;
     // Which copies are cited as a memory's evidence, and so exempt. Unlike
     // everything else on this path a failure here is **not** shrugged off into
     // a default: an empty pin set is indistinguishable from "no memory cites
@@ -121,31 +146,19 @@ pub async fn archive_session_end(
     // the one surviving copy behind a harvested memory. Unknown pins therefore
     // mean no eviction this run; the next `harvest ledger prune` or the next
     // session end reclaims the bytes once the stores are readable again.
-    let pinned = match &scope {
-        Some(scope) => match crate::ops::evidence_links(scope).await {
-            Ok(links) => Some(links.pinned_sessions()),
-            Err(e) => {
-                tracing::warn!(
-                    "SessionEnd archive: skipping the retention sweep — could not determine \
-                     which transcript copies memories still cite ({e})"
-                );
-                None
-            }
-        },
-        None => {
+    let pinned = match crate::ops::evidence_links(scope).await {
+        Ok(links) => links.pinned_sessions(),
+        Err(e) => {
             tracing::warn!(
-                "SessionEnd archive: skipping the retention sweep — the project scope did not \
-                 resolve, so pinned transcript copies cannot be identified"
+                "{label}: skipping the retention sweep — could not determine \
+                 which transcript copies memories still cite ({e})"
             );
-            None
+            return;
         }
     };
-    let Some(pinned) = pinned else { return };
 
-    // Always: session end is the only moment this reliably runs, so an
-    // oversized transcript must not also cost the retention sweep.
     match crate::storage::transcript_archive::prune_archives(
-        &project_id,
+        project_id,
         config.harvest.archive_retention_days,
         config.harvest.archive_max_bytes,
         false,
@@ -165,20 +178,18 @@ pub async fn archive_session_end(
                     .map(|(session, error)| format!("{session} ({error})"))
                     .collect();
                 tracing::warn!(
-                    "SessionEnd archive: could not remove {} transcript copy(ies), kept: {}",
+                    "{label}: could not remove {} transcript copy(ies), kept: {}",
                     outcome.failed.len(),
                     names.join(", ")
                 );
             }
             if let Err(e) =
-                crate::storage::harvest_state::clear_archive_refs(&ledger_dir, &outcome.removed)
+                crate::storage::harvest_state::clear_archive_refs(ledger_dir, &outcome.removed)
             {
-                tracing::debug!(
-                    "SessionEnd archive: clearing evicted refs failed (non-fatal): {e}"
-                );
+                tracing::debug!("{label}: clearing evicted refs failed (non-fatal): {e}");
             }
         }
-        Err(e) => tracing::debug!("SessionEnd archive: prune failed (non-fatal): {e}"),
+        Err(e) => tracing::debug!("{label}: prune failed (non-fatal): {e}"),
     }
 }
 

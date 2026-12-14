@@ -49,7 +49,7 @@ pub use resolve::{
     resolve_daemon_providers, resolve_providers, resolve_providers_with, sweep_in_process_models,
     DaemonCell, DaemonPolicy, InProcessFallback,
 };
-pub use server::{run_daemon, run_daemon_with_hooks};
+pub use server::{run_daemon, run_daemon_with_hooks, serve_socket_for};
 
 // The daemon tests drive the transport through the cross-platform `transport`
 // seam, so they build and run on both Unix (domain sockets) and Windows (named

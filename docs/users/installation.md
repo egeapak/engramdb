@@ -57,6 +57,29 @@ brew install egeapak/tap/engramdb     # macOS / Linuxbrew
 There is no published Scoop package yet. On Windows, use a release archive or
 `cargo install`.
 
+### From a release archive
+
+Each [GitHub release](https://github.com/egeapak/engramdb/releases) has one
+archive per platform, each holding the `engramdb` binary only:
+
+| Platform | Archive |
+|---|---|
+| macOS, Apple Silicon | `engramdb-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `engramdb-x86_64-apple-darwin.tar.gz` |
+| Linux, x86-64 (glibc 2.39 or later) | `engramdb-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux, ARM64 (glibc 2.39 or later) | `engramdb-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows, x86-64 | `engramdb-x86_64-pc-windows-msvc.zip` |
+
+Each archive has a `.sha256` file beside it. To check that an archive was
+built by the release workflow, run
+`gh attestation verify <archive> --repo egeapak/engramdb`.
+
+### Docker (the network server)
+
+A container image of the network server (`engramdb serve --listen`) is
+published for amd64 and arm64 as `ghcr.io/egeapak/engramdb`. See
+[Running a server](./server.md).
+
 ### Build from a local checkout
 
 ```bash

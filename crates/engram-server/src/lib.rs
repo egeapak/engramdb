@@ -47,6 +47,16 @@ pub struct ServerOptions {
     pub max_body_bytes: usize,
     /// Largest sync push body, in bytes.
     pub max_sync_body_bytes: usize,
+    /// Largest transcript blob upload (`PUT /sync/v1/blobs/…`), in bytes.
+    pub max_blob_bytes: usize,
+    /// Keep every transcript copy (`[server] keep_all_transcripts`). When
+    /// off, each project's maintenance pass runs its `[harvest]` retention
+    /// sweep.
+    pub keep_all_transcripts: bool,
+    /// Also serve the daemon socket from this process
+    /// (`[server] local_daemon`), so CLI runs and hooks on this host use the
+    /// server's models.
+    pub local_daemon: Option<LocalDaemon>,
     /// The op log settings (`[sync] segment_bytes`, `keep_ops_days`).
     pub sync: engramdb::types::SyncConfig,
     /// How long a legacy (pre-2026-07-28) MCP session may stay idle.
@@ -74,6 +84,12 @@ impl ServerOptions {
             allowed_origins: s.allowed_origins.clone(),
             max_body_bytes: usize::try_from(s.max_body_bytes).unwrap_or(usize::MAX),
             max_sync_body_bytes: usize::try_from(s.max_sync_body_bytes).unwrap_or(usize::MAX),
+            max_blob_bytes: usize::try_from(s.max_blob_bytes).unwrap_or(usize::MAX),
+            keep_all_transcripts: s.keep_all_transcripts,
+            local_daemon: s.local_daemon.then(|| LocalDaemon {
+                socket: engramdb::daemon::resolve_socket(None, &config.daemon),
+                hooks: None,
+            }),
             sync: config.sync.clone(),
             session_keep_alive: Duration::from_secs(s.mcp_session_keep_alive_secs),
             fan_in_max_stores: s.fan_in_max_stores,
@@ -81,6 +97,26 @@ impl ServerOptions {
             model_idle: Duration::from_secs(config.daemon.idle_timeout_secs),
             maintenance: true,
         }
+    }
+}
+
+/// The daemon socket the server also serves (`[server] local_daemon`).
+#[derive(Clone)]
+pub struct LocalDaemon {
+    /// The socket path, resolved like every daemon client resolves it.
+    pub socket: std::path::PathBuf,
+    /// Runs hooks for clients on this host. The CLI crate implements it;
+    /// without it, hooks run in their own process and only models are
+    /// shared.
+    pub hooks: Option<Arc<dyn engramdb::daemon::HookExecutor>>,
+}
+
+impl std::fmt::Debug for LocalDaemon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalDaemon")
+            .field("socket", &self.socket)
+            .field("hooks", &self.hooks.is_some())
+            .finish()
     }
 }
 
@@ -319,6 +355,7 @@ pub struct Server {
 impl Server {
     /// Build the server over the global registry.
     pub async fn build(options: ServerOptions) -> anyhow::Result<Self> {
+        warn_on_network_filesystem();
         let registry: Arc<dyn RegistryBackend> = Arc::new(
             FileRegistry::global()
                 .map_err(|e| anyhow::anyhow!("Failed to initialize registry: {e}"))?,
@@ -376,8 +413,24 @@ impl Server {
                 state.clone(),
                 provider_cache.clone(),
                 Some(hub.clone()),
+                !options.keep_all_transcripts,
                 stop_rx.clone(),
             ));
+        }
+        if let Some(local) = options.local_daemon.clone() {
+            let cache = provider_cache.clone();
+            let stop = stop_rx.clone();
+            background.push(tokio::spawn(async move {
+                tracing::info!(
+                    "EngramDB: also serving the daemon socket {}",
+                    local.socket.display()
+                );
+                if let Err(e) =
+                    engramdb::daemon::serve_socket_for(local.socket, cache, local.hooks, stop).await
+                {
+                    tracing::warn!("EngramDB: the daemon socket is not served: {e}");
+                }
+            }));
         }
 
         let mut config = engram_mcp::server::http_server_config()
@@ -415,7 +468,11 @@ impl Server {
             .route("/healthz", axum::routing::get(healthz))
             .route("/readyz", axum::routing::get(readyz))
             .with_state(app.clone())
-            .merge(sync::router(hub, options.max_sync_body_bytes))
+            .merge(sync::router(
+                hub,
+                options.max_sync_body_bytes,
+                options.max_blob_bytes,
+            ))
             .route_layer(axum::middleware::from_fn_with_state(app, guard_layer));
         let router = plain.nest_service("/mcp", service);
 
@@ -543,6 +600,23 @@ impl Server {
         if let Some(h) = self.flush {
             let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
         }
+    }
+}
+
+/// Warn when the data directory is on a network filesystem. The write lock
+/// (`flock`), the op log (fsync, rename) and the atomic file writes need a
+/// local one. A warning, not a refusal: the user owns the machine.
+fn warn_on_network_filesystem() {
+    let Ok(dir) = engramdb::storage::paths::global_data_dir() else {
+        return;
+    };
+    if let Some(kind) = engramdb::storage::volume::network_filesystem(&dir) {
+        tracing::warn!(
+            "EngramDB: the data directory {} is on a network filesystem ({kind}). \
+             Locks, the op log and atomic writes need a local filesystem; \
+             move it (ENGRAMDB_DATA_DIR) to a local disk.",
+            dir.display()
+        );
     }
 }
 

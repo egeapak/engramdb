@@ -311,12 +311,13 @@ fn serve_listen_malformed_ipv6_fails() {
 
 /// `--listen` and stdio are exclusive: clap refuses the pair with exit 2.
 #[test]
-fn serve_listen_warns_about_unused_server_flags() {
+fn serve_listen_takes_every_server_flag() {
     let f = Fixture::new();
     f.init();
-    // No address, so the command stops after the warning.
+    // Every network-server flag takes effect: no "no effect yet" warning.
+    // No address, so the command stops before it binds.
     insta::assert_snapshot!(
-        "serve_listen_warns_about_unused_server_flags",
+        "serve_listen_takes_every_server_flag",
         f.run(&[
             "serve",
             "--listen",

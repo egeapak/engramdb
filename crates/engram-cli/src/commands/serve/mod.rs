@@ -13,22 +13,6 @@ use std::path::Path;
 /// The port `--transport sse` used when `--port` was not given.
 const SSE_DEFAULT_PORT: u16 = 3100;
 
-/// The network-server flags this release reads. `--listen` warns about any
-/// other given flag rather than accepting it in silence.
-const USED_SERVER_FLAGS: &[&str] = &[
-    "--default-port",
-    "--allowed-host",
-    "--allowed-origin",
-    "--max-body-bytes",
-    "--max-sync-body-bytes",
-    "--mcp-session-keep-alive-secs",
-    "--max-concurrent-ingests",
-    "--fan-in-max-stores",
-    "--allow-cross-project-writes",
-    "--allow-all-projects-harvest",
-    "--allow-custom-model-repos",
-];
-
 /// How `serve` was asked to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServeMode {
@@ -125,17 +109,6 @@ pub async fn run_serve(
             // > default).
             let flag_listen = (!flag.is_empty()).then(|| flag.clone());
             let config = crate::server_args::enter_server_mode(server_args, flag_listen).await?;
-            let unused = server_args
-                .given()
-                .into_iter()
-                .filter(|f| !USED_SERVER_FLAGS.contains(f))
-                .collect::<Vec<_>>();
-            if !unused.is_empty() {
-                formatter.print_warning(&format!(
-                    "{} have no effect yet: this release does not use them",
-                    unused.join(", ")
-                ));
-            }
             let entries = listen::choose_entries(flag, config.server.listen.clone())?;
             (Some(config), entries)
         }
@@ -174,7 +147,18 @@ pub async fn run_serve(
     };
     match global {
         Some(global) => {
-            let options = engram_server::ServerOptions::from_config(&global, allowed_hosts);
+            let mut options = engram_server::ServerOptions::from_config(&global, allowed_hosts);
+            if let Some(local) = options.local_daemon.as_mut() {
+                // Hooks need the registry; without it the socket still
+                // shares the models, and hooks run in their own process.
+                local.hooks = match crate::commands::hook::DaemonHookExecutor::new() {
+                    Ok(h) => Some(std::sync::Arc::new(h) as _),
+                    Err(e) => {
+                        tracing::warn!("serve: the daemon socket serves no hooks: {e}");
+                        None
+                    }
+                };
+            }
             engram_server::run(listeners, options, on_ready).await
         }
         None => {
