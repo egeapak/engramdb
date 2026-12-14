@@ -28,6 +28,7 @@ pub mod staleness;
 mod state_file;
 pub mod store;
 pub mod store_target;
+pub mod summary_sync;
 pub mod task_state;
 pub mod telemetry;
 #[cfg(any(test, feature = "test-support"))]

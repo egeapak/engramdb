@@ -353,7 +353,8 @@ async fn run_archive_reindex(
     let mut summary_errors: Vec<String> = Vec::new();
     for (session_id, summary) in &carried_summaries {
         if let Err(e) =
-            engramdb::ops::set_conversation_summary(&index, &engine, session_id, summary).await
+            engramdb::ops::harvest_index::reattach_summary(&index, &engine, session_id, summary)
+                .await
         {
             summary_errors.push(format!("{session_id}: {e:#}"));
         }

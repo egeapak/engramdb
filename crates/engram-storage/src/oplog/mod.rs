@@ -88,7 +88,9 @@ mod state;
 mod tests;
 
 pub use cache::FoldCache;
-pub use state::{ChallengeState, LinkState, Lww, MemoryState, OrElem, Proposal, StoreState};
+pub use state::{
+    ChallengeState, LinkState, Lww, MemoryState, OrElem, Proposal, RecordState, StoreState,
+};
 
 use crate::error::{Result, StorageError};
 use crate::paths;

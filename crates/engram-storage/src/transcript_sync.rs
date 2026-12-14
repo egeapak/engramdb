@@ -122,23 +122,64 @@ fn append(project_id: &str, session_id: &str, body: OpBody) {
     if !crate::transcripts::is_valid_session_id(session_id) {
         return;
     }
+    append_record(project_id, vec![body], "transcript copy", |g| {
+        g.sync.transcripts
+    });
+}
+
+/// Append record ops to `project_id`'s op log when sync is on for it
+/// (always on a server) and `kind_on` says their kind replicates. Each
+/// record is stamped here, after every stamp the fold holds for its key.
+/// Best-effort: failures are warned, naming `what`.
+pub(crate) fn append_record(
+    project_id: &str,
+    bodies: Vec<OpBody>,
+    what: &str,
+    kind_on: impl Fn(&engram_types::GlobalConfig) -> bool,
+) {
+    if bodies.is_empty() {
+        return;
+    }
     let global = crate::config::load_global_config_or_default_sync();
     let server = crate::config::security_profile() == engram_types::SecurityProfile::Server;
-    if !global.sync.transcripts || (!server && !global.sync.is_enabled(&global.remote)) {
+    if !kind_on(&global) || (!server && !global.sync.is_enabled(&global.remote)) {
         return;
     }
     match crate::store::sync::open_for(project_id, &global) {
         Ok(Some(sync)) => {
-            if let Err(e) = sync.log().append_local(vec![body]) {
+            // A record must sort after every stamp the fold already holds
+            // for its key (received from a device whose clock runs ahead),
+            // or the newer write loses everywhere: observe them, then stamp.
+            let mut bodies = bodies;
+            let seen = sync.with_fold(|c| {
+                let records = &c.state().records;
+                Ok(bodies
+                    .iter()
+                    .filter_map(|b| match b {
+                        OpBody::Record { ns, key, .. } => records.get(ns)?.get(key),
+                        _ => None,
+                    })
+                    .flat_map(|r| r.removed.into_iter().chain(r.fields.values().map(|f| f.at)))
+                    .max())
+            });
+            match seen {
+                Ok(Some(max)) => crate::harvest_state::observe_hlc(&max),
+                Ok(None) => {}
+                Err(e) => tracing::warn!("{what}: the op log's fold did not answer ({e})"),
+            }
+            for b in &mut bodies {
+                if let OpBody::Record { at, .. } = b {
+                    *at = crate::harvest_state::next_hlc();
+                }
+            }
+            if let Err(e) = sync.log().append_local(bodies) {
                 tracing::warn!(
-                    "transcript copy: the op log refused the record ({e}); it stays on this device"
+                    "{what}: the op log refused the record ({e}); it stays on this device"
                 );
             }
         }
         Ok(None) => {}
-        Err(e) => tracing::warn!(
-            "transcript copy: the op log did not open ({e}); it stays on this device"
-        ),
+        Err(e) => tracing::warn!("{what}: the op log did not open ({e}); it stays on this device"),
     }
 }
 

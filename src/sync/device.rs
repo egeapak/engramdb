@@ -368,6 +368,7 @@ impl DeviceSync {
         let (outcome, _unacked) = store.rebootstrap_remote(snap.snapshot, snap.seq).await?;
         r.changed += outcome.written.len() + outcome.deleted.len();
         engine.spawn_embed_applied(outcome.written);
+        crate::ops::sync_apply::apply_all_summaries(engine).await;
         let epoch = snap.epoch;
         log.update_cursors(|c| {
             c.pulled_seq = Some(snap.seq);

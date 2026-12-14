@@ -550,7 +550,7 @@ the transcript step of the two-device e2e test.
   install that fails is not retried (the push is numbered, and a retry of
   it applies nothing); an uploaded blob no record names (a push that then
   failed) is never deleted; a removal leaves the server's `conversations`
-  row of the session.
+  row of the session (a summary removal takes it: see below).
 - **A device** fetches a copy it lacks either as the record arrives
   (`[sync] transcripts_fetch = "eager"`) or when a harvest command needs it
   (`lazy`, the default on a device): `harvest::restore_archived_session`
@@ -573,6 +573,69 @@ the transcript step of the two-device e2e test.
     nothing eagerly.
   - Retention (`archive_max_bytes`, `archive_retention_days`) stays local
     cache policy; a fetched copy counts toward it like any other.
+
+## Curated summaries (Phase 3.4)
+
+Code: `engram-storage/src/summary_sync.rs` (the record, `lookup`, `snapshot`),
+`ops::harvest_index::{set_summary, reattach_summary, forget_session,
+apply_replicated_summaries}` and `write_row`'s `reconcile_with_fold`,
+`ops::sync_apply`. Tests: `summary_sync::tests`,
+`harvest_index::tests::setting_clearing_and_forgetting_a_summary_record_ops_when_sync_is_on`,
+`a_replica_follows_the_fold_and_a_later_edit_wins_over_a_clock_ahead`,
+`a_replicated_summary_is_embedded_cleared_and_forgotten_on_the_row`.
+
+- **The record.** A `summary` record op per session in the root project's
+  log, fields `summary` and `summary_updated_at` (`null` when cleared; an
+  empty text reads as a clear). Per field last writer wins by the record's
+  HLC.
+- **Stamps.** Every record (summary, transcript, registry) is stamped in
+  `transcript_sync::append_record`, after the process clock observed every
+  stamp the fold already holds for that key. So an edit made after another
+  device's edit was received wins, even when that device's clock runs
+  ahead (up to the clock's 24-hour observe limit).
+- **Production.** `set_summary` (CLI `harvest summary`, `harvest mark
+  --summary`, MCP `harvest_mark`), a clear included, records the row's new
+  text after the row is written, when it changed, sync is on for the root
+  project and `[sync] summaries` is set. `forget_session` (a full `harvest
+  ledger rm`) records a removal, before it touches the row. `reindex
+  --archive-only` puts carried summaries back through `reattach_summary`,
+  which records nothing and leaves a row that already has a summary alone.
+  Recording runs on the blocking pool.
+- **Apply.** After `ops::sync_apply::apply_remote` (on a device and on the
+  server) and after a device's re-bootstrap, each session named by a
+  received record is brought to what the **fold** says (not the raw op, so
+  an older edit that arrives late changes nothing): a summary is defanged
+  and bounded again, embedded into `summary_vec` and stamped with the
+  writer's `summary_updated_at` (now, when the record has none); a clear or
+  a removal drops text and vector. On a server a removal deletes the row.
+  The digest vector is never touched, and applying writes no op. After the
+  embed, the fold is read again and the row fetched again: when the fold
+  moved on (a local edit, a newer record), the apply gives way, and only the
+  summary fields are written onto the fresh row. The apply runs inline (on
+  a server, inside the push): one embed per received summary with a row.
+- **Rows written later.** Every row an indexing pass writes is reconciled
+  with the fold (read once per pass): it takes the fold's summary when that
+  differs from the one it carried, and on a server a forgotten conversation
+  gets no row (its row is deleted instead).
+- **Plan difference, declared.** §7.3 lists `first_prompt`, `cwd`, the
+  branch and the timestamps in the record too. They are derived from the
+  transcript copy, which replicates on its own, and a replica without the
+  copy has no row to put them in, so they stay out of the record.
+- **Declared gaps.**
+  - An apply that fails (the model did not answer, a width mismatch) is
+    warned; it is tried again by the next record for the session, a
+    re-bootstrap, or the next time the row is written. An unchanged row is
+    not rewritten, so until then the row differs from the fold.
+  - A writer that lands between an apply's second read and its upsert can
+    be overwritten, with the same healing.
+  - Summaries written before this version, or while sync or `[sync]
+    summaries` was off, are not recorded until they are written again; a
+    fold record for the same session wins over such a local summary when
+    the row is next written. Records received while `[sync] summaries` was
+    off are applied by the next record, re-bootstrap or row write.
+  - On a device, a removal clears the summary but keeps the row while the
+    device keeps its copy (a removal does not delete other devices' copies,
+    see "Transcript copies").
 
 ## Telemetry: usage events and hook stats (Phase 3.4)
 

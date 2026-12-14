@@ -23,6 +23,7 @@ use crate::ops::harvest::{self, SessionScope};
 use crate::retrieval::engine::RetrievalEngine;
 use crate::storage::conversation_index::{ConversationHit, ConversationIndex, ConversationRow};
 use crate::storage::harvest_state::{self, HarvestStage};
+use crate::storage::summary_sync;
 use crate::storage::transcripts::{self, SessionSummary};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -346,7 +347,8 @@ async fn index_from_path(
             )
         })?;
 
-    write_row(scope, index, prepared.row, vector).await
+    let fold = fold_summary(&scope.root_project_id, session_id).await;
+    write_row(scope, index, engine, prepared.row, vector, fold.as_ref()).await
 }
 
 /// Parse the transcript, read the existing row, and build everything but the
@@ -426,11 +428,17 @@ and no failed tool calls. There is nothing a search could match."
 async fn write_row(
     scope: &SessionScope,
     index: &ConversationIndex,
+    engine: &RetrievalEngine,
     mut row: ConversationRow,
     vector: Vec<f32>,
+    fold: Option<&summary_sync::Replicated>,
 ) -> Result<IndexAction> {
     let session_id = row.session_id.clone();
     row.digest_vec = vector;
+    if let FoldVerdict::Forgotten = reconcile_with_fold(engine, &mut row, fold).await {
+        index.delete(&session_id).await?;
+        return Ok(IndexAction::Unchanged);
+    }
     index.upsert(&row).await?;
     record_indexed_stage(scope, &session_id);
     Ok(IndexAction::Indexed)
@@ -659,6 +667,20 @@ which sessions still have bytes behind them."
         return Ok(report);
     }
 
+    // The op log's summaries, read once for the pass (§7.3).
+    let pid = scope.root_project_id.clone();
+    let folded = match tokio::task::spawn_blocking(move || summary_sync::snapshot(&pid)).await {
+        Ok(Ok(m)) => m,
+        Ok(Err(e)) => {
+            tracing::warn!("curated summaries: the op log did not answer ({e})");
+            None
+        }
+        Err(e) => {
+            tracing::warn!("curated summaries: the op log did not answer ({e})");
+            None
+        }
+    };
+
     // Phase 3.
     let texts: Vec<&str> = prepared.iter().map(|(_, p)| p.text.as_str()).collect();
     let vectors = engine.embed_texts(&texts).await;
@@ -683,7 +705,8 @@ which sessions still have bytes behind them."
                 }
             },
         };
-        match write_row(scope, index, row.row, vector).await {
+        let fold = folded.as_ref().and_then(|m| m.get(&session_id));
+        match write_row(scope, index, engine, row.row, vector, fold).await {
             Ok(action) => report.record(&session_id, action),
             Err(e) => report.skip(&session_id, e.to_string()),
         }
@@ -705,6 +728,12 @@ which sessions still have bytes behind them."
 /// configured width has no bearing on whether a user may delete their own
 /// conversation.
 pub async fn forget_session(scope: &SessionScope, session_id: &str) -> Result<bool> {
+    // Replicated first: the row may be gone here already (no index, a
+    // failed delete) while another replica still holds it.
+    let (pid, sid) = (scope.root_project_id.clone(), session_id.to_string());
+    tokio::task::spawn_blocking(move || summary_sync::record_removed(&pid, &sid))
+        .await
+        .context("summary record")?;
     let Some(index) = ConversationIndex::open_existing(&scope.root_project_id)
         .await
         .with_context(|| {
@@ -801,11 +830,45 @@ pub async fn reindex_from_copies(
 /// The stored text is bounded to [`harvest::MAX_SUMMARY_CHARS`] and defanged,
 /// so a caller that hands over a megabyte gets the head of it back rather than
 /// a megabyte in every future search response.
+///
+/// With sync on, the new text (or the clear) is recorded as a `summary`
+/// record (§7.3) when it differs from the row's.
 pub async fn set_summary(
     index: &ConversationIndex,
     engine: &RetrievalEngine,
     session_id: &str,
     summary: &str,
+) -> Result<()> {
+    set_summary_with(index, engine, session_id, summary, true).await
+}
+
+/// [`set_summary`] without recording a `summary` record, and only on a row
+/// with no summary: `reindex --archive-only` putting back the summaries it
+/// carried across a table recreate. They were this device's text before the
+/// rebuild; a fresh record would stamp stale text as the newest edit, and a
+/// row that already has one adopted it from the op log's fold.
+pub async fn reattach_summary(
+    index: &ConversationIndex,
+    engine: &RetrievalEngine,
+    session_id: &str,
+    summary: &str,
+) -> Result<()> {
+    if index
+        .fetch(session_id)
+        .await?
+        .is_some_and(|r| r.summary.is_some())
+    {
+        return Ok(());
+    }
+    set_summary_with(index, engine, session_id, summary, false).await
+}
+
+async fn set_summary_with(
+    index: &ConversationIndex,
+    engine: &RetrievalEngine,
+    session_id: &str,
+    summary: &str,
+    record: bool,
 ) -> Result<()> {
     let summary = summary.trim();
     let Some(mut row) = index.fetch(session_id).await? else {
@@ -814,6 +877,7 @@ pub async fn set_summary(
 Run `engramdb harvest index {session_id}` first."
         );
     };
+    let before = row.summary.clone();
     if summary.is_empty() {
         // Clearing is a legitimate operation (a summary written about the
         // wrong session), and it must clear the *vector* too — a stale
@@ -856,7 +920,211 @@ Run `engramdb harvest index {session_id}` first."
         row.summary_vec = Some(vector);
         row.summary_updated_at = Some(Utc::now());
     }
-    index.upsert(&row).await
+    index.upsert(&row).await?;
+    // Replicated after the row is written, like every other write: a
+    // refused upsert records nothing. An unchanged text records nothing
+    // either (a repeated `harvest mark --summary`).
+    if record && row.summary != before {
+        let (pid, sid) = (row.project_id.clone(), session_id.to_string());
+        let (text, at) = (row.summary.clone(), row.summary_updated_at);
+        tokio::task::spawn_blocking(move || summary_sync::record(&pid, &sid, text.as_deref(), at))
+            .await
+            .context("summary record")?;
+    }
+    Ok(())
+}
+
+/// Bring the curated summaries of `sessions` in the root project
+/// `project_id` to what the op log's fold says (§7.3): a received summary
+/// is re-embedded into `summary_vec`, a received clear clears it, and a
+/// forgotten conversation loses its summary (on a server, the whole row).
+/// A session with no row is left to indexing, which reconciles each row it
+/// writes with the fold ([`reconcile_with_fold`]). Writes no op.
+///
+/// Best-effort: a failure is warned, and the fold keeps the summary. It is
+/// tried again when the next record for that session arrives, after a
+/// re-bootstrap, or when the session's row is written again (a changed
+/// transcript, a forced re-index); an unchanged row is not rewritten.
+/// Runs inline in the apply (on a server, inside the push): one embed per
+/// received summary that has a row here, and summaries are written by hand,
+/// so a push carries few.
+pub async fn apply_replicated_summaries(
+    engine: &RetrievalEngine,
+    project_id: &str,
+    sessions: &[String],
+) {
+    if sessions.is_empty() || !ConversationIndex::exists(project_id) {
+        return;
+    }
+    let pid = project_id.to_string();
+    let snapshot = match tokio::task::spawn_blocking(move || summary_sync::snapshot(&pid)).await {
+        Ok(Ok(Some(s))) => s,
+        Ok(Ok(None)) => return,
+        Ok(Err(e)) => {
+            tracing::warn!("curated summaries: the op log did not answer ({e})");
+            return;
+        }
+        Err(e) => {
+            tracing::warn!("curated summaries: the op log did not answer ({e})");
+            return;
+        }
+    };
+    let index = match ConversationIndex::open_existing(project_id).await {
+        Ok(Some(index)) => index,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!("curated summaries: the conversation index did not open ({e})");
+            return;
+        }
+    };
+    let server = is_server();
+    for session_id in sessions {
+        let Some(want) = snapshot.get(session_id) else {
+            continue;
+        };
+        if let Err(e) = apply_summary_to(&index, engine, session_id, want.clone(), server).await {
+            tracing::warn!("curated summaries: session {session_id} not updated ({e})");
+        }
+    }
+}
+
+fn is_server() -> bool {
+    crate::storage::config::security_profile() == engram_types::SecurityProfile::Server
+}
+
+/// The fold's summary of one session, read on the blocking pool.
+async fn fold_summary(project_id: &str, session_id: &str) -> Option<summary_sync::Replicated> {
+    let (pid, sid) = (project_id.to_string(), session_id.to_string());
+    match tokio::task::spawn_blocking(move || summary_sync::lookup(&pid, &sid)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            tracing::warn!("curated summaries: the op log did not answer ({e})");
+            None
+        }
+        Err(e) => {
+            tracing::warn!("curated summaries: the op log did not answer ({e})");
+            None
+        }
+    }
+}
+
+/// Bring one session's row to `want`; a session with no row is left alone.
+///
+/// The embed is slow, and the row can change meanwhile (a local
+/// `set_summary`, an indexing pass): before writing, the fold is read again
+/// and the row fetched again, and when the fold moved on, this apply gives
+/// way (the newer value has its own apply or was written locally). Only the
+/// summary fields are written onto the fresh row. Declared: a writer that
+/// lands between that second read and the upsert can still be overwritten;
+/// the row then differs from the fold until it is written again.
+async fn apply_summary_to(
+    index: &ConversationIndex,
+    engine: &RetrievalEngine,
+    session_id: &str,
+    want: summary_sync::Replicated,
+    server: bool,
+) -> Result<()> {
+    let Some(row) = index.fetch(session_id).await? else {
+        return Ok(());
+    };
+    if matches!(want, summary_sync::Replicated::Removed) && server {
+        index.delete(session_id).await?;
+        return Ok(());
+    }
+    let Some(fields) = summary_fields(engine, &row, &want).await? else {
+        return Ok(());
+    };
+    if fold_summary(&row.project_id, session_id)
+        .await
+        .is_some_and(|now| now != want)
+    {
+        return Ok(());
+    }
+    let Some(mut row) = index.fetch(session_id).await? else {
+        return Ok(());
+    };
+    (row.summary, row.summary_vec, row.summary_updated_at) = fields;
+    index.upsert(&row).await?;
+    Ok(())
+}
+
+/// The summary fields `row` should have under `want`, or `None` when it
+/// already has them. Embeds a summary that differs (the received text is
+/// bounded and defanged again: another replica's binary may be older).
+/// Keeps the writer's `summary_updated_at`; a record without one gets now.
+async fn summary_fields(
+    engine: &RetrievalEngine,
+    row: &ConversationRow,
+    want: &summary_sync::Replicated,
+) -> Result<Option<SummaryFields>> {
+    match want {
+        summary_sync::Replicated::Removed | summary_sync::Replicated::Set { summary: None, .. } => {
+            if row.summary.is_none() && row.summary_vec.is_none() {
+                return Ok(None);
+            }
+            Ok(Some((None, None, None)))
+        }
+        summary_sync::Replicated::Set {
+            summary: Some(summary),
+            updated_at,
+        } => {
+            let clean = harvest::defang_prose(summary);
+            if row.summary.as_deref() == Some(clean.as_str()) && row.summary_vec.is_some() {
+                return Ok(None);
+            }
+            let vector = engine.embed_text_result(&clean).await.map_err(|e| {
+                embedding_failure(
+                    engine,
+                    &format!(
+                        "the summary for session {} cannot be embedded",
+                        row.session_id
+                    ),
+                    e,
+                )
+            })?;
+            Ok(Some((
+                Some(clean),
+                Some(vector),
+                updated_at.or_else(|| Some(Utc::now())),
+            )))
+        }
+    }
+}
+
+type SummaryFields = (Option<String>, Option<Vec<f32>>, Option<DateTime<Utc>>);
+
+/// What [`write_row`] does with the fold's summary of its session.
+enum FoldVerdict {
+    Write,
+    /// On a server, a forgotten conversation gets no row.
+    Forgotten,
+}
+
+/// Bring a row about to be written to the fold's summary of its session
+/// (`fold`; `None` when sync is off or nothing was recorded, and the row
+/// keeps what it carries). A row whose carried summary lost to a later
+/// record, or that has none yet, takes the fold's. Best-effort: a failed
+/// embed is warned and the row keeps what it carried.
+async fn reconcile_with_fold(
+    engine: &RetrievalEngine,
+    row: &mut ConversationRow,
+    fold: Option<&summary_sync::Replicated>,
+) -> FoldVerdict {
+    let Some(want) = fold else {
+        return FoldVerdict::Write;
+    };
+    if matches!(want, summary_sync::Replicated::Removed) && is_server() {
+        return FoldVerdict::Forgotten;
+    }
+    match summary_fields(engine, row, want).await {
+        Ok(Some(fields)) => (row.summary, row.summary_vec, row.summary_updated_at) = fields,
+        Ok(None) => {}
+        Err(e) => tracing::warn!(
+            "curated summaries: the summary received for session {} was not embedded ({e})",
+            row.session_id
+        ),
+    }
+    FoldVerdict::Write
 }
 
 /// Search one project's indexed conversations.
@@ -1715,6 +1983,251 @@ mod tests {
         let row = index.fetch("s1").await.unwrap().unwrap();
         assert!(row.summary.is_none());
         assert!(row.summary_vec.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_replicated_summary_is_embedded_cleared_and_forgotten_on_the_row() {
+        use summary_sync::Replicated;
+        let tmp = TempDir::new().unwrap();
+        let scope = scope_at(tmp.path());
+        let engine = engine_with_embeddings(tmp.path()).await;
+        let index = index_at(tmp.path()).await;
+        let path = write_transcript(tmp.path(), "s1", "protoc question", "answer");
+        index_one(&scope, &index, &engine, "s1", &path, false)
+            .await
+            .unwrap();
+        let digest = index.fetch("s1").await.unwrap().unwrap().digest_vec;
+
+        // A received summary is defanged, embedded and stamped with the
+        // writer's time; the digest vector is untouched.
+        let at = Utc::now() - Duration::hours(1);
+        let set = |s: &str| Replicated::Set {
+            summary: Some(s.into()),
+            updated_at: Some(at),
+        };
+        apply_summary_to(
+            &index,
+            &engine,
+            "s1",
+            set("we fixed\x1b[31m the socket"),
+            false,
+        )
+        .await
+        .unwrap();
+        let row = index.fetch("s1").await.unwrap().unwrap();
+        let text = row.summary.unwrap();
+        assert!(
+            text.contains("the socket") && !text.contains('\x1b'),
+            "{text}"
+        );
+        assert!(row.summary_vec.is_some());
+        assert_eq!(row.summary_updated_at, Some(at));
+        assert_eq!(row.digest_vec, digest);
+
+        // A clear and a device-side removal drop text and vector, keep the row.
+        let cleared = Replicated::Set {
+            summary: None,
+            updated_at: None,
+        };
+        apply_summary_to(&index, &engine, "s1", cleared, false)
+            .await
+            .unwrap();
+        let row = index.fetch("s1").await.unwrap().unwrap();
+        assert!(row.summary.is_none() && row.summary_vec.is_none());
+        apply_summary_to(&index, &engine, "s1", set("again"), false)
+            .await
+            .unwrap();
+        apply_summary_to(&index, &engine, "s1", Replicated::Removed, false)
+            .await
+            .unwrap();
+        let row = index.fetch("s1").await.unwrap().unwrap();
+        assert!(row.summary.is_none() && row.summary_vec.is_none());
+
+        // On a server, a removal takes the row.
+        apply_summary_to(&index, &engine, "s1", Replicated::Removed, true)
+            .await
+            .unwrap();
+        assert!(index.fetch("s1").await.unwrap().is_none());
+        // A session with no row is left alone.
+        apply_summary_to(&index, &engine, "s1", set("no row"), false)
+            .await
+            .unwrap();
+        assert!(index.fetch("s1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn setting_clearing_and_forgetting_a_summary_record_ops_when_sync_is_on() {
+        use summary_sync::Replicated;
+        // A remote URL turns sync on for this test process (nothing is
+        // contacted: recording only appends to the local op log).
+        crate::storage::config::set_sync_flags(
+            engram_types::settings::RemoteOverrides {
+                url: Some("http://127.0.0.1:9".into()),
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        let tmp = TempDir::new().unwrap();
+        let project = "00000000000000d4";
+        let scope = SessionScope {
+            root_project_id: project.into(),
+            root_dir: tmp.path().to_path_buf(),
+            paths: vec![tmp.path().to_path_buf()],
+        };
+        let engine = engine_with_embeddings(tmp.path()).await;
+        let index = index_at(tmp.path()).await;
+        let path = write_transcript(tmp.path(), "s1", "protoc question", "answer");
+        index_one(&scope, &index, &engine, "s1", &path, false)
+            .await
+            .unwrap();
+        let lookup = || summary_sync::lookup(project, "s1").unwrap();
+        assert_eq!(lookup(), None);
+        set_summary(&index, &engine, "s1", "we fixed the socket")
+            .await
+            .unwrap();
+        assert!(matches!(
+            lookup(),
+            Some(Replicated::Set { summary: Some(s), updated_at: Some(_) }) if s == "we fixed the socket"
+        ));
+        set_summary(&index, &engine, "s1", "").await.unwrap();
+        assert!(matches!(
+            lookup(),
+            Some(Replicated::Set { summary: None, .. })
+        ));
+        forget_session(&scope, "s1").await.unwrap();
+        assert_eq!(lookup(), Some(Replicated::Removed));
+    }
+
+    #[tokio::test]
+    async fn a_replica_follows_the_fold_and_a_later_edit_wins_over_a_clock_ahead() {
+        use summary_sync::Replicated;
+        crate::storage::config::set_sync_flags(
+            engram_types::settings::RemoteOverrides {
+                url: Some("http://127.0.0.1:9".into()),
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        let tmp = TempDir::new().unwrap();
+        let project = "00000000000000d5";
+        let scope = SessionScope {
+            root_project_id: project.into(),
+            root_dir: tmp.path().to_path_buf(),
+            paths: vec![tmp.path().to_path_buf()],
+        };
+        let engine = engine_with_embeddings(tmp.path()).await;
+        let index = ConversationIndex::open(project, DIM).await.unwrap();
+        let path = write_transcript(tmp.path(), "s1", "protoc question", "answer");
+        index_one(&scope, &index, &engine, "s1", &path, false)
+            .await
+            .unwrap();
+        let global = crate::storage::config::load_global_config_or_default_sync();
+        let sync = crate::storage::store::sync::open_for(project, &global)
+            .unwrap()
+            .unwrap();
+        let record_of = || {
+            sync.with_fold(|c| {
+                Ok(c.state()
+                    .records
+                    .get(summary_sync::SUMMARY_RECORD)
+                    .and_then(|m| m.get("s1"))
+                    .cloned())
+            })
+            .unwrap()
+        };
+
+        // Another device, its clock an hour ahead, wrote "x".
+        let ahead = engram_types::sync::Hlc::new(
+            (Utc::now() + Duration::hours(1)).timestamp_millis() as u64,
+            0,
+            engram_types::sync::DeviceId([9; 8]),
+        );
+        let mut fields = serde_json::Map::new();
+        fields.insert("summary".into(), "from the other laptop".into());
+        fields.insert("summary_updated_at".into(), serde_json::Value::Null);
+        sync.log()
+            .append_local(vec![engram_types::sync::OpBody::Record {
+                ns: summary_sync::SUMMARY_RECORD.into(),
+                key: "s1".into(),
+                at: ahead,
+                fields,
+                remove: false,
+            }])
+            .unwrap();
+
+        // The apply brings the row to the fold, and writes no record.
+        let before = record_of();
+        apply_replicated_summaries(&engine, project, &["s1".to_string()]).await;
+        let row = index.fetch("s1").await.unwrap().unwrap();
+        assert_eq!(row.summary.as_deref(), Some("from the other laptop"));
+        assert!(row.summary_vec.is_some());
+        assert_eq!(record_of(), before, "an apply records nothing");
+
+        // A row written again (a forced re-index) keeps the fold's summary,
+        // and `reattach_summary` neither replaces it nor records.
+        index_one(&scope, &index, &engine, "s1", &path, true)
+            .await
+            .unwrap();
+        reattach_summary(&index, &engine, "s1", "stale local text")
+            .await
+            .unwrap();
+        let row = index.fetch("s1").await.unwrap().unwrap();
+        assert_eq!(row.summary.as_deref(), Some("from the other laptop"));
+        assert_eq!(record_of(), before);
+
+        // This device's later edit wins although its clock is behind.
+        set_summary(&index, &engine, "s1", "edited here")
+            .await
+            .unwrap();
+        assert!(matches!(
+            summary_sync::lookup(project, "s1").unwrap(),
+            Some(Replicated::Set { summary: Some(s), .. }) if s == "edited here"
+        ));
+        // A row that lost its summary meanwhile is reconciled when written.
+        let mut row = index.fetch("s1").await.unwrap().unwrap();
+        row.summary = None;
+        row.summary_vec = None;
+        index.upsert(&row).await.unwrap();
+        index_one(&scope, &index, &engine, "s1", &path, true)
+            .await
+            .unwrap();
+        let row = index.fetch("s1").await.unwrap().unwrap();
+        assert_eq!(row.summary.as_deref(), Some("edited here"));
+    }
+
+    #[tokio::test]
+    async fn a_new_row_adopts_a_received_summary() {
+        let tmp = TempDir::new().unwrap();
+        let engine = engine_with_embeddings(tmp.path()).await;
+        let mut row = ConversationRow {
+            session_id: "s1".into(),
+            project_id: "proj".into(),
+            cwd: None,
+            git_branch: None,
+            started_at: None,
+            ended_at: None,
+            indexed_at: Utc::now(),
+            user_turns: 1,
+            assistant_turns: 1,
+            first_prompt: None,
+            indexed_chars: 1,
+            indexed_complete: true,
+            digest_sha256: "x".into(),
+            summary: None,
+            summary_updated_at: None,
+            summary_vec: None,
+            digest_vec: vec![0.0; DIM],
+        };
+        let want = summary_sync::Replicated::Set {
+            summary: Some("two sentences".into()),
+            updated_at: None,
+        };
+        assert!(matches!(
+            reconcile_with_fold(&engine, &mut row, Some(&want)).await,
+            FoldVerdict::Write
+        ));
+        assert_eq!(row.summary.as_deref(), Some("two sentences"));
+        assert!(row.summary_vec.is_some() && row.summary_updated_at.is_some());
     }
 
     #[tokio::test]
