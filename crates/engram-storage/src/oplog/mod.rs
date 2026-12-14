@@ -150,7 +150,21 @@ pub fn subscribe_local_appends() -> tokio::sync::mpsc::UnboundedReceiver<StoreKe
     rx
 }
 
+type LocalAppendHook = Box<dyn Fn(&StoreKey) + Send + Sync>;
+
+static LOCAL_APPEND_HOOK: std::sync::OnceLock<LocalAppendHook> = std::sync::OnceLock::new();
+
+/// Run `hook` after every local append this process makes, outside the
+/// log's lock (a writing process tells the daemon's sync loop to push).
+/// Set once per process; a second call is ignored and answers `false`.
+pub fn set_local_append_hook(hook: impl Fn(&StoreKey) + Send + Sync + 'static) -> bool {
+    LOCAL_APPEND_HOOK.set(Box::new(hook)).is_ok()
+}
+
 fn notify_local_append(store: &StoreKey) {
+    if let Some(hook) = LOCAL_APPEND_HOOK.get() {
+        hook(store);
+    }
     let mut listeners = LOCAL_APPEND_LISTENERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -289,6 +303,16 @@ pub struct Cursors {
     /// The last server sequence pulled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pulled_seq: Option<u64>,
+    /// The server feed's epoch `pulled_seq` belongs to. Another epoch on the
+    /// server means the cursor is meaningless (re-bootstrap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pulled_epoch: Option<String>,
+    /// When this device last pushed this store successfully (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_push_ms: Option<u64>,
+    /// When this device last pulled this store successfully (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pull_ms: Option<u64>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -509,16 +533,69 @@ impl OpLog {
         if bodies.is_empty() {
             return Ok(Vec::new());
         }
-        let _g = self.lock()?;
-        let mut clock = self.load_clock_locked()?;
-        let ops: Vec<Op> = bodies
-            .into_iter()
-            .map(|b| tick(&mut clock, wall_ms).map(|h| Op::new(h, self.store.clone(), b)))
-            .collect::<Result<_>>()?;
-        self.save_clock_locked(&clock)?;
-        self.write_ops_locked(&ops)?;
+        let ops = {
+            let _g = self.lock()?;
+            let mut clock = self.load_clock_locked()?;
+            let ops: Vec<Op> = bodies
+                .into_iter()
+                .map(|b| tick(&mut clock, wall_ms).map(|h| Op::new(h, self.store.clone(), b)))
+                .collect::<Result<_>>()?;
+            self.save_clock_locked(&clock)?;
+            self.write_ops_locked(&ops)?;
+            ops
+        };
+        // Outside the lock: a listener may talk to another process.
         notify_local_append(&self.store);
         Ok(ops)
+    }
+
+    /// [`Self::append_local`], with an earlier wall time for some bodies.
+    ///
+    /// A body with `Some(ms)` earlier than the clock gets the HLC
+    /// `(ms, n, this device)` without moving the clock (`n` counts the
+    /// stamped bodies of one millisecond in this call); any other body gets
+    /// a fresh reading. A device's first sync uses it for memories found on
+    /// disk (§6.11 of the plan): a memory last edited long ago must not beat
+    /// a newer edit of the same memory elsewhere. Only safe before this
+    /// device ever pushed: [`Self::unacked_local`] sends ops after the
+    /// acknowledged mark, and a stamp below it would never be sent.
+    pub fn append_local_stamped(&self, bodies: Vec<(Option<u64>, OpBody)>) -> Result<Vec<Op>> {
+        for (_, b) in &bodies {
+            b.validate().map_err(StorageError::Validation)?;
+        }
+        if bodies.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ops = {
+            let _g = self.lock()?;
+            let mut clock = self.load_clock_locked()?;
+            let now = now_ms();
+            let mut counters: HashMap<u64, u16> = HashMap::new();
+            let mut ops = Vec::with_capacity(bodies.len());
+            for (stamp, body) in bodies {
+                let hlc = match stamp {
+                    Some(ms) if ms < clock.last().physical_ms => {
+                        let n = counters.entry(ms).or_insert(0);
+                        let hlc = Hlc::new(ms, *n, self.device);
+                        *n = n.saturating_add(1);
+                        hlc
+                    }
+                    _ => tick(&mut clock, now)?,
+                };
+                ops.push(Op::new(hlc, self.store.clone(), body));
+            }
+            self.save_clock_locked(&clock)?;
+            self.write_ops_locked(&ops)?;
+            ops
+        };
+        notify_local_append(&self.store);
+        Ok(ops)
+    }
+
+    /// Whether this log keeps its unacknowledged local ops through
+    /// compaction (a device that pushes to a server).
+    pub fn keeps_unacked_local(&self) -> bool {
+        self.opts.keep_unacked_local
     }
 
     /// Append ops made elsewhere, verbatim, and move the clock past them.
@@ -705,6 +782,31 @@ impl OpLog {
         let mut c = self.cursors_inner()?;
         if c.acked_local.is_none_or(|a| through > a) {
             c.acked_local = Some(through);
+            self.write_cursors_locked(&c)?;
+        }
+        Ok(())
+    }
+
+    /// Move the pull cursor forward to `seq`; never back. Two sync runs of
+    /// one store (the daemon's loop and a foreground `engramdb sync`) may
+    /// finish in either order.
+    pub fn advance_pulled_seq(&self, seq: u64) -> Result<()> {
+        let _g = self.lock()?;
+        let mut c = self.cursors_inner()?;
+        if c.pulled_seq.is_none_or(|p| seq > p) {
+            c.pulled_seq = Some(seq);
+            self.write_cursors_locked(&c)?;
+        }
+        Ok(())
+    }
+
+    /// Change the cursors under the log's lock.
+    pub fn update_cursors(&self, f: impl FnOnce(&mut Cursors)) -> Result<()> {
+        let _g = self.lock()?;
+        let mut c = self.cursors_inner()?;
+        let before = c.clone();
+        f(&mut c);
+        if c != before {
             self.write_cursors_locked(&c)?;
         }
         Ok(())

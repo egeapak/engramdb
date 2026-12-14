@@ -32,6 +32,7 @@ pub mod rollback;
 pub mod serve;
 pub mod setup;
 pub mod stats;
+pub mod sync;
 pub mod task;
 pub mod train;
 pub mod update;

@@ -948,3 +948,110 @@ enabled = false
         assert!(embeddings_problems_message(&path_a, &cfg).is_none());
     }
 }
+
+/// Set (or, with `None`, remove) one key of the global config file, keeping
+/// every other line, comment included. `value` is a TOML value as text
+/// (`"\"https://x\""`, `60`). The result must still parse as the global
+/// config, or nothing is written. Used by `remote attach` / `detach`.
+pub fn set_global_key(section: &str, key: &str, value: Option<&str>) -> Result<()> {
+    let path = crate::paths::global_config_path()?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let updated = edit_toml_key(&text, section, key, value);
+    let parsed: toml::Table = toml::from_str(&updated).map_err(|e| {
+        crate::error::StorageError::Validation(format!(
+            "{} would not parse after setting [{section}] {key}: {e}",
+            path.display()
+        ))
+    })?;
+    let config: GlobalConfig = parsed.try_into().map_err(|e: toml::de::Error| {
+        crate::error::StorageError::Validation(format!(
+            "{} would not load after setting [{section}] {key}: {e}",
+            path.display()
+        ))
+    })?;
+    config.validate().map_err(|e| {
+        crate::error::StorageError::Validation(format!(
+            "{} would be invalid after setting [{section}] {key}: {e}",
+            path.display()
+        ))
+    })?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, updated)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// The text edit behind [`set_global_key`].
+pub(crate) fn edit_toml_key(text: &str, section: &str, key: &str, value: Option<&str>) -> String {
+    let header = format!("[{section}]");
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let start = lines.iter().position(|l| l.trim() == header);
+    let is_key = |l: &str| {
+        let t = l.trim_start();
+        t.strip_prefix(key)
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    };
+    match start {
+        Some(h) => {
+            let end = lines[h + 1..]
+                .iter()
+                .position(|l| l.trim_start().starts_with('['))
+                .map_or(lines.len(), |i| h + 1 + i);
+            match (lines[h + 1..end].iter().position(|l| is_key(l)), value) {
+                (Some(i), Some(v)) => lines[h + 1 + i] = format!("{key} = {v}"),
+                (Some(i), None) => {
+                    lines.remove(h + 1 + i);
+                }
+                (None, Some(v)) => lines.insert(h + 1, format!("{key} = {v}")),
+                (None, None) => {}
+            }
+        }
+        None => {
+            if let Some(v) = value {
+                if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push(header);
+                lines.push(format!("{key} = {v}"));
+            }
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::edit_toml_key;
+
+    #[test]
+    fn a_key_is_set_replaced_and_removed_keeping_comments() {
+        let start = "# mine\n[daemon]\nidle_timeout_secs = 600\n";
+        let set = edit_toml_key(start, "remote", "url", Some("\"https://a\""));
+        assert_eq!(
+            set,
+            "# mine\n[daemon]\nidle_timeout_secs = 600\n\n[remote]\nurl = \"https://a\"\n"
+        );
+        let replaced = edit_toml_key(&set, "remote", "url", Some("\"https://b\""));
+        assert!(replaced.contains("url = \"https://b\"") && !replaced.contains("https://a"));
+        let removed = edit_toml_key(&replaced, "remote", "url", None);
+        assert!(!removed.contains("url ="));
+        assert!(removed.starts_with("# mine\n[daemon]\nidle_timeout_secs = 600\n"));
+        // A key of the same prefix in another section is left alone.
+        let other = edit_toml_key(
+            "[x]\nurl = 1\n[remote]\nurl_x = 2\n",
+            "remote",
+            "url",
+            Some("3"),
+        );
+        assert_eq!(other, "[x]\nurl = 1\n[remote]\nurl = 3\nurl_x = 2\n");
+    }
+}

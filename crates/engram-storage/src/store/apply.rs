@@ -48,6 +48,31 @@ impl MemoryStore {
         self.write_applied_locked(applied).await
     }
 
+    /// Re-bootstrap this store from the server's snapshot (§6.11 of the
+    /// plan): the log becomes the snapshot plus this device's
+    /// unacknowledged ops, and the files, index rows and edges follow the
+    /// new fold. Returns what changed on disk and the ops to push again.
+    /// The caller runs the external-change scan first, so every local edit
+    /// is an op before the log is replaced.
+    pub async fn rebootstrap_remote(
+        &self,
+        snapshot: crate::oplog::Snapshot,
+        pulled_seq: u64,
+    ) -> Result<(ApplyOutcome, Vec<Op>)> {
+        let Some(sync) = self.sync.clone() else {
+            return Err(StorageError::Validation(
+                "sync is off for this store; there is no op log to re-bootstrap".into(),
+            ));
+        };
+        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let (applied, unacked) =
+            tokio::task::spawn_blocking(move || sync.rebootstrap(snapshot, pulled_seq))
+                .await
+                .map_err(|e| StorageError::Validation(format!("op log re-bootstrap: {e}")))??;
+        let outcome = self.write_applied_locked(applied).await?;
+        Ok((outcome, unacked))
+    }
+
     /// Write the files, index rows and edges for memories the fold
     /// changed. Caller holds the write lock.
     pub(super) async fn write_applied_locked(

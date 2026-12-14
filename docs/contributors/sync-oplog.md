@@ -3,8 +3,9 @@
 This page describes the per-store op log that replication is built on. It is
 Phase 0.6 of the self-hosted server plan (§6.2–§6.4, §6.8 and §6.11 of that
 plan). Phase 1.1 produces ops at the store write chokepoints (below),
-Phase 1.2 adds the apply path, and Phase 3.1 the server's `/sync/v1`
-routes (below). The device side (the daemon's sync loop) is Phase 3.2.
+Phase 1.2 adds the apply path, Phase 3.1 the server's `/sync/v1`
+routes, and Phase 3.2 the device's sync cycle and its commands (below).
+The daemon's background sync loop comes next.
 
 Code:
 
@@ -304,6 +305,52 @@ A store key that is not `global`, `p:<canonical project id>` or
   backup), or any cursor above 0 for a store the server does not have,
   answers 410 `snapshot_required`, like a cursor below the floor. The device
   re-bootstraps from the snapshot and pushes its unacknowledged ops again.
+
+## The device's cycle (Phase 3.2)
+
+Code: `src/sync/device.rs` (`DeviceSync`, `status`), `src/sync/client.rs`
+(`RemoteClient`), `src/sync/stores.rs` (`local_keys`), the commands in
+`crates/engram-cli/src/commands/sync.rs`. Test:
+`crates/engram-cli/tests/cli/sync.rs` (a `serve --listen` server and two
+devices, each with its own data dir, through `remote attach`, `sync`, a
+lost cursor and `remote detach`).
+
+- **Which stores.** The global store, every group in the registry, every
+  registered root project whose `.engramdb/` is on this machine, and every
+  project under `<data>/hosted/`. A store whose `[sync]` settings are off is
+  skipped.
+- **One cycle** (`engramdb sync`, and `remote attach` after writing the
+  settings): `hello` (records the device, answers every head and epoch),
+  then per store: the external-change scan (`ops::sync_apply::scan_external`,
+  so an edit made outside engramdb is an op and has vectors); push every
+  unacknowledged local op in HLC order, in batches of 1,000, moving
+  `acked_local` to each batch's newest op once the server answers; pull when
+  the head or epoch differs from the cursor, page by page, each page applied
+  (`apply_remote`) before `pulled_seq` moves, so a crash re-applies a page
+  (harmless) and never skips one. The device's own ops are filtered out of a
+  page. A store that fails is reported, and the next store goes on.
+- **Cursors** (`cursors.json` in the store's log): `acked_local`,
+  `pulled_seq`, and now `pulled_epoch`, `last_push_ms`, `last_pull_ms`
+  (`OpLog::update_cursors`). `sync status` reads them and counts
+  `unacked_local`, without opening a store or the network.
+- **Re-bootstrap** on 410 `snapshot_required` or a different epoch:
+  `MemoryStore::rebootstrap_remote` (under the write lock) replaces the log by
+  the snapshot plus this device's unacknowledged ops and writes the files the
+  new fold changes; the written memories are embedded; the cursor becomes the
+  snapshot's sequence and epoch; the unacknowledged ops are pushed again. A
+  second 410 in one cycle is an error, not a loop.
+- **First sync of an existing store.** Before the device was ever
+  acknowledged (`acked_local` unset), a memory the fold does not know is
+  recorded with HLCs stamped at its `updated_at` (`append_local_stamped`),
+  so an old copy does not win over a newer edit on another device.
+- **Settings writes.** `remote attach` / `detach` edit one key of the
+  global config at a time (`storage::config::set_global_key`), keeping every
+  other line and comment, and refuse an edit whose result would not load.
+- **Headers.** `[remote] headers_file` holds a proxy's headers; it must be
+  the user's and mode 0600. Values are marked sensitive, so they are not
+  printed in debug output.
+- Declared: the embeds a pull starts run in the background; `engramdb sync`
+  waits up to 120 s for them, then warns how many are still running.
 
 ## Clock
 

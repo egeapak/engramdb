@@ -84,8 +84,17 @@ everyone else's; the server applies a push to its own stores (creating a
 hosted store, under `<data>/hosted/<id>`, for a project it has no checkout
 of) and numbers each op once, so a retried push is safe. Its own writes, and
 files changed while it was down, reach devices too. `server.max_sync_body_bytes`
-caps a push. The device side (`remote attach`, `engramdb sync`, the daemon's
-sync loop) comes in a later change of this release.
+caps a push.
+
+A device replicates with such a server: `engramdb remote attach <url>`
+writes `[remote] url` to the global config and runs the first sync (every
+memory the device has is pushed, the server's are pulled), `engramdb sync`
+runs one push and pull, `engramdb sync status` shows each store's pending
+changes and cursor, and `engramdb remote detach` stops syncing and keeps every
+memory. A device that was away longer than `[sync] keep_ops_days` re-bootstraps
+from the server's snapshot and keeps the changes it had not sent. Proxy
+headers go in a 0600 file (`--headers-file`), never on the command line. The
+daemon's background sync loop comes in a later change of this release.
 
 `serve --transport sse [--port <N>]` still works for this release, as an alias
 of `--listen 127.0.0.1:<N>`, and prints a deprecation warning. The alias keeps

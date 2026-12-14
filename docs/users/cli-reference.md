@@ -827,6 +827,43 @@ returns the memory.
 Only `add`, `query` and `update` take `--group`. `link … --store group:<name>`
 names a group as the far end of a link.
 
+## `remote` / `sync` — replicate with a self-hosted server
+
+```bash
+engramdb remote attach <url> [--headers-file <path>] [--no-sync]
+engramdb remote detach
+engramdb sync
+engramdb sync status
+```
+
+A device replicates its memories with a server that runs
+`engramdb serve --listen` (see [`serve`](#serve--start-the-mcp-server)).
+
+| Command | What it does |
+|---------|--------------|
+| `remote attach <url>` | Checks that the server answers, writes `[remote] url` (and `headers_file`) to the global config, then runs the first sync. Every memory this device already has is pushed, and the server's memories are pulled. `--no-sync` writes the settings only. |
+| `remote detach` | Removes `[remote] url`. Sync stops; every memory stays on this device. |
+| `sync` | One push and pull with the server, in the foreground. Exits 1 when a store fails. |
+| `sync status` | Per store: local changes not sent yet, the last server sequence pulled, and when this device last pushed and pulled. Reads local files only. |
+
+The stores a device replicates are the global store, every group in its
+registry, and every registered project whose store is on this machine. A
+memory is identified by its id on every device, so the same project in two
+checkouts (the same git remote) is one store.
+
+To pass a proxy in front of the server (for example Cloudflare Access), put
+its headers in a file, one `Name: value` per line, with mode 0600, and give
+it with `--headers-file`. The values never appear on the command line, in a
+URL or in a log.
+
+Memories pulled from the server get their vectors in the background, like an
+edit. `sync` waits up to two minutes for them before it exits.
+
+When the server no longer has the ops this device last pulled (this device
+was away longer than `[sync] keep_ops_days`, or the server was restored from
+a backup), `sync` re-bootstraps the store from the server's snapshot. Changes
+this device made and had not sent are kept and sent after it.
+
 ## `harvest` — mine past Claude Code sessions
 
 ```bash
