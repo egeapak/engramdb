@@ -1667,10 +1667,11 @@ mod tests {
     async fn record_decision_reports_a_superseded_write() {
         let tmp = tempfile::TempDir::new().unwrap();
         let ledger = tmp.path();
-        // A decision stamped a day ahead: the clock has since stepped back.
+        // A decision stamped three days ahead, past the skew bound the
+        // clock observes (a nearer line would be observed and lose).
         let state = ledger.join(".engramdb").join("state");
         std::fs::create_dir_all(&state).unwrap();
-        let ahead = (Utc::now() + Duration::days(1)).to_rfc3339();
+        let ahead = (Utc::now() + Duration::days(3)).to_rfc3339();
         std::fs::write(
             state.join("harvest_ledger.jsonl"),
             format!("{{\"session_id\":\"s1\",\"at\":\"{ahead}\",\"decision\":\"deferred\"}}\n"),
