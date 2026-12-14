@@ -1256,6 +1256,49 @@ fn a_server_that_asks_to_be_followed_gets_nothing_back() {
 }
 
 #[test]
+fn a_followed_server_drops_ops_merged_back_for_an_earlier_restore() {
+    let tmp = TempDir::new().unwrap();
+    let (restored, device, _) = restored_server_and_device(&tmp);
+    // The first restore merges back; the push never happens.
+    device
+        .rebootstrap_at(T0 + DAY, restored.clone(), 7)
+        .unwrap();
+    assert!(!device.cursors().unwrap().pending_push.is_empty());
+    // Then the server is restored to a point in time and asks to be
+    // followed: nothing merged back for the first restore is sent.
+    let mut followed = restored;
+    followed
+        .extra
+        .insert(SNAPSHOT_FOLLOW_KEY.into(), json!(true));
+    let outcome = device
+        .rebootstrap_at(T0 + 2 * DAY, followed.clone(), 3)
+        .unwrap();
+    assert!(outcome.unacked.is_empty());
+    assert_eq!(outcome.state, followed.state);
+    assert!(device.unacked_local().unwrap().is_empty());
+    assert!(device.cursors().unwrap().pending_push.is_empty());
+}
+
+#[test]
+fn a_second_rebootstrap_keeps_pending_ops_and_restates_nothing_twice() {
+    let tmp = TempDir::new().unwrap();
+    let (restored, device, _) = restored_server_and_device(&tmp);
+    device
+        .rebootstrap_at(T0 + DAY, restored.clone(), 7)
+        .unwrap();
+    let first = device.unacked_local().unwrap();
+    // The push never happened, and the device re-bootstraps again (a
+    // crash, or the server's epoch moved once more).
+    let outcome = device.rebootstrap_at(T0 + 2 * DAY, restored, 7).unwrap();
+    assert_eq!(device.unacked_local().unwrap(), first);
+    assert_eq!(outcome.unacked, first);
+    assert_eq!(
+        device.cursors().unwrap().pending_push,
+        first.iter().map(|op| op.id).collect()
+    );
+}
+
+#[test]
 fn merged_back_ops_survive_compaction_until_acknowledged() {
     let tmp = TempDir::new().unwrap();
     let (restored, device, _) = restored_server_and_device(&tmp);

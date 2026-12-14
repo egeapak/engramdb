@@ -372,9 +372,12 @@ lost cursor and `remote detach`).
   device re-bootstraps. The device then pushes back what the server lost:
   every part of its previous fold the snapshot lacks (see "Re-bootstrap"
   below), at the HLCs it already had, so a write the server took after the
-  restore still wins. A server that sets `follow: true` in its snapshot (a
-  restore to a point in time) gets nothing back: its devices take its state
-  as it is.
+  restore still wins. A store deleted on purpose on the server comes back
+  the same way (declared). A server that sets `follow: true` in its snapshot
+  gets nothing back: its devices take its state as it is and send only their
+  own unsent edits (ops merged back for an earlier restore are dropped).
+  Nothing sets it yet; the point-in-time restore (`sync restore --until`)
+  will.
 - **Settings writes.** `remote attach` / `detach` edit keys of the global
   config (`storage::config::set_global_keys`), keeping every other line and
   comment, and refuse an edit whose result would not load.
@@ -1036,11 +1039,16 @@ the server's snapshot (`OpLog::snapshot` on the server) and calls
    `unacked_local` and compaction's carry count an op as unsent when it is
    this device's after `acked_local` **or** its id is in `pending_push`;
    `ack_pushed` removes acknowledged ids, and moves `acked_local` over this
-   device's own ops only. Ops kept whole in `carried` (an unknown memory
-   field the fold cannot restate) are not merged back.
-6. Files: the server snapshot is written as the next generation, the kept
-   ops as a new segment, then the old memory segments and snapshots are
-   deleted and `pulled_seq` is set. Telemetry segments are not touched.
+   device's own ops only. A pending id whose op is no longer kept is dropped
+   at the next re-bootstrap. Ops kept whole in `carried` (an unknown memory
+   field the fold cannot restate) are not merged back (warned). A merged-back
+   transcript record of another device takes its copy along when this device
+   has it (`blobs::upload_for`).
+6. Files: the kept ops as a new segment, then the server snapshot as the
+   next generation (in that order: until the snapshot is in place the old
+   one still holds `previous`, so a crash re-reads it and the carry folds
+   in idempotently), then the old memory segments and snapshots are deleted
+   and `pulled_seq` is set. Telemetry segments are not touched.
 
 The outcome holds `previous`, `state` and `unacked`. The caller (Phase 3)
 runs the external-change scan before, and after it materializes the
