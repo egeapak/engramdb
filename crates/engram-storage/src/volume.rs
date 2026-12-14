@@ -189,9 +189,109 @@ fn windows_volume_root(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The kind of network filesystem `path` lies on, or `None` for a local one
+/// (and whenever the check cannot tell).
+///
+/// The server's storage must be a local filesystem: the write lock is
+/// `flock(2)`, and the op log and the atomic file writes rely on fsync and
+/// rename, none of which NFS, SMB or a FUSE network mount guarantee. The
+/// server warns at start when its data directory is on one (it does not
+/// refuse: the user may know better).
+///
+/// Linux reads `statfs`'s filesystem magic number; macOS and the BSDs read
+/// its type name. A FUSE mount is reported, because the common ones (sshfs,
+/// rclone, s3fs) are network mounts, though a local FUSE filesystem is too.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd"
+))]
+pub fn network_filesystem(path: &Path) -> Option<&'static str> {
+    use std::os::unix::ffi::OsStrExt;
+    // The data directory may not exist yet (the first start creates it):
+    // check the nearest ancestor that does.
+    let existing = path.ancestors().find(|p| p.exists())?;
+    let c_path = std::ffi::CString::new(existing.as_os_str().as_bytes()).ok()?;
+    let mut buf = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `c_path` is a valid NUL-terminated string and `buf` is a
+    // writable `statfs` that the call fills on success.
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), buf.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `statfs` returned 0, so it filled the struct.
+    let st = unsafe { buf.assume_init() };
+    network_fs_kind(&st)
+}
+
+#[cfg(target_os = "linux")]
+fn network_fs_kind(st: &libc::statfs) -> Option<&'static str> {
+    // The magic numbers from linux/magic.h and the filesystems' own sources.
+    // `f_type`'s width differs between architectures, so compare as u64
+    // after a 32-bit truncation (the magic numbers are 32-bit).
+    #[allow(clippy::unnecessary_cast)]
+    let magic = (st.f_type as u64) & 0xFFFF_FFFF;
+    match magic {
+        0x6969 => Some("NFS"),
+        0x517B => Some("SMB"),
+        0xFF53_4D42 => Some("CIFS"),
+        0xFE53_4D42 => Some("SMB2"),
+        0x0102_1997 => Some("9P"),
+        0x00C3_6400 => Some("Ceph"),
+        0x5346_414F => Some("AFS"),
+        0x6B41_4653 => Some("AFS"),
+        0x0BD0_0BD0 => Some("Lustre"),
+        0x4750_4653 => Some("GPFS"),
+        0x6573_5546 => Some("FUSE"),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
+fn network_fs_kind(st: &libc::statfs) -> Option<&'static str> {
+    let name: Vec<u8> = st
+        .f_fstypename
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    match name.as_slice() {
+        b"nfs" => Some("NFS"),
+        b"smbfs" => Some("SMB"),
+        b"afpfs" => Some("AFP"),
+        b"webdav" => Some("WebDAV"),
+        n if n.starts_with(b"macfuse") || n.starts_with(b"osxfuse") || n.starts_with(b"fuse") => {
+            Some("FUSE")
+        }
+        _ => None,
+    }
+}
+
+/// Windows and other systems: not checked.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd"
+)))]
+pub fn network_filesystem(_path: &Path) -> Option<&'static str> {
+    None
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_temp_dir_is_not_a_network_filesystem() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // The sandbox and CI temp dirs are local (tmpfs, ext4, APFS).
+        assert_eq!(network_filesystem(tmp.path()), None);
+        // A path that does not exist yet is checked at its nearest
+        // existing ancestor, here the same local temp dir.
+        assert_eq!(network_filesystem(&tmp.path().join("missing/deeper")), None);
+    }
     use std::collections::HashSet;
 
     /// A fake filesystem: the set of directories that exist, and the subset of

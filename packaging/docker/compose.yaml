@@ -1,0 +1,33 @@
+# EngramDB network server with Docker Compose.
+#
+#   docker compose -f packaging/docker/compose.yaml up -d
+#
+# The server has no authentication of its own: anyone who reaches the port can
+# read, change and delete every memory. The port is published on loopback only;
+# put an authenticating proxy in front of it (see packaging/proxy/).
+services:
+  engramdb:
+    image: ghcr.io/egeapak/engramdb:latest
+    # To build from this checkout instead of pulling:
+    # build:
+    #   context: ../..
+    #   dockerfile: packaging/docker/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7443:7443"
+    environment:
+      # The host names a proxy forwards in the Host header, comma-separated.
+      ENGRAMDB_SERVER_ALLOWED_HOSTS: "memory.example.com"
+      RUST_LOG: "info"
+    volumes:
+      - engramdb-data:/data
+      - engramdb-config:/config
+      - engramdb-models:/models
+    # Every shutdown step is bounded (requests 15 s, each background task
+    # 15 s, embedding drains 10 s, stats 5 s); it usually takes a second or two.
+    stop_grace_period: 60s
+
+volumes:
+  engramdb-data:
+  engramdb-config:
+  engramdb-models:

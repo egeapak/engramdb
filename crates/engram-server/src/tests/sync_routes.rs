@@ -421,6 +421,39 @@ async fn blobs_are_stored_under_their_digest_and_served_back() {
     }
 }
 
+#[tokio::test]
+async fn blob_uploads_have_their_own_size_limit() {
+    let _models = no_models();
+    // Blobs capped at 1 KiB, pushes at 16 MiB.
+    let f = fixture_with(ServerOptions {
+        max_blob_bytes: 1024,
+        ..options()
+    })
+    .await;
+    let put = |body: Vec<u8>| {
+        let sha = engramdb::storage::transcript_archive::sha256_hex(&body);
+        let u = url(&f, &format!("/sync/v1/blobs/{sha}"));
+        async move {
+            http()
+                .put(u)
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    assert_eq!(put(vec![7u8; 512]).await, 200);
+    assert_eq!(put(vec![7u8; 4096]).await, 413, "over max_blob_bytes");
+
+    // A push larger than the blob limit is still under the push limit.
+    let store = StoreKey::project("00000000000000bb").unwrap();
+    let (_, ops) = create_ops(&store, &"x".repeat(8 * 1024));
+    let (status, body) = push(&f, &store, &ops).await;
+    assert_eq!(status, 200, "{body}");
+}
+
 /// A record op a device would push.
 fn record_op(store: &StoreKey, ns: &str, key: &str, fields: Value, n: u16) -> Op {
     let hlc = Hlc::new(1_765_000_100_000, n, DEVICE);

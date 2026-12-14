@@ -34,6 +34,9 @@ fn options() -> ServerOptions {
         allowed_origins: vec!["https://app.example".into()],
         max_body_bytes: 1024 * 1024,
         max_sync_body_bytes: 16 * 1024 * 1024,
+        max_blob_bytes: 16 * 1024 * 1024,
+        keep_all_transcripts: true,
+        local_daemon: None,
         sync: Default::default(),
         session_keep_alive: Duration::from_secs(60),
         fan_in_max_stores: 1000,
@@ -44,6 +47,10 @@ fn options() -> ServerOptions {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with(options()).await
+}
+
+async fn fixture_with(options: ServerOptions) -> Fixture {
     // What `serve --listen` sets first: the server's `[security]` defaults
     // (cross-project writes allowed).
     engramdb::storage::config::set_security_profile(
@@ -56,7 +63,7 @@ async fn fixture() -> Fixture {
     let store = MemoryStore::init(&alpha, registry.as_ref()).await.unwrap();
     let project_id = store.project_id.clone();
 
-    let server = Server::build_with_registry(options(), registry.clone())
+    let server = Server::build_with_registry(options, registry.clone())
         .await
         .unwrap();
     let cancel = server.cancel.clone();
@@ -445,6 +452,86 @@ async fn a_maintenance_tick_runs_each_store_once_per_interval() {
     let second = maintenance::tick(&state, &cache, None, &mut schedule, &rx).await;
     assert!(second.full.is_empty(), "{second:?}");
     assert!(!second.registry);
+}
+
+/// With `keep_all_transcripts = false` a project's full pass applies its
+/// `[harvest]` retention; by default the server keeps every copy.
+#[tokio::test]
+async fn transcript_retention_runs_only_when_the_server_does_not_keep_all() {
+    use engramdb::storage::transcript_archive::{archive_transcript, list_archives};
+    let registry: Arc<dyn RegistryBackend> = Arc::new(InMemoryRegistry::new());
+    let root = tempfile::TempDir::new().unwrap();
+    let alpha = root.path().join("alpha");
+    std::fs::create_dir(&alpha).unwrap();
+    let store = MemoryStore::init(&alpha, registry.as_ref()).await.unwrap();
+    // Retention 0 days: every copy is too old.
+    std::fs::write(
+        alpha.join(".engramdb/config.toml"),
+        "[harvest]\narchive_retention_days = 0\n",
+    )
+    .unwrap();
+    let transcript = root.path().join("t.jsonl");
+    std::fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
+    archive_transcript(&store.project_id, "s1", &transcript).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+
+    let models = tempfile::TempDir::new().unwrap();
+    std::env::set_var("ENGRAMDB_MODEL_CACHE_DIR", models.path());
+    std::env::set_var("ENGRAMDB_OFFLINE", "1");
+    let state = NetworkState::new(registry, 1000);
+    let cache = ProviderCache::new();
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+
+    let mut keep_all = maintenance::Schedule::default();
+    maintenance::tick(&state, &cache, None, &mut keep_all, &rx).await;
+    assert_eq!(list_archives(&store.project_id).unwrap().len(), 1);
+
+    let mut prune = maintenance::Schedule::default();
+    prune.prune_transcripts = true;
+    let report = maintenance::tick(&state, &cache, None, &mut prune, &rx).await;
+    assert!(!report.full.is_empty(), "{report:?}");
+    assert!(list_archives(&store.project_id).unwrap().is_empty());
+}
+
+/// `[server] local_daemon`: the server process answers on the daemon
+/// socket, and stops answering when it shuts down.
+#[tokio::test]
+async fn the_server_serves_the_daemon_socket_when_asked() {
+    use engramdb::daemon::client::query_status;
+    let dir = tempfile::TempDir::new().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let socket = dir.path().join("daemon.sock");
+    let registry: Arc<dyn RegistryBackend> = Arc::new(InMemoryRegistry::new());
+    let server = Server::build_with_registry(
+        ServerOptions {
+            local_daemon: Some(LocalDaemon {
+                socket: socket.clone(),
+                hooks: None,
+            }),
+            ..options()
+        },
+        registry,
+    )
+    .await
+    .unwrap();
+
+    let mut status = None;
+    for _ in 0..100 {
+        status = query_status(&socket).await.unwrap();
+        if status.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let status = status.expect("the daemon socket answers");
+    assert_eq!(status.pid, std::process::id(), "served by this process");
+
+    server.shutdown().await;
+    assert!(query_status(&socket).await.unwrap().is_none());
 }
 
 /// A memory this server just created is found by `get` on `/mcp` at once,

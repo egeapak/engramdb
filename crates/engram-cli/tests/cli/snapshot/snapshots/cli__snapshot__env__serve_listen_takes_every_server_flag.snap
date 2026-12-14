@@ -6,5 +6,4 @@ $ engramdb --no-maintenance --dir [PROJECT] serve --listen --keep-all-transcript
 exit: 1
 --- stdout ---
 --- stderr ---
-{"warning":"--max-blob-bytes, --keep-all-transcripts have no effect yet: this release does not use them"}
 Error: `serve --listen` was given no address. Give one with `--listen <addr>`, the ENGRAMDB_SERVER_LISTEN environment variable (comma-separated), or `listen` under `[server]` in the global config file

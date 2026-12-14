@@ -27,8 +27,11 @@
 //!   receive; then the store's own new ops are fed to devices and its op log
 //!   and feed are compacted ([`crate::sync::SyncHub::compact`]).
 //!
-//! Not yet: transcript retention (`[server] keep_all_transcripts` keeps every copy,
-//! and copies reach a server only with sync).
+//! - **Transcript retention** (in the full pass of a project store), only
+//!   with `[server] keep_all_transcripts = false`: the project's own
+//!   `[harvest]` retention sweep, exactly as SessionEnd runs it on a device
+//!   ([`engramdb::ops::sweep_transcript_copies`]). By default the server keeps
+//!   every copy, because it is the one replica that has them all.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -50,6 +53,9 @@ pub struct Schedule {
     full: HashMap<StoreKey, Instant>,
     compaction: HashMap<StoreKey, Instant>,
     registry: Option<Instant>,
+    /// Run each project's transcript retention sweep in its full pass
+    /// (`[server] keep_all_transcripts = false`). Off by default.
+    pub prune_transcripts: bool,
 }
 
 /// What one tick did, for tests and logs.
@@ -68,10 +74,14 @@ pub fn spawn(
     state: Arc<NetworkState>,
     cache: ProviderCache,
     hub: Option<Arc<crate::sync::SyncHub>>,
+    prune_transcripts: bool,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut schedule = Schedule::default();
+        let mut schedule = Schedule {
+            prune_transcripts,
+            ..Schedule::default()
+        };
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(TICK) => {}
@@ -147,7 +157,7 @@ pub async fn tick(
         if full_due {
             schedule.full.insert(key.clone(), Instant::now());
             schedule.compaction.insert(key.clone(), Instant::now());
-            full_pass(state, cache, hub, &key, config).await;
+            full_pass(state, cache, hub, &key, config, schedule.prune_transcripts).await;
             report.full.push(key.spec());
             continue;
         }
@@ -176,6 +186,7 @@ async fn full_pass(
     hub: Option<&crate::sync::SyncHub>,
     key: &StoreKey,
     config: EngramConfig,
+    prune_transcripts: bool,
 ) {
     let store = match key.open(OpenMode::ReadWrite).await {
         Ok(s) => s,
@@ -187,6 +198,17 @@ async fn full_pass(
             return;
         }
     };
+    if prune_transcripts {
+        if let StoreKey::Project { dir, .. } = key {
+            sweep_transcripts(
+                state.registry().clone(),
+                dir.clone(),
+                config.clone(),
+                key.spec(),
+            )
+            .await;
+        }
+    }
     let providers = cache.get(&config, None).await;
     let engine = engramdb::ops::assemble_engine(store.clone(), config, providers);
     let mut report = engramdb::ops::MaintenanceReport {
@@ -213,6 +235,40 @@ async fn full_pass(
         ) {
             hub.compact(&sync_key).await;
         }
+    }
+}
+
+/// The project's transcript retention sweep. The harvest helpers' futures
+/// are not `Send` (a higher-ranked lifetime inside them fails rustc's check,
+/// as on the SessionEnd path), so the sweep runs on a blocking thread that
+/// drives it on this runtime.
+async fn sweep_transcripts(
+    registry: Arc<dyn engramdb::storage::RegistryBackend>,
+    dir: std::path::PathBuf,
+    config: EngramConfig,
+    spec: String,
+) {
+    let handle = tokio::runtime::Handle::current();
+    let joined = tokio::task::spawn_blocking(move || {
+        handle.block_on(async {
+            match engramdb::ops::harvest::session_scope(&dir, registry.as_ref()).await {
+                Ok(scope) => {
+                    engramdb::ops::sweep_transcript_copies(
+                        &scope,
+                        &config,
+                        "engramdb server maintenance",
+                    )
+                    .await;
+                }
+                Err(e) => tracing::warn!(
+                    "engramdb server maintenance: no transcript retention for {spec}: {e}"
+                ),
+            }
+        })
+    })
+    .await;
+    if let Err(e) = joined {
+        tracing::warn!("engramdb server maintenance: the transcript sweep failed: {e}");
     }
 }
 

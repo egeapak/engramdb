@@ -1,0 +1,89 @@
+# EngramDB network server (`engramdb serve --listen`) as a system service.
+#
+# Install:
+#   sudo install -m 0755 engramdb /usr/bin/engramdb
+#   sudo install -m 0644 packaging/systemd/engramdb-server.service /etc/systemd/system/
+#   sudo install -m 0644 packaging/systemd/engramdb-server.sysusers /usr/lib/sysusers.d/engramdb.conf
+#   sudo systemd-sysusers
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now engramdb-server
+#
+# Change settings with `sudo systemctl edit engramdb-server` (an override
+# file), or in the global config file /etc/engramdb/config.toml. Precedence:
+# flag > ENGRAMDB_* variable > config file > default.
+#
+# The server has no authentication of its own. It listens on loopback here;
+# put an authenticating proxy in front of it (packaging/proxy/), or bind a
+# tailnet address instead. See docs/users/server.md.
+
+[Unit]
+Description=EngramDB memory server
+Documentation=https://github.com/egeapak/engramdb/blob/master/docs/users/server.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=engramdb
+Group=engramdb
+ExecStart=/usr/bin/engramdb serve --listen
+
+# Where it listens, and the host names a proxy forwards in the Host header.
+Environment=ENGRAMDB_SERVER_LISTEN=127.0.0.1:7443
+#Environment=ENGRAMDB_SERVER_ALLOWED_HOSTS=memory.example.com
+Environment=RUST_LOG=info
+
+# Stores, op logs, transcript copies, the registry: /var/lib/engramdb.
+# The model cache: /var/cache/engramdb. The global config: /etc/engramdb.
+# EngramDB makes each store's own folder 0700 itself; the top folders are
+# private too.
+# The config directory holds registry.json, which the server writes, so it
+# lives under the state directory (/etc is read-only under ProtectSystem).
+# Put config.toml in /var/lib/engramdb/config/.
+StateDirectory=engramdb engramdb/data engramdb/config
+StateDirectoryMode=0700
+CacheDirectory=engramdb
+CacheDirectoryMode=0700
+Environment=ENGRAMDB_DATA_DIR=%S/engramdb/data
+Environment=ENGRAMDB_MODEL_CACHE_DIR=%C/engramdb/models
+Environment=ENGRAMDB_CONFIG_DIR=%S/engramdb/config
+Environment=HOME=%S/engramdb
+
+# Every shutdown step is bounded (requests 15 s, each background task 15 s,
+# embedding drains 10 s, stats 5 s); it usually takes a second or two.
+TimeoutStopSec=60
+KillSignal=SIGTERM
+Restart=on-failure
+RestartSec=5s
+
+# Hardening. The server needs its three directories, the network, and
+# nothing else.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

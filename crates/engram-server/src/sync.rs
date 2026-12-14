@@ -1213,18 +1213,22 @@ async fn get_blob(Path(sha): Path<String>) -> Result<Response, SyncFailure> {
     }
 }
 
-/// The `/sync/v1` routes, with the push body capped at `max_body_bytes`.
-pub fn router(hub: Arc<SyncHub>, max_body_bytes: usize) -> axum::Router {
+/// The `/sync/v1` routes, with a push body capped at `max_body_bytes` and a
+/// blob upload at `max_blob_bytes`.
+pub fn router(hub: Arc<SyncHub>, max_body_bytes: usize, max_blob_bytes: usize) -> axum::Router {
+    use axum::extract::DefaultBodyLimit;
     use axum::routing::{get, post};
     axum::Router::new()
         .route("/sync/v1/hello", post(hello))
         .route("/sync/v1/heads", get(heads))
         .route("/sync/v1/stores/{store}/ops", post(push).get(pull))
         .route("/sync/v1/stores/{store}/snapshot", get(snapshot))
+        .layer(DefaultBodyLimit::max(max_body_bytes))
         .route(
             "/sync/v1/blobs/{sha}",
-            axum::routing::put(put_blob).get(get_blob),
+            axum::routing::put(put_blob)
+                .get(get_blob)
+                .layer(DefaultBodyLimit::max(max_blob_bytes)),
         )
-        .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes))
         .with_state(hub)
 }

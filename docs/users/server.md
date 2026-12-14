@@ -1,0 +1,225 @@
+# Running a server
+
+`engramdb serve --listen` runs EngramDB as a long-lived network server. It is
+for one person: you, with several machines and several agents.
+
+- **Devices sync with it.** Each machine keeps a full local copy of its
+  memories and replicates every change through the server (`engramdb remote
+  attach`). Everything local keeps working while the server is unreachable.
+- **Agents can talk to it directly.** An agent that has no local EngramDB (a
+  cloud agent, a second machine without a checkout) connects to the server's
+  `/mcp` endpoint and reads and writes every store, as a local session does.
+
+The command reference is in [cli-reference.md](./cli-reference.md#serve--start-the-mcp-server)
+(`serve`) and [cli-reference.md](./cli-reference.md#remote--sync--replicate-with-a-self-hosted-server)
+(`remote`, `sync`). Every setting is in the
+[Global settings reference](./configuration.md#global-settings-reference).
+
+## Security: the server has no sign-in
+
+Anyone who can reach a listen address can read, change and delete every
+memory. What they write replicates to every device, and every agent reads it.
+
+So:
+
+- Listen on loopback (`127.0.0.1:7443`) or on a tailnet address only.
+- Put something in front of the server that decides who gets through:
+  Tailscale, or Cloudflare Tunnel with Cloudflare Access, or any reverse proxy
+  that authenticates. Examples are in [`packaging/proxy/`](../../packaging/proxy/README.md).
+- The proxy also gives you HTTPS. The server itself speaks plain HTTP.
+
+The server still checks two things itself: the `Host` header (so a web page
+cannot reach it through DNS rebinding) and the `Origin` header of browser
+requests. A proxy that forwards the public host name in `Host` needs that name
+listed: `--allowed-host memory.example.com`, `ENGRAMDB_SERVER_ALLOWED_HOSTS`, or
+`[server] allowed_hosts` in the global config file.
+
+## Install
+
+You need one of:
+
+- the `engramdb` binary (Linux x86-64 or ARM64; see
+  [installation.md](./installation.md#from-a-release-archive)), run by systemd;
+- Docker (amd64 or arm64).
+
+Plan for about 1 GiB of memory with every model loaded, and disk space for
+your stores, their op logs and the transcript copies.
+
+**Use a local disk.** The data directory must be on a local filesystem: the
+write lock is `flock`, and the op log and every file write rely on fsync and
+rename. NFS, SMB and FUSE network mounts do not guarantee these. The server
+warns at start when its data directory is on a network filesystem.
+
+### With systemd
+
+The unit file is [`packaging/systemd/engramdb-server.service`](../../packaging/systemd/engramdb-server.service).
+It runs the server as the system user `engramdb`, listens on
+`127.0.0.1:7443`, and keeps its data in `/var/lib/engramdb/data`, the model
+cache in `/var/cache/engramdb/models` and its config directory in
+`/var/lib/engramdb/config`. The config directory holds the global
+`config.toml` and the registry (`registry.json`), which the server writes, so
+it is under `/var/lib` and not under `/etc`.
+
+```bash
+sudo install -m 0755 engramdb /usr/bin/engramdb
+sudo install -m 0644 packaging/systemd/engramdb-server.service /etc/systemd/system/
+sudo install -m 0644 packaging/systemd/engramdb-server.sysusers /usr/lib/sysusers.d/engramdb.conf
+sudo systemd-sysusers
+sudo systemctl daemon-reload
+sudo systemctl enable --now engramdb-server
+journalctl -u engramdb-server -f      # the log
+```
+
+To change a setting, run `sudo systemctl edit engramdb-server` and add
+`Environment=` lines, or edit `/var/lib/engramdb/config/config.toml`. Then
+`sudo systemctl restart engramdb-server`.
+
+### With Docker
+
+```bash
+docker run -d --name engramdb --restart unless-stopped \
+  -p 127.0.0.1:7443:7443 \
+  -e ENGRAMDB_SERVER_ALLOWED_HOSTS=memory.example.com \
+  -v engramdb-data:/data -v engramdb-config:/config -v engramdb-models:/models \
+  ghcr.io/egeapak/engramdb:latest
+```
+
+Or with Compose: [`packaging/docker/compose.yaml`](../../packaging/docker/compose.yaml).
+
+- The image runs as uid 10001, not root.
+- Three volumes: `/data` (every store, op log and transcript copy), `/config`
+  (the registry `registry.json`, which the server writes, and the optional
+  global `config.toml`) and `/models` (the model cache, so a new container
+  does not download the models again). Keep `/data` and `/config` on
+  persistent volumes: without the registry, the server does not know its
+  projects.
+- Inside the container the server listens on `0.0.0.0:7443`
+  (`ENGRAMDB_SERVER_LISTEN`). Publish the port on loopback only, as above,
+  unless a proxy container on the same Docker network reaches it.
+- The health check asks `/readyz`. When you move the listen port with
+  `ENGRAMDB_SERVER_LISTEN`, set `ENGRAMDB_HEALTH_PORT` to the same port.
+- Every setting comes from an `ENGRAMDB_*` variable or from `/config/config.toml`.
+  Flags go after the command: `docker run … ghcr.io/egeapak/engramdb serve --listen --fan-in-max-stores 200`.
+
+The image is published to the GitHub Container Registry for each release
+tag. A new package there is private. To pull it without signing in, make the
+package public once in its GitHub package settings.
+
+To build the image from a checkout instead:
+`docker build -f packaging/docker/Dockerfile -t engramdb .`
+
+### By hand
+
+```bash
+engramdb serve --listen 127.0.0.1:7443
+```
+
+The data, config and model directories are your user's own (see
+[installation.md](./installation.md)), or the ones `ENGRAMDB_DATA_DIR`,
+`ENGRAMDB_CONFIG_DIR` and `ENGRAMDB_MODEL_CACHE_DIR` name.
+
+## Configure
+
+Settings come from, in this order: a flag, an `ENGRAMDB_*` environment
+variable, the global config file, the default. Under `serve --listen` the
+settings load strictly: an invalid value stops the server at start and names
+the setting.
+
+The settings you are most likely to change:
+
+| Setting | Why |
+|---|---|
+| `server.listen` | Where to listen. A bare `--listen` reads it. |
+| `server.allowed_hosts` | The host names your proxy forwards. |
+| `server.fan_in_max_stores` | How many stores a `query` on `/mcp` with no `project` searches (default 1000). |
+| `server.max_concurrent_ingests` | How many memories are embedded at once (default 2). Raise it on a machine with many cores. |
+| `server.keep_all_transcripts` | Keep every transcript copy (default `true`). With `false`, each project's maintenance pass applies the `[harvest]` retention limits to the transcript copies. The uploaded blobs under `sync_blobs/` are not pruned. |
+| `server.local_daemon` | Serve the model daemon socket from the server process, so the `engramdb` commands and hooks on the server machine use the server's models. The socket admits only the server's own user, so this helps only when you run the server as your own user, not as the `engramdb` system user. |
+| `daemon.idle_timeout_secs` | How long an unused model stays loaded (the server hosts its own models). |
+
+How often a store gets its maintenance pass is that store's own
+`[maintenance] interval_secs`, in its project config.
+
+`[security]` switches default to *allow* on the server, because you reach every
+project through it. Set one to `false` to close it.
+
+## Connect devices
+
+On each machine that has EngramDB:
+
+```bash
+engramdb remote attach https://memory.example.com
+```
+
+With Cloudflare Access (or another proxy that wants headers), put the headers
+in a file with mode 0600, one `Name: value` per line, and add
+`--headers-file <file>`.
+
+`remote attach` pushes every memory the machine has, pulls the server's, and
+from then on the shared daemon syncs in the background. `engramdb sync status`
+shows what is not sent yet; `engramdb sync verify` compares every store with
+the server's copy. A project that has no checkout on this machine can be
+replicated with `engramdb sync attach-project <id>`.
+
+## Connect agents directly
+
+An MCP client connects to:
+
+- `https://memory.example.com/mcp`: every store. A call with no `project`
+  writes to the global store; a `query` with no `project` searches every store.
+- `https://memory.example.com/mcp/p/<project>`: one project. `<project>` is
+  its id, its git remote URL, its directory name, `global` or `group:<name>`.
+
+For Claude Code, in `.mcp.json` or `~/.claude.json`:
+
+```json
+{
+  "mcpServers": {
+    "engramdb": {
+      "type": "http",
+      "url": "https://memory.example.com/mcp",
+      "headers": {
+        "CF-Access-Client-Id": "<id>.access",
+        "CF-Access-Client-Secret": "<secret>"
+      }
+    }
+  }
+}
+```
+
+The `headers` are only for a proxy that wants them. Keep a file that holds a
+secret out of any repository.
+
+## Health, logs and upgrades
+
+- `GET /healthz` answers 200 while the process runs. `GET /readyz` answers 503
+  until every store was opened (and migrated, after an upgrade) at start, then
+  200.
+- The log goes to stderr. `RUST_LOG=info` adds the startup and maintenance
+  lines. Memory text is never logged.
+- To upgrade, replace the binary (or pull the new image) and restart. The
+  first start after an upgrade can migrate each store; `/readyz` waits for
+  that.
+- Upgrade the server before or together with the devices. A device that
+  receives a change in a newer format keeps it and passes it on unchanged.
+- Stopping takes a second or two. Every step is bounded: requests get 15 s,
+  each background task 15 s, embeddings that are still running 10 s.
+
+## Back up
+
+Every device holds a full copy of what it replicates, and the server holds
+everything. To back up the server, stop it and copy its data and config
+directories (`/var/lib/engramdb`, or the `/data` and `/config` volumes). The model cache needs no backup:
+the models download again.
+
+## The dashboard behind the proxy
+
+The dashboard is its own process, on its own host name:
+
+```bash
+engramdb dashboard --bind 127.0.0.1 --port 7341 --no-open \
+  --public-origin https://dash.example.com
+```
+
+It prints a sign-in URL that holds a token for this run. Put the dashboard
+behind the same proxy as the server. See [dashboard.md](./dashboard.md).
