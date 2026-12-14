@@ -198,6 +198,7 @@ async fn drain_with_grace(
             }
             // Rows, not typed events: a newer binary's kinds are kept.
             ingest_rows(store_id, &loaded.rows, true).await?;
+            super::replicate::send_usage(store_id, &loaded.rows).await;
             Ok(DrainReport {
                 events: loaded.rows.len() as u64,
                 skipped_lines: loaded.skipped_lines,

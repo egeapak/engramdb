@@ -91,6 +91,31 @@ pub struct HookEvent {
     pub ok: bool,
     pub path: HookPath,
     pub session_id: Option<String>,
+    /// The device that ran the hook, as 16 hex digits, for a row another
+    /// device sent (§7.2). `None`: this device.
+    pub device: Option<String>,
+}
+
+/// The nullable column a received row fills. A table gets it only when the
+/// first such row is written, so a machine without sync keeps the schema
+/// older binaries write.
+const DEVICE_COLUMN: &str = "device";
+
+fn device_field() -> Field {
+    Field::new(DEVICE_COLUMN, DataType::Utf8, true)
+}
+
+/// The base schema, plus the device column when `with_device`.
+fn schema_with(with_device: bool) -> Arc<Schema> {
+    let mut fields: Vec<Field> = schema()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+    if with_device {
+        fields.push(device_field());
+    }
+    Arc::new(Schema::new(fields))
 }
 
 fn schema() -> Arc<Schema> {
@@ -143,7 +168,36 @@ async fn open_or_create(conn: &Connection) -> Result<Table> {
     Ok(table)
 }
 
-fn to_batch(events: &[HookEvent]) -> Result<RecordBatch> {
+/// Whether the table has the device column, adding it first when `need`.
+/// A batch without the column still writes to a table that has it (Lance
+/// fills a missing nullable column with nulls), so an older binary's writes
+/// and a write racing the `add_columns` keep working; the test
+/// `a_received_row_adds_the_device_column_once_and_old_rows_stay` pins it.
+async fn device_column(table: &Table, need: bool) -> Result<bool> {
+    use lancedb::table::NewColumnTransform;
+    let has = |s: &Schema| s.field_with_name(DEVICE_COLUMN).is_ok();
+    let live = table.schema().await.context("reading hook_events schema")?;
+    if has(&live) || !need {
+        return Ok(has(&live));
+    }
+    let added = table
+        .add_columns()
+        .transform(NewColumnTransform::AllNulls(Arc::new(Schema::new(vec![
+            device_field(),
+        ]))))
+        .execute()
+        .await;
+    if let Err(e) = added {
+        // Another writer may have added it meanwhile.
+        let live = table.schema().await.context("reading hook_events schema")?;
+        if !has(&live) {
+            return Err(e).context("adding the device column to hook_events");
+        }
+    }
+    Ok(true)
+}
+
+fn to_batch(events: &[HookEvent], with_device: bool) -> Result<RecordBatch> {
     let ts = TimestampMicrosecondArray::from(
         events
             .iter()
@@ -175,7 +229,17 @@ fn to_batch(events: &[HookEvent]) -> Result<RecordBatch> {
                 .collect::<Vec<_>>(),
         )),
     ];
-    RecordBatch::try_new(schema(), arrays).context("building hook_events RecordBatch")
+    let mut arrays = arrays;
+    if with_device {
+        arrays.push(Arc::new(StringArray::from(
+            events
+                .iter()
+                .map(|e| e.device.as_deref())
+                .collect::<Vec<_>>(),
+        )));
+    }
+    RecordBatch::try_new(schema_with(with_device), arrays)
+        .context("building hook_events RecordBatch")
 }
 
 /// Write events to the project's `hook_events` table.
@@ -196,7 +260,8 @@ pub async fn append_hook_events(
     }
     let conn = connect_for(project_id).await?;
     let table = open_or_create(&conn).await?;
-    let batch = to_batch(events)?;
+    let with_device = device_column(&table, events.iter().any(|e| e.device.is_some())).await?;
+    let batch = to_batch(events, with_device)?;
     let schema = batch.schema();
     let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
         vec![Ok(batch)].into_iter(),
@@ -596,6 +661,7 @@ mod tests {
             ok,
             path,
             session_id: Some("s".to_string()),
+            device: None,
         }
     }
 
@@ -618,6 +684,68 @@ mod tests {
         assert_eq!(d.sum_ms, 30.0);
         assert_eq!(d.samples.len(), 2);
         assert_eq!(groups.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_received_row_adds_the_device_column_once_and_old_rows_stay() {
+        let pid = project().await;
+        let now = Utc::now();
+        append_hook_events(
+            &pid,
+            &[ev("l1", now, "pre-tool-use", 1.0, true, HookPath::Daemon)],
+            false,
+        )
+        .await
+        .unwrap();
+        let conn = connect_for(&pid).await.unwrap();
+        let has = |t: &Table| {
+            let t = t.clone();
+            async move {
+                t.schema()
+                    .await
+                    .unwrap()
+                    .field_with_name(DEVICE_COLUMN)
+                    .is_ok()
+            }
+        };
+        let table = open_table(&conn).await.unwrap();
+        assert!(!has(&table).await, "a local row does not change the schema");
+        let mut remote = ev("r1", now, "pre-tool-use", 3.0, true, HookPath::InProcess);
+        remote.device = Some("00000000000000aa".into());
+        append_hook_events(&pid, std::slice::from_ref(&remote), true)
+            .await
+            .unwrap();
+        let table = open_table(&conn).await.unwrap();
+        assert!(has(&table).await);
+        // Local rows keep going in (null device), and the dedupe still holds.
+        append_hook_events(
+            &pid,
+            &[ev("l2", now, "pre-tool-use", 2.0, true, HookPath::Daemon)],
+            false,
+        )
+        .await
+        .unwrap();
+        append_hook_events(&pid, &[remote], true).await.unwrap();
+        // A batch without the column (an older binary's) still writes.
+        let old_shape = to_batch(
+            &[ev("l3", now, "pre-tool-use", 2.0, true, HookPath::Daemon)],
+            false,
+        )
+        .unwrap();
+        let schema = old_shape.schema();
+        open_table(&conn)
+            .await
+            .unwrap()
+            .add(Box::new(RecordBatchIterator::new(
+                vec![Ok(old_shape)].into_iter(),
+                schema,
+            )) as Box<dyn RecordBatchReader + Send>)
+            .execute()
+            .await
+            .unwrap();
+        let groups = load_groups(&pid, None, PERCENTILE_SAMPLES).await.unwrap();
+        let calls: u64 = groups.values().map(|g| g.calls).sum();
+        assert_eq!(calls, 4);
     }
 
     #[tokio::test]

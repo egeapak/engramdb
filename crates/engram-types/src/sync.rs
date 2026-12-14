@@ -493,6 +493,14 @@ pub enum OpBody {
         fields: Map<String, Value>,
         remove: bool,
     },
+    /// A batch of telemetry rows (§7.2): `usage` events or `hook_stats`
+    /// calls, each row a JSON object with a unique `id`. Stored in the
+    /// telemetry family, never folded; a receiver inserts the rows into
+    /// its own tables by `id`, so a duplicate adds nothing.
+    Events {
+        ns: String,
+        events: Vec<Map<String, Value>>,
+    },
     /// A kind (or format version) this binary does not know: every key but
     /// the header, kept verbatim, including `op` itself when present.
     Unknown { fields: Map<String, Value> },
@@ -522,9 +530,8 @@ impl Family {
 /// memories, folded per key and field (§7).
 pub const RECORD_KINDS: [&str; 4] = ["ledger", "summary", "transcript", "registry"];
 
-/// Op kinds that go to the telemetry family. They are not defined yet in
-/// this version (they arrive as [`OpBody::Unknown`]); routing them by name
-/// now keeps them out of the memory fold once they are produced.
+/// Op kinds of [`OpBody::Events`]. They go to the telemetry family, by
+/// name, so even a malformed one stays out of the memory fold.
 pub const TELEMETRY_KINDS: [&str; 2] = ["usage", "hook_stats"];
 
 impl OpBody {
@@ -541,7 +548,7 @@ impl OpBody {
             OpBody::ChallengeAdd { .. } => "challenge_add",
             OpBody::ChallengeClear { .. } => "challenge_clear",
             OpBody::Delete { .. } => "delete",
-            OpBody::Record { ns, .. } => ns,
+            OpBody::Record { ns, .. } | OpBody::Events { ns, .. } => ns,
             OpBody::Unknown { fields } => fields.get("op").and_then(Value::as_str).unwrap_or(""),
         }
     }
@@ -559,7 +566,7 @@ impl OpBody {
             | OpBody::ChallengeAdd { mem, .. }
             | OpBody::ChallengeClear { mem, .. }
             | OpBody::Delete { mem } => Some(mem),
-            OpBody::Record { .. } | OpBody::Unknown { .. } => None,
+            OpBody::Record { .. } | OpBody::Events { .. } | OpBody::Unknown { .. } => None,
         }
     }
 
@@ -625,6 +632,18 @@ impl OpBody {
                 }
                 id("record key", key)?;
                 fields.keys().try_for_each(|f| id("record field", f))
+            }
+            OpBody::Events { ns, events } => {
+                if !TELEMETRY_KINDS.contains(&ns.as_str()) {
+                    return Err(format!("unknown telemetry kind {ns:?}"));
+                }
+                if events.is_empty() {
+                    return Err("a telemetry op needs at least one row".to_string());
+                }
+                events.iter().try_for_each(|e| match e.get("id") {
+                    Some(Value::String(s)) => id("row id", s),
+                    _ => Err("every telemetry row needs a string id".to_string()),
+                })
             }
             OpBody::Unknown { .. } => Err("a local op must have a known kind".to_string()),
         }
@@ -730,6 +749,7 @@ impl Serialize for Op {
                         m.serialize_entry("remove", &true)?;
                     }
                 }
+                OpBody::Events { events, .. } => m.serialize_entry("events", events)?,
                 OpBody::Delete { .. } | OpBody::Unknown { .. } => {}
             }
             for (k, v) in &self.extra {
@@ -853,6 +873,13 @@ fn try_parse_body(mut map: Map<String, Value>) -> Option<(OpBody, Map<String, Va
             },
             map,
         ));
+    }
+    if TELEMETRY_KINDS.contains(&kind.as_str()) {
+        let Value::Array(rows) = map.remove("events")? else {
+            return None;
+        };
+        let events = rows.into_iter().map(object).collect::<Option<Vec<_>>>()?;
+        return Some((OpBody::Events { ns: kind, events }, map));
     }
     let mem = string(map.remove("mem")?)?;
     let mut take = |k: &str| map.remove(k);
@@ -1112,6 +1139,20 @@ mod tests {
                 at: Hlc::new(1_765_370_000_000, 0, dev(3)),
                 fields: Map::new(),
                 remove: true,
+            },
+            OpBody::Events {
+                ns: "usage".into(),
+                events: vec![json!({"id": "e1", "kind": "fetched"})
+                    .as_object()
+                    .unwrap()
+                    .clone()],
+            },
+            OpBody::Events {
+                ns: "hook_stats".into(),
+                events: vec![json!({"id": "h1", "hook": "pre-tool-use", "ms": 1.5})
+                    .as_object()
+                    .unwrap()
+                    .clone()],
             },
         ];
         for body in bodies {

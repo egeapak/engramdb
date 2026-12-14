@@ -61,16 +61,20 @@ impl MemoryStore {
                 "sync is off for this store; there is no op log to apply to".into(),
             ));
         };
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let lock = write_lock::acquire_write_lock(&self.project_id).await?;
         let ops = ops.to_vec();
         // This device's own entries are already in its ledger.
         let me = sync.log().device();
         let patches = ledger_patches(ops.iter().filter(|op| op.device() != me).map(|op| &op.body));
+        let telemetry = crate::telemetry::replicate::received(&ops, me);
         let applied = tokio::task::spawn_blocking(move || sync.apply_received(&ops))
             .await
             .map_err(|e| StorageError::Validation(format!("op log apply: {e}")))??;
         let outcome = self.write_applied_locked(applied).await?;
         self.write_ledger_patches(patches).await;
+        drop(lock);
+        // Outside the store's lock: the usage rollup has its own.
+        crate::telemetry::replicate::receive(&self.project_id, &self.project_dir, telemetry).await;
         Ok(outcome)
     }
 

@@ -380,6 +380,52 @@ fn two_devices_converge_through_the_server_and_a_lost_cursor_rebootstraps() {
     let ledger = b.json(&repo_b, &["harvest", "ledger", "show", session]);
     assert!(ledger.to_string().contains("Nothing durable"), "{ledger}");
 
+    // Usage events and hook calls recorded on A reach B's tables once A's
+    // logs are drained (here by `gc`; the daemon or maintenance otherwise).
+    let fetched = |m: &Machine, dir: &Path| {
+        m.json(dir, &["stats", "--memory", &third])["fetched"]
+            .as_u64()
+            .unwrap()
+    };
+    let hook_calls = |m: &Machine, dir: &Path| {
+        m.json(dir, &["stats"])["hooks"]["by_hook"]["session-start"]["calls"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    a.run(&repo_a, &["get", &third]);
+    let input = serde_json::json!({
+        "session_id": session,
+        "cwd": repo_a,
+        "hook_event_name": "SessionStart",
+    });
+    let mut hook = a
+        .cmd()
+        .arg("--dir")
+        .arg(&repo_a)
+        .args(["hook", "session-start"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = hook.stdin.take().unwrap();
+        stdin.write_all(input.to_string().as_bytes()).unwrap();
+    }
+    assert!(hook.wait().unwrap().success());
+    a.run(&repo_a, &["gc", "--confirm"]);
+    let (on_a, on_b) = (fetched(&a, &repo_a), fetched(&b, &repo_b));
+    assert!(on_a >= 1);
+    assert_eq!(hook_calls(&b, &repo_b), 0);
+    a.json(&repo_a, &["sync"]);
+    b.json(&repo_b, &["sync"]);
+    assert_eq!(fetched(&b, &repo_b), on_b + on_a, "usage from A");
+    assert_eq!(hook_calls(&b, &repo_b), 1, "hook calls from A");
+    // A's own rows coming back change nothing (inserts dedupe by id).
+    a.json(&repo_a, &["sync"]);
+    assert_eq!(fetched(&a, &repo_a), on_a);
+    assert_eq!(hook_calls(&a, &repo_a), 1);
+
     // Both devices hold what the server holds, also right after a write
     // (the verify's own push must not read as the server moving).
     add(&a, &repo_a, "Written just before verifying");
