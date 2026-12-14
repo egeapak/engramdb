@@ -1621,6 +1621,185 @@ esac
     ;;
 esac
 ;;
+(remote)
+_arguments "${_arguments_options[@]}" : \
+'(--json)--format=[Output format]:FORMAT:((pretty\:"Human-friendly colored output with formatting"
+json\:"JSON output for programmatic parsing"
+plain\:"Plain text output without colors"))' \
+'--dir=[Working directory (default\: current directory)]:DIR:_files' \
+'--embedding-backend=[Embedding backend\: auto, burn, or ollama ("onnx" is an alias of burn)]:EMBEDDING_BACKEND:_default' \
+'--json[Output as JSON]' \
+'-q[Suppress non-essential output]' \
+'--quiet[Suppress non-essential output]' \
+'-v[Verbose output]' \
+'--verbose[Verbose output]' \
+'--no-color[No colored output]' \
+'--in-process[Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1]' \
+'--spawn-daemon[Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)]' \
+'--no-maintenance[Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+":: :_engramdb__subcmd__remote_commands" \
+"*::: :->remote" \
+&& ret=0
+
+    case $state in
+    (remote)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:engramdb-remote-command-$line[1]:"
+        case $line[1] in
+            (attach)
+_arguments "${_arguments_options[@]}" : \
+'--headers-file=[A file of extra request headers for a proxy in front of the server (\`Name\: value\` lines, mode 0600). Written as \`\[remote\] headers_file\`; the values never go on the command line]:HEADERS_FILE:_files' \
+'(--json)--format=[Output format]:FORMAT:((pretty\:"Human-friendly colored output with formatting"
+json\:"JSON output for programmatic parsing"
+plain\:"Plain text output without colors"))' \
+'--dir=[Working directory (default\: current directory)]:DIR:_files' \
+'--embedding-backend=[Embedding backend\: auto, burn, or ollama ("onnx" is an alias of burn)]:EMBEDDING_BACKEND:_default' \
+'--no-sync[Write the settings only; sync later with \`engramdb sync\`]' \
+'--json[Output as JSON]' \
+'-q[Suppress non-essential output]' \
+'--quiet[Suppress non-essential output]' \
+'-v[Verbose output]' \
+'--verbose[Verbose output]' \
+'--no-color[No colored output]' \
+'--in-process[Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1]' \
+'--spawn-daemon[Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)]' \
+'--no-maintenance[Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+':url -- The server'\''s URL (`https\://memory.example.com`):_default' \
+&& ret=0
+;;
+(detach)
+_arguments "${_arguments_options[@]}" : \
+'(--json)--format=[Output format]:FORMAT:((pretty\:"Human-friendly colored output with formatting"
+json\:"JSON output for programmatic parsing"
+plain\:"Plain text output without colors"))' \
+'--dir=[Working directory (default\: current directory)]:DIR:_files' \
+'--embedding-backend=[Embedding backend\: auto, burn, or ollama ("onnx" is an alias of burn)]:EMBEDDING_BACKEND:_default' \
+'--json[Output as JSON]' \
+'-q[Suppress non-essential output]' \
+'--quiet[Suppress non-essential output]' \
+'-v[Verbose output]' \
+'--verbose[Verbose output]' \
+'--no-color[No colored output]' \
+'--in-process[Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1]' \
+'--spawn-daemon[Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)]' \
+'--no-maintenance[Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_engramdb__subcmd__remote__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:engramdb-remote-help-command-$line[1]:"
+        case $line[1] in
+            (attach)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(detach)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
+(sync)
+_arguments "${_arguments_options[@]}" : \
+'(--json)--format=[Output format]:FORMAT:((pretty\:"Human-friendly colored output with formatting"
+json\:"JSON output for programmatic parsing"
+plain\:"Plain text output without colors"))' \
+'--dir=[Working directory (default\: current directory)]:DIR:_files' \
+'--embedding-backend=[Embedding backend\: auto, burn, or ollama ("onnx" is an alias of burn)]:EMBEDDING_BACKEND:_default' \
+'--json[Output as JSON]' \
+'-q[Suppress non-essential output]' \
+'--quiet[Suppress non-essential output]' \
+'-v[Verbose output]' \
+'--verbose[Verbose output]' \
+'--no-color[No colored output]' \
+'--in-process[Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1]' \
+'--spawn-daemon[Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)]' \
+'--no-maintenance[Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+":: :_engramdb__subcmd__sync_commands" \
+"*::: :->sync" \
+&& ret=0
+
+    case $state in
+    (sync)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:engramdb-sync-command-$line[1]:"
+        case $line[1] in
+            (status)
+_arguments "${_arguments_options[@]}" : \
+'(--json)--format=[Output format]:FORMAT:((pretty\:"Human-friendly colored output with formatting"
+json\:"JSON output for programmatic parsing"
+plain\:"Plain text output without colors"))' \
+'--dir=[Working directory (default\: current directory)]:DIR:_files' \
+'--embedding-backend=[Embedding backend\: auto, burn, or ollama ("onnx" is an alias of burn)]:EMBEDDING_BACKEND:_default' \
+'--json[Output as JSON]' \
+'-q[Suppress non-essential output]' \
+'--quiet[Suppress non-essential output]' \
+'-v[Verbose output]' \
+'--verbose[Verbose output]' \
+'--no-color[No colored output]' \
+'--in-process[Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1]' \
+'--spawn-daemon[Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)]' \
+'--no-maintenance[Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_engramdb__subcmd__sync__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:engramdb-sync-help-command-$line[1]:"
+        case $line[1] in
+            (status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
 (challenge)
 _arguments "${_arguments_options[@]}" : \
 '-e+[Evidence or reason for the challenge]:EVIDENCE:_default' \
@@ -2552,6 +2731,50 @@ _arguments "${_arguments_options[@]}" : \
     ;;
 esac
 ;;
+(remote)
+_arguments "${_arguments_options[@]}" : \
+":: :_engramdb__subcmd__help__subcmd__remote_commands" \
+"*::: :->remote" \
+&& ret=0
+
+    case $state in
+    (remote)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:engramdb-help-remote-command-$line[1]:"
+        case $line[1] in
+            (attach)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(detach)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+(sync)
+_arguments "${_arguments_options[@]}" : \
+":: :_engramdb__subcmd__help__subcmd__sync_commands" \
+"*::: :->sync" \
+&& ret=0
+
+    case $state in
+    (sync)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:engramdb-help-sync-command-$line[1]:"
+        case $line[1] in
+            (status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
 (challenge)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -2706,6 +2929,8 @@ _engramdb_commands() {
 'projects:Manage registered EngramDB projects' \
 'harvest:Inspect past Claude Code sessions for knowledge worth remembering' \
 'groups:Manage multi-project memory groups and this project'\''s subscriptions' \
+'remote:Replicate with a self-hosted server (\`attach\`, \`detach\`)' \
+'sync:Push and pull once with the server in \`\[remote\] url\`; \`status\` shows each store'\''s state' \
 'challenge:Challenge a memory'\''s validity' \
 'gc:Run garbage collection on low-relevance memories' \
 'compress:List compression candidates (actual compression requires MCP mode)' \
@@ -3199,6 +3424,8 @@ _engramdb__subcmd__help_commands() {
 'projects:Manage registered EngramDB projects' \
 'harvest:Inspect past Claude Code sessions for knowledge worth remembering' \
 'groups:Manage multi-project memory groups and this project'\''s subscriptions' \
+'remote:Replicate with a self-hosted server (\`attach\`, \`detach\`)' \
+'sync:Push and pull once with the server in \`\[remote\] url\`; \`status\` shows each store'\''s state' \
 'challenge:Challenge a memory'\''s validity' \
 'gc:Run garbage collection on low-relevance memories' \
 'compress:List compression candidates (actual compression requires MCP mode)' \
@@ -3573,6 +3800,24 @@ _engramdb__subcmd__help__subcmd__reindex_commands() {
     local commands; commands=()
     _describe -t commands 'engramdb help reindex commands' commands "$@"
 }
+(( $+functions[_engramdb__subcmd__help__subcmd__remote_commands] )) ||
+_engramdb__subcmd__help__subcmd__remote_commands() {
+    local commands; commands=(
+'attach:Replicate with a server\: check it answers, write \`\[remote\] url\` to the global config, then run the first sync (every local memory is pushed, the server'\''s are pulled)' \
+'detach:Stop replicating\: remove \`\[remote\] url\`. Every local memory stays' \
+    )
+    _describe -t commands 'engramdb help remote commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__help__subcmd__remote__subcmd__attach_commands] )) ||
+_engramdb__subcmd__help__subcmd__remote__subcmd__attach_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb help remote attach commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__help__subcmd__remote__subcmd__detach_commands] )) ||
+_engramdb__subcmd__help__subcmd__remote__subcmd__detach_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb help remote detach commands' commands "$@"
+}
 (( $+functions[_engramdb__subcmd__help__subcmd__review_commands] )) ||
 _engramdb__subcmd__help__subcmd__review_commands() {
     local commands; commands=()
@@ -3597,6 +3842,18 @@ _engramdb__subcmd__help__subcmd__setup_commands() {
 _engramdb__subcmd__help__subcmd__stats_commands() {
     local commands; commands=()
     _describe -t commands 'engramdb help stats commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__help__subcmd__sync_commands] )) ||
+_engramdb__subcmd__help__subcmd__sync_commands() {
+    local commands; commands=(
+'status:Per store\: pending local ops, the pull cursor, last push and pull' \
+    )
+    _describe -t commands 'engramdb help sync commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__help__subcmd__sync__subcmd__status_commands] )) ||
+_engramdb__subcmd__help__subcmd__sync__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb help sync status commands' commands "$@"
 }
 (( $+functions[_engramdb__subcmd__help__subcmd__task_commands] )) ||
 _engramdb__subcmd__help__subcmd__task_commands() {
@@ -3889,6 +4146,49 @@ _engramdb__subcmd__reindex_commands() {
     local commands; commands=()
     _describe -t commands 'engramdb reindex commands' commands "$@"
 }
+(( $+functions[_engramdb__subcmd__remote_commands] )) ||
+_engramdb__subcmd__remote_commands() {
+    local commands; commands=(
+'attach:Replicate with a server\: check it answers, write \`\[remote\] url\` to the global config, then run the first sync (every local memory is pushed, the server'\''s are pulled)' \
+'detach:Stop replicating\: remove \`\[remote\] url\`. Every local memory stays' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'engramdb remote commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__remote__subcmd__attach_commands] )) ||
+_engramdb__subcmd__remote__subcmd__attach_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb remote attach commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__remote__subcmd__detach_commands] )) ||
+_engramdb__subcmd__remote__subcmd__detach_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb remote detach commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__remote__subcmd__help_commands] )) ||
+_engramdb__subcmd__remote__subcmd__help_commands() {
+    local commands; commands=(
+'attach:Replicate with a server\: check it answers, write \`\[remote\] url\` to the global config, then run the first sync (every local memory is pushed, the server'\''s are pulled)' \
+'detach:Stop replicating\: remove \`\[remote\] url\`. Every local memory stays' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'engramdb remote help commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__remote__subcmd__help__subcmd__attach_commands] )) ||
+_engramdb__subcmd__remote__subcmd__help__subcmd__attach_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb remote help attach commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__remote__subcmd__help__subcmd__detach_commands] )) ||
+_engramdb__subcmd__remote__subcmd__help__subcmd__detach_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb remote help detach commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__remote__subcmd__help__subcmd__help_commands] )) ||
+_engramdb__subcmd__remote__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb remote help help commands' commands "$@"
+}
 (( $+functions[_engramdb__subcmd__review_commands] )) ||
 _engramdb__subcmd__review_commands() {
     local commands; commands=()
@@ -3913,6 +4213,37 @@ _engramdb__subcmd__setup_commands() {
 _engramdb__subcmd__stats_commands() {
     local commands; commands=()
     _describe -t commands 'engramdb stats commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__sync_commands] )) ||
+_engramdb__subcmd__sync_commands() {
+    local commands; commands=(
+'status:Per store\: pending local ops, the pull cursor, last push and pull' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'engramdb sync commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__sync__subcmd__help_commands] )) ||
+_engramdb__subcmd__sync__subcmd__help_commands() {
+    local commands; commands=(
+'status:Per store\: pending local ops, the pull cursor, last push and pull' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'engramdb sync help commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__sync__subcmd__help__subcmd__help_commands] )) ||
+_engramdb__subcmd__sync__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb sync help help commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__sync__subcmd__help__subcmd__status_commands] )) ||
+_engramdb__subcmd__sync__subcmd__help__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb sync help status commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__sync__subcmd__status_commands] )) ||
+_engramdb__subcmd__sync__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb sync status commands' commands "$@"
 }
 (( $+functions[_engramdb__subcmd__task_commands] )) ||
 _engramdb__subcmd__task_commands() {

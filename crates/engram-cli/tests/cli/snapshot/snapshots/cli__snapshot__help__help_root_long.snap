@@ -28,6 +28,8 @@ Commands:
   projects     Manage registered EngramDB projects
   harvest      Inspect past Claude Code sessions for knowledge worth remembering
   groups       Manage multi-project memory groups and this project's subscriptions
+  remote       Replicate with a self-hosted server (`attach`, `detach`)
+  sync         Push and pull once with the server in `[remote] url`; `status` shows each store's state
   challenge    Challenge a memory's validity
   gc           Run garbage collection on low-relevance memories
   compress     List compression candidates (actual compression requires MCP mode)
