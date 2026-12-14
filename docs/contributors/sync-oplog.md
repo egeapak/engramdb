@@ -102,7 +102,9 @@ hold the same ops write byte-equal files, whatever order the ops came in.
   personal scans the links for its mirrors).
 - **Apply** (`MemoryStore::apply_remote`, `store/apply.rs`). Under the write
   lock: append the received ops, fold them, write each changed file, remove
-  each deleted one, then one batched index upsert, the edges and the
+  each deleted one (a deletion of a memory with no file here, such as one
+  created and deleted before this store saw it, still clears its index
+  rows), then one batched index upsert, the edges and the
   manifest stats. It produces no ops. `ops::sync_apply::apply_remote` then
   spawns the embeds of the written memories (`RetrievalEngine::
   spawn_embed_applied`): a memory whose stored embed digest still matches
@@ -687,6 +689,100 @@ registry step of the two-device e2e test.
   - An import reads the fold before it takes the registry lock: a
     subscription recorded in between can be undone locally until the next
     import.
+
+## Project aliases (Phase 3.4, plan §5.3)
+
+Code: `registry_sync::{record_alias, alias_refusal, first_aliases}`,
+`projects alias` (`engram-cli/src/commands/projects.rs`),
+`StoreState::recreate_ops_at`, the alias part of `SyncHub` (`route`,
+`merge_pending_aliases`, `merge_alias`, `Pushed::Moved`) and
+`network::alias_target`. Tests: `registry_sync::tests` (`alias*`,
+`the_first_alias_holds*`),
+`oplog::tests::recreated_ops_at_their_own_hlcs_rebuild_the_memory_and_lose_to_newer_writes`,
+`sync_routes::an_alias_is_merged_once_and_served_from_its_target`, the alias
+step of `project_resolution_refuses_paths_and_suggests_names`, and the e2e
+test `an_alias_joins_one_folder_with_two_ids`.
+
+- **The record.** `alias:<from id>:<to id>` (`on: true`) in the global
+  store's registry records, written by `projects alias <from> <to>`. The
+  command refuses when the global store does not replicate, when the rules
+  below refuse, or when the op log did not take the record. One record per
+  pair, so two devices that alias one project to two targets keep both
+  records. Imported into `Registry::aliases` like every registry fact.
+- **Rules, first wins.** Both ids canonical project ids (never `global` or
+  a group), `from != to`. `first_aliases` takes the records in the order of
+  their `at` and keeps each one unless its source is already an alias or a
+  target, or its target is already an alias. So no chain, no cycle and no
+  move can form, a kept alias stays kept when later records arrive, and
+  every device folds the same set. An alias cannot be removed.
+- **Merge first, then serve.** `SyncHub::route` serves `p:<from>` from
+  `p:<to>` only once the server merged `from` into `to` (the `merged_into`
+  marker in `from`'s log, kept in memory on `HubStore`), or when the server
+  holds no log of `from` (nothing to merge). Until then `from` is served
+  from itself, so no device re-bootstraps into a `to` that lacks `from`'s
+  memories. Routed: a push's ops are rewritten to `to` (ids and HLCs
+  kept); a pull and a snapshot read `to`'s feed and fold and name the ops
+  and the snapshot `p:<from>`; the heads give `p:<from>` the head and epoch
+  of `p:<to>`. A device of `from` then sees a new epoch, re-bootstraps from
+  that snapshot and pushes again what the server lacks, so its store
+  becomes the union. A marker pins the route: a later registry change does
+  not move or undo a merged alias.
+- **The merge.** After every push whose import changed the registry, or
+  that created the log of a project the alias map names (a flag only the
+  merge clears, set again if a run was dropped mid-way), and at each
+  maintenance pass of the global store, `merge_pending_aliases` merges
+  every alias whose `from` has a log here with no marker. A pair whose
+  merge failed is retried only by the maintenance pass, not after every
+  push. Under `from.serial`, so no push lands in `from` after its state was
+  read:
+  - every deletion of `from` that `to` lacks is pushed as a `delete` at its
+    HLC (deletes are final; without it a device of `from` that still holds
+    the memory would push it back as new);
+  - every live memory of `from` that `to` did not delete and does not hold
+    under another `create` is pushed at the HLCs its parts carry
+    (`recreate_ops_at`: the `create` at `created` with the fields of that
+    instant, every other field, each distinct attribute HLC of a link and
+    each challenge at its own HLC, each element add with its original tag
+    as op id), so a newer write in `to`, or a device's offline edit
+    replayed later, still wins, and an element removal of that tag still
+    removes it;
+  - every record field at its own `at`, and the telemetry rows the log
+    still keeps, with their op ids.
+
+  Every other op id is derived from the op's content and `from`
+  (`oplog::derived_op_id`), so a repeated run sends the same ops and the
+  feed numbers nothing twice. A memory's ops never straddle two pushes (a
+  memory with more than `MAX_PUSH_OPS` parts goes in one push of its own).
+  Then the marker is written. A push that was waiting for `from.serial`
+  finds the marker (`Pushed::Moved`) and goes to `to`. An alias whose
+  target was itself merged away (a record stamped earlier, arriving late)
+  is warned and skipped.
+- **Resolution.** The network server resolves `from` (by id, on
+  `/mcp/p/<from>`, or by a name that matches it) to `to`, and leaves `from`
+  out of the all-stores fan-in, only once `to` is registered and the merge
+  is done, or `from` has neither a log nor a store here; before that `from`
+  is served as itself.
+- **Declared gaps.**
+  - `from`'s files and log on the server stay in place, unserved; the
+    hosted directory is not moved or deleted, and its loaded log keeps its
+    feed lock for the process's life.
+  - A cross-store edge stored with `store: <from>` is not rewritten: on
+    the server it reads as `unknown`.
+  - A memory both stores hold under different `create`s keeps `to`'s
+    copy (warned); one `to` deleted stays deleted.
+  - Telemetry rows that `from`'s server log already dropped by retention
+    are not copied.
+  - A server that has `from` as a checkout of its own keeps writing local
+    ops into `from`'s log after the merge; they are not merged. A checkout
+    of `from` with sync off has no log: it is never merged, and the network
+    server keeps serving it as itself.
+  - A field of `from` whose HLC is below the memory's `created` (an edit
+    that arrived before its create) is sent at its own HLC too; when `to`
+    already holds the same memory, the usual LWW decides.
+  - An alias record stamped earlier that arrives after another alias of
+    the same project was merged: the fold keeps the earlier one, but the
+    server's marker keeps serving the merged target (warned); the
+    registry and the network server's resolution follow the fold.
 
 ## Telemetry: usage events and hook stats (Phase 3.4)
 

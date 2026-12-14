@@ -372,6 +372,22 @@ async fn project_resolution_refuses_paths_and_suggests_names() {
     .unwrap_err();
     assert!(err.contains("notes"), "{err}");
 
+    // An alias (§5.3) names its target, by id and on its route.
+    let mut reg = f.registry.load().await.unwrap();
+    reg.aliases
+        .insert("00000000000000f1".into(), f.project_id.clone());
+    f.registry.save(&reg).await.unwrap();
+    call(
+        &c,
+        "query",
+        json!({ "mode": "filter", "query": "x", "project": "00000000000000f1" }),
+    )
+    .await
+    .unwrap();
+    let aliased = client(f.port, "/mcp/p/00000000000000f1", legacy()).await;
+    call(&aliased, "list", json!({})).await.unwrap();
+    aliased.cancel().await.unwrap();
+
     let wrong = client(f.port, "/mcp/p/nothing-here", legacy()).await;
     let err = call(&wrong, "list", json!({})).await.unwrap_err();
     assert!(err.contains("No project 'nothing-here'"), "{err}");

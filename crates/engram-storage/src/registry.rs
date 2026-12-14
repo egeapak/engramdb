@@ -66,6 +66,12 @@ pub struct Registry {
     /// binary drops this on its next save; the next sync writes it again.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub labels: std::collections::BTreeMap<String, String>,
+    /// Project aliases learned from the global store's fold
+    /// (`registry_sync`, §5.3 of the server plan): alias id → the project
+    /// it names. The network server resolves and syncs an alias as its
+    /// target.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub aliases: std::collections::BTreeMap<String, String>,
 }
 
 /// Trait for registry persistence backends.

@@ -512,6 +512,9 @@ _engramdb() {
             engramdb__subcmd__help__subcmd__hook,user-prompt-submit)
                 cmd="engramdb__subcmd__help__subcmd__hook__subcmd__user__subcmd__prompt__subcmd__submit"
                 ;;
+            engramdb__subcmd__help__subcmd__projects,alias)
+                cmd="engramdb__subcmd__help__subcmd__projects__subcmd__alias"
+                ;;
             engramdb__subcmd__help__subcmd__projects,delete)
                 cmd="engramdb__subcmd__help__subcmd__projects__subcmd__delete"
                 ;;
@@ -602,6 +605,9 @@ _engramdb() {
             engramdb__subcmd__hook__subcmd__help,user-prompt-submit)
                 cmd="engramdb__subcmd__hook__subcmd__help__subcmd__user__subcmd__prompt__subcmd__submit"
                 ;;
+            engramdb__subcmd__projects,alias)
+                cmd="engramdb__subcmd__projects__subcmd__alias"
+                ;;
             engramdb__subcmd__projects,delete)
                 cmd="engramdb__subcmd__projects__subcmd__delete"
                 ;;
@@ -631,6 +637,9 @@ _engramdb() {
                 ;;
             engramdb__subcmd__projects,unlink)
                 cmd="engramdb__subcmd__projects__subcmd__unlink"
+                ;;
+            engramdb__subcmd__projects__subcmd__help,alias)
+                cmd="engramdb__subcmd__projects__subcmd__help__subcmd__alias"
                 ;;
             engramdb__subcmd__projects__subcmd__help,delete)
                 cmd="engramdb__subcmd__projects__subcmd__help__subcmd__delete"
@@ -3293,8 +3302,22 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__help__subcmd__projects)
-            opts="info list discover repair delete stats prune link unlink"
+            opts="info list discover repair delete stats prune link unlink alias"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__help__subcmd__projects__subcmd__alias)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
@@ -4223,8 +4246,34 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__projects)
-            opts="-q -v -h --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help info list discover repair delete stats prune link unlink help"
+            opts="-q -v -h --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help info list discover repair delete stats prune link unlink alias help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --format)
+                    COMPREPLY=($(compgen -W "pretty json plain" -- "${cur}"))
+                    return 0
+                    ;;
+                --dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --embedding-backend)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__projects__subcmd__alias)
+            opts="-q -v -h --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
@@ -4305,8 +4354,22 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__projects__subcmd__help)
-            opts="info list discover repair delete stats prune link unlink help"
+            opts="info list discover repair delete stats prune link unlink alias help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__projects__subcmd__help__subcmd__alias)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi

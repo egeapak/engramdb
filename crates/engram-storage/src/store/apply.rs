@@ -233,7 +233,13 @@ impl MemoryStore {
                     out.written.push(memory);
                 }
                 None => {
-                    self.delete_files_in_both_dirs(&a.id).await?;
+                    // A deletion of a memory with no file here (created and
+                    // deleted before this store saw it, or removed by hand)
+                    // still clears its index rows.
+                    match self.delete_files_in_both_dirs(&a.id).await {
+                        Ok(()) | Err(StorageError::NotFound(_)) => {}
+                        Err(e) => return Err(e),
+                    }
                     out.deleted.push(a.id);
                 }
             }

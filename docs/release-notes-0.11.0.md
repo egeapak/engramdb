@@ -129,6 +129,12 @@ Group subscriptions replicate through the global store: `groups subscribe` or
 server also learns each project's directory name, so a client can name a
 project the server hosts without a checkout.
 
+A folder with no git remote gets an id from its path, so the same folder on
+two machines is two projects on the server. `engramdb projects alias <from>
+<to>` joins them: the server merges what it holds of `<from>` into `<to>`
+once, and from then on serves `<from>` from `<to>`. Both machines then share
+one memory set, and no local file moves. An alias cannot be removed.
+
 `serve --transport sse [--port <N>]` still works for this release, as an alias
 of `--listen 127.0.0.1:<N>`, and prints a deprecation warning. The alias keeps
 its old behaviour: the local security profile, loopback only, and no

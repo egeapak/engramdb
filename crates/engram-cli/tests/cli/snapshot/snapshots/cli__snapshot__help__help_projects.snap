@@ -19,6 +19,7 @@ Commands:
   prune     Remove stale registry entries and orphan data directories
   link      Link a project as a sub-project of another project
   unlink    Remove the parent link on a project, promoting it back to a root project
+  alias     Make one project an alias of another on the sync server
   help      Print this message or the help of the given subcommand(s)
 
 Options:
