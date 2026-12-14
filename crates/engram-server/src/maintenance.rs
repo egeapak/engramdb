@@ -1,0 +1,224 @@
+//! The network server's maintenance schedule.
+//!
+//! A laptop runs its housekeeping on CLI and hook traffic: each command
+//! checks a machine-wide marker and, when the window has passed, maintains
+//! the project it runs in. A server has no such traffic and one process for
+//! every store, so a timer does it instead, per store:
+//!
+//! - **Full pass**, when the store's own `[maintenance] interval_secs` has
+//!   passed since its last one (and `[maintenance] enabled`): repair an
+//!   emptied index, health check, drain hook and usage events, compact,
+//!   promotion, consolidation and conversation indexing
+//!   ([`engramdb::ops::maintain_store`]). The first pass of each store runs
+//!   one tick after start.
+//! - **Compaction check** between full passes, at most every
+//!   `[maintenance] compaction_min_interval_secs`: when the store has
+//!   `compaction_fragment_threshold` small fragments or more, compact it (the
+//!   check a local `query` makes).
+//! - **Registry cleanup** (stale entries, orphan data dirs), on the global
+//!   store's interval.
+//!
+//! Stores are maintained one at a time, so the schedule never competes with
+//! requests for more than one store's work. A shutdown stops it between
+//! stores.
+//!
+//! Not yet: op-log compaction (the op log has no producer before sync) and
+//! transcript retention (`[server] keep_all_transcripts` keeps every copy,
+//! and copies reach a server only with sync).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use engram_mcp::server::{NetworkState, StoreKey};
+use engramdb::ops::ProviderCache;
+use engramdb::storage::OpenMode;
+use engramdb::types::EngramConfig;
+
+/// How often the schedule looks for due work. Each store's own
+/// `[maintenance]` settings decide when it is due; this only bounds how
+/// late a due pass starts.
+pub const TICK: Duration = Duration::from_secs(60);
+
+/// When each store last had each kind of pass.
+#[derive(Default)]
+pub struct Schedule {
+    full: HashMap<StoreKey, Instant>,
+    compaction: HashMap<StoreKey, Instant>,
+    registry: Option<Instant>,
+}
+
+/// What one tick did, for tests and logs.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TickReport {
+    /// Stores that had a full pass.
+    pub full: Vec<String>,
+    /// Stores that were compacted between full passes.
+    pub compacted: Vec<String>,
+    /// Whether the registry cleanup ran.
+    pub registry: bool,
+}
+
+/// Start the schedule. It stops when `shutdown` changes.
+pub fn spawn(
+    state: Arc<NetworkState>,
+    cache: ProviderCache,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut schedule = Schedule::default();
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(TICK) => {}
+                _ = shutdown.changed() => return,
+            }
+            let report = tick(&state, &cache, &mut schedule, &shutdown).await;
+            if !report.full.is_empty() || !report.compacted.is_empty() {
+                tracing::debug!(
+                    full = report.full.len(),
+                    compacted = report.compacted.len(),
+                    "engramdb server: maintenance tick"
+                );
+            }
+        }
+    })
+}
+
+async fn store_config(key: &StoreKey) -> Option<EngramConfig> {
+    let store = key.open(OpenMode::ReadOnly).await.ok()?;
+    let path = engramdb::storage::paths::project_dir(&store.project_dir).join("config.toml");
+    Some(engramdb::storage::config::load_config_or_default(&path).await)
+}
+
+/// Run the work that is due now. Stops between stores once `shutdown` is
+/// set.
+pub async fn tick(
+    state: &NetworkState,
+    cache: &ProviderCache,
+    schedule: &mut Schedule,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+) -> TickReport {
+    let mut report = TickReport::default();
+    let stores = match state.all_stores().await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("engramdb server maintenance: cannot list stores: {e}");
+            return report;
+        }
+    };
+    for key in stores {
+        if *shutdown.borrow() {
+            return report;
+        }
+        let Some(config) = store_config(&key).await else {
+            continue;
+        };
+        let status = engramdb::ops::maintenance_status(&config.maintenance).await;
+        if !status.enabled {
+            continue;
+        }
+
+        if matches!(key, StoreKey::Global) {
+            let due = schedule
+                .registry
+                .is_none_or(|t| t.elapsed() >= status.interval);
+            if due {
+                schedule.registry = Some(Instant::now());
+                report.registry = true;
+                if let Err(e) =
+                    engramdb::ops::projects::prune_stale_projects(state.registry().as_ref(), |_| {})
+                        .await
+                {
+                    tracing::warn!("engramdb server maintenance: project cleanup failed: {e}");
+                }
+            }
+        }
+
+        let full_due = schedule
+            .full
+            .get(&key)
+            .is_none_or(|t| t.elapsed() >= status.interval);
+        if full_due {
+            schedule.full.insert(key.clone(), Instant::now());
+            schedule.compaction.insert(key.clone(), Instant::now());
+            full_pass(state, cache, &key, config).await;
+            report.full.push(key.spec());
+            continue;
+        }
+
+        let m = &config.maintenance;
+        let compaction_due = m.compaction_fragment_threshold > 0
+            && schedule
+                .compaction
+                .get(&key)
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(m.compaction_min_interval_secs));
+        if compaction_due {
+            schedule.compaction.insert(key.clone(), Instant::now());
+            if compact_if_fragmented(&key, m.compaction_fragment_threshold).await {
+                report.compacted.push(key.spec());
+            }
+        }
+    }
+    report
+}
+
+/// The full pass for one store, with an engine on this process's models
+/// for the jobs that embed (consolidation, conversation indexing).
+async fn full_pass(
+    state: &NetworkState,
+    cache: &ProviderCache,
+    key: &StoreKey,
+    config: EngramConfig,
+) {
+    let store = match key.open(OpenMode::ReadWrite).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(
+                "engramdb server maintenance: store {} did not open: {e}",
+                key.spec()
+            );
+            return;
+        }
+    };
+    let providers = cache.get(&config, None).await;
+    let engine = engramdb::ops::assemble_engine(store.clone(), config, providers);
+    let mut report = engramdb::ops::MaintenanceReport {
+        ran: true,
+        ..Default::default()
+    };
+    engramdb::ops::maintain_store(
+        &store,
+        state.registry().as_ref(),
+        Some(&engine),
+        &mut report,
+    )
+    .await;
+}
+
+/// Compact `key` when it has `threshold` small fragments or more. Returns
+/// whether it compacted.
+async fn compact_if_fragmented(key: &StoreKey, threshold: usize) -> bool {
+    let Ok(store) = key.open(OpenMode::ReadWrite).await else {
+        return false;
+    };
+    match store.fragmentation().await {
+        Ok(f) if f.small_fragments >= threshold => match store.optimize().await {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(
+                    "engramdb server maintenance: compaction of {} failed: {e}",
+                    key.spec()
+                );
+                false
+            }
+        },
+        Ok(_) => false,
+        Err(e) => {
+            tracing::debug!(
+                "engramdb server maintenance: fragmentation of {} unreadable: {e}",
+                key.spec()
+            );
+            false
+        }
+    }
+}

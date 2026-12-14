@@ -122,7 +122,7 @@ impl EngramDbServer {
         }
         let providers = Self::resolve_providers(
             &self.provider_cache,
-            &self.daemon,
+            self.model_daemon(),
             self.embedding_backend,
             &config,
         )
@@ -299,6 +299,10 @@ impl EngramDbServer {
                  older than the memory (an undated source still counts), a one-off or \
                  hypothetical request, a memory already marked superseded."
                 .to_string();
+            if self.network.is_some() {
+                s.push_str("\n\n");
+                s.push_str(NETWORK_INSTRUCTIONS);
+            }
             if let Some(w) = embedding_warning {
                 s.push_str("\n\n");
                 s.push_str(&embedding_notice_text(w));
@@ -367,3 +371,15 @@ impl EngramDbServer {
         Ok(())
     }
 }
+
+/// What the network server (`serve --listen`) adds to the instructions: it
+/// has no project of its own, so "the current project" means something else.
+const NETWORK_INSTRUCTIONS: &str = "This is a network EngramDB server that holds every \
+     project of its owner. It has no current project unless the endpoint URL names one \
+     (/mcp/p/<project>). Without `project`: writes go to that project, or to the global \
+     store; on /mcp, query searches the global store, every project and every group, and \
+     each result names its `store`, which you can pass back as `project`; get finds the \
+     memory in whichever store holds it. `project` may be \"global\", \"group:<name>\", a \
+     project id, the project's git remote URL or its directory name; an absolute path is \
+     refused, because it names a directory on another machine. Pass `path` relative to \
+     the repository root.";

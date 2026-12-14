@@ -167,6 +167,10 @@ pub(super) struct ScoreBreakdownOutput {
 pub(super) struct ScoredMemoryOutput {
     #[serde(flatten)]
     pub(super) memory: MemoryOutput,
+    /// The store a result came from, as `project` names it: set only by the
+    /// network server's all-stores query.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) store: Option<String>,
     pub(super) score: f64,
     /// Rank mode's fallback: a weak match returned because nothing cleared the
     /// relevance threshold. Present only when true.

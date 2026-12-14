@@ -4041,6 +4041,7 @@ dependencies = [
  "dirs 7.0.0",
  "engram-dashboard",
  "engram-mcp",
+ "engram-server",
  "engram-test-support",
  "engramdb",
  "indicatif",
@@ -4114,11 +4115,13 @@ name = "engram-mcp"
 version = "0.10.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "chrono",
  "ctor",
  "engram-test-support",
  "engramdb",
+ "futures-util",
  "rmcp",
  "schemars 1.2.3",
  "serde",
@@ -4153,6 +4156,25 @@ dependencies = [
  "tokenizers",
  "tokio",
  "toml",
+ "tracing",
+]
+
+[[package]]
+name = "engram-server"
+version = "0.10.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "ctor",
+ "engram-mcp",
+ "engram-test-support",
+ "engramdb",
+ "reqwest 0.13.5",
+ "rmcp",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -8991,7 +9013,7 @@ dependencies = [
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasm-streams",
+ "wasm-streams 0.4.2",
  "web-sys",
  "webpki-roots 1.0.12",
 ]
@@ -9005,6 +9027,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -9024,12 +9047,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams 0.5.0",
  "web-sys",
 ]
 
@@ -9104,6 +9129,7 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "rand 0.10.4",
+ "reqwest 0.13.5",
  "rmcp-macros",
  "schemars 1.2.3",
  "serde",
@@ -11337,6 +11363,19 @@ name = "wasm-streams"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "15053d8d85c7eccdbefef60f06769760a563c7f0a9d6902a13d35c7800b0ad65"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb"
 dependencies = [
  "futures-util",
  "js-sys",
