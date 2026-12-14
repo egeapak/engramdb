@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 struct Fixture {
     port: u16,
     project_id: String,
+    registry: Arc<dyn RegistryBackend>,
     _root: tempfile::TempDir,
     serve: tokio::task::JoinHandle<()>,
     cancel: tokio_util::sync::CancellationToken,
@@ -55,7 +56,7 @@ async fn fixture() -> Fixture {
     let store = MemoryStore::init(&alpha, registry.as_ref()).await.unwrap();
     let project_id = store.project_id.clone();
 
-    let server = Server::build_with_registry(options(), registry)
+    let server = Server::build_with_registry(options(), registry.clone())
         .await
         .unwrap();
     let cancel = server.cancel.clone();
@@ -71,6 +72,7 @@ async fn fixture() -> Fixture {
     Fixture {
         port,
         project_id,
+        registry,
         _root: root,
         serve,
         cancel,
@@ -348,6 +350,27 @@ async fn project_resolution_refuses_paths_and_suggests_names() {
     .await
     .unwrap_err();
     assert!(err.contains("Close matches: alpha"), "{err}");
+
+    // A label learned from a synced device (registry facts) names the
+    // project too, and is offered as a close match.
+    let mut reg = f.registry.load().await.unwrap();
+    reg.labels.insert(f.project_id.clone(), "notes".into());
+    f.registry.save(&reg).await.unwrap();
+    call(
+        &c,
+        "query",
+        json!({ "mode": "filter", "query": "x", "project": "notes" }),
+    )
+    .await
+    .unwrap();
+    let err = call(
+        &c,
+        "query",
+        json!({ "mode": "filter", "query": "x", "project": "notez" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("notes"), "{err}");
 
     let wrong = client(f.port, "/mcp/p/nothing-here", legacy()).await;
     let err = call(&wrong, "list", json!({})).await.unwrap_err();

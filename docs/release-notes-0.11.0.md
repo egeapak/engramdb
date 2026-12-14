@@ -124,6 +124,11 @@ indexed, and a device that indexes the conversation later picks it up then.
 Forgetting a conversation (`harvest ledger rm`) clears its summary everywhere.
 A summary written before sync was on replicates once it is written again.
 
+Group subscriptions replicate through the global store: `groups subscribe` or
+`unsubscribe` on one device changes every device that has the project. The
+server also learns each project's directory name, so a client can name a
+project the server hosts without a checkout.
+
 `serve --transport sse [--port <N>]` still works for this release, as an alias
 of `--listen 127.0.0.1:<N>`, and prints a deprecation warning. The alias keeps
 its old behaviour: the local security profile, loopback only, and no

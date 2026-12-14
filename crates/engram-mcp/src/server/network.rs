@@ -325,7 +325,13 @@ impl NetworkState {
         let matches: Vec<&engramdb::storage::RegistryEntry> = registry
             .projects
             .iter()
-            .filter(|e| e.parent_project_id.is_none() && dir_name(&e.project_path) == input)
+            .filter(|e| {
+                e.parent_project_id.is_none()
+                    && (dir_name(&e.project_path) == input
+                        // A project with no checkout here goes by the name
+                        // its checkouts elsewhere have (registry facts).
+                        || registry.labels.get(&e.project_id).map(String::as_str) == Some(input))
+            })
             .collect();
         match matches.as_slice() {
             [one] => Ok(one.project_id.clone()),
@@ -353,10 +359,14 @@ impl NetworkState {
             .filter(|e| e.parent_project_id.is_none())
             .flat_map(|e| {
                 let name = dir_name(&e.project_path).to_string();
+                let label = registry.labels.get(&e.project_id).cloned();
                 [
-                    (edit_distance(&lower, &name.to_ascii_lowercase()), name),
-                    (edit_distance(&lower, &e.project_id), e.project_id.clone()),
+                    Some((edit_distance(&lower, &name.to_ascii_lowercase()), name)),
+                    Some((edit_distance(&lower, &e.project_id), e.project_id.clone())),
+                    label.map(|l| (edit_distance(&lower, &l.to_ascii_lowercase()), l)),
                 ]
+                .into_iter()
+                .flatten()
             })
             .filter(|(d, name)| {
                 *d <= 3 || name.to_ascii_lowercase().contains(&lower) && !lower.is_empty()

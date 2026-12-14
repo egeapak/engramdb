@@ -637,6 +637,57 @@ apply_replicated_summaries}` and `write_row`'s `reconcile_with_fold`,
     device keeps its copy (a removal does not delete other devices' copies,
     see "Transcript copies").
 
+## Registry facts (Phase 3.4)
+
+Code: `engram-storage/src/registry_sync.rs`, its calls in
+`sync::device::DeviceSync::cycle`, the server's `SyncHub::apply` and
+`groups subscribe` / `unsubscribe`; name resolution in
+`engram-mcp/src/server/network.rs`. Tests: `registry_sync::tests`, the
+registry step of the two-device e2e test.
+
+- **The records.** `registry` records in the **global** store's log (so
+  they replicate whenever `[sync] global` does): `group:<id>` (`name`),
+  `sub:<project id>:<group id>` (`on: true`; a removal unsubscribes) and
+  `label:<project id>` (`name`: the directory name of a checkout). Paths
+  and parent links stay local (machine topology). An origin URL needs no
+  record: a project id is the hash of the normalized origin, so a URL names
+  its project anywhere. A `group:` record whose name does not hash to its
+  id, and a label that is not one bounded directory name, are ignored.
+- **Production.** `groups subscribe` / `unsubscribe` record their change
+  (on the blocking pool). After a cycle **pulled the global store without
+  error**, `export_missing` records every local group, subscription and
+  project label the fold has **no record for at all** (facts from before
+  sync was on), never a removal; the next push carries them. Exporting
+  after the pull is what keeps a device that joins late from undoing a
+  newer record with a stale fact. Only projects that replicate
+  (`sync_options` is `Some`) send anything; a hosted project gets no label,
+  and a label equal to the project id is never recorded. The first label
+  recorded for a project stays (a later rename elsewhere is not recorded),
+  so two checkouts with different names do not flip it.
+- **Import.** After that export, and on the server after each push to the
+  global store and after the first push of a project new to the server,
+  the registry follows the fold under the registry lock: groups are added,
+  the subscriptions of projects registered here are added or removed, and
+  labels are copied into `Registry::labels`. Only canonical project and
+  group ids are read from a record (a group store is opened from its id).
+  The network server resolves a project name against those labels as well
+  as directory names, so a hosted project is found by the name its
+  checkouts have.
+- **Declared gaps.**
+  - A subscription of a project not registered here waits in the fold
+    until the next import after it is registered.
+  - A local change made while sync was off loses to a fold record for the
+    same key at the next import.
+  - An older binary drops `labels` from `registry.json` on its next save;
+    the next import writes them again.
+  - Group deletion does not exist, so nothing removes a `group:` record,
+    and `Registry::labels` is never pruned.
+  - A subscribe or unsubscribe whose record the op log refused (warned)
+    is undone by the next import when the fold holds an older record.
+  - An import reads the fold before it takes the registry lock: a
+    subscription recorded in between can be undone locally until the next
+    import.
+
 ## Telemetry: usage events and hook stats (Phase 3.4)
 
 Code: `OpBody::Events` (`engram-types/src/sync.rs`),
