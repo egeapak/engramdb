@@ -4171,6 +4171,7 @@ dependencies = [
  "engramdb",
  "reqwest 0.13.5",
  "rmcp",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

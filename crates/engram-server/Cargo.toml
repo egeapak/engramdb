@@ -21,6 +21,7 @@ engramdb = { path = "../..", default-features = false }
 engram-mcp = { path = "../engram-mcp", default-features = false }
 rmcp = { version = "3.8", features = ["server", "transport-streamable-http-server"] }
 axum.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 # `signal`: stops on Ctrl-C / SIGTERM and drains first.
 tokio = { workspace = true, features = ["signal", "time"] }

@@ -2,9 +2,9 @@
 
 This page describes the per-store op log that replication is built on. It is
 Phase 0.6 of the self-hosted server plan (§6.2–§6.4, §6.8 and §6.11 of that
-plan). Phase 1.1 produces ops at the store write chokepoints (below); nothing
-ships them yet. Phase 1.2 adds the apply path, and Phase 3 adds the sync loop
-and the server endpoints.
+plan). Phase 1.1 produces ops at the store write chokepoints (below),
+Phase 1.2 adds the apply path, and Phase 3.1 the server's `/sync/v1`
+routes (below). The device side (the daemon's sync loop) is Phase 3.2.
 
 Code:
 
@@ -217,6 +217,66 @@ Tests: `store/scan_tests.rs` (a real git repository: checkout, pull,
 rebase and reset produce no ops; editor edits and quick commits do; git
 missing replicates; a merge conflict produces nothing; baselines in both
 directions) and `store/git_rule.rs` (reflog messages, status parsing).
+
+## The server's routes (Phase 3.1)
+
+Code: `crates/engram-server/src/sync.rs` (`SyncHub`, the routes),
+`crates/engram-storage/src/oplog/feed.rs` (`Feed`), wire types in
+`crates/engram-types/src/sync_wire.rs`, store resolution in
+`src/sync/stores.rs`. Tests: `crates/engram-server/src/tests/sync_routes.rs`
+and `oplog::feed::tests`.
+
+| Route | Does |
+|---|---|
+| `POST /sync/v1/hello` | Records the device in `<data>/sync/devices.json`; answers the server's version, op format, device id and every store's head. |
+| `GET /sync/v1/heads` | Every store's head. |
+| `POST /sync/v1/stores/{store}/ops` | A push (at most 1,000 ops, body at most `server.max_sync_body_bytes`). |
+| `GET /sync/v1/stores/{store}/ops?after=&limit=` | The ops after a sequence (default 1,000, at most 5,000), or 410 `snapshot_required`. |
+| `GET /sync/v1/stores/{store}/snapshot` | The fold and the sequence it covers. |
+
+- **The feed.** Each store's op log on the server has a `feed/` directory:
+  every op the server holds, in the order it took them, with a sequence
+  number (`{"seq","at","op"}` lines, rotated at `segment_bytes`, closed
+  segments zstd level 3). The op log cannot answer "after sequence N"
+  (segments are named by HLC range, compaction folds ops), so the server
+  keeps this second copy of the last `keep_ops_days` of ops. Each op is
+  numbered once: the feed dedupes by op id (an in-memory set rebuilt from
+  the kept segments when the feed opens). The feed's `lock` is held for the
+  process's life, so a second server on one data dir fails to open it.
+- **A push** is applied first (`ops::sync_apply::apply_remote`: log, files,
+  index, then background embeds with no follow-ups) and numbered after.
+  A crash between the two leaves the ops unacknowledged; the device pushes
+  them again and the server numbers them then. The reply acknowledges every
+  op of the batch, new or not. A push to a store the server does not have
+  creates it: a project with no registered checkout becomes a hosted store
+  in `<data>/hosted/<id>` (`hosted/` made 0700), a group or the global
+  store is created by its writable open.
+- **The server's own writes** (`/mcp`, maintenance) are local ops in its
+  log. The hub feeds the ones not fed yet (`OpLog::unacked_local`, then
+  `mark_acked`, so on the server `acked_local` means "fed") before it
+  answers a heads, pull or snapshot request for that store. This process
+  learns of its own appends through `oplog::subscribe_local_appends`; a
+  store loaded after a restart starts as "may have unfed ops". Declared: a
+  write by another process on the server machine (a CLI) is fed at the
+  store's next maintenance pass or the next push to it.
+- **Retention.** The maintenance full pass feeds the store, then compacts
+  the log and the feed (`SyncHub::compact`). The feed deletes its oldest
+  closed segments whose newest op *arrived* more than `keep_ops_days` ago
+  (arrival, not HLC, so ops a long-offline device pushes are kept for the
+  window), raising `floor` first. A pull after a sequence below `floor`
+  answers 410 `snapshot_required` with the floor.
+- **External changes on the server.** The start-up pass runs
+  `scan_external` on each store after opening it, and the maintenance full
+  pass runs `ops::sync_apply::scan_external`, so memories written before
+  sync was on, or edited while the server was down, become ops.
+- **A snapshot** is read after the head under the store's serial lock:
+  every op the feed numbered is already in the log, so the fold covers
+  every sequence up to the head. It is written straight to the response
+  bytes (it can be tens of MB).
+- **A cursor past the head** (the server was restored from an older backup)
+  pulls nothing and gets `next` = the head, so the device continues from
+  there. Declared: ops the server lost that the device had seen
+  acknowledged are not re-sent.
 
 ## Clock
 

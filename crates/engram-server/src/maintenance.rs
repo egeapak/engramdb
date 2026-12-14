@@ -22,8 +22,12 @@
 //! requests for more than one store's work. A shutdown stops it between
 //! stores.
 //!
-//! Not yet: op-log compaction (the op log has no producer before sync) and
-//! transcript retention (`[server] keep_all_transcripts` keeps every copy,
+//! - **Sync** (in the full pass): the external-change scan, so a file
+//!   changed outside the server (an editor, a CLI) becomes ops devices
+//!   receive; then the store's own new ops are fed to devices and its op log
+//!   and feed are compacted ([`crate::sync::SyncHub::compact`]).
+//!
+//! Not yet: transcript retention (`[server] keep_all_transcripts` keeps every copy,
 //! and copies reach a server only with sync).
 
 use std::collections::HashMap;
@@ -63,6 +67,7 @@ pub struct TickReport {
 pub fn spawn(
     state: Arc<NetworkState>,
     cache: ProviderCache,
+    hub: Option<Arc<crate::sync::SyncHub>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -72,7 +77,7 @@ pub fn spawn(
                 _ = tokio::time::sleep(TICK) => {}
                 _ = shutdown.changed() => return,
             }
-            let report = tick(&state, &cache, &mut schedule, &shutdown).await;
+            let report = tick(&state, &cache, hub.as_deref(), &mut schedule, &shutdown).await;
             if !report.full.is_empty() || !report.compacted.is_empty() {
                 tracing::debug!(
                     full = report.full.len(),
@@ -95,6 +100,7 @@ async fn store_config(key: &StoreKey) -> Option<EngramConfig> {
 pub async fn tick(
     state: &NetworkState,
     cache: &ProviderCache,
+    hub: Option<&crate::sync::SyncHub>,
     schedule: &mut Schedule,
     shutdown: &tokio::sync::watch::Receiver<bool>,
 ) -> TickReport {
@@ -141,7 +147,7 @@ pub async fn tick(
         if full_due {
             schedule.full.insert(key.clone(), Instant::now());
             schedule.compaction.insert(key.clone(), Instant::now());
-            full_pass(state, cache, &key, config).await;
+            full_pass(state, cache, hub, &key, config).await;
             report.full.push(key.spec());
             continue;
         }
@@ -167,6 +173,7 @@ pub async fn tick(
 async fn full_pass(
     state: &NetworkState,
     cache: &ProviderCache,
+    hub: Option<&crate::sync::SyncHub>,
     key: &StoreKey,
     config: EngramConfig,
 ) {
@@ -193,6 +200,20 @@ async fn full_pass(
         &mut report,
     )
     .await;
+    if store.sync().is_some() {
+        if let Err(e) = engramdb::ops::sync_apply::scan_external(&engine).await {
+            tracing::warn!(
+                "engramdb server maintenance: the external-change scan of {} failed: {e}",
+                key.spec()
+            );
+        }
+        if let (Some(hub), Ok(sync_key)) = (
+            hub,
+            engramdb::storage::store::sync::store_key(&store.project_id),
+        ) {
+            hub.compact(&sync_key).await;
+        }
+    }
 }
 
 /// Compact `key` when it has `threshold` small fragments or more. Returns

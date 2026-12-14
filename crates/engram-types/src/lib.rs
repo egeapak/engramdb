@@ -25,6 +25,7 @@ mod project_list_grouping;
 mod provenance;
 pub mod settings;
 pub mod sync;
+pub mod sync_wire;
 mod title_strategy;
 
 // Re-export all public types

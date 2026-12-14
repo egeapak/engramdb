@@ -32,6 +32,8 @@ fn options() -> ServerOptions {
         allowed_hosts: vec!["127.0.0.1".into(), "localhost".into()],
         allowed_origins: vec!["https://app.example".into()],
         max_body_bytes: 1024 * 1024,
+        max_sync_body_bytes: 16 * 1024 * 1024,
+        sync: Default::default(),
         session_keep_alive: Duration::from_secs(60),
         fan_in_max_stores: 1000,
         max_concurrent_ingests: 2,
@@ -398,10 +400,10 @@ async fn a_maintenance_tick_runs_each_store_once_per_interval() {
     let cache = ProviderCache::new();
     let (_tx, rx) = tokio::sync::watch::channel(false);
     let mut schedule = maintenance::Schedule::default();
-    let first = maintenance::tick(&state, &cache, &mut schedule, &rx).await;
+    let first = maintenance::tick(&state, &cache, None, &mut schedule, &rx).await;
     assert_eq!(first.full.len(), 2, "{first:?}");
     assert!(first.registry);
-    let second = maintenance::tick(&state, &cache, &mut schedule, &rx).await;
+    let second = maintenance::tick(&state, &cache, None, &mut schedule, &rx).await;
     assert!(second.full.is_empty(), "{second:?}");
     assert!(!second.registry);
 }
@@ -498,3 +500,5 @@ async fn a_link_store_is_resolved_like_a_project() {
         "{refused:?}"
     );
 }
+
+mod sync_routes;

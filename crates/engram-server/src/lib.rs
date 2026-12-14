@@ -9,6 +9,7 @@
 //! | `GET /readyz` | 200 once every store was opened (and migrated) at start; 503 before. |
 //! | `/mcp` | The MCP endpoint for all projects ([`engram_mcp::server::network`]). |
 //! | `/mcp/p/{project}` | The same endpoint with a default project. |
+//! | `/sync/v1/…` | Replication with devices ([`sync`]). |
 //!
 //! The process hosts its own models (one [`ProviderCache`], unloaded by the
 //! sweeper after `[daemon] idle_timeout_secs` unused) and runs every store's
@@ -18,6 +19,7 @@
 //! drive it; they are not access control.
 
 pub mod maintenance;
+pub mod sync;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,6 +45,10 @@ pub struct ServerOptions {
     pub allowed_origins: Vec<String>,
     /// Largest MCP request body, in bytes.
     pub max_body_bytes: usize,
+    /// Largest sync push body, in bytes.
+    pub max_sync_body_bytes: usize,
+    /// The op log settings (`[sync] segment_bytes`, `keep_ops_days`).
+    pub sync: engramdb::types::SyncConfig,
     /// How long a legacy (pre-2026-07-28) MCP session may stay idle.
     pub session_keep_alive: Duration,
     /// Most stores one all-projects query fans into.
@@ -67,6 +73,8 @@ impl ServerOptions {
             allowed_hosts,
             allowed_origins: s.allowed_origins.clone(),
             max_body_bytes: usize::try_from(s.max_body_bytes).unwrap_or(usize::MAX),
+            max_sync_body_bytes: usize::try_from(s.max_sync_body_bytes).unwrap_or(usize::MAX),
+            sync: config.sync.clone(),
             session_keep_alive: Duration::from_secs(s.mcp_session_keep_alive_secs),
             fan_in_max_stores: s.fan_in_max_stores,
             max_concurrent_ingests: s.max_concurrent_ingests,
@@ -245,7 +253,21 @@ fn spawn_readiness(
             // as failed and the next store goes on. The open itself is left
             // running, never cancelled, because it may be inside a migration.
             let k = key.clone();
-            let open = tokio::spawn(async move { k.open(OpenMode::ReadWrite).await.map(drop) });
+            let open = tokio::spawn(async move {
+                let store = k.open(OpenMode::ReadWrite).await?;
+                // Memories written before sync was on, or while the server
+                // was down (an editor, a CLI), become ops now, so devices
+                // receive them.
+                if store.sync().is_some() {
+                    if let Err(e) = store.scan_external().await {
+                        tracing::warn!(
+                            "engramdb server: the external-change scan of {} failed: {e}",
+                            k.spec()
+                        );
+                    }
+                }
+                Ok::<_, engramdb::storage::StorageError>(())
+            });
             match tokio::time::timeout(READY_OPEN_TIMEOUT, open).await {
                 Ok(Ok(Ok(()))) => {}
                 Ok(Ok(Err(e))) => {
@@ -332,6 +354,7 @@ impl Server {
         }
 
         let state = Arc::new(NetworkState::new(registry, options.fan_in_max_stores));
+        let hub = sync::SyncHub::new(state.clone(), provider_cache.clone(), &options.sync)?;
         let (ready_tx, ready_rx) =
             tokio::sync::watch::channel(Readiness::Starting { done: 0, total: 0 });
         background.push(spawn_readiness(state.clone(), ready_tx));
@@ -339,6 +362,7 @@ impl Server {
             background.push(maintenance::spawn(
                 state.clone(),
                 provider_cache.clone(),
+                Some(hub.clone()),
                 stop_rx.clone(),
             ));
         }
@@ -377,11 +401,9 @@ impl Server {
         let plain = axum::Router::new()
             .route("/healthz", axum::routing::get(healthz))
             .route("/readyz", axum::routing::get(readyz))
-            .route_layer(axum::middleware::from_fn_with_state(
-                app.clone(),
-                guard_layer,
-            ))
-            .with_state(app);
+            .with_state(app.clone())
+            .merge(sync::router(hub, options.max_sync_body_bytes))
+            .route_layer(axum::middleware::from_fn_with_state(app, guard_layer));
         let router = plain.nest_service("/mcp", service);
 
         Ok(Self {
