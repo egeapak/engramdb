@@ -92,6 +92,9 @@ _engramdb() {
             engramdb,reindex)
                 cmd="engramdb__subcmd__reindex"
                 ;;
+            engramdb,remote)
+                cmd="engramdb__subcmd__remote"
+                ;;
             engramdb,review)
                 cmd="engramdb__subcmd__review"
                 ;;
@@ -106,6 +109,9 @@ _engramdb() {
                 ;;
             engramdb,stats)
                 cmd="engramdb__subcmd__stats"
+                ;;
+            engramdb,sync)
+                cmd="engramdb__subcmd__sync"
                 ;;
             engramdb,task)
                 cmd="engramdb__subcmd__task"
@@ -380,6 +386,9 @@ _engramdb() {
             engramdb__subcmd__help,reindex)
                 cmd="engramdb__subcmd__help__subcmd__reindex"
                 ;;
+            engramdb__subcmd__help,remote)
+                cmd="engramdb__subcmd__help__subcmd__remote"
+                ;;
             engramdb__subcmd__help,review)
                 cmd="engramdb__subcmd__help__subcmd__review"
                 ;;
@@ -394,6 +403,9 @@ _engramdb() {
                 ;;
             engramdb__subcmd__help,stats)
                 cmd="engramdb__subcmd__help__subcmd__stats"
+                ;;
+            engramdb__subcmd__help,sync)
+                cmd="engramdb__subcmd__help__subcmd__sync"
                 ;;
             engramdb__subcmd__help,task)
                 cmd="engramdb__subcmd__help__subcmd__task"
@@ -527,6 +539,15 @@ _engramdb() {
             engramdb__subcmd__help__subcmd__projects,unlink)
                 cmd="engramdb__subcmd__help__subcmd__projects__subcmd__unlink"
                 ;;
+            engramdb__subcmd__help__subcmd__remote,attach)
+                cmd="engramdb__subcmd__help__subcmd__remote__subcmd__attach"
+                ;;
+            engramdb__subcmd__help__subcmd__remote,detach)
+                cmd="engramdb__subcmd__help__subcmd__remote__subcmd__detach"
+                ;;
+            engramdb__subcmd__help__subcmd__sync,status)
+                cmd="engramdb__subcmd__help__subcmd__sync__subcmd__status"
+                ;;
             engramdb__subcmd__help__subcmd__task,complete)
                 cmd="engramdb__subcmd__help__subcmd__task__subcmd__complete"
                 ;;
@@ -635,6 +656,36 @@ _engramdb() {
             engramdb__subcmd__projects__subcmd__help,unlink)
                 cmd="engramdb__subcmd__projects__subcmd__help__subcmd__unlink"
                 ;;
+            engramdb__subcmd__remote,attach)
+                cmd="engramdb__subcmd__remote__subcmd__attach"
+                ;;
+            engramdb__subcmd__remote,detach)
+                cmd="engramdb__subcmd__remote__subcmd__detach"
+                ;;
+            engramdb__subcmd__remote,help)
+                cmd="engramdb__subcmd__remote__subcmd__help"
+                ;;
+            engramdb__subcmd__remote__subcmd__help,attach)
+                cmd="engramdb__subcmd__remote__subcmd__help__subcmd__attach"
+                ;;
+            engramdb__subcmd__remote__subcmd__help,detach)
+                cmd="engramdb__subcmd__remote__subcmd__help__subcmd__detach"
+                ;;
+            engramdb__subcmd__remote__subcmd__help,help)
+                cmd="engramdb__subcmd__remote__subcmd__help__subcmd__help"
+                ;;
+            engramdb__subcmd__sync,help)
+                cmd="engramdb__subcmd__sync__subcmd__help"
+                ;;
+            engramdb__subcmd__sync,status)
+                cmd="engramdb__subcmd__sync__subcmd__status"
+                ;;
+            engramdb__subcmd__sync__subcmd__help,help)
+                cmd="engramdb__subcmd__sync__subcmd__help__subcmd__help"
+                ;;
+            engramdb__subcmd__sync__subcmd__help,status)
+                cmd="engramdb__subcmd__sync__subcmd__help__subcmd__status"
+                ;;
             engramdb__subcmd__task,complete)
                 cmd="engramdb__subcmd__task__subcmd__complete"
                 ;;
@@ -660,7 +711,7 @@ _engramdb() {
 
     case "${cmd}" in
         engramdb)
-            opts="-q -v -h -V --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help --version init add get query list update delete task verify link unlink links config stats doctor projects harvest groups challenge gc compress serve dashboard daemon completions migrate rollback reindex hook setup review train help"
+            opts="-q -v -h -V --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help --version init add get query list update delete task verify link unlink links config stats doctor projects harvest groups remote sync challenge gc compress serve dashboard daemon completions migrate rollback reindex hook setup review train help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -2466,7 +2517,7 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__help)
-            opts="init add get query list update delete task verify link unlink links config stats doctor projects harvest groups challenge gc compress serve dashboard daemon completions migrate rollback reindex hook setup review train help"
+            opts="init add get query list update delete task verify link unlink links config stats doctor projects harvest groups remote sync challenge gc compress serve dashboard daemon completions migrate rollback reindex hook setup review train help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3347,6 +3398,48 @@ _engramdb() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        engramdb__subcmd__help__subcmd__remote)
+            opts="attach detach"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__help__subcmd__remote__subcmd__attach)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__help__subcmd__remote__subcmd__detach)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         engramdb__subcmd__help__subcmd__review)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
@@ -3406,6 +3499,34 @@ _engramdb() {
         engramdb__subcmd__help__subcmd__stats)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__help__subcmd__sync)
+            opts="status"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__help__subcmd__sync__subcmd__status)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
@@ -4557,6 +4678,144 @@ _engramdb() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        engramdb__subcmd__remote)
+            opts="-q -v -h --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help attach detach help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --format)
+                    COMPREPLY=($(compgen -W "pretty json plain" -- "${cur}"))
+                    return 0
+                    ;;
+                --dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --embedding-backend)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__remote__subcmd__attach)
+            opts="-q -v -h --headers-file --no-sync --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --headers-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "pretty json plain" -- "${cur}"))
+                    return 0
+                    ;;
+                --dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --embedding-backend)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__remote__subcmd__detach)
+            opts="-q -v -h --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --format)
+                    COMPREPLY=($(compgen -W "pretty json plain" -- "${cur}"))
+                    return 0
+                    ;;
+                --dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --embedding-backend)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__remote__subcmd__help)
+            opts="attach detach help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__remote__subcmd__help__subcmd__attach)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__remote__subcmd__help__subcmd__detach)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__remote__subcmd__help__subcmd__help)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         engramdb__subcmd__review)
             opts="-t -q -v -h --scope --type --challenged-only --stale-only --stale-after-days --global --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
@@ -4772,6 +5031,100 @@ _engramdb() {
                     COMPREPLY=($(compgen -W "fetched injected returned" -- "${cur}"))
                     return 0
                     ;;
+                --format)
+                    COMPREPLY=($(compgen -W "pretty json plain" -- "${cur}"))
+                    return 0
+                    ;;
+                --dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --embedding-backend)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__sync)
+            opts="-q -v -h --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help status help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --format)
+                    COMPREPLY=($(compgen -W "pretty json plain" -- "${cur}"))
+                    return 0
+                    ;;
+                --dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --embedding-backend)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__sync__subcmd__help)
+            opts="status help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__sync__subcmd__help__subcmd__help)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__sync__subcmd__help__subcmd__status)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__sync__subcmd__status)
+            opts="-q -v -h --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
                 --format)
                     COMPREPLY=($(compgen -W "pretty json plain" -- "${cur}"))
                     return 0

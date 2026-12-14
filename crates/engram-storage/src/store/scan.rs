@@ -76,11 +76,23 @@ impl MemoryStore {
     /// Run the external-change scan with the system `git`. Does nothing
     /// when sync is off for this store.
     pub async fn scan_external(&self) -> Result<ScanReport> {
-        self.scan_external_with(&GitProbe::default()).await
+        self.scan_external_inner(&GitProbe::default(), false).await
+    }
+
+    /// [`Self::scan_external`] that also compares every file whose index row
+    /// is current with the fold, so an edit made while sync was off (its
+    /// row was refreshed, but no op was written) becomes ops too. Parses and
+    /// diffs every file: the device sync runs it once per process.
+    pub async fn scan_external_full(&self) -> Result<ScanReport> {
+        self.scan_external_inner(&GitProbe::default(), true).await
     }
 
     /// [`Self::scan_external`] with a chosen git binary and timeout.
     pub async fn scan_external_with(&self, git: &GitProbe) -> Result<ScanReport> {
+        self.scan_external_inner(git, false).await
+    }
+
+    async fn scan_external_inner(&self, git: &GitProbe, full: bool) -> Result<ScanReport> {
         let Some(sync) = self.sync.clone() else {
             return Ok(ScanReport::default());
         };
@@ -154,6 +166,11 @@ impl MemoryStore {
                 rows.get(id).cloned().flatten().as_deref() == Some(f.digest.sha256.as_str());
             let candidate = if fold.live.contains_key(id) {
                 !row_matches
+                    || (full
+                        && sync.with_fold(|cache| {
+                            Ok(!crate::oplog::convert::write_ops(cache.state(), &f.memory)?
+                                .is_empty())
+                        })?)
             } else {
                 // Unknown to the fold: a memory from before sync was on,
                 // unless git brought it and the scan already recorded it

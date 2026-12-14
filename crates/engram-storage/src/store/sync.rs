@@ -33,7 +33,7 @@
 //! added since its last write. A one-shot CLI process folds the log once.
 
 use crate::error::Result;
-use crate::oplog::{convert, FoldCache, OpLog, OplogOptions, StoreState};
+use crate::oplog::{convert, FoldCache, MemoryState, OpLog, OplogOptions, StoreState};
 use crate::paths;
 use crate::state_file;
 use engram_types::sync::{Op, OpBody, StoreKey};
@@ -108,8 +108,14 @@ impl StoreSync {
     /// [`Recorded::neighbours`], for the caller to write too. Only then is
     /// the store scanned for them, so an ordinary write pays nothing.
     pub fn record_writes(&self, posts: &[Memory]) -> Result<Recorded> {
+        // Before this device ever pushed, a memory the fold does not know
+        // is one found on disk (or written before the first sync): its ops
+        // are stamped at its `updated_at` (§6.11), so an old copy does not
+        // beat a newer edit of the same memory on another replica.
+        let stamp_initial =
+            self.log.keeps_unacked_local() && self.log.cursors()?.acked_local.is_none();
         self.with_fold(|cache| {
-            let mut bodies: Vec<OpBody> = Vec::new();
+            let mut bodies: Vec<(Option<u64>, OpBody)> = Vec::new();
             // A batch may list one id twice (`create_batch`: the later
             // write wins). Only the last copy is the file, so only it is
             // diffed.
@@ -160,17 +166,31 @@ impl StoreSync {
                         moved.insert(post.id.clone());
                     }
                 }
-                bodies.extend(convert::write_ops(cache.state(), &target)?);
+                let unknown = !cache
+                    .state()
+                    .memories
+                    .get(&post.id)
+                    .is_some_and(MemoryState::exists);
+                let stamp = (stamp_initial && unknown)
+                    .then(|| u64::try_from(post.updated_at.timestamp_millis()).ok())
+                    .flatten();
+                bodies.extend(
+                    convert::write_ops(cache.state(), &target)?
+                        .into_iter()
+                        .map(|b| (stamp, b)),
+                );
             }
             let neighbours = if moved.is_empty() {
-                self.append(cache, bodies)?;
+                self.append_stamped(cache, bodies)?;
                 Vec::new()
             } else {
                 let written: BTreeSet<&str> = posts.iter().map(|p| p.id.as_str()).collect();
-                changed_files(cache, moved, |cache| self.append(cache, bodies).map(|_| ()))?
-                    .into_iter()
-                    .filter(|a| !written.contains(a.id.as_str()))
-                    .collect()
+                changed_files(cache, moved, |cache| {
+                    self.append_stamped(cache, bodies).map(|_| ())
+                })?
+                .into_iter()
+                .filter(|a| !written.contains(a.id.as_str()))
+                .collect()
             };
             // A baselined memory's file stays the branch's version plus
             // this write, and becomes the new baseline.
@@ -337,6 +357,75 @@ impl StoreSync {
                     .collect(),
                 deleted: state.deleted.keys().cloned().collect(),
             })
+        })
+    }
+
+    /// [`Self::append`] with optional earlier stamps
+    /// ([`OpLog::append_local_stamped`]).
+    fn append_stamped(
+        &self,
+        cache: &mut FoldCache,
+        bodies: Vec<(Option<u64>, OpBody)>,
+    ) -> Result<Vec<Op>> {
+        if bodies.iter().all(|(s, _)| s.is_none()) {
+            return self.append(cache, bodies.into_iter().map(|(_, b)| b).collect());
+        }
+        let ops = self.log.append_local_stamped(bodies)?;
+        cache.apply_all(&ops);
+        Ok(ops)
+    }
+
+    /// Replace this device's log with the server's snapshot plus its own
+    /// unacknowledged ops (`OpLog::rebootstrap`), and return every memory
+    /// whose materialized file changed, and the ops to push. Caller holds
+    /// the store's write lock, and writes the files.
+    pub fn rebootstrap(
+        &self,
+        server: crate::oplog::Snapshot,
+        pulled_seq: u64,
+    ) -> Result<(Vec<Applied>, Vec<Op>)> {
+        self.with_fold(|cache| {
+            let ids_of = |st: &StoreState| -> BTreeSet<String> {
+                st.memories
+                    .keys()
+                    .chain(st.deleted.keys())
+                    .cloned()
+                    .collect()
+            };
+            let before_ids = ids_of(cache.state());
+            let mut views: BTreeMap<String, View> = before_ids
+                .iter()
+                .map(|id| (id.clone(), view(cache.state(), id)))
+                .collect();
+            let outcome = self.log.rebootstrap(server, pulled_seq)?;
+            cache.invalidate();
+            self.log.refresh(cache)?;
+            let mut out = Vec::new();
+            for id in before_ids.union(&ids_of(cache.state())) {
+                let before = views.remove(id).unwrap_or(View::Absent);
+                let after = view(cache.state(), id);
+                if before == after {
+                    continue;
+                }
+                let before = match before {
+                    View::Live(m) => Some(*m),
+                    _ => None,
+                };
+                match after {
+                    View::Live(m) => out.push(Applied {
+                        id: id.clone(),
+                        before,
+                        memory: Some(*m),
+                    }),
+                    View::Deleted => out.push(Applied {
+                        id: id.clone(),
+                        before,
+                        memory: None,
+                    }),
+                    View::Absent => {}
+                }
+            }
+            Ok((out, outcome.unacked))
         })
     }
 
@@ -601,7 +690,10 @@ pub fn sync_options(project_id: &str, global: &engram_types::GlobalConfig) -> Op
     Some(OplogOptions {
         segment_bytes: sync.segment_bytes,
         keep_ops_days: sync.keep_ops_days,
-        keep_unacked_local: !server && global.remote.url.is_some(),
+        // Every device keeps its unsent ops, with or without a remote: a
+        // remote attached later must still find them (compaction would
+        // otherwise fold them into the snapshot, where nothing sends them).
+        keep_unacked_local: !server,
     })
 }
 

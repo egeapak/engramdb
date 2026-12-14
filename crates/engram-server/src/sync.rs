@@ -298,12 +298,15 @@ impl SyncHub {
         let log = s.log.clone();
         let r = async {
             let ops = blocking(move || log.unacked_local()).await?;
-            let Some(last) = ops.iter().map(|op| op.hlc).max() else {
+            if ops.is_empty() {
                 return Ok(());
-            };
+            }
+            let fed: std::collections::HashSet<_> = ops.iter().map(|op| op.id).collect();
             feed_append(s, ops).await?;
             let log = s.log.clone();
-            blocking(move || log.mark_acked(last)).await
+            // By id, not by the newest HLC: another process's write with an
+            // older HLC, appended meanwhile, must not be marked fed.
+            blocking(move || log.ack_pushed(&fed).map(drop)).await
         }
         .await;
         if r.is_err() {

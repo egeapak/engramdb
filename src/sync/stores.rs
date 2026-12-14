@@ -96,3 +96,64 @@ pub async fn engine_for(store: MemoryStore, cache: &ProviderCache) -> RetrievalE
     let providers = cache.get(&config, None).await;
     crate::ops::assemble_engine(store, config, providers)
 }
+
+/// The stores this device replicates (plan §6.12): the global store, every
+/// group in the registry, every registered root project whose store exists
+/// here, and every hosted project (`sync attach-project`). Sorted, no
+/// duplicates.
+pub async fn local_keys(registry: &dyn RegistryBackend) -> anyhow::Result<Vec<StoreKey>> {
+    let reg = registry.load().await?;
+    let mut keys = vec![StoreKey::global()];
+    for g in &reg.groups {
+        if let Ok(k) = StoreKey::group(&g.group_id) {
+            keys.push(k);
+        }
+    }
+    let projects: Vec<(String, PathBuf)> = reg
+        .projects
+        .iter()
+        .filter(|e| e.parent_project_id.is_none())
+        .map(|e| (e.project_id.clone(), PathBuf::from(&e.project_path)))
+        .collect();
+    let hosted = paths::hosted_dir()?;
+    // Stat off the runtime: a registry can list hundreds of paths.
+    let more = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for (id, dir) in projects {
+            if paths::project_dir(&dir).is_dir() {
+                out.push(id);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&hosted) {
+            for e in entries.flatten() {
+                if let Some(id) = e.file_name().to_str() {
+                    if paths::project_dir(&e.path()).is_dir() {
+                        out.push(id.to_string());
+                    }
+                }
+            }
+        }
+        out
+    })
+    .await?;
+    for id in more {
+        if let Ok(k) = StoreKey::project(&id) {
+            keys.push(k);
+        }
+    }
+    keys.retain(is_valid_key);
+    keys.sort();
+    keys.dedup();
+    Ok(keys)
+}
+
+/// The store id a key names (`global` → the global store's id).
+pub fn project_id_of(key: &StoreKey) -> Option<String> {
+    let s = key.as_str();
+    if s == StoreKey::GLOBAL {
+        return Some(paths::GLOBAL_PROJECT_ID.to_string());
+    }
+    s.strip_prefix("g:")
+        .or_else(|| s.strip_prefix("p:"))
+        .map(str::to_string)
+}

@@ -1211,3 +1211,44 @@ fn the_deepest_accepted_value_still_folds_into_a_readable_snapshot() {
     log.compact_at(T0 + 100 * DAY).unwrap();
     assert_eq!(log.fold().unwrap(), before);
 }
+
+#[test]
+fn acknowledging_by_id_never_skips_an_op_appended_with_an_older_hlc() {
+    let tmp = TempDir::new().unwrap();
+    let opts = OplogOptions {
+        keep_unacked_local: true,
+        ..small()
+    };
+    let log = open(&tmp.path().join("oplog"), 1, opts);
+    // Stamped in the past before the first acknowledgement.
+    let old = log
+        .append_local_stamped(vec![(Some(T0), set_op("a", "summary", json!(1)))])
+        .unwrap();
+    let pushed = log.unacked_local().unwrap();
+    // Another write lands between the push's read and its answer, with
+    // an HLC below the pushed batch's newest.
+    let late = log
+        .append_local_stamped(vec![(Some(T0 - 5), set_op("b", "summary", json!(2)))])
+        .unwrap();
+    assert!(late[0].hlc < old[0].hlc);
+    let ids = pushed.iter().map(|op| op.id).collect();
+    log.ack_pushed(&ids).unwrap();
+    // The late op sorts first and was not pushed: nothing is acknowledged.
+    assert_eq!(log.unacked_local().unwrap().len(), 2);
+    let ids = log
+        .unacked_local()
+        .unwrap()
+        .iter()
+        .map(|op| op.id)
+        .collect();
+    assert_eq!(log.ack_pushed(&ids).unwrap(), Some(old[0].hlc));
+    assert!(log.unacked_local().unwrap().is_empty());
+
+    // Once anything is acknowledged, a stamp is ignored: an op dated in
+    // the past would sort below the mark.
+    let after = log
+        .append_local_stamped(vec![(Some(T0 - 10), set_op("c", "summary", json!(3)))])
+        .unwrap();
+    assert!(after[0].hlc > old[0].hlc);
+    assert_eq!(log.unacked_local().unwrap(), after);
+}

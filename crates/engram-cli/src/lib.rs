@@ -359,6 +359,8 @@ fn is_exempt_command(command: &Command) -> bool {
             | Command::Daemon { .. }
             | Command::Dashboard(app::DashboardArgs { .. })
             | Command::Train(app::TrainArgs { .. })
+            | Command::Remote { .. }
+            | Command::Sync { .. }
     )
 }
 
@@ -1156,6 +1158,8 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Groups { command } => {
             commands::run_groups(&dir, &registry, command, &prompter, &formatter).await
         }
+        Command::Remote { command } => commands::sync::run_remote(command, &formatter).await,
+        Command::Sync { command } => commands::sync::run_sync(command, &formatter).await,
         Command::Harvest { command } => {
             commands::run_harvest(
                 &dir,

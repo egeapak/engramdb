@@ -529,3 +529,32 @@ async fn a_baselined_shared_file_never_names_a_personal_memory() {
         "the shared file still names the personal memory"
     );
 }
+
+#[tokio::test]
+async fn an_edit_made_while_sync_was_off_is_found_by_the_full_scan_only() {
+    let f = fixture().await;
+    let m = memory("synced");
+    f.store.create(&m).await.unwrap();
+    // A second handle with no op log: sync was off for that process.
+    let plain = MemoryStore::open(&f.project()).await.unwrap();
+    assert!(plain.sync().is_none());
+    plain
+        .update(
+            &m.id,
+            engram_types::MemoryUpdate {
+                summary: Some("edited while detached".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Its index row is current, so the cheap scan sees nothing.
+    assert!(f.scan().await.is_empty());
+    assert_eq!(f.folded(&m.id).summary, "synced");
+    let report = f.store.scan_external_full().await.unwrap();
+    assert_eq!(report.replicated, vec![m.id.clone()]);
+    assert_eq!(f.folded(&m.id).summary, "edited while detached");
+    // Unchanged files produce nothing on a second full scan.
+    assert!(f.store.scan_external_full().await.unwrap().is_empty());
+}

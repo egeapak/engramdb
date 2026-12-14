@@ -58,7 +58,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["ollama", "burn"]
-ollama = ["reqwest", "engram-models/ollama"]
+ollama = ["engram-models/ollama"]
 # The local models (embeddings, NLI, reranker, T5 titles) on the
 # `engram-burn` engine: Rust kernels, nothing to install. With it off,
 # embeddings use Ollama and NLI, reranking and T5 titling compile out.
@@ -83,7 +83,8 @@ engram-models = { path = "crates/engram-models", default-features = false }
 # reranker / NLI models all live in the `engram-models` crate, so the core
 # no longer depends on `fastembed` directly.
 lancedb.workspace = true
-reqwest = { workspace = true, optional = true }
+# The sync client (a device talking to its server, `engramdb::sync::client`).
+reqwest.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true
 
@@ -111,6 +112,7 @@ tracing.workspace = true
 
 # Error handling
 anyhow.workspace = true
+thiserror.workspace = true
 
 # Atomic file writes
 tempfile.workspace = true

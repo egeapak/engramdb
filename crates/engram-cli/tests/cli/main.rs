@@ -22,5 +22,6 @@ mod reindex;
 mod serve;
 mod snapshot;
 mod stats;
+mod sync;
 mod update;
 mod worktree;

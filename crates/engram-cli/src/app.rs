@@ -526,6 +526,35 @@ pub enum GroupsCommand {
     },
 }
 
+/// `engramdb remote`: the server this device replicates with.
+#[derive(Subcommand, Debug)]
+pub enum RemoteCommand {
+    /// Replicate with a server: check it answers, write `[remote] url` to
+    /// the global config, then run the first sync (every local memory is
+    /// pushed, the server's are pulled).
+    Attach {
+        /// The server's URL (`https://memory.example.com`)
+        url: String,
+        /// A file of extra request headers for a proxy in front of the
+        /// server (`Name: value` lines, mode 0600). Written as
+        /// `[remote] headers_file`; the values never go on the command line.
+        #[arg(long)]
+        headers_file: Option<std::path::PathBuf>,
+        /// Write the settings only; sync later with `engramdb sync`
+        #[arg(long)]
+        no_sync: bool,
+    },
+    /// Stop replicating: remove `[remote] url`. Every local memory stays.
+    Detach,
+}
+
+/// `engramdb sync` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum SyncCommand {
+    /// Per store: pending local ops, the pull cursor, last push and pull
+    Status,
+}
+
 /// Output format for CLI commands.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum OutputFormat {
@@ -762,6 +791,19 @@ pub enum Command {
     Groups {
         #[command(subcommand)]
         command: GroupsCommand,
+    },
+
+    /// Replicate with a self-hosted server (`attach`, `detach`)
+    Remote {
+        #[command(subcommand)]
+        command: RemoteCommand,
+    },
+
+    /// Push and pull once with the server in `[remote] url`; `status` shows
+    /// each store's state
+    Sync {
+        #[command(subcommand)]
+        command: Option<SyncCommand>,
     },
 
     /// Challenge a memory's validity
