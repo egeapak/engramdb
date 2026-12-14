@@ -361,11 +361,22 @@ pub async fn delegate_to_daemon(call: &HookCall, dir: &Path, input: &str) -> Del
             print_hook_output(stdout.as_deref());
             Delegated::Done
         }
-        engramdb::daemon::HookDelegation::NotSent(why) => {
-            tracing::debug!(
-                "engramdb hook: daemon did not take `{}` ({why})",
-                call.name()
-            );
+        delegation @ engramdb::daemon::HookDelegation::NotSent(_) => {
+            // With sync on, a session start brings up the daemon that runs
+            // the sync loop (it pulls at start), without waiting for it:
+            // this hook still runs here.
+            if delegation.no_daemon_listening()
+                && matches!(call, HookCall::SessionStart { .. })
+                && engramdb::sync::agent::sync_active(&global)
+            {
+                engramdb::daemon::spawn_detached(&socket);
+            }
+            if let engramdb::daemon::HookDelegation::NotSent(why) = &delegation {
+                tracing::debug!(
+                    "engramdb hook: daemon did not take `{}` ({why})",
+                    call.name()
+                );
+            }
             Delegated::RunHere
         }
         engramdb::daemon::HookDelegation::Lost(why) => {

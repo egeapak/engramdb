@@ -93,6 +93,10 @@ pub enum DaemonCommand {
         /// Seconds to stay alive with no active connections before exiting.
         #[arg(long)]
         idle_timeout: Option<u64>,
+
+        /// `[remote]` and `[sync]` settings for the sync loop.
+        #[command(flatten)]
+        sync: crate::sync_args::SyncArgs,
     },
     /// Show whether a daemon is running and its request metrics.
     Status {
@@ -553,6 +557,14 @@ pub enum RemoteCommand {
 pub enum SyncCommand {
     /// Per store: pending local ops, the pull cursor, last push and pull
     Status,
+    /// Replicate a project with no checkout here into the data dir's
+    /// `hosted/<id>`
+    AttachProject {
+        /// The project's id on the server (16 hex characters)
+        id: String,
+    },
+    /// Sync, then compare each store with the server's copy
+    Verify,
 }
 
 /// Output format for CLI commands.
@@ -802,6 +814,10 @@ pub enum Command {
     /// Push and pull once with the server in `[remote] url`; `status` shows
     /// each store's state
     Sync {
+        /// `[remote]` and `[sync]` settings for this run.
+        #[command(flatten)]
+        flags: crate::sync_args::SyncArgs,
+
         #[command(subcommand)]
         command: Option<SyncCommand>,
     },
@@ -2299,6 +2315,7 @@ mod tests {
                     DaemonCommand::Run {
                         socket,
                         idle_timeout,
+                        ..
                     },
             } => {
                 assert_eq!(socket, Some(PathBuf::from("/tmp/x.sock")));

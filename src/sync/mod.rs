@@ -3,6 +3,7 @@
 //! path in `ops::sync_apply`, the wire format in
 //! `engram_types::sync_wire`; the server's routes live in `engram-server`.
 
+pub mod agent;
 pub mod client;
 pub mod device;
 pub mod stores;

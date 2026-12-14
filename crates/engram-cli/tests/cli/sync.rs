@@ -367,4 +367,149 @@ fn two_devices_converge_through_the_server_and_a_lost_cursor_rebootstraps() {
         summary_of(&b, &repo_b, &third).as_deref(),
         Some("Edited while detached")
     );
+
+    // Both devices hold what the server holds.
+    for (m, dir) in [(&a, &repo_a), (&b, &repo_b)] {
+        let v = m.json(dir, &["sync", "verify"]);
+        let stores = v["stores"].as_array().unwrap();
+        assert!(!stores.is_empty(), "{v}");
+        assert!(
+            stores.iter().all(|s| s["same"] == serde_json::json!(true)),
+            "{v}"
+        );
+    }
+
+    // A third machine with no checkout replicates the project into its
+    // data dir's `hosted/<id>`, and the hosted-id rule opens it there.
+    let project = report_project_key(&a.json(&repo_a, &["sync"]));
+    let id = project.strip_prefix("p:").unwrap().to_string();
+    let c = Machine::new();
+    let elsewhere = c.home.path().to_path_buf();
+    c.json(&elsewhere, &["remote", "attach", "--no-sync", &server.url]);
+    let report = c.json(&elsewhere, &["sync", "attach-project", &id]);
+    assert!(store_totals(&report, "pulled") >= 4, "{report}");
+    let hosted = c.data.path().join("hosted").join(&id);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(c.data.path().join("hosted"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+    assert_eq!(
+        summary_of(&c, &hosted, &unsent).as_deref(),
+        Some("Unsent when the cursor was lost")
+    );
+    let v = c.json(&elsewhere, &["sync", "verify"]);
+    assert!(
+        v["stores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["store"] == serde_json::json!(project)
+                && s["same"] == serde_json::json!(true)),
+        "{v}"
+    );
+}
+
+/// The project store's key in a sync report.
+fn report_project_key(report: &serde_json::Value) -> String {
+    report["stores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["store"].as_str())
+        .find(|k| k.starts_with("p:"))
+        .unwrap_or_else(|| panic!("no project store in {report}"))
+        .to_string()
+}
+
+/// Poll `f` until it is true, for at most `secs` seconds.
+fn eventually(secs: u64, mut f: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    false
+}
+
+struct Daemon(Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn the_daemon_pushes_on_a_hint_and_pulls_at_session_start() {
+    let server = start_server();
+    let a = Machine::new();
+    let b = Machine::new();
+    let repo_a = checkout(&a);
+    let repo_b = checkout(&b);
+    a.json(&repo_a, &["remote", "attach", &server.url]);
+    b.json(&repo_b, &["remote", "attach", &server.url]);
+
+    // A's daemon, with a pull interval no test waits for: everything it
+    // does after its first cycle comes from a hint or a session start.
+    let mut cmd = a.cmd();
+    cmd.env_remove("ENGRAMDB_IN_PROCESS")
+        .env("ENGRAMDB_REMOTE_PULL_INTERVAL_SECS", "3600")
+        .env("ENGRAMDB_REMOTE_PUSH_DEBOUNCE_MS", "100")
+        .args(["daemon", "run"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _daemon = Daemon(cmd.spawn().expect("spawn daemon run"));
+    let socket = a.runtime.path().join("d.sock");
+    assert!(eventually(30, || socket.exists()), "the daemon never bound");
+
+    // A writes in its own process; the hint makes the daemon push.
+    let from_a = add(&a, &repo_a, "Pushed by the daemon after a hint");
+    assert!(
+        eventually(30, || {
+            b.json(&repo_b, &["sync"]);
+            summary_of(&b, &repo_b, &from_a).is_some()
+        }),
+        "the daemon did not push A's memory"
+    );
+
+    // B writes and pushes; a session start on A makes its daemon pull.
+    let from_b = add(&b, &repo_b, "Pulled by the daemon at session start");
+    b.json(&repo_b, &["sync"]);
+    let mut hook = a.cmd();
+    hook.env_remove("ENGRAMDB_IN_PROCESS")
+        .arg("--dir")
+        .arg(&repo_a)
+        .args(["hook", "session-start"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = hook.spawn().unwrap();
+    {
+        use std::io::Write;
+        let input = serde_json::json!({
+            "session_id": "sync-test-session",
+            "cwd": repo_a,
+            "hook_event_name": "SessionStart",
+        });
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+    }
+    assert!(child.wait().unwrap().success());
+    assert!(
+        eventually(30, || summary_of(&a, &repo_a, &from_b).is_some()),
+        "the daemon did not pull at session start"
+    );
 }

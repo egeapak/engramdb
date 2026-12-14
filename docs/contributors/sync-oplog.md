@@ -383,6 +383,59 @@ lost cursor and `remote detach`).
 - Declared: the embeds a pull starts run in the background; `engramdb sync`
   waits up to 120 s for them, then warns how many are still running.
 
+## The daemon's sync loop (Phase 3.3)
+
+Code: `src/sync/agent.rs` (`spawn_sync_loop`, `install_hint_collector`,
+`flush_hints`), the `SyncHint` arm in `src/daemon/server.rs`,
+`DeviceSync::{attach_project, verify}` in `src/sync/device.rs`, the flags in
+`crates/engram-cli/src/sync_args.rs`. Tests:
+`the_daemon_pushes_on_a_hint_and_pulls_at_session_start` and the
+`attach-project` / `verify` steps of the two-device test, both in
+`crates/engram-cli/tests/cli/sync.rs`.
+
+- **Where it runs.** Only in `engramdb daemon run` (`DaemonOptions::sync_loop`;
+  the test daemons leave it off). It re-reads the global config at every
+  wake (at least every 30 s), so `remote attach` / `detach` take effect
+  without a restart; it does nothing while sync is off or no URL is set.
+- **When it syncs.** A full cycle at start, every `[remote]
+  pull_interval_secs`, and at once when a session starts (the daemon's
+  SessionStart hook pokes it). A push cycle for the hinted stores only,
+  `push_debounce_ms` after the first hint; a push cycle pulls those stores
+  too. A failed cycle is retried with backoff (from the debounce, at least
+  1 s, doubling up to the pull interval).
+- **Hints (protocol 7).** A process that writes memories (the CLI, a stdio
+  MCP session) records the stores it appended ops to
+  (`oplog::set_local_append_hook`) and sends them as one
+  `DaemonOp::SyncHint { stores }`: the CLI when its command ends, a stdio
+  session every 2 s and at the end. The hint connects only (never spawns a
+  daemon), waits at most 500 ms for the `Pong`, and never waits for the
+  push. Declared: a hint that finds no daemon, or an older one, is dropped;
+  the next full cycle pushes the ops. The daemon's own appends are hints
+  too. `SyncHint` reads no project directory: the stores are keys.
+- **Starting the daemon.** When sync is on and no daemon listens, the
+  SessionStart hook starts a detached one (`daemon::spawn_detached`) and
+  runs itself in-process; it does not wait. A daemon that answers but is
+  older is left to the MCP client's eviction. With `[remote]
+  keep_daemon_for_sync`, the loop counts as activity, so the daemon does not
+  exit on idle while a server is attached.
+- **One cycle per store at a time.** The loop, a foreground `engramdb sync`
+  and another device process all take the store's `sync.lock`; a store
+  whose lock is held fails for that cycle and is retried. The first-full-scan
+  set is process-wide, so the daemon scans each store in full once per life.
+- **`sync attach-project <id>`** checks that the server holds `p:<id>`,
+  creates `<data>/hosted/<id>` (`hosted/` 0700) and syncs that store. The
+  hosted-id rule makes `--dir <data>/hosted/<id>` open it. Afterwards
+  `local_keys` lists it, so every cycle keeps it current.
+- **`sync verify`** runs a cycle, then per store downloads the server's
+  snapshot and compares its fold with the local fold, memory by memory
+  (`only_here`, `only_server`, `differ`). A store whose cursor is not the
+  snapshot's sequence and epoch (the server moved during the check), or
+  that got a local write meanwhile, is "not compared" rather than different.
+- **Flags.** `sync` (with its subcommands) and `daemon run` take every
+  `[remote]` and `[sync]` key as a flag. They are kept for the process
+  (`storage::config::set_sync_flags`) before anything reads the config, so
+  the stores the command opens and the sync it runs read the same values.
+
 ## Clock
 
 An `Hlc` is `(physical_ms, counter, device)`, ordered as a tuple. Its text

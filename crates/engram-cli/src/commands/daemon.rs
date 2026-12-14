@@ -96,6 +96,7 @@ pub async fn run_daemon_cmd(command: DaemonCommand, formatter: &OutputFormatter)
         DaemonCommand::Run {
             socket,
             idle_timeout,
+            sync: _,
         } => {
             let (socket, idle) = run_settings(socket.as_deref(), idle_timeout, &cfg);
             redirect_stderr_to_log_unless_tty(&socket);
@@ -111,7 +112,10 @@ pub async fn run_daemon_cmd(command: DaemonCommand, formatter: &OutputFormatter)
             };
             daemon::run_daemon_with_hooks(
                 socket,
-                daemon::server::DaemonOptions::from_idle_timeout(idle),
+                daemon::server::DaemonOptions {
+                    sync_loop: true,
+                    ..daemon::server::DaemonOptions::from_idle_timeout(idle)
+                },
                 hooks,
             )
             .await

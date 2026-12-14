@@ -1418,9 +1418,22 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             break
         }
         'engramdb;sync' {
+            [CompletionResult]::new('--url', '--url', [CompletionResultType]::ParameterName, 'The server to sync with [config: remote.url; env: ENGRAMDB_REMOTE_URL]')
+            [CompletionResult]::new('--headers-file', '--headers-file', [CompletionResultType]::ParameterName, 'File of extra request headers, mode 0600 [config: remote.headers_file; env: ENGRAMDB_REMOTE_HEADERS_FILE]')
+            [CompletionResult]::new('--request-timeout-secs', '--request-timeout-secs', [CompletionResultType]::ParameterName, 'Seconds before a request to the server times out [config: remote.request_timeout_secs; default: 30]')
+            [CompletionResult]::new('--pull-interval-secs', '--pull-interval-secs', [CompletionResultType]::ParameterName, 'Seconds between the daemon''s pulls [config: remote.pull_interval_secs; default: 60]')
+            [CompletionResult]::new('--push-debounce-ms', '--push-debounce-ms', [CompletionResultType]::ParameterName, 'Milliseconds the daemon waits for more writes before a push [config: remote.push_debounce_ms; default: 1000]')
+            [CompletionResult]::new('--keep-for-sync', '--keep-for-sync', [CompletionResultType]::ParameterName, 'Keep the daemon running for sync while no session is connected [config: remote.keep_daemon_for_sync; default: false]')
+            [CompletionResult]::new('--keep-ops-days', '--keep-ops-days', [CompletionResultType]::ParameterName, 'Days of ops kept before they fold into the snapshot [config: sync.keep_ops_days; default: 30]')
+            [CompletionResult]::new('--segment-bytes', '--segment-bytes', [CompletionResultType]::ParameterName, 'Size in bytes at which an op-log segment is closed and compressed [config: sync.segment_bytes; default: 4 MiB]')
+            [CompletionResult]::new('--device-label', '--device-label', [CompletionResultType]::ParameterName, 'This device''s name [config: sync.device_label; default: the host name]')
+            [CompletionResult]::new('--sync-kinds', '--sync-kinds', [CompletionResultType]::ParameterName, 'The only kinds to replicate, comma-separated: shared, personal, global, groups, transcripts, usage, hook_stats, ledger, summaries [config: sync.<kind>; default: all]')
+            [CompletionResult]::new('--transcripts-fetch', '--transcripts-fetch', [CompletionResultType]::ParameterName, 'How transcript copies are fetched: lazy or eager [config: sync.transcripts_fetch; default: lazy]')
             [CompletionResult]::new('--format', '--format', [CompletionResultType]::ParameterName, 'Output format')
             [CompletionResult]::new('--dir', '--dir', [CompletionResultType]::ParameterName, 'Working directory (default: current directory)')
             [CompletionResult]::new('--embedding-backend', '--embedding-backend', [CompletionResultType]::ParameterName, 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)')
+            [CompletionResult]::new('--sync', '--sync', [CompletionResultType]::ParameterName, 'Turn sync on [config: sync.enabled; default: on when remote.url is set]')
+            [CompletionResult]::new('--no-sync', '--no-sync', [CompletionResultType]::ParameterName, 'Turn sync off')
             [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Output as JSON')
             [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Suppress non-essential output')
             [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Suppress non-essential output')
@@ -1433,13 +1446,88 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
             [CompletionResult]::new('status', 'status', [CompletionResultType]::ParameterValue, 'Per store: pending local ops, the pull cursor, last push and pull')
+            [CompletionResult]::new('attach-project', 'attach-project', [CompletionResultType]::ParameterValue, 'Replicate a project with no checkout here into the data dir''s `hosted/<id>`')
+            [CompletionResult]::new('verify', 'verify', [CompletionResultType]::ParameterValue, 'Sync, then compare each store with the server''s copy')
             [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')
             break
         }
         'engramdb;sync;status' {
+            [CompletionResult]::new('--url', '--url', [CompletionResultType]::ParameterName, 'The server to sync with [config: remote.url; env: ENGRAMDB_REMOTE_URL]')
+            [CompletionResult]::new('--headers-file', '--headers-file', [CompletionResultType]::ParameterName, 'File of extra request headers, mode 0600 [config: remote.headers_file; env: ENGRAMDB_REMOTE_HEADERS_FILE]')
+            [CompletionResult]::new('--request-timeout-secs', '--request-timeout-secs', [CompletionResultType]::ParameterName, 'Seconds before a request to the server times out [config: remote.request_timeout_secs; default: 30]')
+            [CompletionResult]::new('--pull-interval-secs', '--pull-interval-secs', [CompletionResultType]::ParameterName, 'Seconds between the daemon''s pulls [config: remote.pull_interval_secs; default: 60]')
+            [CompletionResult]::new('--push-debounce-ms', '--push-debounce-ms', [CompletionResultType]::ParameterName, 'Milliseconds the daemon waits for more writes before a push [config: remote.push_debounce_ms; default: 1000]')
+            [CompletionResult]::new('--keep-for-sync', '--keep-for-sync', [CompletionResultType]::ParameterName, 'Keep the daemon running for sync while no session is connected [config: remote.keep_daemon_for_sync; default: false]')
+            [CompletionResult]::new('--keep-ops-days', '--keep-ops-days', [CompletionResultType]::ParameterName, 'Days of ops kept before they fold into the snapshot [config: sync.keep_ops_days; default: 30]')
+            [CompletionResult]::new('--segment-bytes', '--segment-bytes', [CompletionResultType]::ParameterName, 'Size in bytes at which an op-log segment is closed and compressed [config: sync.segment_bytes; default: 4 MiB]')
+            [CompletionResult]::new('--device-label', '--device-label', [CompletionResultType]::ParameterName, 'This device''s name [config: sync.device_label; default: the host name]')
+            [CompletionResult]::new('--sync-kinds', '--sync-kinds', [CompletionResultType]::ParameterName, 'The only kinds to replicate, comma-separated: shared, personal, global, groups, transcripts, usage, hook_stats, ledger, summaries [config: sync.<kind>; default: all]')
+            [CompletionResult]::new('--transcripts-fetch', '--transcripts-fetch', [CompletionResultType]::ParameterName, 'How transcript copies are fetched: lazy or eager [config: sync.transcripts_fetch; default: lazy]')
             [CompletionResult]::new('--format', '--format', [CompletionResultType]::ParameterName, 'Output format')
             [CompletionResult]::new('--dir', '--dir', [CompletionResultType]::ParameterName, 'Working directory (default: current directory)')
             [CompletionResult]::new('--embedding-backend', '--embedding-backend', [CompletionResultType]::ParameterName, 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)')
+            [CompletionResult]::new('--sync', '--sync', [CompletionResultType]::ParameterName, 'Turn sync on [config: sync.enabled; default: on when remote.url is set]')
+            [CompletionResult]::new('--no-sync', '--no-sync', [CompletionResultType]::ParameterName, 'Turn sync off')
+            [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Output as JSON')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Suppress non-essential output')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Suppress non-essential output')
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Verbose output')
+            [CompletionResult]::new('--verbose', '--verbose', [CompletionResultType]::ParameterName, 'Verbose output')
+            [CompletionResult]::new('--no-color', '--no-color', [CompletionResultType]::ParameterName, 'No colored output')
+            [CompletionResult]::new('--in-process', '--in-process', [CompletionResultType]::ParameterName, 'Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1')
+            [CompletionResult]::new('--spawn-daemon', '--spawn-daemon', [CompletionResultType]::ParameterName, 'Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)')
+            [CompletionResult]::new('--no-maintenance', '--no-maintenance', [CompletionResultType]::ParameterName, 'Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            break
+        }
+        'engramdb;sync;attach-project' {
+            [CompletionResult]::new('--url', '--url', [CompletionResultType]::ParameterName, 'The server to sync with [config: remote.url; env: ENGRAMDB_REMOTE_URL]')
+            [CompletionResult]::new('--headers-file', '--headers-file', [CompletionResultType]::ParameterName, 'File of extra request headers, mode 0600 [config: remote.headers_file; env: ENGRAMDB_REMOTE_HEADERS_FILE]')
+            [CompletionResult]::new('--request-timeout-secs', '--request-timeout-secs', [CompletionResultType]::ParameterName, 'Seconds before a request to the server times out [config: remote.request_timeout_secs; default: 30]')
+            [CompletionResult]::new('--pull-interval-secs', '--pull-interval-secs', [CompletionResultType]::ParameterName, 'Seconds between the daemon''s pulls [config: remote.pull_interval_secs; default: 60]')
+            [CompletionResult]::new('--push-debounce-ms', '--push-debounce-ms', [CompletionResultType]::ParameterName, 'Milliseconds the daemon waits for more writes before a push [config: remote.push_debounce_ms; default: 1000]')
+            [CompletionResult]::new('--keep-for-sync', '--keep-for-sync', [CompletionResultType]::ParameterName, 'Keep the daemon running for sync while no session is connected [config: remote.keep_daemon_for_sync; default: false]')
+            [CompletionResult]::new('--keep-ops-days', '--keep-ops-days', [CompletionResultType]::ParameterName, 'Days of ops kept before they fold into the snapshot [config: sync.keep_ops_days; default: 30]')
+            [CompletionResult]::new('--segment-bytes', '--segment-bytes', [CompletionResultType]::ParameterName, 'Size in bytes at which an op-log segment is closed and compressed [config: sync.segment_bytes; default: 4 MiB]')
+            [CompletionResult]::new('--device-label', '--device-label', [CompletionResultType]::ParameterName, 'This device''s name [config: sync.device_label; default: the host name]')
+            [CompletionResult]::new('--sync-kinds', '--sync-kinds', [CompletionResultType]::ParameterName, 'The only kinds to replicate, comma-separated: shared, personal, global, groups, transcripts, usage, hook_stats, ledger, summaries [config: sync.<kind>; default: all]')
+            [CompletionResult]::new('--transcripts-fetch', '--transcripts-fetch', [CompletionResultType]::ParameterName, 'How transcript copies are fetched: lazy or eager [config: sync.transcripts_fetch; default: lazy]')
+            [CompletionResult]::new('--format', '--format', [CompletionResultType]::ParameterName, 'Output format')
+            [CompletionResult]::new('--dir', '--dir', [CompletionResultType]::ParameterName, 'Working directory (default: current directory)')
+            [CompletionResult]::new('--embedding-backend', '--embedding-backend', [CompletionResultType]::ParameterName, 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)')
+            [CompletionResult]::new('--sync', '--sync', [CompletionResultType]::ParameterName, 'Turn sync on [config: sync.enabled; default: on when remote.url is set]')
+            [CompletionResult]::new('--no-sync', '--no-sync', [CompletionResultType]::ParameterName, 'Turn sync off')
+            [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Output as JSON')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Suppress non-essential output')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Suppress non-essential output')
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Verbose output')
+            [CompletionResult]::new('--verbose', '--verbose', [CompletionResultType]::ParameterName, 'Verbose output')
+            [CompletionResult]::new('--no-color', '--no-color', [CompletionResultType]::ParameterName, 'No colored output')
+            [CompletionResult]::new('--in-process', '--in-process', [CompletionResultType]::ParameterName, 'Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1')
+            [CompletionResult]::new('--spawn-daemon', '--spawn-daemon', [CompletionResultType]::ParameterName, 'Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)')
+            [CompletionResult]::new('--no-maintenance', '--no-maintenance', [CompletionResultType]::ParameterName, 'Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            break
+        }
+        'engramdb;sync;verify' {
+            [CompletionResult]::new('--url', '--url', [CompletionResultType]::ParameterName, 'The server to sync with [config: remote.url; env: ENGRAMDB_REMOTE_URL]')
+            [CompletionResult]::new('--headers-file', '--headers-file', [CompletionResultType]::ParameterName, 'File of extra request headers, mode 0600 [config: remote.headers_file; env: ENGRAMDB_REMOTE_HEADERS_FILE]')
+            [CompletionResult]::new('--request-timeout-secs', '--request-timeout-secs', [CompletionResultType]::ParameterName, 'Seconds before a request to the server times out [config: remote.request_timeout_secs; default: 30]')
+            [CompletionResult]::new('--pull-interval-secs', '--pull-interval-secs', [CompletionResultType]::ParameterName, 'Seconds between the daemon''s pulls [config: remote.pull_interval_secs; default: 60]')
+            [CompletionResult]::new('--push-debounce-ms', '--push-debounce-ms', [CompletionResultType]::ParameterName, 'Milliseconds the daemon waits for more writes before a push [config: remote.push_debounce_ms; default: 1000]')
+            [CompletionResult]::new('--keep-for-sync', '--keep-for-sync', [CompletionResultType]::ParameterName, 'Keep the daemon running for sync while no session is connected [config: remote.keep_daemon_for_sync; default: false]')
+            [CompletionResult]::new('--keep-ops-days', '--keep-ops-days', [CompletionResultType]::ParameterName, 'Days of ops kept before they fold into the snapshot [config: sync.keep_ops_days; default: 30]')
+            [CompletionResult]::new('--segment-bytes', '--segment-bytes', [CompletionResultType]::ParameterName, 'Size in bytes at which an op-log segment is closed and compressed [config: sync.segment_bytes; default: 4 MiB]')
+            [CompletionResult]::new('--device-label', '--device-label', [CompletionResultType]::ParameterName, 'This device''s name [config: sync.device_label; default: the host name]')
+            [CompletionResult]::new('--sync-kinds', '--sync-kinds', [CompletionResultType]::ParameterName, 'The only kinds to replicate, comma-separated: shared, personal, global, groups, transcripts, usage, hook_stats, ledger, summaries [config: sync.<kind>; default: all]')
+            [CompletionResult]::new('--transcripts-fetch', '--transcripts-fetch', [CompletionResultType]::ParameterName, 'How transcript copies are fetched: lazy or eager [config: sync.transcripts_fetch; default: lazy]')
+            [CompletionResult]::new('--format', '--format', [CompletionResultType]::ParameterName, 'Output format')
+            [CompletionResult]::new('--dir', '--dir', [CompletionResultType]::ParameterName, 'Working directory (default: current directory)')
+            [CompletionResult]::new('--embedding-backend', '--embedding-backend', [CompletionResultType]::ParameterName, 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)')
+            [CompletionResult]::new('--sync', '--sync', [CompletionResultType]::ParameterName, 'Turn sync on [config: sync.enabled; default: on when remote.url is set]')
+            [CompletionResult]::new('--no-sync', '--no-sync', [CompletionResultType]::ParameterName, 'Turn sync off')
             [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Output as JSON')
             [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Suppress non-essential output')
             [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Suppress non-essential output')
@@ -1455,10 +1543,18 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
         }
         'engramdb;sync;help' {
             [CompletionResult]::new('status', 'status', [CompletionResultType]::ParameterValue, 'Per store: pending local ops, the pull cursor, last push and pull')
+            [CompletionResult]::new('attach-project', 'attach-project', [CompletionResultType]::ParameterValue, 'Replicate a project with no checkout here into the data dir''s `hosted/<id>`')
+            [CompletionResult]::new('verify', 'verify', [CompletionResultType]::ParameterValue, 'Sync, then compare each store with the server''s copy')
             [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')
             break
         }
         'engramdb;sync;help;status' {
+            break
+        }
+        'engramdb;sync;help;attach-project' {
+            break
+        }
+        'engramdb;sync;help;verify' {
             break
         }
         'engramdb;sync;help;help' {
@@ -1608,9 +1704,22 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
         'engramdb;daemon;run' {
             [CompletionResult]::new('--socket', '--socket', [CompletionResultType]::ParameterName, 'Unix socket to bind. Defaults to the shared per-user path (also overridable via ENGRAMDB_DAEMON_SOCKET)')
             [CompletionResult]::new('--idle-timeout', '--idle-timeout', [CompletionResultType]::ParameterName, 'Seconds to stay alive with no active connections before exiting')
+            [CompletionResult]::new('--url', '--url', [CompletionResultType]::ParameterName, 'The server to sync with [config: remote.url; env: ENGRAMDB_REMOTE_URL]')
+            [CompletionResult]::new('--headers-file', '--headers-file', [CompletionResultType]::ParameterName, 'File of extra request headers, mode 0600 [config: remote.headers_file; env: ENGRAMDB_REMOTE_HEADERS_FILE]')
+            [CompletionResult]::new('--request-timeout-secs', '--request-timeout-secs', [CompletionResultType]::ParameterName, 'Seconds before a request to the server times out [config: remote.request_timeout_secs; default: 30]')
+            [CompletionResult]::new('--pull-interval-secs', '--pull-interval-secs', [CompletionResultType]::ParameterName, 'Seconds between the daemon''s pulls [config: remote.pull_interval_secs; default: 60]')
+            [CompletionResult]::new('--push-debounce-ms', '--push-debounce-ms', [CompletionResultType]::ParameterName, 'Milliseconds the daemon waits for more writes before a push [config: remote.push_debounce_ms; default: 1000]')
+            [CompletionResult]::new('--keep-for-sync', '--keep-for-sync', [CompletionResultType]::ParameterName, 'Keep the daemon running for sync while no session is connected [config: remote.keep_daemon_for_sync; default: false]')
+            [CompletionResult]::new('--keep-ops-days', '--keep-ops-days', [CompletionResultType]::ParameterName, 'Days of ops kept before they fold into the snapshot [config: sync.keep_ops_days; default: 30]')
+            [CompletionResult]::new('--segment-bytes', '--segment-bytes', [CompletionResultType]::ParameterName, 'Size in bytes at which an op-log segment is closed and compressed [config: sync.segment_bytes; default: 4 MiB]')
+            [CompletionResult]::new('--device-label', '--device-label', [CompletionResultType]::ParameterName, 'This device''s name [config: sync.device_label; default: the host name]')
+            [CompletionResult]::new('--sync-kinds', '--sync-kinds', [CompletionResultType]::ParameterName, 'The only kinds to replicate, comma-separated: shared, personal, global, groups, transcripts, usage, hook_stats, ledger, summaries [config: sync.<kind>; default: all]')
+            [CompletionResult]::new('--transcripts-fetch', '--transcripts-fetch', [CompletionResultType]::ParameterName, 'How transcript copies are fetched: lazy or eager [config: sync.transcripts_fetch; default: lazy]')
             [CompletionResult]::new('--format', '--format', [CompletionResultType]::ParameterName, 'Output format')
             [CompletionResult]::new('--dir', '--dir', [CompletionResultType]::ParameterName, 'Working directory (default: current directory)')
             [CompletionResult]::new('--embedding-backend', '--embedding-backend', [CompletionResultType]::ParameterName, 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)')
+            [CompletionResult]::new('--sync', '--sync', [CompletionResultType]::ParameterName, 'Turn sync on [config: sync.enabled; default: on when remote.url is set]')
+            [CompletionResult]::new('--no-sync', '--no-sync', [CompletionResultType]::ParameterName, 'Turn sync off')
             [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Output as JSON')
             [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Suppress non-essential output')
             [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Suppress non-essential output')
@@ -2231,9 +2340,17 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
         }
         'engramdb;help;sync' {
             [CompletionResult]::new('status', 'status', [CompletionResultType]::ParameterValue, 'Per store: pending local ops, the pull cursor, last push and pull')
+            [CompletionResult]::new('attach-project', 'attach-project', [CompletionResultType]::ParameterValue, 'Replicate a project with no checkout here into the data dir''s `hosted/<id>`')
+            [CompletionResult]::new('verify', 'verify', [CompletionResultType]::ParameterValue, 'Sync, then compare each store with the server''s copy')
             break
         }
         'engramdb;help;sync;status' {
+            break
+        }
+        'engramdb;help;sync;attach-project' {
+            break
+        }
+        'engramdb;help;sync;verify' {
             break
         }
         'engramdb;help;challenge' {

@@ -14,7 +14,9 @@
 //! keys are ignored and reported once per path.
 
 use super::error::Result;
-use engram_types::config::{SecurityOverrides, SecurityProfile, SettingError};
+use engram_types::config::{
+    RemoteOverrides, SecurityOverrides, SecurityProfile, SettingError, SyncOverrides,
+};
 use engram_types::{EngramConfig, GlobalConfig};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -56,10 +58,25 @@ pub fn set_security_flags(flags: SecurityOverrides) {
     *SECURITY_FLAGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(flags);
 }
 
-/// Apply the environment and, in a server process, the security flags.
-/// Returns the invalid variables.
+/// The `[remote]` and `[sync]` flags given to `sync` or `daemon run`.
+static SYNC_FLAGS: Mutex<Option<(RemoteOverrides, SyncOverrides)>> = Mutex::new(None);
+
+/// Record the `[remote]` and `[sync]` flags of this process's command
+/// (`sync`, `daemon run`). Every later global-config read in the process
+/// applies them, so the stores it opens and the sync it runs agree.
+pub fn set_sync_flags(remote: RemoteOverrides, sync: SyncOverrides) {
+    *SYNC_FLAGS.lock().unwrap_or_else(|e| e.into_inner()) = Some((remote, sync));
+}
+
+/// Apply the environment, the `[remote]`/`[sync]` flags and, in a server
+/// process, the security flags. Returns the invalid variables.
 fn apply_process_layers(config: &mut GlobalConfig, profile: SecurityProfile) -> Vec<SettingError> {
     let errors = config.apply_env(profile, &process_env);
+    let sync_flags = SYNC_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some((remote, sync)) = sync_flags {
+        config.remote.apply_overrides(&remote, &mut config.sources);
+        config.sync.apply_overrides(&sync, &mut config.sources);
+    }
     if profile == SecurityProfile::Server {
         let flags = SECURITY_FLAGS
             .lock()

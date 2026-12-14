@@ -452,23 +452,23 @@ settings_section! {
         /// The server's URL. Sync is on when it is set (see
         /// [`SyncConfig::enabled`]).
         url: Option<String> = None,
-            env "ENGRAMDB_REMOTE_URL", flag Some("remote attach <url>, sync --url");
+            env "ENGRAMDB_REMOTE_URL", flag Some("remote attach <url>; sync / daemon run --url");
         /// File of extra request headers (proxy credentials); mode 0600.
         headers_file: Option<PathBuf> = None,
-            env "ENGRAMDB_REMOTE_HEADERS_FILE", flag Some("--headers-file");
+            env "ENGRAMDB_REMOTE_HEADERS_FILE", flag Some("remote attach --headers-file; sync / daemon run --headers-file");
         /// Seconds between pulls.
         pull_interval_secs: u64 = 60,
-            env "ENGRAMDB_REMOTE_PULL_INTERVAL_SECS", flag Some("--pull-interval-secs");
+            env "ENGRAMDB_REMOTE_PULL_INTERVAL_SECS", flag Some("sync / daemon run --pull-interval-secs");
         /// Milliseconds a push waits for more writes.
         push_debounce_ms: u64 = 1000,
-            env "ENGRAMDB_REMOTE_PUSH_DEBOUNCE_MS", flag Some("--push-debounce-ms");
+            env "ENGRAMDB_REMOTE_PUSH_DEBOUNCE_MS", flag Some("sync / daemon run --push-debounce-ms");
         /// Seconds before a request to the server times out.
         request_timeout_secs: u64 = 30,
-            env "ENGRAMDB_REMOTE_REQUEST_TIMEOUT_SECS", flag Some("--request-timeout-secs");
+            env "ENGRAMDB_REMOTE_REQUEST_TIMEOUT_SECS", flag Some("sync / daemon run --request-timeout-secs");
         /// Keep the local daemon running for the sync loop when no session
         /// is connected.
         keep_daemon_for_sync: bool = false,
-            env "ENGRAMDB_REMOTE_KEEP_DAEMON_FOR_SYNC", flag Some("daemon run --keep-for-sync");
+            env "ENGRAMDB_REMOTE_KEEP_DAEMON_FOR_SYNC", flag Some("sync / daemon run --keep-for-sync");
     }
 }
 
@@ -480,38 +480,38 @@ settings_section! {
         /// Whether sync runs. `None` = on exactly when `remote.url` is set;
         /// see [`SyncConfig::is_enabled`].
         enabled: Option<bool> = None,
-            env "ENGRAMDB_SYNC_ENABLED", flag Some("--sync / --no-sync");
+            env "ENGRAMDB_SYNC_ENABLED", flag Some("sync / daemon run --sync / --no-sync");
         /// Days of operations kept before they fold into the snapshot.
         keep_ops_days: u32 = 30,
-            env "ENGRAMDB_SYNC_KEEP_OPS_DAYS", flag Some("--keep-ops-days");
+            env "ENGRAMDB_SYNC_KEEP_OPS_DAYS", flag Some("sync / daemon run --keep-ops-days");
         /// Size at which an op-log segment is closed and compressed, in bytes.
         segment_bytes: u64 = 4 * MIB,
-            env "ENGRAMDB_SYNC_SEGMENT_BYTES", flag Some("--segment-bytes");
+            env "ENGRAMDB_SYNC_SEGMENT_BYTES", flag Some("sync / daemon run --segment-bytes");
         /// This device's name. `None` = the host name.
         device_label: Option<String> = None,
-            env "ENGRAMDB_SYNC_DEVICE_LABEL", flag Some("--device-label");
+            env "ENGRAMDB_SYNC_DEVICE_LABEL", flag Some("sync / daemon run --device-label");
         /// Replicate shared (committed) project memories.
-        shared: bool = true, env "ENGRAMDB_SYNC_SHARED", flag Some("--sync-kinds");
+        shared: bool = true, env "ENGRAMDB_SYNC_SHARED", flag Some("sync / daemon run --sync-kinds");
         /// Replicate personal project memories.
-        personal: bool = true, env "ENGRAMDB_SYNC_PERSONAL", flag Some("--sync-kinds");
+        personal: bool = true, env "ENGRAMDB_SYNC_PERSONAL", flag Some("sync / daemon run --sync-kinds");
         /// Replicate the global store.
-        global: bool = true, env "ENGRAMDB_SYNC_GLOBAL", flag Some("--sync-kinds");
+        global: bool = true, env "ENGRAMDB_SYNC_GLOBAL", flag Some("sync / daemon run --sync-kinds");
         /// Replicate subscribed group stores.
-        groups: bool = true, env "ENGRAMDB_SYNC_GROUPS", flag Some("--sync-kinds");
+        groups: bool = true, env "ENGRAMDB_SYNC_GROUPS", flag Some("sync / daemon run --sync-kinds");
         /// Replicate transcript copies.
-        transcripts: bool = true, env "ENGRAMDB_SYNC_TRANSCRIPTS", flag Some("--sync-kinds");
+        transcripts: bool = true, env "ENGRAMDB_SYNC_TRANSCRIPTS", flag Some("sync / daemon run --sync-kinds");
         /// Replicate usage events.
-        usage: bool = true, env "ENGRAMDB_SYNC_USAGE", flag Some("--sync-kinds");
+        usage: bool = true, env "ENGRAMDB_SYNC_USAGE", flag Some("sync / daemon run --sync-kinds");
         /// Replicate hook call stats.
-        hook_stats: bool = true, env "ENGRAMDB_SYNC_HOOK_STATS", flag Some("--sync-kinds");
+        hook_stats: bool = true, env "ENGRAMDB_SYNC_HOOK_STATS", flag Some("sync / daemon run --sync-kinds");
         /// Replicate the harvest ledger.
-        ledger: bool = true, env "ENGRAMDB_SYNC_LEDGER", flag Some("--sync-kinds");
+        ledger: bool = true, env "ENGRAMDB_SYNC_LEDGER", flag Some("sync / daemon run --sync-kinds");
         /// Replicate curated conversation summaries.
-        summaries: bool = true, env "ENGRAMDB_SYNC_SUMMARIES", flag Some("--sync-kinds");
+        summaries: bool = true, env "ENGRAMDB_SYNC_SUMMARIES", flag Some("sync / daemon run --sync-kinds");
         /// How transcript copies are fetched. `None` = lazy on a device,
         /// eager on the server; see [`SyncConfig::transcripts_fetch_for`].
         transcripts_fetch: Option<TranscriptsFetch> = None,
-            env "ENGRAMDB_SYNC_TRANSCRIPTS_FETCH", flag Some("--transcripts-fetch");
+            env "ENGRAMDB_SYNC_TRANSCRIPTS_FETCH", flag Some("sync / daemon run --transcripts-fetch");
         @file_only {
             /// Per-project settings, by project id (`[sync.projects."<id>"]`).
             /// Config-file only: no environment variable or flag.

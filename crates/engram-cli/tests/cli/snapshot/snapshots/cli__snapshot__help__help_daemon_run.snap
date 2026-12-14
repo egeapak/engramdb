@@ -16,6 +16,45 @@ Options:
       --idle-timeout <IDLE_TIMEOUT>
           Seconds to stay alive with no active connections before exiting
 
+      --url <URL>
+          The server to sync with [config: remote.url; env: ENGRAMDB_REMOTE_URL]
+
+      --headers-file <PATH>
+          File of extra request headers, mode 0600 [config: remote.headers_file; env: ENGRAMDB_REMOTE_HEADERS_FILE]
+
+      --request-timeout-secs <SECS>
+          Seconds before a request to the server times out [config: remote.request_timeout_secs; default: 30]
+
+      --pull-interval-secs <SECS>
+          Seconds between the daemon's pulls [config: remote.pull_interval_secs; default: 60]
+
+      --push-debounce-ms <MS>
+          Milliseconds the daemon waits for more writes before a push [config: remote.push_debounce_ms; default: 1000]
+
+      --keep-for-sync [<BOOL>]
+          Keep the daemon running for sync while no session is connected [config: remote.keep_daemon_for_sync; default: false]
+
+      --sync
+          Turn sync on [config: sync.enabled; default: on when remote.url is set]
+
+      --no-sync
+          Turn sync off
+
+      --keep-ops-days <DAYS>
+          Days of ops kept before they fold into the snapshot [config: sync.keep_ops_days; default: 30]
+
+      --segment-bytes <BYTES>
+          Size in bytes at which an op-log segment is closed and compressed [config: sync.segment_bytes; default: 4 MiB]
+
+      --device-label <NAME>
+          This device's name [config: sync.device_label; default: the host name]
+
+      --sync-kinds <KINDS>
+          The only kinds to replicate, comma-separated: shared, personal, global, groups, transcripts, usage, hook_stats, ledger, summaries [config: sync.<kind>; default: all]
+
+      --transcripts-fetch <MODE>
+          How transcript copies are fetched: lazy or eager [config: sync.transcripts_fetch; default: lazy]
+
       --format <FORMAT>
           Output format
 

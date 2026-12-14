@@ -266,6 +266,7 @@ fn run_daemon_role(socket: PathBuf) {
         let options = engramdb::daemon::server::DaemonOptions {
             idle_timeout: Duration::from_secs(3600),
             bundle_idle_timeout: BUNDLE_WINDOW,
+            sync_loop: false,
         };
         engramdb::daemon::server::run_daemon_with(socket, options)
             .await

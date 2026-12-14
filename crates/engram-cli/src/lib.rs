@@ -26,6 +26,7 @@ pub(crate) mod progress;
 pub mod project_tree;
 pub mod prompter;
 pub mod server_args;
+pub mod sync_args;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub mod validation;
@@ -450,6 +451,16 @@ pub async fn run(cli: Cli) -> Result<()> {
     let started = std::time::Instant::now();
     init_tracing();
 
+    // The `[remote]`/`[sync]` flags apply to every config read of this
+    // process, so they are kept before anything reads one.
+    match &cli.command {
+        Command::Sync { flags, .. }
+        | Command::Daemon {
+            command: app::DaemonCommand::Run { sync: flags, .. },
+        } => flags.install()?,
+        _ => {}
+    }
+
     // Determine working directory
     let dir = cli
         .dir
@@ -530,6 +541,19 @@ pub async fn run(cli: Cli) -> Result<()> {
     let config_path = dir.join(".engramdb").join("config.toml");
     let config = engramdb::storage::config::load_config_or_default(&config_path).await;
 
+    let global = engramdb::storage::config::load_global_config_or_default().await;
+    // A command that writes memories tells the daemon's sync loop which
+    // stores to push, once, when it ends. The daemon, the servers and the
+    // sync commands push themselves; a stdio MCP session flushes on a timer.
+    let collects_hints = !matches!(
+        cli.command,
+        Command::Daemon { .. }
+            | Command::Serve { .. }
+            | Command::Dashboard(_)
+            | Command::Remote { .. }
+            | Command::Sync { .. }
+    ) && engramdb::sync::agent::install_hint_collector(&global);
+
     run_auto_maintenance(
         &dir,
         &registry,
@@ -544,14 +568,13 @@ pub async fn run(cli: Cli) -> Result<()> {
     // Compute the daemon policy once per process from the global config.
     // Defaults (daemon.enabled=true, use_for_cli=true → ConnectOnly by default)
     // apply when the global config file is absent/unreadable.
-    let global = engramdb::storage::config::load_global_config_or_default().await;
     let daemon_policy = cli_daemon_policy(in_process_flag, spawn_daemon_flag, &global.daemon);
 
     // Create production prompter for interactive commands
     let prompter = InquirePrompter;
 
     // Dispatch to command handlers
-    match cli.command {
+    let result = match cli.command {
         Command::Init {
             no_embeddings,
             template,
@@ -1159,7 +1182,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             commands::run_groups(&dir, &registry, command, &prompter, &formatter).await
         }
         Command::Remote { command } => commands::sync::run_remote(command, &formatter).await,
-        Command::Sync { command } => commands::sync::run_sync(command, &formatter).await,
+        Command::Sync { command, .. } => commands::sync::run_sync(command, &formatter).await,
         Command::Harvest { command } => {
             commands::run_harvest(
                 &dir,
@@ -1177,7 +1200,11 @@ pub async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Command::Train(app::TrainArgs { args }) => commands::run_train(&args),
+    };
+    if collects_hints {
+        engramdb::sync::agent::flush_hints(engramdb::sync::agent::HINT_TIMEOUT).await;
     }
+    result
 }
 
 #[cfg(test)]
