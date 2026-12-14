@@ -56,9 +56,11 @@
 //! directory and delete the registry first.
 
 use crate::ops::{ProviderCache, ReindexOptions};
+use crate::storage::oplog::{self, OpLog};
 use crate::storage::{backup_tables, paths, write_lock, MemoryStore, OpenMode, RegistryBackend};
 use anyhow::{bail, Context, Result};
-use engram_types::sync::StoreKey;
+use chrono::{DateTime, Utc};
+use engram_types::sync::{DeviceId, Hlc, StoreKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -126,6 +128,9 @@ pub struct RestoreReport {
     pub checkouts_skipped: Vec<String>,
     /// Stores that were reindexed, with the memories indexed.
     pub reindexed: Vec<(String, usize)>,
+    /// With `until`: stores whose op log was rewound, with the memories
+    /// whose file changed.
+    pub rewound: Vec<(String, usize)>,
     /// Problems that did not stop the restore.
     pub warnings: Vec<String>,
 }
@@ -382,12 +387,22 @@ directory and the registry file, then run the restore again";
 /// restore writes nothing. A restore that fails after that (a crash, a full
 /// disk, a table that does not load) leaves a partial state, which the next
 /// restore refuses; the error says how to start again.
+///
+/// With `until`, every store's op log is then rewound to its state at that
+/// time and its files rewritten from it, and the server started on this
+/// data asks its devices to follow it (`follow: true` in its snapshots), so
+/// they drop what came later instead of pushing it back. A store whose log
+/// already folded ops after `until` into a snapshot cannot go back that
+/// far: the restore stops before any log is rewound, naming the earliest
+/// time. Declared: the harvest ledger file and the telemetry tables are
+/// not rewound (they are local records, not memory state).
 pub async fn restore(
     registry: &dyn RegistryBackend,
     from: &Path,
     cache: Option<&ProviderCache>,
+    until: Option<DateTime<Utc>>,
 ) -> Result<RestoreReport> {
-    restore_with(registry, from, cache, &Dirs::current()?).await
+    restore_with(registry, from, cache, until, &Dirs::current()?).await
 }
 
 /// [`restore`] with the given directories.
@@ -395,10 +410,14 @@ pub async fn restore_with(
     registry: &dyn RegistryBackend,
     from: &Path,
     cache: Option<&ProviderCache>,
+    until: Option<DateTime<Utc>>,
     dirs: &Dirs,
 ) -> Result<RestoreReport> {
     let manifest = read_manifest(from)?;
     let data = dirs.data.clone();
+    if let Some(until) = until {
+        check_until(&manifest, from, until)?;
+    }
     for root in STORE_ROOTS {
         if non_empty_dir(&data.join(root)) {
             bail!(
@@ -505,6 +524,11 @@ pub async fn restore_with(
             .len();
     }
 
+    if let Some(until) = until {
+        report.rewound =
+            rewind_stores(&manifest, &dirs.data, registry, until, &mut report.warnings).await?;
+    }
+
     // Rebuild every index from the restored files.
     for s in &manifest.stores {
         let key = if s.id == paths::GLOBAL_PROJECT_ID {
@@ -563,6 +587,109 @@ pub async fn restore_with(
         }
     }
     Ok(report)
+}
+
+/// The sync key of a store id.
+fn store_key_of(id: &str) -> std::result::Result<StoreKey, String> {
+    if id == paths::GLOBAL_PROJECT_ID {
+        Ok(StoreKey::global())
+    } else if paths::is_group_id(id) {
+        StoreKey::group(id)
+    } else {
+        StoreKey::project(id)
+    }
+}
+
+/// Rewind every restored store's op log to `until` and rewrite its files
+/// (see [`restore`]). Every log is checked before any is rewound.
+/// The HLC cut of `--until`: every op of that millisecond, from any device.
+fn until_cut(until: DateTime<Utc>) -> Result<Hlc> {
+    let ms = u64::try_from(until.timestamp_millis())
+        .map_err(|_| anyhow::anyhow!("--until {until} is before 1970"))?;
+    Ok(Hlc::new(ms, u16::MAX, DeviceId([0xff; 8])))
+}
+
+/// Refuse a `--until` the backup cannot reach, before anything is written:
+/// a time after the backup was taken (devices sent changes after it that no
+/// log here holds, and a server that is followed would lose them), or a
+/// time before a store's log folded its ops into a snapshot.
+fn check_until(manifest: &Manifest, from: &Path, until: DateTime<Utc>) -> Result<()> {
+    if until > manifest.created_at {
+        bail!(
+            "--until {until} is after the backup was taken ({}); restore without --until",
+            manifest.created_at
+        );
+    }
+    let cut = until_cut(until)?;
+    for s in &manifest.stores {
+        let Ok(key) = store_key_of(&s.id) else {
+            continue;
+        };
+        let dir = oplog::oplog_dir_in(&from.join("data"), &key);
+        if let Some(c) = oplog::snapshot_cut_in(&dir)?.filter(|c| *c > cut) {
+            bail!(
+                "store {} cannot go back to {until}: its op log folded the ops up to {} into a \
+                 snapshot; pick a later time",
+                s.id,
+                oplog::hlc_time(&c)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Rewind every restored store's op log, files and index to `until`
+/// ([`OpLog::rewind_to`]), and ask each feed to be followed. A store with
+/// no op log, or whose files are not on this machine (a project with no
+/// checkout here), is left as restored, with a warning: rewinding its log
+/// alone would let a later scan send its newer files again.
+async fn rewind_stores(
+    manifest: &Manifest,
+    data: &Path,
+    registry: &dyn RegistryBackend,
+    until: DateTime<Utc>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<(String, usize)>> {
+    let cut = until_cut(until)?;
+    let device_path = data.join("sync").join("device_id");
+    let mut out = Vec::new();
+    for s in &manifest.stores {
+        let key = match store_key_of(&s.id) {
+            Ok(k) => k,
+            Err(e) => {
+                warnings.push(format!("store {}: not rewound: {e}", s.id));
+                continue;
+            }
+        };
+        let dir = oplog::oplog_dir_in(data, &key);
+        if !dir.is_dir() {
+            warnings.push(format!(
+                "store {}: not rewound to {until}: it has no op log (sync was off)",
+                s.id
+            ));
+            continue;
+        }
+        let Some(target) = super::stores::target_for(&key, registry).await? else {
+            warnings.push(format!(
+                "store {}: not rewound to {until}: its checkout is not on this machine",
+                s.id
+            ));
+            continue;
+        };
+        let device = oplog::load_or_create_device_id(&device_path)?;
+        let log = OpLog::open(&dir, key.clone(), device, oplog::OplogOptions::default())?;
+        let sync = crate::storage::store::sync::StoreSync::shared(log);
+        let store = MemoryStore::open_target(&target, OpenMode::ReadWrite)
+            .await
+            .with_context(|| format!("opening store {} ({RESTORE_AGAIN})", s.id))?;
+        let o = store
+            .rewind_to(sync, cut)
+            .await
+            .with_context(|| format!("rewinding store {} ({RESTORE_AGAIN})", s.id))?;
+        oplog::feed::request_follow(&dir)?;
+        out.push((s.id.clone(), o.written.len() + o.deleted.len()));
+    }
+    Ok(out)
 }
 
 /// The store ids with a directory in the data directory.

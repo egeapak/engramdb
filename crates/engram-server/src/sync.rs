@@ -68,6 +68,9 @@ struct HubStore {
     log: OpLog,
     feed: Arc<Mutex<Feed>>,
     epoch: String,
+    /// Devices take this numbering's state as it is (a restore to a point
+    /// in time, [`Feed::follows`]): its snapshots say `follow: true`.
+    follow: bool,
     /// The feed's head, readable without its lock.
     head: AtomicU64,
     /// Pushes, feeding and snapshots of this store, one at a time.
@@ -325,6 +328,7 @@ impl SyncHub {
             key: key.clone(),
             log,
             epoch: feed.epoch().to_string(),
+            follow: feed.follows(),
             head: AtomicU64::new(feed.head()),
             feed: Arc::new(Mutex::new(feed)),
             serial: tokio::sync::Mutex::new(()),
@@ -1002,6 +1006,12 @@ impl SyncHub {
         let mut snap = blocking(move || log.snapshot()).await?;
         // An alias's snapshot is its target's state, in the alias's name.
         snap.store = key.clone();
+        if s.follow {
+            snap.extra.insert(
+                oplog::SNAPSHOT_FOLLOW_KEY.into(),
+                serde_json::Value::Bool(true),
+            );
+        }
         snapshot_body(seq, Some(&s.epoch), &snap)
     }
 

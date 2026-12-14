@@ -1550,3 +1550,53 @@ fn recreated_ops_at_their_own_hlcs_rebuild_the_memory_and_lose_to_newer_writes()
     target.apply_all(&again);
     assert_eq!(target.memories["m"].values()["summary"], json!("newer"));
 }
+
+#[test]
+fn a_rewind_keeps_the_state_at_the_cut_and_refuses_a_cut_the_snapshot_passed() {
+    let tmp = TempDir::new().unwrap();
+    let device = open(&tmp.path().join("device"), 1, device_opts());
+    let create = |mem: &str| OpBody::Create {
+        mem: mem.into(),
+        fields: json!({"summary": mem}).as_object().unwrap().clone(),
+    };
+    device.append_local_at(T0, vec![create("a")]).unwrap();
+    device
+        .append_local_at(
+            T0 + 10,
+            vec![
+                create("b"),
+                set_op("a", "summary", json!("later")),
+                OpBody::Record {
+                    ns: "ledger".into(),
+                    key: "s1".into(),
+                    at: Hlc::new(T0 + 10, 0, dev(1)),
+                    fields: json!({"note": "kept"}).as_object().unwrap().clone(),
+                    remove: false,
+                },
+            ],
+        )
+        .unwrap();
+    device.advance_pulled_seq(5).unwrap();
+    let cut = Hlc::new(T0 + 5, u16::MAX, DeviceId([0xff; 8]));
+    let state = device.rewind_to(cut).unwrap();
+    assert_eq!(device.fold().unwrap(), state);
+    let live: Vec<&String> = state.live().map(|(k, _)| k).collect();
+    assert_eq!(live, ["a"]);
+    assert_eq!(state.memories["a"].values()["summary"], json!("a"));
+    assert!(device.cursors().unwrap().pulled_seq.is_none());
+    assert!(device.unacked_local().unwrap().is_empty());
+    // Records are kept whatever their time; the snapshot's cut covers them.
+    assert_eq!(state.records.len(), 1, "{:?}", state.records);
+    let snap_cut = device.snapshot_cut().unwrap().unwrap();
+    assert!(snap_cut > cut, "{snap_cut:?}");
+    assert_eq!(
+        snapshot_cut_in(&tmp.path().join("device")).unwrap(),
+        Some(snap_cut)
+    );
+    // The snapshot now folds a record after the cut: the same cut again, or
+    // an earlier one, is refused and changes nothing.
+    assert!(device.rewind_to(cut).is_err());
+    let before = Hlc::new(T0 - 1, 0, dev(1));
+    assert!(device.rewind_to(before).is_err());
+    assert_eq!(device.fold().unwrap(), state);
+}

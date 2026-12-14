@@ -226,15 +226,19 @@ impl Default for OplogOptions {
 
 /// The log directory of a store under the data dir.
 pub fn oplog_dir(store: &StoreKey) -> Result<PathBuf> {
-    let data = paths::global_data_dir()?;
+    Ok(oplog_dir_in(&paths::global_data_dir()?, store))
+}
+
+/// [`oplog_dir`] under the data directory `data`.
+pub fn oplog_dir_in(data: &Path, store: &StoreKey) -> PathBuf {
     let s = store.as_str();
-    Ok(if let Some(id) = s.strip_prefix("p:") {
+    if let Some(id) = s.strip_prefix("p:") {
         data.join("projects").join(id).join("oplog")
     } else if let Some(id) = s.strip_prefix("g:") {
         data.join("groups").join(id).join("oplog")
     } else {
         data.join("global").join("oplog")
-    })
+    }
 }
 
 /// `<data>/sync/device_id`.
@@ -1279,6 +1283,108 @@ impl OpLog {
             recreated,
         })
     }
+}
+
+impl OpLog {
+    /// The newest HLC the snapshot folds (`None`: no snapshot, or an
+    /// empty one): a rewind cannot go back before it.
+    pub fn snapshot_cut(&self) -> Result<Option<Hlc>> {
+        let _g = self.lock_shared()?;
+        Ok(self.read_snapshot_inner()?.and_then(|(_, s)| s.cut))
+    }
+
+    /// Rewind the memory family to its state at `cut`: the snapshot plus
+    /// every op at or before `cut` become the new snapshot, and every later
+    /// op is dropped (a restore to a point in time). The pull cursor is
+    /// cleared, so a device re-bootstraps; pending pushes are dropped with
+    /// their ops, and a device's own unsent ops at or before the cut are
+    /// folded into the snapshot, where no push finds them (declared: the
+    /// rewind is meant for the server). Telemetry segments are not touched.
+    ///
+    /// Records (`OpBody::Record`: ledger, transcript, summary, registry) are
+    /// kept whatever their time, like the ledger file and the transcript
+    /// copies they describe: only memories go back.
+    ///
+    /// Refused when the snapshot already folds ops after `cut`: they cannot
+    /// be told apart from older ones. The error names the earliest time
+    /// this log reaches back to.
+    ///
+    /// Not safe to crash in the middle (declared): the new snapshot is
+    /// written before the old segments are removed, so a crash between the
+    /// two folds the dropped ops back in. A restore is the only caller, and
+    /// a crashed restore is done again from an empty data directory.
+    pub fn rewind_to(&self, cut: Hlc) -> Result<StoreState> {
+        let _g = self.lock()?;
+        let snapshot = self.read_snapshot_inner()?;
+        if let Some((_, snap)) = &snapshot {
+            if let Some(c) = snap.cut.filter(|c| *c > cut) {
+                return Err(StorageError::Validation(format!(
+                    "the op log of {} folded its ops up to {} into a snapshot; it cannot \
+                     go back before that time",
+                    self.store,
+                    hlc_time(&c)
+                )));
+            }
+        }
+        let generation = snapshot.as_ref().map_or(1, |(g, _)| g + 1);
+        let (mut state, extra, old_cut) = snapshot
+            .map(|(_, s)| (s.state, s.extra, s.cut))
+            .unwrap_or_default();
+        let read = self.read_family_inner(Family::Memory)?;
+        let kept: Vec<Op> = read
+            .ops
+            .into_iter()
+            .filter(|op| op.hlc <= cut || matches!(op.body, OpBody::Record { .. }))
+            .collect();
+        // What the new snapshot folds: never less than the old one did, and
+        // every kept op (records included, which `max_hlc` does not see).
+        let new_cut = kept.iter().map(|op| op.hlc).chain(old_cut).max();
+        state.apply_all(&kept);
+        state.raw.extend(read.foreign);
+        let snap = Snapshot {
+            v: SNAPSHOT_FORMAT_VERSION,
+            store: self.store.clone(),
+            cut: new_cut.max(state.max_hlc()),
+            state,
+            extra,
+        };
+        let mdir = self.family_dir(Family::Memory);
+        let old = list_family(&mdir)?;
+        self.write_snapshot_locked(generation, &snap)?;
+        for path in old.open.iter().chain(old.closed.iter().map(|c| &c.path)) {
+            remove_file(path)?;
+        }
+        state_file::sync_dir(&mdir);
+        self.remove_snapshots_before_locked(generation)?;
+        let mut c = self.cursors_inner()?;
+        c.pulled_seq = None;
+        c.pulled_epoch = None;
+        c.pending_push.clear();
+        self.write_cursors_locked(&c)?;
+        Ok(snap.state)
+    }
+}
+
+/// The cut of the newest snapshot in the op log at `oplog_dir`, read
+/// without opening the log (it writes nothing: a backup's copy is read
+/// before a restore).
+pub fn snapshot_cut_in(oplog_dir: &Path) -> Result<Option<Hlc>> {
+    let Some((_, path)) = list_snapshots(&oplog_dir.join("snapshot"))?.pop() else {
+        return Ok(None);
+    };
+    let bytes = read_zst(&path, MAX_SNAPSHOT_BYTES)?;
+    let snap: Snapshot = serde_json::from_slice(&bytes)
+        .map_err(|e| StorageError::InvalidFormat(format!("snapshot {}: {e}", path.display())))?;
+    check_snapshot_version(&snap)?;
+    Ok(snap.cut)
+}
+
+/// An HLC's wall time, for messages.
+pub fn hlc_time(h: &Hlc) -> String {
+    i64::try_from(h.physical_ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map_or_else(|| h.to_string(), |t| t.to_rfc3339())
 }
 
 /// The snapshot key with which a server tells re-bootstrapping devices to

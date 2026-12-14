@@ -1598,6 +1598,7 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
         }
         'engramdb;sync;restore' {
             [CompletionResult]::new('--from', '--from', [CompletionResultType]::ParameterName, 'The directory `sync backup` wrote')
+            [CompletionResult]::new('--until', '--until', [CompletionResultType]::ParameterName, 'Go back to this time (RFC 3339, e.g. [TIMESTAMP]): the op logs drop every change after it, and devices follow')
             [CompletionResult]::new('--url', '--url', [CompletionResultType]::ParameterName, 'The server to sync with [config: remote.url; env: ENGRAMDB_REMOTE_URL]')
             [CompletionResult]::new('--headers-file', '--headers-file', [CompletionResultType]::ParameterName, 'File of extra request headers, mode 0600 [config: remote.headers_file; env: ENGRAMDB_REMOTE_HEADERS_FILE]')
             [CompletionResult]::new('--request-timeout-secs', '--request-timeout-secs', [CompletionResultType]::ParameterName, 'Seconds before a request to the server times out [config: remote.request_timeout_secs; default: 30]')

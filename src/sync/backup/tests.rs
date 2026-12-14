@@ -116,7 +116,7 @@ async fn a_backup_restores_into_an_empty_machine() {
     empty_dir(&config);
     std::fs::remove_dir_all(paths::project_dir(&project)).unwrap();
 
-    let restored = restore(&registry, &out, None).await.unwrap();
+    let restored = restore(&registry, &out, None, None).await.unwrap();
     assert_eq!(restored.checkouts_restored, vec![project.clone()]);
     assert!(restored.checkouts_skipped.is_empty(), "{restored:?}");
     let mut reindexed = restored.reindexed.clone();
@@ -168,7 +168,7 @@ async fn a_backup_restores_into_an_empty_machine() {
     assert_eq!(usage_after.by_memory, usage.by_memory);
 
     // A second restore is refused: the machine holds stores now.
-    assert!(restore(&registry, &out, None).await.is_err());
+    assert!(restore(&registry, &out, None, None).await.is_err());
 }
 
 #[test]
@@ -224,7 +224,9 @@ async fn a_shared_config_and_data_directory_is_copied_once() {
 
     drop(store);
     empty_dir(&data);
-    let restored = restore_with(&registry, &out, None, &dirs).await.unwrap();
+    let restored = restore_with(&registry, &out, None, None, &dirs)
+        .await
+        .unwrap();
     assert_eq!(restored.checkouts_skipped.len(), 1, "{restored:?}");
     let store = MemoryStore::open(&project).await.unwrap();
     let mut ids = store.list_ids().await.unwrap();
@@ -257,7 +259,7 @@ async fn a_restore_checks_every_destination_first() {
     // Another device id is already here.
     std::fs::create_dir_all(dirs.data.join("sync")).unwrap();
     std::fs::write(dirs.data.join("sync/device_id"), "device-b").unwrap();
-    let err = restore_with(&registry, &out, None, &dirs)
+    let err = restore_with(&registry, &out, None, None, &dirs)
         .await
         .unwrap_err()
         .to_string();
@@ -266,7 +268,9 @@ async fn a_restore_checks_every_destination_first() {
     assert!(!dirs.registry_file.exists(), "nothing written");
 
     std::fs::remove_file(dirs.data.join("sync/device_id")).unwrap();
-    let restored = restore_with(&registry, &out, None, &dirs).await.unwrap();
+    let restored = restore_with(&registry, &out, None, None, &dirs)
+        .await
+        .unwrap();
     assert!(restored.checkouts_restored.is_empty());
     assert_eq!(restored.checkouts_skipped.len(), 1, "{restored:?}");
     assert!(
@@ -338,4 +342,88 @@ fn a_manifest_of_another_format_is_refused() {
     .unwrap();
     let err = read_manifest(tmp.path()).unwrap_err().to_string();
     assert!(err.contains("format"), "{err}");
+}
+
+#[tokio::test]
+async fn a_restore_until_a_time_rewinds_the_logs_and_asks_devices_to_follow() {
+    let registry = FileRegistry::new(paths::registry_path().unwrap());
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut store = MemoryStore::init(&project, &registry).await.unwrap();
+    let project_id = store.project_id.clone();
+    let key = StoreKey::project(&store.project_id).unwrap();
+    let dir = oplog::oplog_dir(&key).unwrap();
+    let device = oplog::load_or_create_device_id(&oplog::device_id_path().unwrap()).unwrap();
+    let log = OpLog::open(&dir, key, device, oplog::OplogOptions::default()).unwrap();
+    store.attach_sync(crate::storage::store::sync::StoreSync::shared(log));
+
+    store.create(&memory("m1", "kept as it was")).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let until = Utc::now();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    store.create(&memory("m2", "made later")).await.unwrap();
+    store
+        .update_with("m1", |m| {
+            m.summary = "edited later".into();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let data = paths::global_data_dir().unwrap();
+    let config = paths::global_config_dir().unwrap();
+    let out = tmp.path().join("backup");
+    backup(&registry, &out).await.unwrap();
+    drop(store);
+    empty_dir(&data);
+    empty_dir(&config);
+    std::fs::remove_dir_all(paths::project_dir(&project)).unwrap();
+
+    // A time after the backup was taken is refused before anything is
+    // written: devices sent changes after it that no log here holds.
+    let late = Utc::now() + chrono::Duration::hours(1);
+    let err = restore(&registry, &out, None, Some(late))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("after the backup was taken"), "{err}");
+    assert!(
+        !non_empty_dir(&data.join("projects")),
+        "a refused restore wrote"
+    );
+
+    let restored = restore(&registry, &out, None, Some(until)).await.unwrap();
+    assert!(
+        restored
+            .rewound
+            .iter()
+            .any(|(id, n)| *id == project_id && *n == 2),
+        "{restored:?}"
+    );
+    let store = MemoryStore::open(&project).await.unwrap();
+    assert_eq!(store.get("m1").await.unwrap().summary, "kept as it was");
+    assert!(store.get("m2").await.is_err());
+
+    // The log holds the state at that time and nothing later.
+    let log = OpLog::open(
+        &dir,
+        StoreKey::project(&store.project_id).unwrap(),
+        device,
+        Default::default(),
+    )
+    .unwrap();
+    let state = log.fold().unwrap();
+    assert!(!state.memories.contains_key("m2"));
+    // The next numbering a server starts is followed; a later one is not.
+    let feed = oplog::feed::Feed::open(&dir, 1 << 20, 30).unwrap();
+    assert!(feed.follows());
+    drop(feed);
+    let feed = oplog::feed::Feed::open(&dir, 1 << 20, 30).unwrap();
+    assert!(feed.follows(), "the same numbering stays followed");
+    drop(feed);
+    // A lost feed starts a new numbering, which is not followed.
+    std::fs::remove_dir_all(dir.join("feed")).unwrap();
+    let feed = oplog::feed::Feed::open(&dir, 1 << 20, 30).unwrap();
+    assert!(!feed.follows(), "a later numbering is not");
 }

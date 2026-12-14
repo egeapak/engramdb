@@ -384,6 +384,23 @@ impl StoreSync {
         server: crate::oplog::Snapshot,
         pulled_seq: u64,
     ) -> Result<(Vec<Applied>, Vec<Op>)> {
+        let (out, outcome) = self.replace_log(|log| log.rebootstrap(server, pulled_seq))?;
+        Ok((out, outcome.unacked))
+    }
+
+    /// Rewind the log to its state at `cut` (`OpLog::rewind_to`), and
+    /// return every memory whose materialized file changed. Caller holds
+    /// the store's write lock, and writes the files.
+    pub fn rewind(&self, cut: engram_types::sync::Hlc) -> Result<Vec<Applied>> {
+        Ok(self.replace_log(|log| log.rewind_to(cut))?.0)
+    }
+
+    /// Run `change` on the log, which replaces its state, and return the
+    /// memories whose materialized file differs from before.
+    fn replace_log<T>(
+        &self,
+        change: impl FnOnce(&OpLog) -> Result<T>,
+    ) -> Result<(Vec<Applied>, T)> {
         self.with_fold(|cache| {
             let ids_of = |st: &StoreState| -> BTreeSet<String> {
                 st.memories
@@ -397,7 +414,7 @@ impl StoreSync {
                 .iter()
                 .map(|id| (id.clone(), view(cache.state(), id)))
                 .collect();
-            let outcome = self.log.rebootstrap(server, pulled_seq)?;
+            let outcome = change(&self.log)?;
             cache.invalidate();
             self.log.refresh(cache)?;
             let mut out = Vec::new();
@@ -422,10 +439,21 @@ impl StoreSync {
                         before,
                         memory: None,
                     }),
+                    // A memory the new state has never heard of (created
+                    // after a rewind's cut, or missing from a followed
+                    // server): its file goes, or the next external-change
+                    // scan would send it as new. One the state holds but
+                    // cannot materialize (a field that does not parse)
+                    // keeps its file.
+                    View::Absent if !cache.state().memories.contains_key(id) => out.push(Applied {
+                        id: id.clone(),
+                        before,
+                        memory: None,
+                    }),
                     View::Absent => {}
                 }
             }
-            Ok((out, outcome.unacked))
+            Ok((out, outcome))
         })
     }
 
