@@ -35,6 +35,8 @@ tokio = { workspace = true, features = ["signal"] }
 
 tracing.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
+futures-util = { workspace = true, features = ["alloc"] }
 uuid.workspace = true
 
 [dev-dependencies]

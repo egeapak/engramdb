@@ -22,6 +22,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 static PENDING: AtomicUsize = AtomicUsize::new(0);
+static LIMIT: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::OnceLock::new();
+
+/// Let at most `n` ingest tasks embed at once in this process (at least 1).
+/// The others wait their turn; they are counted by [`drain_ingests`] while
+/// they wait. Set once, by a process that receives many writes at a time
+/// (the network server's `[server] max_concurrent_ingests`); unset, the
+/// tasks run as they come. Returns `false` when a limit was already set.
+pub fn limit_concurrent_ingests(n: usize) -> bool {
+    LIMIT
+        .set(std::sync::Arc::new(tokio::sync::Semaphore::new(n.max(1))))
+        .is_ok()
+}
+
+/// A turn to run, under the limit [`limit_concurrent_ingests`] set; `None`
+/// when no limit is set.
+pub(crate) async fn ingest_turn() -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let limit = LIMIT.get()?;
+    limit.clone().acquire_owned().await.ok()
+}
 static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Held by one in-flight ingest task; counts it out when dropped.
@@ -98,5 +118,21 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(300));
         drop(stuck);
         assert_eq!(pending_ingests(), 0);
+    }
+
+    /// The limit lets `n` turns out at once; the next waits for one back.
+    /// Process-wide like the count, so this test sets it once.
+    #[tokio::test]
+    async fn the_limit_hands_out_n_turns_at_a_time() {
+        assert!(ingest_turn().await.is_none(), "no limit: no turn needed");
+        assert!(limit_concurrent_ingests(2));
+        assert!(!limit_concurrent_ingests(5), "set once");
+        let a = ingest_turn().await.unwrap();
+        let _b = ingest_turn().await.unwrap();
+        let third = tokio::spawn(async { ingest_turn().await.is_some() });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!third.is_finished(), "a third turn waits");
+        drop(a);
+        assert!(third.await.unwrap());
     }
 }

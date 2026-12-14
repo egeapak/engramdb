@@ -126,10 +126,7 @@ async fn strip_hidden_evidence(
     let visible: HashSet<String> = match store.list_for_filtering_by_ids(&unknown).await {
         Ok(rows) => rows
             .into_iter()
-            .filter(|e| match &e.audience {
-                None => true,
-                Some(list) => list.iter().any(|id| viewer_ids.contains(id)),
-            })
+            .filter(|e| audience_list_allows(e.audience.as_deref(), viewer_ids))
             .map(|e| e.id)
             .collect(),
         Err(e) => {
@@ -347,9 +344,23 @@ pub fn reconcile_rank_fallback(memories: &mut Vec<ScoredMemory>, fallback: usize
 /// `Some(list)` audience restricts visibility to viewers whose id (project or
 /// subscribed group) appears in the list — the per-memory sharing precision
 /// half of the `audience` field. The write side lives with `create`/`update`.
+///
+/// A viewer set holding [`ALL_VIEWERS`] sees every memory: the network
+/// server's all-projects query is the owner's own view, with no project of
+/// its own to filter by (`audience` is advisory, not a boundary).
 pub fn audience_allows(memory: &crate::types::Memory, viewer_ids: &HashSet<String>) -> bool {
-    match &memory.audience {
+    audience_list_allows(memory.audience.as_deref(), viewer_ids)
+}
+
+/// The viewer id that stands for "every viewer" in a fan-in's viewer set
+/// (see [`audience_allows`]). Not a project or group id, so no stored
+/// audience can name it by accident.
+pub const ALL_VIEWERS: &str = "*";
+
+fn audience_list_allows(audience: Option<&[String]>, viewer_ids: &HashSet<String>) -> bool {
+    match audience {
         None => true,
+        Some(_) if viewer_ids.contains(ALL_VIEWERS) => true,
         Some(list) => list.iter().any(|id| viewer_ids.contains(id)),
     }
 }
@@ -1641,5 +1652,16 @@ mod tests {
         assert!(!audience_allows(&m, &viewer(&["projB", "__g_other"])));
         // No identity at all → hidden.
         assert!(!audience_allows(&m, &viewer(&[])));
+    }
+
+    /// The owner's all-projects view sees every memory, whatever its
+    /// audience, and naming `*` in an audience grants nobody else anything.
+    #[test]
+    fn all_viewers_sees_every_audience() {
+        let mut m = scored("x", 0.5).memory;
+        m.audience = Some(vec!["projA".to_string()]);
+        assert!(audience_allows(&m, &viewer(&[ALL_VIEWERS])));
+        m.audience = Some(vec![ALL_VIEWERS.to_string()]);
+        assert!(!audience_allows(&m, &viewer(&["projB"])));
     }
 }

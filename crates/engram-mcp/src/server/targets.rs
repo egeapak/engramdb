@@ -31,6 +31,22 @@ pub(super) fn reject_store_target(project: Option<&str>) -> Result<(), String> {
 }
 
 impl EngramDbServer {
+    /// The id of the project this session works in, for the cross-project
+    /// gates: the launching project, or on the network server the request's
+    /// route project (`/mcp/p/{project}`). On `/mcp` it is the global
+    /// store's directory, which no project shares: every project is another
+    /// one there, as the server's `[security]` defaults expect.
+    fn own_project_id(&self) -> String {
+        if self.network.is_some() {
+            if let Some(r) = super::network::RequestScope::current() {
+                if !r.all_projects && StoreSpec::parse(Some(&r.default)) != StoreSpec::Global {
+                    return r.default.clone();
+                }
+            }
+        }
+        engramdb::storage::project_id::compute_project_id(&self.effective_dir)
+    }
+
     /// Resolve the target project directory from an optional project override.
     ///
     /// - `None`: returns the effective (hierarchy-resolved) dir for the
@@ -44,6 +60,8 @@ impl EngramDbServer {
     ///   swaps to the main worktree's path.  The resulting project ID must
     ///   be present in the registry.
     pub(super) async fn resolve_dir(&self, project: Option<&str>) -> Result<PathBuf, String> {
+        let project = self.targeted(project);
+        let project = project.as_deref();
         match StoreSpec::parse(project) {
             StoreSpec::Default => Ok(self.effective_dir.clone()),
             StoreSpec::Global => engramdb::storage::paths::global_store_dir()
@@ -125,6 +143,8 @@ impl EngramDbServer {
         &self,
         project: Option<&str>,
     ) -> Result<MemoryStore, String> {
+        let project = self.targeted(project);
+        let project = project.as_deref();
         // `global` and a `group:<name>` target open (creating if necessary)
         // the shared store; only a project store must already exist.
         let shared = match StoreSpec::parse(project) {
@@ -253,7 +273,7 @@ impl EngramDbServer {
             // `compute_project_id` canonicalizes both sides, which is what
             // `check_cross_project_write` already does.
             let target_id = engramdb::storage::project_id::compute_project_id(&target);
-            let own_id = engramdb::storage::project_id::compute_project_id(&self.effective_dir);
+            let own_id = self.own_project_id();
             if target_id != own_id && !allowed {
                 return Err(error_response(
                     ErrorCode::ValidationError,
@@ -325,7 +345,7 @@ impl EngramDbServer {
             // The session's own root project id — computed the same way as the
             // `own_id` in the general branch below (effective_dir is already the
             // main worktree's path, so this is the root project).
-            let own_id = engramdb::storage::project_id::compute_project_id(&self.effective_dir);
+            let own_id = self.own_project_id();
             if engramdb::storage::registry::subscriptions_of(&registry, &own_id)
                 .iter()
                 .any(|g| g == gid)
@@ -355,7 +375,7 @@ impl EngramDbServer {
         // its main project (and a worktree of *our own* project maps to us).
         let target_dir = self.resolve_dir(project).await?;
         let target_id = engramdb::storage::project_id::compute_project_id(&target_dir);
-        let own_id = engramdb::storage::project_id::compute_project_id(&self.effective_dir);
+        let own_id = self.own_project_id();
         if target_id == own_id {
             return Ok(());
         }
@@ -405,7 +425,7 @@ impl EngramDbServer {
             .load()
             .await
             .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
-        let own_id = engramdb::storage::project_id::compute_project_id(&self.effective_dir);
+        let own_id = self.own_project_id();
         let own_root = engramdb::storage::registry::resolve_root_project_id(&registry, &own_id);
         let foreign: Vec<&str> = ids
             .iter()

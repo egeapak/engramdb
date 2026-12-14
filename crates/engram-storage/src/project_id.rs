@@ -308,6 +308,14 @@ fn get_git_remote(project_dir: &Path) -> Option<String> {
     None
 }
 
+/// The project id a checkout whose git `origin` is `url` gets: the same
+/// normalization and hash [`compute_project_id`] applies, so a remote URL
+/// names its project on a machine that has no checkout of it (the network
+/// server's project resolution).
+pub fn id_from_remote_url(url: &str) -> String {
+    hash_string(&normalize_git_remote(url.trim()))
+}
+
 fn normalize_git_remote(url: &str) -> String {
     let mut normalized = url.to_string();
 
@@ -365,6 +373,22 @@ mod tests {
             normalize_git_remote("ssh://git@github.com/user/repo.git"),
             "github.com/user/repo"
         );
+    }
+
+    /// Every spelling of one remote names one project, the id a checkout of
+    /// it gets.
+    #[test]
+    fn id_from_remote_url_matches_every_spelling() {
+        let id = id_from_remote_url("https://github.com/user/repo.git");
+        assert_eq!(id, hash_string("github.com/user/repo"));
+        for other in [
+            "git@github.com:user/repo.git",
+            "ssh://git@github.com/user/repo.git",
+            " https://github.com/user/repo \n",
+        ] {
+            assert_eq!(id_from_remote_url(other), id, "{other:?}");
+        }
+        assert!(is_canonical_project_id(&id));
     }
 
     #[test]

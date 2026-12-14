@@ -450,7 +450,7 @@ engramdb serve --listen[=<addr>[,<addr>...]]    # network server
 
 Without `--listen`, `serve` speaks MCP over stdio for one agent session. This is what Claude Code uses; the plugin's `mcpServers` entry runs `engramdb serve --dir .`.
 
-With `--listen`, `serve` runs a long-lived network MCP server at `/mcp` for the project of `--dir`. Only the flag turns network mode on. The addresses come from the first of these that is set:
+With `--listen`, `serve` runs a long-lived network MCP server for every store on the machine. `--dir` does not choose a project there. Only the flag turns network mode on. The addresses come from the first of these that is set:
 
 1. the flag's value: `--listen 127.0.0.1:7443`, `--listen=a,b`, or `--listen` repeated;
 2. the `ENGRAMDB_SERVER_LISTEN` environment variable (comma-separated), for a bare `--listen`;
@@ -467,6 +467,21 @@ A bare `--listen` with none of them set is an error. An address is one of:
 
 Names are resolved once, when the server starts. If an interface gets a new address later, restart the server. Every listed address binds, `0.0.0.0` and `[::]` included. An IPv6 address accepts IPv6 only, so list `0.0.0.0` and `[::]` both to accept both families. An unspecified address already covers every address of its family on that port, so `0.0.0.0:7443` together with `100.101.2.3:7443` fails with an error that names the overlap. Once startup has finished, the server prints one line with its addresses. Ctrl-C or SIGTERM stops it after in-flight embeddings finish (bounded) and usage statistics are written.
 
+The server answers on these routes:
+
+| Route | Purpose |
+|---|---|
+| `/mcp` | The MCP endpoint for every project. A tool call with no `project` uses the **global** store. `query` with `all_projects` searches every store and names each result's `store`; `get` finds a memory by id in any store. |
+| `/mcp/p/<project>` | The same endpoint with `<project>` as the default for a tool call with no `project`. |
+| `GET /healthz` | `200` while the process runs. |
+| `GET /readyz` | `503` with `{"status":"starting",...}` while the server opens (and migrates) every store at start, then `200` with `{"status":"ready","stores":N,"failed":N}`. |
+
+A `project` (in a tool call or in `/mcp/p/<project>`) can be a project id, its git remote URL, the name of its directory, `global`, or `group:<name>`. A path on the server is refused, because the client's paths mean nothing on the server. An unknown name is an error that lists close matches. `query` with `all_projects` searches at most `server.fan_in_max_stores` stores (the global store first, then the stores changed most recently) and says how many it skipped.
+
+The MCP client can send an `X-EngramDB-Session` header (or the standard `Mcp-Session-Id`). Its value is the session id that usage events and memory provenance record.
+
+The server loads the models itself, once for every store, and unloads one after `[daemon] idle_timeout_secs` unused. At most `server.max_concurrent_ingests` new or changed memories are embedded at once. Each store's housekeeping runs on a timer, because a server has no CLI commands or hooks to start it: a full pass (health check, event drain, compaction, promotion, consolidation, conversation indexing) after the store's own `[maintenance] interval_secs`, a compaction check between passes, and the registry cleanup on the global store's interval. `[maintenance] enabled = false` in a project's config turns its timer off.
+
 **The server has no authentication of its own.** Anyone who can reach a listen address can read, change and delete your memories. Bind only addresses that nobody else reaches (loopback, a tailnet address), or put an authenticating proxy in front of it.
 
 The server refuses two kinds of request with `403`:
@@ -478,7 +493,7 @@ The server refuses two kinds of request with `403`:
 
 **Security switches under `--listen`.** The network server runs under the server security profile. An unset `[security] allow_cross_project_writes` or `allow_all_projects_harvest` means allow there, because the server's single user reaches every project through it; set the switch to `false` (or pass `--allow-cross-project-writes=false`) to close it. `allow_custom_model_repos` stays off unless you turn it on. The global settings load strictly: an invalid `ENGRAMDB_*` variable or config value stops the server at start.
 
-**Network-server settings.** These flags set the `[server]` and `[security]` settings of the network server (`serve --listen`). Each also has a key in the global config file and an `ENGRAMDB_*` variable; a flag wins over both. See the [Global settings reference](./configuration.md#global-settings-reference). Giving any of them to a stdio `serve` (no `--listen`) is an error, so none is ignored silently. This release reads `--default-port`, `--allowed-host`, `--allowed-origin`, `--max-body-bytes` and the three `--allow-*` switches; the others are accepted with a warning and take effect with later server releases.
+**Network-server settings.** These flags set the `[server]` and `[security]` settings of the network server (`serve --listen`). Each also has a key in the global config file and an `ENGRAMDB_*` variable; a flag wins over both. See the [Global settings reference](./configuration.md#global-settings-reference). Giving any of them to a stdio `serve` (no `--listen`) is an error, so none is ignored silently. This release reads `--default-port`, `--allowed-host`, `--allowed-origin`, `--max-body-bytes`, `--mcp-session-keep-alive-secs`, `--max-concurrent-ingests`, `--fan-in-max-stores` and the three `--allow-*` switches; the others are accepted with a warning and take effect with later server releases.
 
 | Flag | Setting |
 |---|---|
@@ -488,9 +503,9 @@ The server refuses two kinds of request with `403`:
 | `--max-body-bytes <BYTES>` | `server.max_body_bytes` (default 16 MiB). |
 | `--max-sync-body-bytes <BYTES>` | `server.max_sync_body_bytes` (default 64 MiB). |
 | `--max-blob-bytes <BYTES>` | `server.max_blob_bytes` (default 64 MiB). |
-| `--mcp-session-keep-alive-secs <SECS>` | `server.mcp_session_keep_alive_secs` (default `1800`). |
-| `--max-concurrent-ingests <N>` | `server.max_concurrent_ingests` (default `2`). |
-| `--fan-in-max-stores <N>` | `server.fan_in_max_stores` (default `1000`). |
+| `--mcp-session-keep-alive-secs <SECS>` | `server.mcp_session_keep_alive_secs` (default `1800`): how long an idle MCP session (2025 protocol) stays open. |
+| `--max-concurrent-ingests <N>` | `server.max_concurrent_ingests` (default `2`): how many memories are embedded at once. |
+| `--fan-in-max-stores <N>` | `server.fan_in_max_stores` (default `1000`): the most stores one all-projects query searches. |
 | `--keep-all-transcripts[=BOOL]` | `server.keep_all_transcripts` (default `true`). |
 | `--local-daemon[=BOOL]` | `server.local_daemon` (default `false`): also bind the daemon socket. |
 | `--allow-cross-project-writes[=BOOL]` | `security.allow_cross_project_writes` (default on the server `true`). |

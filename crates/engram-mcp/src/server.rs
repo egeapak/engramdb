@@ -28,16 +28,21 @@ use engramdb::types::{EmbeddingBackend, Provenance, Status, Visibility};
 pub(crate) const SYSTEM_PROJECT_ID: &str = "__system__";
 
 mod inputs;
+pub mod network;
 mod outputs;
 mod startup;
 mod targets;
 mod transport;
 
 use inputs::*;
+pub use network::{NetworkState, RequestScope, StoreKey};
 use outputs::*;
 use startup::{embedding_notice_text, StartupNotice, StartupStatus};
 use targets::reject_store_target;
-pub use transport::{run_http, run_stdio, HttpOptions};
+pub use transport::{
+    http_server_config, run_http, run_stdio, shutdown_signal, HttpOptions, SHUTDOWN_DRAIN_WAIT,
+    SHUTDOWN_STARTUP_WAIT,
+};
 // The shutdown sequence, the deferred-startup wrapper and the probe filter,
 // for `server_tests.rs`.
 #[cfg(test)]
@@ -272,6 +277,10 @@ pub struct EngramDbServer {
     /// and the list calls do not. Servers built without deferral start
     /// `Ready`.
     startup: tokio::sync::watch::Receiver<StartupStatus>,
+    /// Set on the network server (`serve --listen`): the state every
+    /// request shares, and the sign that this server has no project of its
+    /// own (see [`network`]). `None` for stdio and the local HTTP alias.
+    network: Option<Arc<NetworkState>>,
     tool_router: rmcp::handler::server::tool::ToolRouter<Self>,
 }
 
@@ -322,6 +331,7 @@ impl EngramDbServer {
             registration_notice: Arc::default(),
             compaction: Arc::default(),
             startup: StartupStatus::ready_receiver(),
+            network: None,
             tool_router: Self::default_tool_router(),
         })
     }
@@ -343,6 +353,47 @@ impl EngramDbServer {
         self.provider_cache = provider_cache;
         self.daemon = daemon;
         self
+    }
+
+    /// A server for one request of the network server (`serve --listen`).
+    ///
+    /// Cheap to build: a 2026-07-28 request is stateless, so rmcp builds one
+    /// per request. Everything costly is shared: `state`, the stats
+    /// collector and the model cache, which this process fills itself (no
+    /// daemon). It has no project of its own; each request's default comes
+    /// from its path (see [`network`]).
+    pub fn for_network(
+        state: Arc<NetworkState>,
+        stats: Arc<engramdb::telemetry::StatsCollector>,
+        provider_cache: ops::ProviderCache,
+    ) -> anyhow::Result<Self> {
+        let dir = engramdb::storage::paths::global_store_dir()?;
+        Ok(Self {
+            effective_dir: dir.clone(),
+            dir,
+            embedding_backend: None,
+            registry: state.registry().clone(),
+            stats,
+            session_id: resolve_session_id(),
+            pid_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            provider_cache,
+            daemon: Arc::new(engramdb::daemon::DaemonCell::new()),
+            embedding_notice: Arc::default(),
+            registration_notice: Arc::default(),
+            compaction: Arc::default(),
+            startup: StartupStatus::ready_receiver(),
+            network: Some(state),
+            tool_router: Self::default_tool_router(),
+        })
+    }
+
+    /// The daemon to load models through: none on the network server,
+    /// which hosts its own.
+    fn model_daemon(&self) -> Option<&Arc<engramdb::daemon::DaemonCell>> {
+        match self.network {
+            Some(_) => None,
+            None => Some(&self.daemon),
+        }
     }
 
     #[cfg(test)]
@@ -371,6 +422,7 @@ impl EngramDbServer {
             registration_notice: Arc::default(),
             compaction: Arc::default(),
             startup: StartupStatus::ready_receiver(),
+            network: None,
             tool_router: Self::default_tool_router(),
         }
     }
@@ -496,6 +548,11 @@ impl EngramDbServer {
     /// already running. The handle is kept so shutdown (and tests) can await
     /// it ([`Self::wait_for_compaction`]).
     fn spawn_compaction(&self) {
+        // The network server compacts every store on its maintenance
+        // schedule; its requests have no project of their own to compact.
+        if self.network.is_some() {
+            return;
+        }
         use std::sync::atomic::Ordering;
         if self.compaction.running.swap(true, Ordering::SeqCst) {
             return;
@@ -550,7 +607,7 @@ impl EngramDbServer {
         let mode = config.embeddings.reindex_on_model_change;
         let providers = Self::resolve_providers(
             &self.provider_cache,
-            &self.daemon,
+            self.model_daemon(),
             self.embedding_backend,
             &config,
         )
@@ -596,7 +653,7 @@ impl EngramDbServer {
         let config = load_config_or_default(&config_path).await;
         let providers = Self::resolve_providers(
             &self.provider_cache,
-            &self.daemon,
+            self.model_daemon(),
             self.embedding_backend,
             &config,
         )
@@ -618,7 +675,7 @@ impl EngramDbServer {
         ops::assemble_engine(store, config, providers)
             .with_stats(self.stats.clone())
             .with_project_id(pid)
-            .with_session_id(Some(self.session_id.clone()))
+            .with_session_id(Some(self.call_session_id()))
     }
 
     /// Build a retrieval engine for a subscribed **group store**, identified by
@@ -639,7 +696,7 @@ impl EngramDbServer {
         let config = load_config_or_default(&config_path).await;
         let providers = Self::resolve_providers(
             &self.provider_cache,
-            &self.daemon,
+            self.model_daemon(),
             self.embedding_backend,
             &config,
         )
@@ -689,17 +746,22 @@ impl EngramDbServer {
     /// it normally.
     async fn resolve_providers(
         provider_cache: &ops::ProviderCache,
-        daemon: &Arc<engramdb::daemon::DaemonCell>,
+        daemon: Option<&Arc<engramdb::daemon::DaemonCell>>,
         backend_override: Option<EmbeddingBackend>,
         config: &engramdb::types::EngramConfig,
     ) -> ops::EngineProviders {
-        let policy = if Self::daemon_routing_allowed() {
+        // `None`: this process hosts its own models (the network server).
+        let (daemon, routed) = match daemon {
+            Some(d) => (d.clone(), Self::daemon_routing_allowed()),
+            None => (Arc::new(engramdb::daemon::DaemonCell::new()), false),
+        };
+        let policy = if routed {
             engramdb::daemon::DaemonPolicy::ConnectOrSpawn
         } else {
             engramdb::daemon::DaemonPolicy::InProcess
         };
         engramdb::daemon::resolve_providers_with(
-            daemon,
+            &daemon,
             config,
             backend_override,
             policy,
@@ -723,7 +785,7 @@ impl EngramDbServer {
         let config_path = self.effective_dir.join(".engramdb").join("config.toml");
         tokio::spawn(async move {
             let config = load_config_or_default(&config_path).await;
-            let _ = Self::resolve_providers(&provider_cache, &daemon, backend, &config).await;
+            let _ = Self::resolve_providers(&provider_cache, Some(&daemon), backend, &config).await;
             tracing::debug!("engine provider warmup complete");
         });
     }
@@ -806,7 +868,7 @@ impl EngramDbServer {
     /// `engramdb::storage::paths::lancedb_dir`: the global store uses
     /// `GLOBAL_PROJECT_ID`; everything else hashes its directory.
     pub(crate) fn project_id_for_dir(&self, dir: &Path, project: Option<&str>) -> String {
-        if StoreSpec::parse(project) == StoreSpec::Global {
+        if StoreSpec::parse(self.targeted(project).as_deref()) == StoreSpec::Global {
             return engramdb::storage::paths::GLOBAL_PROJECT_ID.to_string();
         }
         engramdb::storage::project_id::compute_project_id(dir)
@@ -826,6 +888,8 @@ impl EngramDbServer {
     /// lifetime. Project IDs are deterministic, so the cache never
     /// invalidates.
     pub(crate) fn pid_for_input(&self, project: Option<&str>) -> String {
+        let project = self.targeted(project);
+        let project = project.as_deref();
         let key = project.unwrap_or("").to_string();
         {
             let cache = self.pid_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -882,7 +946,7 @@ impl EngramDbServer {
             self.stats.clone(),
             tool,
             self.pid_for_input(project),
-            self.session_id.clone(),
+            self.call_session_id(),
         )
     }
 
@@ -898,8 +962,84 @@ impl EngramDbServer {
             self.stats.clone(),
             tool,
             SYSTEM_PROJECT_ID.to_string(),
-            self.session_id.clone(),
+            self.call_session_id(),
         )
+    }
+
+    /// `query`'s fan-in from one store: a shared store alone, or a project
+    /// with its subscribed groups (and the global store when asked).
+    async fn query_from_project(
+        &self,
+        engine: &RetrievalEngine,
+        project: Option<&str>,
+        include_global: bool,
+        query: &RetrievalQuery,
+        targets_shared_store: bool,
+    ) -> Result<
+        (
+            engramdb::retrieval::engine::RetrievalResult,
+            std::collections::HashMap<String, ops::usage::StoreRef>,
+        ),
+        String,
+    > {
+        // Cross-store read fan-in (ops::query_memories_with_extra_stores). When
+        // the query already targets a shared store (`global` or a `group:`
+        // store) directly, there is nothing extra to fold in. See the caller.
+        if targets_shared_store {
+            let result = ops::query_memories(engine, query)
+                .await
+                .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+            return Ok((result, Default::default()));
+        }
+        let project_id = self.pid_for_input(project);
+        let registry = self
+            .registry
+            .load()
+            .await
+            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        let subscriptions: Vec<String> =
+            engramdb::storage::registry::subscriptions_of(&registry, &project_id).to_vec();
+        let mut viewer_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        viewer_ids.insert(project_id);
+        viewer_ids.extend(subscriptions.iter().cloned());
+        // P2: only equalize cross-store scores when a fanned-in store's
+        // embedding fingerprint actually differs from this project's (the
+        // same-fingerprint fast path skips the extra cross-encoder pass).
+        let mut shared_store_ids = subscriptions.clone();
+        if include_global {
+            shared_store_ids.push(engramdb::storage::paths::GLOBAL_PROJECT_ID.to_string());
+        }
+        let equalize =
+            ops::cross_store_equalization_needed(engine.config(), &shared_store_ids).await;
+        // Built here, not in the closure: a closure that borrows `self` into
+        // its future fails the tool future's higher-ranked `Send` check.
+        let mut engines = Vec::new();
+        for gid in &subscriptions {
+            if let Ok(e) = self.build_group_engine(gid).await {
+                engines.push((gid.clone(), e));
+            }
+        }
+        if include_global {
+            if let Ok(e) = self.build_engine_for(Some("global")).await {
+                engines.push(("global".to_string(), e));
+            }
+        }
+        let outcome = ops::query_memories_with_extra_stores(
+            engine,
+            query,
+            &viewer_ids,
+            equalize,
+            || async move { engines },
+        )
+        .await
+        .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        if !outcome.unreadable.is_empty() {
+            tracing::warn!(
+                stores = ?outcome.unreadable,
+                "some subscribed/global stores were unreadable and were skipped in fan-in"
+            );
+        }
+        Ok((outcome.result, outcome.owners))
     }
 
     /// Build a RetrievalEngine with optional embeddings support for the default project.
@@ -1086,7 +1226,14 @@ impl EngramDbServer {
             }
         };
 
-        let engine = self.build_engine_for(input.project.as_deref()).await?;
+        // `/mcp` without `project` searches every store; the engines are
+        // built by the fan-in below.
+        let all_stores = self.all_stores(input.project.as_deref());
+        let engine = if all_stores {
+            None
+        } else {
+            Some(self.build_engine_for(input.project.as_deref()).await?)
+        };
 
         let type_filter = ops::parse_type_filter(input.types.as_deref())
             .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))?;
@@ -1158,64 +1305,25 @@ impl EngramDbServer {
         // subscribed group — drives the per-memory `audience` filter so a
         // restricted shared memory only surfaces for a listed viewer. Like the
         // write gate, this visibility is registry-trust-level (advisory).
-        let targets_shared_store = StoreSpec::parse(input.project.as_deref()).is_shared();
-        let (result, owners) = if targets_shared_store {
-            let result = ops::query_memories(&engine, &query)
-                .await
-                .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
-            (result, Default::default())
+        let targets_shared_store =
+            StoreSpec::parse(self.targeted(input.project.as_deref()).as_deref()).is_shared();
+        let mut fanned = None;
+        let (project, include_global) = (input.project, input.include_global.unwrap_or(false));
+        let (engine, result, owners) = if let Some(engine) = engine {
+            let (result, owners) = self
+                .query_from_project(
+                    &engine,
+                    project.as_deref(),
+                    include_global,
+                    &query,
+                    targets_shared_store,
+                )
+                .await?;
+            (engine, result, owners)
         } else {
-            let project_id = self.pid_for_input(input.project.as_deref());
-            let registry = self
-                .registry
-                .load()
-                .await
-                .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
-            let subscriptions: Vec<String> =
-                engramdb::storage::registry::subscriptions_of(&registry, &project_id).to_vec();
-            let include_global = input.include_global.unwrap_or(false);
-            let mut viewer_ids: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            viewer_ids.insert(project_id);
-            viewer_ids.extend(subscriptions.iter().cloned());
-            // P2: only equalize cross-store scores when a fanned-in store's
-            // embedding fingerprint actually differs from this project's (the
-            // same-fingerprint fast path skips the extra cross-encoder pass).
-            let mut shared_store_ids = subscriptions.clone();
-            if include_global {
-                shared_store_ids.push(engramdb::storage::paths::GLOBAL_PROJECT_ID.to_string());
-            }
-            let equalize =
-                ops::cross_store_equalization_needed(engine.config(), &shared_store_ids).await;
-            let outcome = ops::query_memories_with_extra_stores(
-                &engine,
-                &query,
-                &viewer_ids,
-                equalize,
-                || async {
-                    let mut engines = Vec::new();
-                    for gid in &subscriptions {
-                        if let Ok(e) = self.build_group_engine(gid).await {
-                            engines.push((gid.clone(), e));
-                        }
-                    }
-                    if include_global {
-                        if let Ok(e) = self.build_engine_for(Some("global")).await {
-                            engines.push(("global".to_string(), e));
-                        }
-                    }
-                    engines
-                },
-            )
-            .await
-            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
-            if !outcome.unreadable.is_empty() {
-                tracing::warn!(
-                    stores = ?outcome.unreadable,
-                    "some subscribed/global stores were unreadable and were skipped in fan-in"
-                );
-            }
-            (outcome.result, outcome.owners)
+            let q = self.query_all_stores(&query).await?;
+            fanned = Some((q.store_of, q.searched, q.skipped, q.unreadable));
+            (q.engine, q.result, q.owners)
         };
         ops::record_returned(
             &engine,
@@ -1223,7 +1331,7 @@ impl EngramDbServer {
             &owners,
             mode,
             ops::Surface::Mcp,
-            Some(&self.session_id),
+            Some(&self.call_session_id()),
         );
 
         let memories: Vec<ScoredMemoryOutput> = result
@@ -1231,6 +1339,9 @@ impl EngramDbServer {
             .iter()
             .map(|sm| ScoredMemoryOutput {
                 memory: memory_to_output(&sm.memory, include_details),
+                store: fanned
+                    .as_ref()
+                    .and_then(|(store_of, ..)| store_of.get(&sm.memory.id).cloned()),
                 score: sm.score,
                 below_threshold: sm.score_breakdown.below_threshold,
                 score_breakdown: ScoreBreakdownOutput {
@@ -1267,6 +1378,17 @@ impl EngramDbServer {
         if let Some(hint) = hint {
             body["hint"] = serde_json::Value::String(hint);
         }
+        if let Some((_, searched, skipped, unreadable)) = &fanned {
+            body["stores_searched"] = serde_json::json!(searched);
+            if *skipped > 0 {
+                // `[server] fan_in_max_stores` cut the least recently
+                // active stores: say so rather than imply they had nothing.
+                body["stores_skipped"] = serde_json::json!(skipped);
+            }
+            if !unreadable.is_empty() {
+                body["stores_unreadable"] = serde_json::json!(unreadable);
+            }
+        }
         let r = trusted_payload(body)?;
         // Compaction's trigger rides the *read* path, not the write path.
         // Fragments are produced by writes but only ever paid for by reads,
@@ -1290,7 +1412,13 @@ impl EngramDbServer {
     )]
     async fn memory_get(&self, Parameters(input): Parameters<GetInput>) -> Result<String, String> {
         let _scope = self.scope("get", input.project.as_deref());
-        let store = self.open_store_for(input.project.as_deref()).await?;
+        // `/mcp` without `project`: the store that holds the id.
+        let (store, owner) = if self.all_stores(input.project.as_deref()) {
+            let (key, store) = self.open_store_holding(&input.id).await?;
+            (store, Some(key.spec()))
+        } else {
+            (self.open_store_for(input.project.as_deref()).await?, None)
+        };
         let memory = ops::get_memory(&store, &input.id).await.map_err(|e| {
             let code = if is_not_found(&e) {
                 ErrorCode::MemoryNotFound
@@ -1306,11 +1434,14 @@ impl EngramDbServer {
             &store,
             &memory.id,
             ops::Surface::Mcp,
-            Some(&self.session_id),
+            Some(&self.call_session_id()),
         )
         .await;
         let mut out = serde_json::to_value(memory_to_output(&memory, true))
             .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        if let Some(owner) = owner {
+            out["store"] = serde_json::Value::String(owner);
+        }
         // Edges both ways, in the default view (dangling, invalidated and
         // rejected hidden, but counted). Always present — empty lists when
         // there are none — so a client need not tell "no edges" from "not
@@ -1850,7 +1981,7 @@ impl EngramDbServer {
         let _scope = self.scope("task_current", input.project.as_deref());
         let dir = self.resolve_dir(input.project.as_deref()).await?;
 
-        let result = ops::task_current(&dir, &self.session_id, input.task.as_deref())
+        let result = ops::task_current(&dir, &self.call_session_id(), input.task.as_deref())
             .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))?;
 
         let r = serde_json::to_string(&serde_json::json!({
@@ -2587,7 +2718,7 @@ impl EngramDbServer {
             limit: input.limit,
             // The caller's own session is still being written; harvesting it
             // is `/engram:reflect`'s job, not this one's.
-            exclude_session: Some(self.session_id().to_string()),
+            exclude_session: Some(self.call_session_id()),
             include_harvested: input.include_harvested.unwrap_or(false),
             all_projects,
             skip_empty: true,
@@ -3292,22 +3423,17 @@ fn cache_hints(
     }
 }
 
-// `router = self.tool_router`: the default (`Self::tool_router()`) builds a
-// fresh router per request, which would drop the per-instance tool `_meta`
-// that `set_always_load` writes.
-#[tool_handler(router = self.tool_router)]
-impl ServerHandler for EngramDbServer {
-    /// What `#[tool_handler]` would generate, plus two things: the call waits
-    /// for the deferred startup work, and the first result after the
-    /// embedding-model check carries its warning if `initialize` could not.
-    async fn call_tool(
+impl EngramDbServer {
+    /// Run a tool call, then attach the one-time startup notices to the
+    /// first result that can carry them.
+    async fn dispatch_tool(
         &self,
         request: CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        self.await_startup().await?;
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         let mut response = self.tool_router.call(tcc).await?;
+
         if let CallToolResponse::Complete(result) = &mut response {
             if let Some(w) = self.embedding_notice.take_undelivered() {
                 result
@@ -3319,6 +3445,50 @@ impl ServerHandler for EngramDbServer {
             }
         }
         Ok(response)
+    }
+}
+
+// `router = self.tool_router`: the default (`Self::tool_router()`) builds a
+// fresh router per request, which would drop the per-instance tool `_meta`
+// that `set_always_load` writes.
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for EngramDbServer {
+    /// What `#[tool_handler]` would generate, plus two things: the call waits
+    /// for the deferred startup work, and the first result after the
+    /// embedding-model check carries its warning if `initialize` could not.
+    async fn call_tool(
+        &self,
+        mut request: CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<CallToolResponse, rmcp::ErrorData> {
+        self.await_startup().await?;
+        if let Some(net) = self.network.clone() {
+            // The network server: the request's own facts first (its default
+            // project and session), and every store argument resolved to the
+            // form the tools take.
+            let parts = context.extensions.get::<axum::http::request::Parts>();
+            let scope = match net.request_scope(parts).await {
+                Ok(s) => Arc::new(s),
+                Err(e) => return Ok(CallToolResult::error(vec![ContentBlock::text(e)]).into()),
+            };
+            if let Some(args) = request.arguments.as_mut() {
+                for key in ["project", "store", "dst_store"] {
+                    let Some(serde_json::Value::String(given)) = args.get(key) else {
+                        continue;
+                    };
+                    match net.resolve_project(given).await {
+                        Ok(resolved) => {
+                            args.insert(key.to_string(), serde_json::Value::String(resolved));
+                        }
+                        Err(e) => {
+                            return Ok(CallToolResult::error(vec![ContentBlock::text(e)]).into())
+                        }
+                    }
+                }
+            }
+            return scope.run(self.dispatch_tool(request, context)).await;
+        }
+        self.dispatch_tool(request, context).await
     }
 
     fn get_info(&self) -> ServerConfig {
@@ -3416,6 +3586,10 @@ impl ServerHandler for EngramDbServer {
     ) -> impl std::future::Future<Output = Result<ReadResourceResponse, rmcp::ErrorData>> + Send + '_
     {
         let uri = request.uri;
+        let parts = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .cloned();
         // Both resources return the user's memories: never shareable.
         let (ttl_ms, cache_scope) = cache_hints(&context, CacheScope::Private);
         let with_hints = move |mut result: ReadResourceResult| {
@@ -3426,99 +3600,105 @@ impl ServerHandler for EngramDbServer {
         async move {
             // Resources read the user's memories: same rule as tool calls.
             self.await_startup().await?;
-            if uri == "memory://index" {
-                let store = self
-                    .open_store()
-                    .await
-                    .map_err(|e| rmcp::ErrorData::internal_error(e, None))?;
-                let entries = store
-                    .list_filterable()
-                    .await
-                    .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+            let body = async move {
+                if uri == "memory://index" {
+                    let store = self
+                        .open_store()
+                        .await
+                        .map_err(|e| rmcp::ErrorData::internal_error(e, None))?;
+                    let entries = store
+                        .list_filterable()
+                        .await
+                        .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
-                let index: Vec<serde_json::Value> = entries
-                    .iter()
-                    .map(|e| {
-                        serde_json::json!({
-                            "id": e.id,
-                            "type": format!("{:?}", e.type_).to_lowercase(),
-                            "summary": e.summary,
-                            "tags": e.tags,
-                            "logical": e.logical,
-                            "status": format!("{:?}", e.status).to_lowercase(),
-                            "criticality": e.criticality,
+                    let index: Vec<serde_json::Value> = entries
+                        .iter()
+                        .map(|e| {
+                            serde_json::json!({
+                                "id": e.id,
+                                "type": format!("{:?}", e.type_).to_lowercase(),
+                                "summary": e.summary,
+                                "tags": e.tags,
+                                "logical": e.logical,
+                                "status": format!("{:?}", e.status).to_lowercase(),
+                                "criticality": e.criticality,
+                            })
                         })
-                    })
-                    .collect();
+                        .collect();
 
-                // The array shape is kept (readers depend on it), so there is
-                // no `trust` key here; every string is defanged.
-                let mut index = serde_json::Value::Array(index);
-                defang_json(&mut index);
-                let json = serde_json::to_string(&index)
-                    .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+                    // The array shape is kept (readers depend on it), so there is
+                    // no `trust` key here; every string is defanged.
+                    let mut index = serde_json::Value::Array(index);
+                    defang_json(&mut index);
+                    let json = serde_json::to_string(&index)
+                        .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
-                Ok(with_hints(ReadResourceResult::new(vec![
-                    ResourceContents::text(json, "memory://index"),
-                ])))
-            } else if let Some(path) = uri.strip_prefix("memory://context/") {
-                let engine = self
-                    .build_engine()
-                    .await
-                    .map_err(|e| rmcp::ErrorData::internal_error(e, None))?;
+                    Ok(with_hints(ReadResourceResult::new(vec![
+                        ResourceContents::text(json, "memory://index"),
+                    ])))
+                } else if let Some(path) = uri.strip_prefix("memory://context/") {
+                    let engine = self
+                        .build_engine()
+                        .await
+                        .map_err(|e| rmcp::ErrorData::internal_error(e, None))?;
 
-                let query = RetrievalQuery {
-                    mode: RetrievalMode::Rank,
-                    path: Some(path.to_string()),
-                    max_results: Some(10),
-                    // Presented as the file's relevant memories: no weak fallback.
-                    rank_fallback: Some(0),
-                    // Injected context, like a hook: no link expansion.
-                    expand_links: Some(0),
-                    ..RetrievalQuery::default()
-                };
-                let result = ops::query_memories(&engine, &query)
-                    .await
-                    .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
-                // A resource read hands the agent these memories exactly as
-                // a query does: the same signal, so promotion sees it.
-                ops::record_returned(
-                    &engine,
-                    &result,
-                    &Default::default(),
-                    RetrievalMode::Rank,
-                    ops::Surface::Mcp,
-                    Some(&self.session_id),
-                );
+                    let query = RetrievalQuery {
+                        mode: RetrievalMode::Rank,
+                        path: Some(path.to_string()),
+                        max_results: Some(10),
+                        // Presented as the file's relevant memories: no weak fallback.
+                        rank_fallback: Some(0),
+                        // Injected context, like a hook: no link expansion.
+                        expand_links: Some(0),
+                        ..RetrievalQuery::default()
+                    };
+                    let result = ops::query_memories(&engine, &query)
+                        .await
+                        .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+                    // A resource read hands the agent these memories exactly as
+                    // a query does: the same signal, so promotion sees it.
+                    ops::record_returned(
+                        &engine,
+                        &result,
+                        &Default::default(),
+                        RetrievalMode::Rank,
+                        ops::Surface::Mcp,
+                        Some(&self.call_session_id()),
+                    );
 
-                let memories: Vec<serde_json::Value> = result
-                    .memories
-                    .iter()
-                    .map(|sm| {
-                        serde_json::json!({
-                            "id": sm.memory.id,
-                            "type": format!("{:?}", sm.memory.type_).to_lowercase(),
-                            "summary": sm.memory.summary,
-                            "content": sm.memory.content,
-                            "score": sm.score,
-                            "status": format!("{:?}", sm.memory.status).to_lowercase(),
+                    let memories: Vec<serde_json::Value> = result
+                        .memories
+                        .iter()
+                        .map(|sm| {
+                            serde_json::json!({
+                                "id": sm.memory.id,
+                                "type": format!("{:?}", sm.memory.type_).to_lowercase(),
+                                "summary": sm.memory.summary,
+                                "content": sm.memory.content,
+                                "score": sm.score,
+                                "status": format!("{:?}", sm.memory.status).to_lowercase(),
+                            })
                         })
-                    })
-                    .collect();
+                        .collect();
 
-                let mut memories = serde_json::Value::Array(memories);
-                defang_json(&mut memories);
-                let json = serde_json::to_string(&memories)
-                    .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+                    let mut memories = serde_json::Value::Array(memories);
+                    defang_json(&mut memories);
+                    let json = serde_json::to_string(&memories)
+                        .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
-                Ok(with_hints(ReadResourceResult::new(vec![
-                    ResourceContents::text(json, &uri),
-                ])))
-            } else {
-                Err(rmcp::ErrorData::invalid_params(
-                    format!("Unknown resource URI: {}", uri),
-                    None,
-                ))
+                    Ok(with_hints(ReadResourceResult::new(vec![
+                        ResourceContents::text(json, &uri),
+                    ])))
+                } else {
+                    Err(rmcp::ErrorData::invalid_params(
+                        format!("Unknown resource URI: {}", uri),
+                        None,
+                    ))
+                }
+            };
+            match self.network_request_scope(parts.as_ref()).await? {
+                Some(scope) => scope.run(body).await,
+                None => body.await,
             }
         }
     }
@@ -3550,10 +3730,24 @@ impl ServerHandler for EngramDbServer {
     async fn get_prompt(
         &self,
         request: GetPromptRequestParams,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<GetPromptResponse, rmcp::ErrorData> {
         // Prompts query the user's memories: same rule as tool calls.
         self.await_startup().await?;
+        let parts = context.extensions.get::<axum::http::request::Parts>();
+        match self.network_request_scope(parts).await? {
+            Some(scope) => scope.run(self.prompt(request)).await,
+            None => self.prompt(request).await,
+        }
+    }
+}
+
+impl EngramDbServer {
+    /// The body of `get_prompt`, run inside the request's scope.
+    async fn prompt(
+        &self,
+        request: GetPromptRequestParams,
+    ) -> Result<GetPromptResponse, rmcp::ErrorData> {
         match request.name.as_str() {
             "memory-session-start" => {
                 let path = request
@@ -3583,7 +3777,7 @@ impl ServerHandler for EngramDbServer {
                             &Default::default(),
                             RetrievalMode::Rank,
                             ops::Surface::Mcp,
-                            Some(&self.session_id),
+                            Some(&self.call_session_id()),
                         );
                         for sm in &result.memories {
                             let status_marker = match sm.memory.status {

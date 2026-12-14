@@ -321,7 +321,7 @@ fn serve_listen_warns_about_unused_server_flags() {
             "serve",
             "--listen",
             "--keep-all-transcripts",
-            "--fan-in-max-stores",
+            "--max-blob-bytes",
             "4"
         ])
     );

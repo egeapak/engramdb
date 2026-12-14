@@ -582,6 +582,8 @@ not auto-approve this tool.
 The server supports two transports:
 
 - **stdio** (default for Claude Code): one process per agent session.
-- **Streamable HTTP**: a long-lived network server at `/mcp` with per-connection MCP instances. Start with `engramdb serve --listen <addr>` (for example `--listen 127.0.0.1:7443`); see the `serve` section of the CLI reference for the address forms. It has no authentication of its own. `--transport sse --port <N>` is a deprecated alias of `--listen 127.0.0.1:<N>`.
+- **Streamable HTTP**: a long-lived network server for every store on the machine. Start with `engramdb serve --listen <addr>` (for example `--listen 127.0.0.1:7443`); see the `serve` section of the CLI reference for the address forms and routes. It has no authentication of its own. `--transport sse --port <N>` is a deprecated alias of `--listen 127.0.0.1:<N>`, and serves only the project of `--dir`, as before.
 
-The session ID is sourced from `CLAUDE_SESSION_ID` or `MCP_SESSION_ID` env var, falling back to a fresh UUID per process. This is the same session ID that appears in `Provenance.session_id` for memories created during the session.
+  On the network server there is no "current project". At `/mcp`, a tool call with no `project` uses the global store; at `/mcp/p/<project>`, it uses `<project>`. `project` takes a project id, a git remote URL, a directory name, `global` or `group:<name>`, never a path. `query` with `all_projects: true` searches every store, adds `store` to each result and `stores_searched` / `stores_skipped` / `stores_unreadable` to the payload; `get` finds an id in any store and names its `store`. A `path` argument is read relative to the project root.
+
+The session ID is sourced from `CLAUDE_SESSION_ID` or `MCP_SESSION_ID` env var, falling back to a fresh UUID per process. On the network server it comes from the request's `X-EngramDB-Session` header, then `Mcp-Session-Id`. This is the same session ID that appears in `Provenance.session_id` for memories created during the session.

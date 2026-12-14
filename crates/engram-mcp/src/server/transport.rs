@@ -71,11 +71,11 @@ pub async fn run_stdio(
 /// Startup can be inside a schema migration (`reindex_with` carries an
 /// unparseable file's row across the table clear in memory), and cancelling
 /// it at an arbitrary await could lose that row; a bounded wait is cheap.
-pub(crate) const SHUTDOWN_STARTUP_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+pub const SHUTDOWN_STARTUP_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// How long the shutdown sequence waits for background work tool calls
 /// started (the query-triggered compaction and in-flight ingests).
-pub(crate) const SHUTDOWN_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+pub const SHUTDOWN_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long the shutdown sequence waits for the stats flush task.
 const SHUTDOWN_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -313,8 +313,7 @@ where
 ///
 /// To let a specific browser-based client in, list its origin with
 /// `with_allowed_origins` rather than removing the check.
-pub(super) fn http_server_config(
-) -> rmcp::transport::streamable_http_server::StreamableHttpServerConfig {
+pub fn http_server_config() -> rmcp::transport::streamable_http_server::StreamableHttpServerConfig {
     rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
         .enforce_origin_validation()
 }
@@ -333,7 +332,7 @@ pub struct HttpOptions {
 
 /// Resolves on Ctrl-C, or SIGTERM on Unix. If no handler can be installed it
 /// never resolves: the server then runs until it is killed.
-async fn shutdown_signal() {
+pub async fn shutdown_signal() {
     let ctrl_c = async {
         if let Err(e) = tokio::signal::ctrl_c().await {
             tracing::warn!("cannot listen for Ctrl-C ({e})");

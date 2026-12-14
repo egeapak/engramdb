@@ -51,8 +51,8 @@ The engine runs only the default model family, so these options are gone:
 
 ## `serve --listen`: the network server
 
-`engramdb serve --listen <addr>` runs the MCP server over streamable HTTP at
-`/mcp` on every address you give: an IP with a port (`127.0.0.1:7443`,
+`engramdb serve --listen <addr>` runs one MCP server for every store on the
+machine, over streamable HTTP, on every address you give: an IP with a port (`127.0.0.1:7443`,
 `[::]:7443`), an IP alone (port 7443), a network interface name
 (`tailscale0`, every address of that interface) or a host name. Names are
 resolved once, at start. A bare `--listen` reads the addresses from
@@ -68,6 +68,14 @@ close it. The global settings load strictly: an invalid `ENGRAMDB_*` variable
 or config value stops the server at start instead of falling back to a
 default. A network-server flag that this release does not read yet prints a
 warning.
+
+At `/mcp`, a tool call with no `project` uses the global store; at
+`/mcp/p/<project>` it uses that project. A project is named by its id, git
+remote URL or directory name, never by a path. `query` with `all_projects`
+searches every store and names each result's `store`. `GET /healthz` and
+`GET /readyz` report the process and the opening of the stores at start. The
+server loads the models once, embeds at most `server.max_concurrent_ingests`
+memories at a time, and runs every store's housekeeping on a timer.
 
 `serve --transport sse [--port <N>]` still works for this release, as an alias
 of `--listen 127.0.0.1:<N>`, and prints a deprecation warning. The alias keeps
