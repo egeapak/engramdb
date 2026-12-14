@@ -5,6 +5,7 @@ pub mod retrieval;
 pub mod scope;
 pub mod scoring;
 pub mod search;
+pub mod sync;
 
 // Extracted workspace crates, re-exported under their historical module paths so
 // every `crate::<module>::…` / `engramdb::<module>::…` reference keeps resolving

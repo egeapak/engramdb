@@ -874,6 +874,14 @@ impl SyncConfig {
                 self.segment_bytes
             );
         }
+        // A closed segment is read back whole, up to 256 MiB decompressed
+        // (one op past the limit fits under 64 MiB).
+        if self.segment_bytes > 64 * MIB {
+            anyhow::bail!(
+                "sync.segment_bytes must be at most 67108864 (64 MiB, got {})",
+                self.segment_bytes
+            );
+        }
         Ok(())
     }
 

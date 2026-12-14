@@ -81,6 +81,7 @@
 
 mod cache;
 pub mod convert;
+pub mod feed;
 mod state;
 
 #[cfg(test)]
@@ -129,6 +130,31 @@ fn tick(clock: &mut HlcClock, wall_ms: u64) -> Result<Hlc> {
             clock.last()
         ))
     })
+}
+
+/// Processes that want to know when this process appended local ops (the
+/// server feeds its own writes to devices; the daemon's sync loop pushes
+/// them). Each gets the store key of every local append.
+static LOCAL_APPEND_LISTENERS: std::sync::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<StoreKey>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Be told the store of every local append this process makes from now on
+/// ([`OpLog::append_local`]). Received ops are not reported. A listener
+/// whose receiver was dropped is forgotten on the next append.
+pub fn subscribe_local_appends() -> tokio::sync::mpsc::UnboundedReceiver<StoreKey> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    LOCAL_APPEND_LISTENERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(tx);
+    rx
+}
+
+fn notify_local_append(store: &StoreKey) {
+    let mut listeners = LOCAL_APPEND_LISTENERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    listeners.retain(|tx| tx.send(store.clone()).is_ok());
 }
 
 /// Retention and rotation settings for one log.
@@ -196,6 +222,49 @@ pub fn load_or_create_device_id(path: &Path) -> Result<DeviceId> {
         }),
         None => Ok(id),
     }
+}
+
+/// What the server knows of one device (`<data>/sync/devices.json`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeviceRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// When it last said hello (wall-clock ms).
+    #[serde(default)]
+    pub last_seen_ms: u64,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `<data>/sync/devices.json`: the devices that said hello to this server.
+pub fn devices_path() -> Result<PathBuf> {
+    Ok(paths::global_data_dir()?.join("sync").join("devices.json"))
+}
+
+/// Every device that said hello, by device id.
+pub fn load_devices(path: &Path) -> Result<std::collections::BTreeMap<String, DeviceRecord>> {
+    match state_file::read_state_file(path)? {
+        None => Ok(Default::default()),
+        Some(text) => serde_json::from_str(&text)
+            .map_err(|e| StorageError::InvalidFormat(format!("{}: {e}", path.display()))),
+    }
+}
+
+/// Record a device's hello (label, version, time). A file that does not
+/// parse is replaced: it holds nothing but this record of who said hello.
+pub fn record_device(path: &Path, device: DeviceId, record: DeviceRecord) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        paths::ensure_private_dir(parent)?;
+    }
+    let lock = state_file::open_lock_file(&path.with_extension("lock"))?;
+    lock.lock()?;
+    let mut all = load_devices(path).unwrap_or_default();
+    all.insert(device.to_string(), record);
+    let r = state_file::write_state_json(path, &serde_json::to_string_pretty(&all)?);
+    let _ = lock.unlock();
+    r
 }
 
 /// The folded state at a point, as a file and as the server sends it.
@@ -448,6 +517,7 @@ impl OpLog {
             .collect::<Result<_>>()?;
         self.save_clock_locked(&clock)?;
         self.write_ops_locked(&ops)?;
+        notify_local_append(&self.store);
         Ok(ops)
     }
 

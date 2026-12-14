@@ -78,6 +78,15 @@ path. `GET /healthz` and
 server loads the models once, embeds at most `server.max_concurrent_ingests`
 memories at a time, and runs every store's housekeeping on a timer.
 
+The server also serves the replication routes under `/sync/v1` (hello,
+heads, push, pull, snapshot). A device pushes the ops it made and pulls
+everyone else's; the server applies a push to its own stores (creating a
+hosted store, under `<data>/hosted/<id>`, for a project it has no checkout
+of) and numbers each op once, so a retried push is safe. Its own writes, and
+files changed while it was down, reach devices too. `server.max_sync_body_bytes`
+caps a push. The device side (`remote attach`, `engramdb sync`, the daemon's
+sync loop) comes in a later change of this release.
+
 `serve --transport sse [--port <N>]` still works for this release, as an alias
 of `--listen 127.0.0.1:<N>`, and prints a deprecation warning. The alias keeps
 its old behaviour: the local security profile, loopback only, and no

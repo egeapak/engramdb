@@ -20,6 +20,7 @@ const USED_SERVER_FLAGS: &[&str] = &[
     "--allowed-host",
     "--allowed-origin",
     "--max-body-bytes",
+    "--max-sync-body-bytes",
     "--mcp-session-keep-alive-secs",
     "--max-concurrent-ingests",
     "--fan-in-max-stores",

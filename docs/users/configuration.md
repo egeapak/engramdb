@@ -187,7 +187,7 @@ keep_daemon_for_sync = false
 [sync]
 # enabled = true               # default: on exactly when [remote] url is set
 keep_ops_days = 30
-segment_bytes = 4194304        # 4 MiB
+segment_bytes = 4194304        # 4 MiB; at most 64 MiB
 # device_label = "work-laptop" # default: the host name
 shared = true                  # per store kind; all default true
 personal = true

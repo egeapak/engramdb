@@ -493,7 +493,7 @@ The server refuses two kinds of request with `403`:
 
 **Security switches under `--listen`.** The network server runs under the server security profile. An unset `[security] allow_cross_project_writes` or `allow_all_projects_harvest` means allow there, because the server's single user reaches every project through it; set the switch to `false` (or pass `--allow-cross-project-writes=false`) to close it. `allow_custom_model_repos` stays off unless you turn it on. The global settings load strictly: an invalid `ENGRAMDB_*` variable or config value stops the server at start.
 
-**Network-server settings.** These flags set the `[server]` and `[security]` settings of the network server (`serve --listen`). Each also has a key in the global config file and an `ENGRAMDB_*` variable; a flag wins over both. See the [Global settings reference](./configuration.md#global-settings-reference). Giving any of them to a stdio `serve` (no `--listen`) is an error, so none is ignored silently. This release reads `--default-port`, `--allowed-host`, `--allowed-origin`, `--max-body-bytes`, `--mcp-session-keep-alive-secs`, `--max-concurrent-ingests`, `--fan-in-max-stores` and the three `--allow-*` switches; the others are accepted with a warning and take effect with later server releases.
+**Network-server settings.** These flags set the `[server]` and `[security]` settings of the network server (`serve --listen`). Each also has a key in the global config file and an `ENGRAMDB_*` variable; a flag wins over both. See the [Global settings reference](./configuration.md#global-settings-reference). Giving any of them to a stdio `serve` (no `--listen`) is an error, so none is ignored silently. This release reads `--default-port`, `--allowed-host`, `--allowed-origin`, `--max-body-bytes`, `--max-sync-body-bytes`, `--mcp-session-keep-alive-secs`, `--max-concurrent-ingests`, `--fan-in-max-stores` and the three `--allow-*` switches; the others are accepted with a warning and take effect with later server releases.
 
 | Flag | Setting |
 |---|---|
@@ -501,7 +501,7 @@ The server refuses two kinds of request with `403`:
 | `--allowed-host <NAME>` | `server.allowed_hosts`: a host name accepted besides loopback names and the bound addresses, such as the proxy's public name. Repeatable, or comma-separated. |
 | `--allowed-origin <ORIGIN>` | `server.allowed_origins`: a browser origin let through, written as scheme, host and port (`http://localhost:5173`). An origin without a port matches that host on any port today; a later rmcp release will match only the default port of its scheme, so give the port. Repeatable, or comma-separated. |
 | `--max-body-bytes <BYTES>` | `server.max_body_bytes` (default 16 MiB). |
-| `--max-sync-body-bytes <BYTES>` | `server.max_sync_body_bytes` (default 64 MiB). |
+| `--max-sync-body-bytes <BYTES>` | `server.max_sync_body_bytes` (default 64 MiB): the largest body of a sync push (`/sync/v1`). |
 | `--max-blob-bytes <BYTES>` | `server.max_blob_bytes` (default 64 MiB). |
 | `--mcp-session-keep-alive-secs <SECS>` | `server.mcp_session_keep_alive_secs` (default `1800`): how long an idle MCP session (2025 protocol) stays open. |
 | `--max-concurrent-ingests <N>` | `server.max_concurrent_ingests` (default `2`): how many memories are embedded at once. |
