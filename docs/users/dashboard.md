@@ -440,8 +440,9 @@ The dashboard is a web server on your machine, so it is locked down:
   fallback); otherwise the terminal shows the address without it, so it
   does not end up in terminal scrollback, logs or screen recordings.
 - It only answers requests addressed to `localhost`, `127.0.0.1` or `[::1]`
-  (or the `--bind` address) on its own port. That stops *DNS rebinding*,
-  where a web page you visit points its own domain at your machine.
+  (or the `--bind` address) on its own port, and to the `--public-origin`
+  host when one is set. That stops *DNS rebinding*, where a web page you
+  visit points its own domain at your machine.
 - Anything other than a plain read must come from the dashboard's own page
   and carry a per-run check value, so another site cannot make your browser
   act on it. The only such requests are the relation reviews, and the server
@@ -451,6 +452,45 @@ The dashboard is a web server on your machine, so it is locked down:
   in the page.
 
 Stop it with Ctrl-C. The token dies with the process.
+
+### Behind a reverse proxy
+
+To reach the dashboard from other devices, put it behind a reverse proxy
+(for example Cloudflare Tunnel or `tailscale serve`) under its own host
+name, and tell it that name with `--public-origin`:
+
+```bash
+engramdb dashboard --bind 127.0.0.1 --port 7341 --no-open \
+  --public-origin https://dash.example.com
+# EngramDB dashboard: https://dash.example.com/#token=…
+# Public origin: https://dash.example.com (the reverse proxy forwards to 127.0.0.1:7341)
+```
+
+- The value is `http` or `https`, a host and an optional port. It has no
+  path: the page loads its files from `/`, so the proxy must give the
+  dashboard a host name of its own, not a sub-path.
+- The dashboard then also answers requests for that host, with its port or,
+  when the origin names none, the scheme's default port. A proxy can pass
+  the public `Host` through or replace it with `127.0.0.1:7341`; both work.
+- A relation review must come with exactly that `Origin`.
+- The token is unchanged: open the printed sign-in URL. The proxy's own
+  sign-in (Cloudflare Access, your tailnet) comes on top of it.
+- Without `--no-open`, the browser on this machine still opens the local
+  address (`http://127.0.0.1:7341/`), so it works even while the proxy is
+  down. To get the public sign-in URL for another device, start with
+  `--no-open`.
+- The public host cannot be `localhost` or a loopback address (the dashboard
+  already answers to those). Give an IP address in its usual form
+  (`192.168.1.5`, `[2001:db8::1]`) and a non-ASCII name in its punycode
+  (`xn--…`) form, since that is what browsers send.
+- You can also set it once in the global config file, or with
+  `ENGRAMDB_DASHBOARD_PUBLIC_ORIGIN`. The flag wins over the variable, and
+  the variable over the file:
+
+```toml
+[dashboard]
+public_origin = "https://dash.example.com"
+```
 
 ## Developing the frontend
 

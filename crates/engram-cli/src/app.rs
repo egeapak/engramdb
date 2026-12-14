@@ -1557,6 +1557,10 @@ pub struct DashboardArgs {
     /// Allow the dashboard's one write: confirming or rejecting proposed relations between memories [config: dashboard.allow_writes; env: ENGRAMDB_DASHBOARD_ALLOW_WRITES]
     #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true", value_parser = engramdb::types::settings::parse_bool)]
     pub allow_writes: Option<bool>,
+
+    /// The origin a reverse proxy serves the dashboard at, such as https://dash.example.com (no path); the dashboard then also answers to that host, and the printed sign-in URL starts with it [config: dashboard.public_origin; env: ENGRAMDB_DASHBOARD_PUBLIC_ORIGIN]
+    #[arg(long, value_name = "URL")]
+    pub public_origin: Option<String>,
 }
 
 // Arguments of `engramdb rollback`. A plain comment, not a doc

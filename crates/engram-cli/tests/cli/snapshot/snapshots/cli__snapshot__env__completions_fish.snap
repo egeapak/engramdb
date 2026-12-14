@@ -968,6 +968,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l port -d 
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l bind -d 'Address to listen on. Anything but loopback is reachable from the network [config: dashboard.bind; env: ENGRAMDB_DASHBOARD_BIND; default: 127.0.0.1]' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l assets-dir -d 'Serve the web files from this directory instead of the built-in copy (frontend development)' -r -F
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l allow-writes -d 'Allow the dashboard\'s one write: confirming or rejecting proposed relations between memories [config: dashboard.allow_writes; env: ENGRAMDB_DASHBOARD_ALLOW_WRITES]' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l public-origin -d 'The origin a reverse proxy serves the dashboard at, such as https://dash.example.com (no path); the dashboard then also answers to that host, and the printed sign-in URL starts with it [config: dashboard.public_origin; env: ENGRAMDB_DASHBOARD_PUBLIC_ORIGIN]' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand dashboard" -l format -d 'Output format' -r -f -a "pretty\t'Human-friendly colored output with formatting'
 json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"

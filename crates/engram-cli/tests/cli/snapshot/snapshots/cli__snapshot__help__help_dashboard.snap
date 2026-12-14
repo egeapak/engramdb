@@ -27,6 +27,9 @@ Options:
       --allow-writes [<BOOL>]
           Allow the dashboard's one write: confirming or rejecting proposed relations between memories [config: dashboard.allow_writes; env: ENGRAMDB_DASHBOARD_ALLOW_WRITES]
 
+      --public-origin <URL>
+          The origin a reverse proxy serves the dashboard at, such as https://dash.example.com (no path); the dashboard then also answers to that host, and the printed sign-in URL starts with it [config: dashboard.public_origin; env: ENGRAMDB_DASHBOARD_PUBLIC_ORIGIN]
+
       --format <FORMAT>
           Output format
 

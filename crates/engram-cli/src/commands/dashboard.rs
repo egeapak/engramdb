@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use engram_dashboard::{Dashboard, DashboardOptions};
+use engram_dashboard::{Dashboard, DashboardOptions, PublicOrigin};
 use engramdb::types::config::{DashboardConfig, DashboardOverrides, SecurityProfile};
 
 use crate::output::{outln, OutputFormatter};
@@ -51,24 +51,43 @@ pub async fn run_dashboard(
             );
         }
     }
+    // From the flag, `ENGRAMDB_DASHBOARD_PUBLIC_ORIGIN` or the config file;
+    // the settings layer keeps it as written, so it is validated here.
+    let public_origin = settings
+        .public_origin
+        .as_deref()
+        .map(PublicOrigin::parse)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
     let dashboard = Dashboard::bind(DashboardOptions {
         dir: dir.to_path_buf(),
         bind: settings.bind,
         port: settings.port,
         assets_dir: params.assets_dir.clone(),
         allow_writes: settings.allow_writes,
+        public_origin: public_origin.clone(),
     })
     .await?;
+    // On the public origin when one is set: the URL that is printed.
     let url = dashboard.url().to_string();
-    // The address without the token: everything before the `#` fragment.
-    let address_url = url.split('#').next().unwrap_or(&url).to_string();
+    // A local browser opens this machine's own address, so the launch works
+    // even while the reverse proxy is down. The same as `url` without a
+    // public origin.
+    let local_url = dashboard.local_url().to_string();
+    // The address that was opened, without the token: everything before the
+    // `#` fragment.
+    let address_url = local_url
+        .split('#')
+        .next()
+        .unwrap_or(&local_url)
+        .to_string();
 
     // Launch first, so what is printed can depend on whether it worked.
     // Held until the server stops: dropping it deletes the launch file.
     let launch = if params.no_open {
         None
     } else {
-        engram_dashboard::open_browser(&url)
+        engram_dashboard::open_browser(&local_url)
     };
     // The sign-in URL (with the token) reaches the terminal only when the
     // user needs it to get in: with `--no-open`, or — the one declared
@@ -86,6 +105,7 @@ pub async fn run_dashboard(
             "opened_browser": launch.is_some(),
             "current_project": dashboard.current().map(|c| c.id.clone()),
             "allow_writes": settings.allow_writes,
+            "public_origin": public_origin.as_ref().map(ToString::to_string),
         });
         if show_token {
             obj["url"] = serde_json::Value::String(url.clone());
@@ -104,6 +124,13 @@ pub async fn run_dashboard(
             outln!(
                 formatter,
                 "EngramDB dashboard at {address_url} — opened in your browser"
+            );
+        }
+        if let Some(origin) = &public_origin {
+            outln!(
+                formatter,
+                "Public origin: {origin} (the reverse proxy forwards to {})",
+                dashboard.local_addr()
             );
         }
         match dashboard.current() {

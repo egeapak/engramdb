@@ -968,6 +968,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             no_open,
             assets_dir,
             allow_writes,
+            public_origin,
         }) => {
             commands::run_dashboard(
                 &dir,
@@ -976,7 +977,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                         port,
                         bind,
                         allow_writes,
-                        ..Default::default()
+                        public_origin,
                     },
                     no_open,
                     assets_dir,

@@ -1340,6 +1340,7 @@ set edit:completion:arg-completer[engramdb] = {|@words|
             cand --bind 'Address to listen on. Anything but loopback is reachable from the network [config: dashboard.bind; env: ENGRAMDB_DASHBOARD_BIND; default: 127.0.0.1]'
             cand --assets-dir 'Serve the web files from this directory instead of the built-in copy (frontend development)'
             cand --allow-writes 'Allow the dashboard''s one write: confirming or rejecting proposed relations between memories [config: dashboard.allow_writes; env: ENGRAMDB_DASHBOARD_ALLOW_WRITES]'
+            cand --public-origin 'The origin a reverse proxy serves the dashboard at, such as https://dash.example.com (no path); the dashboard then also answers to that host, and the printed sign-in URL starts with it [config: dashboard.public_origin; env: ENGRAMDB_DASHBOARD_PUBLIC_ORIGIN]'
             cand --format 'Output format'
             cand --dir 'Working directory (default: current directory)'
             cand --embedding-backend 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)'

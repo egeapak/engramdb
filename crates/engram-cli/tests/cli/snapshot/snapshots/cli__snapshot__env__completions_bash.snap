@@ -1206,7 +1206,7 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__dashboard)
-            opts="-q -v -h --port --bind --no-open --assets-dir --allow-writes --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
+            opts="-q -v -h --port --bind --no-open --assets-dir --allow-writes --public-origin --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1225,6 +1225,10 @@ _engramdb() {
                     return 0
                     ;;
                 --allow-writes)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --public-origin)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

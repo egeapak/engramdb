@@ -361,6 +361,105 @@ async fn non_get_requests_need_origin_and_csrf() {
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 }
 
+const PUBLIC: &str = "https://dash.example.com";
+
+fn public_app() -> axum::Router {
+    let origin = crate::PublicOrigin::parse(PUBLIC).unwrap();
+    crate::router(AppState::new(
+        security().with_public_origin(Some(origin)),
+        None,
+        false,
+        None,
+    ))
+}
+
+#[tokio::test]
+async fn the_public_origin_host_is_accepted_and_others_still_refused() {
+    let get = |host: &str| {
+        Request::builder()
+            .uri("/api/session")
+            .header(header::HOST, host)
+            .header(header::AUTHORIZATION, bearer())
+            .body(Body::empty())
+            .unwrap()
+    };
+    let app = public_app();
+    for host in ["dash.example.com", "dash.example.com:443", HOST] {
+        let r = send(&app, get(host)).await;
+        assert_eq!(r.status, StatusCode::OK, "{host}");
+    }
+    for host in [
+        "dash.example.com:80",
+        "evil.example:7341",
+        "dash.example.com.evil.example",
+    ] {
+        let r = send(&app, get(host)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{host}");
+        assert_eq!(r.json()["error"]["code"], "host_not_allowed");
+    }
+    // Without the setting the public name is a foreign host.
+    let r = send(&app_with(None, None, false), get("dash.example.com")).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // The token is still required behind the proxy.
+    let r = send(
+        &app,
+        Request::builder()
+            .uri("/api/session")
+            .header(header::HOST, "dash.example.com")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn non_get_requests_accept_exactly_the_public_origin() {
+    let app = public_app();
+    // A proxy may pass the public Host through or rewrite it to the bound
+    // address; the browser's Origin is the public one either way.
+    let post = |host: &str, origin: &str, csrf: &str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/projects")
+            .header(header::HOST, host)
+            .header(header::AUTHORIZATION, bearer())
+            .header(header::ORIGIN, origin)
+            .header(CSRF_HEADER, csrf)
+            .body(Body::empty())
+            .unwrap()
+    };
+    for host in ["dash.example.com", HOST] {
+        let r = send(&app, post(host, PUBLIC, CSRF)).await;
+        assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{host}");
+        let r = send(&app, post(host, PUBLIC, "wrong")).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{host}");
+        assert_eq!(r.json()["error"]["code"], "csrf");
+    }
+    for origin in [
+        "http://dash.example.com",
+        "https://dash.example.com:8443",
+        "https://dash.example.com/",
+        "https://evil.example",
+        "null",
+    ] {
+        let r = send(&app, post("dash.example.com", origin, CSRF)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{origin}");
+        assert_eq!(r.json()["error"]["code"], "csrf");
+    }
+    // A local Host keeps the local rule, plus the public origin only.
+    let local = format!("http://{HOST}");
+    let r = send(&app, post(HOST, &local, CSRF)).await;
+    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+    for origin in ["https://evil.example", "http://dash.example.com", "null"] {
+        let r = send(&app, post(HOST, origin, CSRF)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "local host, {origin}");
+    }
+    // Without the setting the public origin is a foreign one.
+    let r = send(&app_with(None, None, false), post(HOST, PUBLIC, CSRF)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+}
+
 #[tokio::test]
 async fn every_response_carries_the_security_headers() {
     let app = app(None);

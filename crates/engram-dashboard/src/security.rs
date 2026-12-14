@@ -25,6 +25,14 @@
 //!    `/api/session`. A bearer header is never attached by a browser on its
 //!    own, so this is the second lock, kept for the phase-4 write endpoint.
 //!
+//! **Behind a reverse proxy** (`--public-origin https://dash.example.com`,
+//! [`PublicOrigin`]), the dashboard also answers to that origin: the Host
+//! check accepts its host with its port (or, when the origin names none, the
+//! scheme's default port, or no port at all), and the Origin check accepts
+//! exactly that origin. The name was chosen by the user, so a rebinding page
+//! cannot use it. The token is unchanged; the sign-in URL then starts with
+//! the public origin.
+//!
 //! [`headers`] then stamps every response: a strict CSP (`'self'` only, no
 //! inline script or style, so an injected `<script>` in memory text would
 //! not run even if a renderer slipped), `X-Frame-Options: DENY` and
@@ -52,12 +60,163 @@ pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; 
      img-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; \
      base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
+/// The origin a reverse proxy serves the dashboard at
+/// (`--public-origin`, `[dashboard].public_origin`,
+/// `ENGRAMDB_DASHBOARD_PUBLIC_ORIGIN`): `http` or `https`, a host, an
+/// optional port, and no path, query, fragment or user info. The assets are
+/// served from `/`, so a path prefix would break them; a trailing `/` alone
+/// is accepted and dropped.
+///
+/// Stored in the form a browser sends in `Origin`: scheme and host in lower
+/// case, and the port left out when it is the scheme's default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicOrigin {
+    https: bool,
+    /// Lower case; an IPv6 literal keeps its brackets.
+    host: String,
+    /// `None` when it is the scheme's default port.
+    port: Option<u16>,
+}
+
+impl PublicOrigin {
+    /// Parse a configured origin. The error names what is wrong, for the CLI
+    /// and the config loader to show.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let text = raw.trim();
+        let lower = text.to_ascii_lowercase();
+        let (https, rest) = if let Some(r) = lower.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = lower.strip_prefix("http://") {
+            (false, r)
+        } else {
+            return Err(format!(
+                "public origin `{text}` must start with `https://` or `http://`"
+            ));
+        };
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        if authority.contains(['/', '?', '#']) {
+            return Err(format!(
+                "public origin `{text}` must have no path, query or fragment \
+                 (the dashboard is served from `/`; give it its own host name)"
+            ));
+        }
+        if authority.contains('@') {
+            return Err(format!("public origin `{text}` must have no user info"));
+        }
+        let (name, port) = split_host(authority)
+            .ok_or_else(|| format!("public origin `{text}` has no valid host and port"))?;
+        let host = canonical_host(name, authority.starts_with('['))
+            .map_err(|why| format!("public origin `{text}` {why}"))?;
+        if port == Some(0) {
+            return Err(format!("public origin `{text}` has port 0"));
+        }
+        let default = if https { 443 } else { 80 };
+        Ok(Self {
+            https,
+            host,
+            port: port.filter(|p| *p != default),
+        })
+    }
+
+    fn default_port(&self) -> u16 {
+        if self.https {
+            443
+        } else {
+            80
+        }
+    }
+
+    /// The port the proxy listens on: the explicit one, or the default.
+    fn effective_port(&self) -> u16 {
+        self.port.unwrap_or_else(|| self.default_port())
+    }
+
+    /// Whether a `Host` header names this origin. Without a port in the
+    /// header the scheme's default port is meant (RFC 9110 §7.2).
+    fn matches_host(&self, name: &str, port: Option<u16>, bracketed: bool) -> bool {
+        // A browser sends the host in the same canonical form `parse`
+        // stores; anything it cannot canonicalize names some other host.
+        let name_ok = canonical_host(name, bracketed).is_ok_and(|h| h == self.host);
+        name_ok && port.unwrap_or_else(|| self.default_port()) == self.effective_port()
+    }
+}
+
+/// The host as a browser serializes it in `Host` and `Origin`: an IPv6
+/// literal in brackets and its shortest form, an IPv4 literal in dotted
+/// decimal, a name in lower case. `Err` says what is wrong.
+///
+/// Refused: a loopback name or address (the local checks already accept it,
+/// and a public origin there would make local reviews need its scheme),
+/// non-canonical IPv4 forms (`127.1`, `0x7f.0.0.1`: a browser rewrites them,
+/// so they would never match), non-ASCII names (a browser sends the punycode
+/// form), and names with an empty, overlong or hyphen-edged label.
+fn canonical_host(name: &str, bracketed: bool) -> Result<String, String> {
+    if bracketed {
+        let ip: std::net::Ipv6Addr = name
+            .parse()
+            .map_err(|_| "has no valid IPv6 address in its brackets".to_string())?;
+        if ip.is_loopback() || ip.is_unspecified() {
+            return Err("names a loopback address; the dashboard already answers to it".into());
+        }
+        return Ok(format!("[{ip}]"));
+    }
+    if !name.is_ascii() {
+        return Err("has a non-ASCII host name; use its punycode (`xn--…`) form".into());
+    }
+    let lower = name.to_ascii_lowercase();
+    let last = lower.rsplit('.').next().unwrap_or("");
+    if !last.is_empty() && last.chars().all(|c| c.is_ascii_digit() || c == 'x') {
+        // Looks like an IPv4 literal: only the dotted-decimal form matches.
+        let ip: std::net::Ipv4Addr = lower
+            .parse()
+            .map_err(|_| "has an IPv4 address that is not in dotted-decimal form".to_string())?;
+        if ip.is_loopback() || ip.is_unspecified() {
+            return Err("names a loopback address; the dashboard already answers to it".into());
+        }
+        return Ok(ip.to_string());
+    }
+    let labels_ok = !lower.is_empty()
+        && lower.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    if !labels_ok {
+        return Err("has no valid host name".into());
+    }
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return Err("names localhost; the dashboard already answers to it".into());
+    }
+    Ok(lower)
+}
+
+impl std::fmt::Display for PublicOrigin {
+    /// The serialized origin, exactly as a browser sends it in `Origin`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let scheme = if self.https { "https" } else { "http" };
+        match self.port {
+            Some(p) => write!(f, "{scheme}://{}:{p}", self.host),
+            None => write!(f, "{scheme}://{}", self.host),
+        }
+    }
+}
+
+impl std::str::FromStr for PublicOrigin {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        Self::parse(s)
+    }
+}
+
 /// Per-run secrets and the address they are valid for.
 #[derive(Clone)]
 pub struct Security {
     token: String,
     csrf: String,
     addr: SocketAddr,
+    public_origin: Option<PublicOrigin>,
 }
 
 impl std::fmt::Debug for Security {
@@ -65,6 +224,7 @@ impl std::fmt::Debug for Security {
         // Never print the secrets, not even into a debug log.
         f.debug_struct("Security")
             .field("addr", &self.addr)
+            .field("public_origin", &self.public_origin)
             .finish_non_exhaustive()
     }
 }
@@ -82,7 +242,23 @@ impl Security {
 
     /// Fixed secrets, for tests.
     pub fn with_secrets(addr: SocketAddr, token: String, csrf: String) -> Self {
-        Self { token, csrf, addr }
+        Self {
+            token,
+            csrf,
+            addr,
+            public_origin: None,
+        }
+    }
+
+    /// Also answer to `origin`, the address a reverse proxy serves the
+    /// dashboard at (see the module docs).
+    pub fn with_public_origin(mut self, origin: Option<PublicOrigin>) -> Self {
+        self.public_origin = origin;
+        self
+    }
+
+    pub fn public_origin(&self) -> Option<&PublicOrigin> {
+        self.public_origin.as_ref()
     }
 
     pub fn csrf(&self) -> &str {
@@ -100,9 +276,19 @@ impl Security {
         }
     }
 
-    /// `http://HOST:PORT/#token=…`, the URL that is printed and opened. The
-    /// token rides the fragment, which never reaches a server or a `Referer`.
+    /// `http://HOST:PORT/#token=…`, the URL that is printed and opened, or
+    /// `<public origin>/#token=…` when one is set. The token rides the
+    /// fragment, which never reaches a server or a `Referer`.
     pub fn launch_url(&self) -> String {
+        if let Some(origin) = &self.public_origin {
+            return format!("{origin}/#token={}", self.token);
+        }
+        self.local_url()
+    }
+
+    /// `http://HOST:PORT/#token=…` even when a public origin is set: what a
+    /// browser on this machine opens, which works without the proxy.
+    pub fn local_url(&self) -> String {
         format!(
             "http://{}:{}/#token={}",
             self.url_host(),
@@ -117,6 +303,9 @@ impl Security {
             Some(v) => v,
             None => return false,
         };
+        if self.names_public_origin(host) {
+            return true;
+        }
         let port_ok = match port {
             Some(p) => p == self.addr.port(),
             None => self.addr.port() == 80,
@@ -132,6 +321,30 @@ impl Security {
         };
         let bound = self.addr.ip();
         ip.is_loopback() || ip == bound || bound.is_unspecified()
+    }
+
+    /// Whether a `Host` header value names the public origin's host.
+    fn names_public_origin(&self, host: &str) -> bool {
+        let Some(origin) = &self.public_origin else {
+            return false;
+        };
+        split_host(host)
+            .is_some_and(|(name, port)| origin.matches_host(name, port, host.starts_with('[')))
+    }
+
+    /// Whether an `Origin` header value is this server's own for a request
+    /// that named `host`: the public origin exactly, or, when the request did
+    /// not name the public host, `http://<Host>` as in local use.
+    fn origin_allowed(&self, origin: &str, host: &str) -> bool {
+        if let Some(public) = &self.public_origin {
+            if origin == public.to_string() {
+                return true;
+            }
+            if self.names_public_origin(host) {
+                return false;
+            }
+        }
+        origin == format!("http://{host}")
     }
 
     fn token_matches(&self, candidate: &str) -> bool {
@@ -197,7 +410,8 @@ pub async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next)
             &path,
             StatusCode::FORBIDDEN,
             "host_not_allowed",
-            "This dashboard only answers to localhost. Open the URL `engramdb dashboard` printed.",
+            "This dashboard only answers to localhost and its public origin. Open the URL \
+             `engramdb dashboard` printed.",
         );
     };
 
@@ -225,7 +439,7 @@ pub async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next)
             .headers()
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|o| o == format!("http://{host}"));
+            .is_some_and(|o| sec.origin_allowed(o, &host));
         let csrf_ok = req
             .headers()
             .get(CSRF_HEADER)
@@ -335,6 +549,121 @@ mod unit {
         assert_eq!(sec("[::]:5").launch_url(), "http://[::1]:5/#token=t");
         assert_eq!(sec("[::1]:5").launch_url(), "http://[::1]:5/#token=t");
         assert_eq!(sec("10.1.2.3:5").launch_url(), "http://10.1.2.3:5/#token=t");
+    }
+
+    fn origin(s: &str) -> PublicOrigin {
+        PublicOrigin::parse(s).unwrap()
+    }
+
+    #[test]
+    fn public_origin_parses_to_the_browser_form() {
+        for (raw, want) in [
+            ("https://dash.example.com", "https://dash.example.com"),
+            ("https://dash.example.com/", "https://dash.example.com"),
+            ("HTTPS://Dash.Example.COM", "https://dash.example.com"),
+            ("https://dash.example.com:443", "https://dash.example.com"),
+            ("http://dash.example.com:80", "http://dash.example.com"),
+            (
+                "https://dash.example.com:8443",
+                "https://dash.example.com:8443",
+            ),
+            (
+                "http://box.tail1234.ts.net:7341",
+                "http://box.tail1234.ts.net:7341",
+            ),
+            ("https://[2001:DB8::1]:9000", "https://[2001:db8::1]:9000"),
+            ("  https://10.0.0.5  ", "https://10.0.0.5"),
+            ("https://[2001:DB8:0:0::1]", "https://[2001:db8::1]"),
+            ("https://[::ffff:1.2.3.4]", "https://[::ffff:1.2.3.4]"),
+            (
+                "https://xn--bcher-kva.example",
+                "https://xn--bcher-kva.example",
+            ),
+            ("https://dash.example.com:+443", "https://dash.example.com"),
+            ("https://dash.example.com:0443", "https://dash.example.com"),
+        ] {
+            assert_eq!(origin(raw).to_string(), want, "{raw}");
+        }
+        for bad in [
+            "",
+            "dash.example.com",
+            "ftp://dash.example.com",
+            "https://",
+            "https://dash.example.com/engramdb",
+            "https://dash.example.com/?a=1",
+            "https://dash.example.com#x",
+            "https://user@dash.example.com",
+            "https://dash.example.com:0",
+            "https://dash.example.com:99999",
+            "https://dash.example.com:abc",
+            "https://dash_example.com",
+            "https://[not-v6]:1",
+            "https://::1",
+            "https://[fe80::1%25eth0]",
+            "https://dash.example.com.",
+            "https://.",
+            "https://-",
+            "https://a..b",
+            "https://-foo.example",
+            "https://foo-.example",
+            "https://bücher.example",
+            "https://127.1",
+            "https://0x7f.0.0.1",
+            "https://2130706433",
+            "https://localhost",
+            "https://app.localhost",
+            "http://127.0.0.1:7341",
+            "https://[::1]",
+            "https://0.0.0.0",
+        ] {
+            assert!(PublicOrigin::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn host_allows_the_public_origin_with_its_port_or_the_default() {
+        let s = sec("127.0.0.1:7341").with_public_origin(Some(origin("https://dash.example.com")));
+        for ok in [
+            "dash.example.com",
+            "dash.example.com:443",
+            "DASH.example.com",
+            "127.0.0.1:7341",
+            "localhost:7341",
+        ] {
+            assert!(s.host_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "dash.example.com:80",
+            "dash.example.com:7341",
+            "other.example.com",
+            "dash.example.com.evil:443",
+            "evil.example:7341",
+        ] {
+            assert!(!s.host_allowed(bad), "{bad}");
+        }
+        let p = sec("127.0.0.1:7341").with_public_origin(Some(origin("http://box.ts.net:8080")));
+        assert!(p.host_allowed("box.ts.net:8080"));
+        assert!(!p.host_allowed("box.ts.net"));
+        assert!(!p.host_allowed("box.ts.net:80"));
+        let v6 = sec("127.0.0.1:7341").with_public_origin(Some(origin("https://[2001:db8::1]")));
+        assert!(v6.host_allowed("[2001:DB8::1]"));
+        assert!(v6.host_allowed("[2001:db8::1]:443"));
+        assert!(!v6.host_allowed("2001:db8::1"));
+        assert!(
+            v6.host_allowed("[2001:db8:0:0::1]"),
+            "compared as addresses"
+        );
+        let trailing =
+            sec("127.0.0.1:7341").with_public_origin(Some(origin("https://dash.example.com")));
+        assert!(!trailing.host_allowed("dash.example.com."));
+    }
+
+    #[test]
+    fn launch_url_starts_with_the_public_origin_when_set() {
+        let s = sec("127.0.0.1:7341")
+            .with_public_origin(Some(origin("https://dash.example.com:8443/")));
+        assert_eq!(s.launch_url(), "https://dash.example.com:8443/#token=t");
+        assert_eq!(s.local_url(), "http://127.0.0.1:7341/#token=t");
     }
 
     #[test]

@@ -79,3 +79,75 @@ fn json_output_is_one_line_with_the_fragment_url() {
         "started outside any project"
     );
 }
+
+#[test]
+fn a_public_origin_moves_the_sign_in_url_to_it() {
+    let home = TempDir::new().unwrap();
+    let mut child = engramdb(&home)
+        .args(["--dir", home.path().to_str().unwrap(), "--format", "json"])
+        .args(["dashboard", "--no-open", "--port", "0"])
+        .args(["--public-origin", "HTTPS://Dash.Example.com:443/"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    child.kill().ok();
+    child.wait().ok();
+    let v: serde_json::Value = serde_json::from_str(line.trim()).expect("one JSON line");
+    assert_eq!(v["public_origin"], "https://dash.example.com");
+    let url = v["url"].as_str().unwrap();
+    assert!(url.starts_with("https://dash.example.com/#token="), "{url}");
+    assert!(v["address"].as_str().unwrap().starts_with("127.0.0.1:"));
+}
+
+#[test]
+fn a_public_origin_with_a_path_exits_1_before_listening() {
+    let home = TempDir::new().unwrap();
+    let out = engramdb(&home)
+        .args(["--dir", home.path().to_str().unwrap()])
+        .args(["dashboard", "--no-open", "--port", "0"])
+        .args(["--public-origin", "https://dash.example.com/engramdb"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no path"), "{err}");
+    assert!(out.stdout.is_empty(), "nothing printed before the failure");
+}
+
+#[test]
+fn the_public_origin_comes_from_the_environment_and_the_flag_wins() {
+    let first_line = |extra: &[&str]| {
+        let home = TempDir::new().unwrap();
+        let mut child = engramdb(&home)
+            .env(
+                "ENGRAMDB_DASHBOARD_PUBLIC_ORIGIN",
+                "https://env.example.com",
+            )
+            .args(["--dir", home.path().to_str().unwrap(), "--format", "json"])
+            .args(["dashboard", "--no-open", "--port", "0"])
+            .args(extra)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        child.kill().ok();
+        child.wait().ok();
+        serde_json::from_str::<serde_json::Value>(line.trim()).expect("one JSON line")
+    };
+    let v = first_line(&[]);
+    assert_eq!(v["public_origin"], "https://env.example.com");
+    let v = first_line(&["--public-origin", "https://flag.example.com"]);
+    assert_eq!(v["public_origin"], "https://flag.example.com");
+}
