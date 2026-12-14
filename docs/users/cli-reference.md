@@ -842,9 +842,9 @@ A device replicates its memories with a server that runs
 | Command | What it does |
 |---------|--------------|
 | `remote attach <url>` | Checks that the server answers, writes `[remote] url` (and `headers_file`) to the global config, then runs the first sync. Every memory this device already has is pushed, and the server's memories are pulled. `--no-sync` writes the settings only. |
-| `remote detach` | Removes `[remote] url`. Sync stops; every memory stays on this device. |
+| `remote detach` | Removes `[remote] url` (`headers_file` stays). Sync stops; every memory stays on this device. While `ENGRAMDB_REMOTE_URL` is set, it still names the server; the command warns. |
 | `sync` | One push and pull with the server, in the foreground. Exits 1 when a store fails. |
-| `sync status` | Per store: local changes not sent yet, the last server sequence pulled, and when this device last pushed and pulled. Reads local files only. |
+| `sync status` | Per store: local changes not sent yet, the last server sequence pulled, and when this device last pushed and pulled. Reads the local op logs only; no network. |
 
 The stores a device replicates are the global store, every group in its
 registry, and every registered project whose store is on this machine. A
@@ -854,7 +854,9 @@ checkouts (the same git remote) is one store.
 To pass a proxy in front of the server (for example Cloudflare Access), put
 its headers in a file, one `Name: value` per line, with mode 0600, and give
 it with `--headers-file`. The values never appear on the command line, in a
-URL or in a log.
+URL or in a log. Use `https`: the client warns when the headers would go
+over plain `http` to another machine. The server URL cannot hold a user name
+or password, and the client follows no redirect.
 
 Memories pulled from the server get their vectors in the background, like an
 edit. `sync` waits up to two minutes for them before it exits.

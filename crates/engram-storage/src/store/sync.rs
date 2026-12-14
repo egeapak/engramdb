@@ -690,7 +690,10 @@ pub fn sync_options(project_id: &str, global: &engram_types::GlobalConfig) -> Op
     Some(OplogOptions {
         segment_bytes: sync.segment_bytes,
         keep_ops_days: sync.keep_ops_days,
-        keep_unacked_local: !server && global.remote.url.is_some(),
+        // Every device keeps its unsent ops, with or without a remote: a
+        // remote attached later must still find them (compaction would
+        // otherwise fold them into the snapshot, where nothing sends them).
+        keep_unacked_local: !server,
     })
 }
 

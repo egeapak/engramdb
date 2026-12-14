@@ -568,13 +568,17 @@ impl OpLog {
         }
         let ops = {
             let _g = self.lock()?;
+            // Decided under the lock: once the server acknowledged
+            // anything, an op stamped in the past could sort below the
+            // acknowledged mark and never be sent.
+            let stamping = self.cursors_inner()?.acked_local.is_none();
             let mut clock = self.load_clock_locked()?;
             let now = now_ms();
             let mut counters: HashMap<u64, u16> = HashMap::new();
             let mut ops = Vec::with_capacity(bodies.len());
             for (stamp, body) in bodies {
                 let hlc = match stamp {
-                    Some(ms) if ms < clock.last().physical_ms => {
+                    Some(ms) if stamping && ms < clock.last().physical_ms => {
                         let n = counters.entry(ms).or_insert(0);
                         let hlc = Hlc::new(ms, *n, self.device);
                         *n = n.saturating_add(1);
@@ -590,6 +594,18 @@ impl OpLog {
         };
         notify_local_append(&self.store);
         Ok(ops)
+    }
+
+    /// Take this store's sync lock (`sync.lock` beside the log) without
+    /// waiting: one push/pull cycle of a store at a time on this machine.
+    /// `None` when another cycle holds it. Released when the file drops.
+    pub fn try_sync_lock(&self) -> Result<Option<std::fs::File>> {
+        let file = state_file::open_lock_file(&self.dir.join("sync.lock"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
     }
 
     /// Whether this log keeps its unacknowledged local ops through
@@ -773,6 +789,37 @@ impl OpLog {
 
     fn write_cursors_locked(&self, c: &Cursors) -> Result<()> {
         state_file::write_state_json(&self.cursors_path(), &serde_json::to_string(c)?)
+    }
+
+    /// Acknowledge the ops of `pushed` that the server answered for: move
+    /// `acked_local` up through this device's unacknowledged ops, in HLC
+    /// order, as long as every op at each HLC was pushed. An op appended
+    /// after the push read its batch (another process's write, or one
+    /// stamped in the past) stops the mark below it, so it is sent next
+    /// time rather than skipped. Returns the new mark.
+    pub fn ack_pushed(&self, pushed: &std::collections::HashSet<OpId>) -> Result<Option<Hlc>> {
+        let _g = self.lock()?;
+        let unacked = self.unacked_local_inner()?;
+        let mut c = self.cursors_inner()?;
+        let mut mark = c.acked_local;
+        let mut i = 0;
+        while i < unacked.len() {
+            let hlc = unacked[i].hlc;
+            let mut j = i;
+            while j < unacked.len() && unacked[j].hlc == hlc {
+                j += 1;
+            }
+            if !unacked[i..j].iter().all(|op| pushed.contains(&op.id)) {
+                break;
+            }
+            mark = Some(hlc);
+            i = j;
+        }
+        if mark != c.acked_local {
+            c.acked_local = mark;
+            self.write_cursors_locked(&c)?;
+        }
+        Ok(mark)
     }
 
     /// Record that the server acknowledged every local op at or before

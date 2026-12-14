@@ -6,7 +6,7 @@
 //!    (`ops::sync_apply::scan_external`), so every local edit is in the log
 //!    before anything is sent or replaced.
 //! 2. **Push.** This device's unacknowledged ops (`OpLog::unacked_local`),
-//!    in HLC order, in batches of at most [`MAX_PUSH_OPS`]. After each
+//!    in HLC order, in batches of at most [`MAX_PUSH_OPS`] ops and about 4 MiB. After each
 //!    acknowledged batch the acknowledged mark moves to its newest op.
 //! 3. **Pull.** When the server's head or epoch differs from the cursor,
 //!    the ops after the cursor, page by page, applied
@@ -28,15 +28,43 @@ use crate::ops::ProviderCache;
 use crate::retrieval::RetrievalEngine;
 use crate::storage::oplog::OpLog;
 use crate::storage::{MemoryStore, OpenMode, RegistryBackend};
-use engram_types::sync::StoreKey;
+use engram_types::sync::{Op, OpId, StoreKey};
 use engram_types::sync_wire::{Hello, MAX_PUSH_OPS};
 use engram_types::GlobalConfig;
 use serde::Serialize;
+use std::collections::HashSet;
+use std::sync::Mutex;
 
 use super::client::{CallError, RemoteClient};
 
 /// Ops per pull request.
 const PULL_PAGE: usize = 1000;
+
+/// Bytes of serialized ops per push, well under the server's default body
+/// limit (`server.max_sync_body_bytes`, 16 MiB). A batch the server still
+/// refuses as too large is halved.
+const PUSH_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Split ops into push batches of at most [`MAX_PUSH_OPS`] ops and about
+/// [`PUSH_BATCH_BYTES`] bytes (an op larger than that goes alone).
+fn batches(ops: Vec<Op>) -> Vec<Vec<Op>> {
+    let mut out: Vec<Vec<Op>> = Vec::new();
+    let mut size = 0;
+    for op in ops {
+        let n = serde_json::to_vec(&op).map(|v| v.len()).unwrap_or(0);
+        let start_new = match out.last() {
+            None => true,
+            Some(b) => b.len() >= MAX_PUSH_OPS || size + n > PUSH_BATCH_BYTES,
+        };
+        if start_new {
+            out.push(Vec::new());
+            size = 0;
+        }
+        size += n;
+        out.last_mut().expect("just pushed").push(op);
+    }
+    out
+}
 
 /// What one cycle did to one store.
 #[derive(Debug, Clone, Serialize)]
@@ -92,6 +120,8 @@ pub struct DeviceSync {
     global: GlobalConfig,
     registry: Arc<dyn RegistryBackend>,
     cache: ProviderCache,
+    /// Stores this process already scanned in full.
+    full_scanned: Mutex<HashSet<StoreKey>>,
 }
 
 fn now_ms() -> u64 {
@@ -115,6 +145,7 @@ impl DeviceSync {
             global,
             registry,
             cache,
+            full_scanned: Mutex::new(HashSet::new()),
         }
     }
 
@@ -170,9 +201,29 @@ impl DeviceSync {
             return Ok(());
         };
         let log = sync.log().clone();
+        // One cycle of a store at a time on this machine (a foreground
+        // `sync` and the daemon's loop): two would race the cursor, and one
+        // could apply old-epoch pages after the other re-bootstrapped.
+        let l = log.clone();
+        let Some(_sync_lock) = tokio::task::spawn_blocking(move || l.try_sync_lock()).await??
+        else {
+            anyhow::bail!("another sync of this store is running");
+        };
         let engine = super::stores::engine_for(store.clone(), &self.cache).await;
 
-        let (scan, _embeds) = crate::ops::sync_apply::scan_external(&engine).await?;
+        // The first scan of a store in this process compares every file
+        // with the fold: an edit made while sync was off refreshed its index
+        // row but wrote no op, and the cheap scan would miss it.
+        let full = self
+            .full_scanned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
+        let (scan, _embeds) = if full {
+            crate::ops::sync_apply::scan_external_full(&engine).await?
+        } else {
+            crate::ops::sync_apply::scan_external(&engine).await?
+        };
         r.scanned = scan.changed.len();
         r.pushed += self.push_unacked(key, &log).await?;
 
@@ -181,13 +232,15 @@ impl DeviceSync {
             (Some(mine), Some(theirs)) => mine == theirs,
             // Never pulled: any epoch is fine.
             (None, _) => true,
-            // The server has no feed for the store (any more).
-            (Some(_), None) => cursors.pulled_seq.unwrap_or(0) == 0,
+            // The server names no feed for the store. That may be passing
+            // (its feed did not open): pull anyway, and a store the server
+            // really lost answers 410.
+            (Some(_), None) => true,
         };
         let mut after = cursors.pulled_seq.unwrap_or(0);
         if !same_epoch {
             after = self.rebootstrap(key, &store, &engine, &log, r).await?;
-        } else if head.is_some_and(|h| h == after) || (head.is_none() && after == 0) {
+        } else if head == Some(after) || (head.is_none() && after == 0) {
             log.update_cursors(|c| c.last_pull_ms = Some(now_ms()))?;
             return Ok(());
         }
@@ -207,12 +260,13 @@ impl DeviceSync {
                     continue;
                 }
             }
-            let ops: Vec<_> = page
-                .ops
-                .into_iter()
-                .map(|s| s.op)
-                .filter(|op| op.device() != log.device())
-                .collect();
+            if page.more && page.ops.is_empty() {
+                anyhow::bail!("the server said more ops follow {after} but sent none");
+            }
+            // This device's own ops are applied too: the fold dedupes by op
+            // id, and a restored data dir or a copied device id can leave
+            // ops with this device's id on the server that this log lacks.
+            let ops: Vec<_> = page.ops.into_iter().map(|s| s.op).collect();
             r.pulled += ops.len();
             if !ops.is_empty() {
                 let (outcome, _embeds) =
@@ -241,14 +295,23 @@ impl DeviceSync {
         let l = log.clone();
         let unacked = tokio::task::spawn_blocking(move || l.unacked_local()).await??;
         let mut pushed = 0;
-        for batch in unacked.chunks(MAX_PUSH_OPS) {
-            self.client.push(key, batch).await?;
-            let last = batch
-                .iter()
-                .map(|op| op.hlc)
-                .max()
-                .expect("a batch is not empty");
-            log.mark_acked(last)?;
+        let mut batches: std::collections::VecDeque<Vec<Op>> = batches(unacked).into();
+        while let Some(batch) = batches.pop_front() {
+            match self.client.push(key, &batch).await {
+                Ok(_) => {}
+                // Too large for the server's body limit: halve it.
+                Err(CallError::Server { status: 413, .. }) if batch.len() > 1 => {
+                    let mut first = batch;
+                    let second = first.split_off(first.len() / 2);
+                    batches.push_front(second);
+                    batches.push_front(first);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            let ids: HashSet<OpId> = batch.iter().map(|op| op.id).collect();
+            let l = log.clone();
+            tokio::task::spawn_blocking(move || l.ack_pushed(&ids)).await??;
             pushed += batch.len();
         }
         if pushed > 0 {
@@ -308,7 +371,7 @@ pub struct StoreStatus {
 }
 
 /// Every replicated store's sync state, read from the op logs only (no
-/// network, no store opened).
+/// network, no store opened, no log created).
 pub async fn status(
     registry: &dyn RegistryBackend,
     global: &GlobalConfig,
@@ -332,10 +395,18 @@ pub async fn status(
                     return s;
                 };
                 let mut read = || -> crate::storage::Result<()> {
+                    if crate::storage::store::sync::sync_options(&id, &global).is_none() {
+                        return Ok(());
+                    }
+                    s.enabled = true;
+                    // A store that never had a log has nothing to report, and
+                    // status creates nothing.
+                    if !crate::storage::oplog::oplog_dir(&key)?.is_dir() {
+                        return Ok(());
+                    }
                     let Some(sync) = crate::storage::store::sync::open_for(&id, &global)? else {
                         return Ok(());
                     };
-                    s.enabled = true;
                     let log = sync.log();
                     s.pending = log.unacked_local()?.len();
                     let c = log.cursors()?;
@@ -353,4 +424,37 @@ pub async fn status(
             .collect()
     })
     .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engram_types::sync::{DeviceId, Hlc, OpBody};
+
+    fn op(n: u64, bytes: usize) -> Op {
+        Op::new(
+            Hlc::new(1_700_000_000_000 + n, 0, DeviceId([1; 8])),
+            StoreKey::global(),
+            OpBody::Set {
+                mem: format!("m{n}"),
+                field: "content".into(),
+                val: serde_json::json!("x".repeat(bytes)),
+            },
+        )
+    }
+
+    #[test]
+    fn push_batches_are_capped_by_count_and_bytes() {
+        let small: Vec<Op> = (0..2500).map(|n| op(n, 10)).collect();
+        let sizes: Vec<usize> = batches(small).iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![1000, 1000, 500]);
+
+        let big: Vec<Op> = (0..5).map(|n| op(n, PUSH_BATCH_BYTES / 2)).collect();
+        let sizes: Vec<usize> = batches(big).iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![1, 1, 1, 1, 1]);
+
+        let huge = vec![op(0, PUSH_BATCH_BYTES * 2), op(1, 10)];
+        assert_eq!(batches(huge).len(), 2);
+        assert!(batches(Vec::new()).is_empty());
+    }
 }

@@ -949,54 +949,93 @@ enabled = false
     }
 }
 
-/// Set (or, with `None`, remove) one key of the global config file, keeping
-/// every other line, comment included. `value` is a TOML value as text
-/// (`"\"https://x\""`, `60`). The result must still parse as the global
-/// config, or nothing is written. Used by `remote attach` / `detach`.
+/// Set (or, with `None`, remove) one key of the global config file. See
+/// [`set_global_keys`].
 pub fn set_global_key(section: &str, key: &str, value: Option<&str>) -> Result<()> {
-    let path = crate::paths::global_config_path()?;
+    set_global_keys(section, &[(key, value)])
+}
+
+/// Set (or, with `None`, remove) keys of one section of the global config
+/// file in one write, keeping every other line, comment included. A value
+/// is TOML text (`"\"https://x\""`, `60`). The result must still parse and
+/// validate as the global config, or nothing is written. The file keeps its
+/// mode, a symlink is written through, and the new text replaces the old
+/// atomically (temp file, fsync, rename). Used by `remote attach` /
+/// `detach`. Declared: two concurrent edits of the file can lose one.
+pub fn set_global_keys(section: &str, keys: &[(&str, Option<&str>)]) -> Result<()> {
+    let invalid = |what: &str, e: &dyn std::fmt::Display, path: &Path| {
+        crate::error::StorageError::Validation(format!(
+            "{} {what} after setting [{section}] keys: {e}",
+            path.display()
+        ))
+    };
+    let link = crate::paths::global_config_path()?;
+    // Write through a symlink (a dotfiles checkout), not over it.
+    let path = std::fs::canonicalize(&link).unwrap_or(link);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.into()),
     };
-    let updated = edit_toml_key(&text, section, key, value);
-    let parsed: toml::Table = toml::from_str(&updated).map_err(|e| {
-        crate::error::StorageError::Validation(format!(
-            "{} would not parse after setting [{section}] {key}: {e}",
-            path.display()
-        ))
-    })?;
-    let config: GlobalConfig = parsed.try_into().map_err(|e: toml::de::Error| {
-        crate::error::StorageError::Validation(format!(
-            "{} would not load after setting [{section}] {key}: {e}",
-            path.display()
-        ))
-    })?;
-    config.validate().map_err(|e| {
-        crate::error::StorageError::Validation(format!(
-            "{} would be invalid after setting [{section}] {key}: {e}",
-            path.display()
-        ))
-    })?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let mut updated = text.clone();
+    for (key, value) in keys {
+        updated = edit_toml_key(&updated, section, key, *value)
+            .map_err(|e| invalid("cannot be edited", &e, &path))?;
     }
-    let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, updated)?;
-    std::fs::rename(&tmp, &path)?;
+    let parsed: toml::Table =
+        toml::from_str(&updated).map_err(|e| invalid("would not parse", &e, &path))?;
+    let config: GlobalConfig = parsed
+        .try_into()
+        .map_err(|e: toml::de::Error| invalid("would not load", &e, &path))?;
+    config
+        .validate()
+        .map_err(|e| invalid("would be invalid", &e, &path))?;
+    let dir = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    std::io::Write::write_all(&mut tmp, updated.as_bytes())?;
+    if let Ok(meta) = std::fs::metadata(&path) {
+        std::fs::set_permissions(tmp.path(), meta.permissions())?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(&path).map_err(|e| e.error)?;
+    if let Ok(d) = std::fs::File::open(&dir) {
+        let _ = d.sync_all();
+    }
     Ok(())
 }
 
-/// The text edit behind [`set_global_key`].
-pub(crate) fn edit_toml_key(text: &str, section: &str, key: &str, value: Option<&str>) -> String {
+/// Whether a line is the header `[section]` (spaces inside the brackets
+/// and a trailing comment allowed).
+fn is_header(line: &str, section: &str) -> bool {
+    let code = line.split('#').next().unwrap_or("").trim();
+    code.strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .is_some_and(|inner| !inner.starts_with('[') && inner.trim() == section)
+}
+
+/// The text edit behind [`set_global_keys`]. Errors on a value that spans
+/// lines (a multi-line string), which a line edit would cut in half.
+pub(crate) fn edit_toml_key(
+    text: &str,
+    section: &str,
+    key: &str,
+    value: Option<&str>,
+) -> std::result::Result<String, String> {
     let header = format!("[{section}]");
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let start = lines.iter().position(|l| l.trim() == header);
+    let start = lines.iter().position(|l| is_header(l, section));
     let is_key = |l: &str| {
         let t = l.trim_start();
-        t.strip_prefix(key)
-            .is_some_and(|rest| rest.trim_start().starts_with('='))
+        let t = t
+            .strip_prefix('"')
+            .and_then(|r| r.strip_prefix(key))
+            .and_then(|r| r.strip_prefix('"'))
+            .or_else(|| t.strip_prefix(key));
+        t.is_some_and(|rest| rest.trim_start().starts_with('='))
     };
     match start {
         Some(h) => {
@@ -1004,7 +1043,14 @@ pub(crate) fn edit_toml_key(text: &str, section: &str, key: &str, value: Option<
                 .iter()
                 .position(|l| l.trim_start().starts_with('['))
                 .map_or(lines.len(), |i| h + 1 + i);
-            match (lines[h + 1..end].iter().position(|l| is_key(l)), value) {
+            let found = lines[h + 1..end].iter().position(|l| is_key(l));
+            if let Some(i) = found {
+                let line = &lines[h + 1 + i];
+                if line.contains("\"\"\"") || line.contains("'''") {
+                    return Err(format!("[{section}] {key} spans lines; edit it by hand"));
+                }
+            }
+            match (found, value) {
                 (Some(i), Some(v)) => lines[h + 1 + i] = format!("{key} = {v}"),
                 (Some(i), None) => {
                     lines.remove(h + 1 + i);
@@ -1025,7 +1071,7 @@ pub(crate) fn edit_toml_key(text: &str, section: &str, key: &str, value: Option<
     }
     let mut out = lines.join("\n");
     out.push('\n');
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1035,14 +1081,14 @@ mod edit_tests {
     #[test]
     fn a_key_is_set_replaced_and_removed_keeping_comments() {
         let start = "# mine\n[daemon]\nidle_timeout_secs = 600\n";
-        let set = edit_toml_key(start, "remote", "url", Some("\"https://a\""));
+        let set = edit_toml_key(start, "remote", "url", Some("\"https://a\"")).unwrap();
         assert_eq!(
             set,
             "# mine\n[daemon]\nidle_timeout_secs = 600\n\n[remote]\nurl = \"https://a\"\n"
         );
-        let replaced = edit_toml_key(&set, "remote", "url", Some("\"https://b\""));
+        let replaced = edit_toml_key(&set, "remote", "url", Some("\"https://b\"")).unwrap();
         assert!(replaced.contains("url = \"https://b\"") && !replaced.contains("https://a"));
-        let removed = edit_toml_key(&replaced, "remote", "url", None);
+        let removed = edit_toml_key(&replaced, "remote", "url", None).unwrap();
         assert!(!removed.contains("url ="));
         assert!(removed.starts_with("# mine\n[daemon]\nidle_timeout_secs = 600\n"));
         // A key of the same prefix in another section is left alone.
@@ -1051,7 +1097,21 @@ mod edit_tests {
             "remote",
             "url",
             Some("3"),
-        );
+        )
+        .unwrap();
         assert_eq!(other, "[x]\nurl = 1\n[remote]\nurl = 3\nurl_x = 2\n");
+        // A spaced header with a comment, a quoted key, and a subtable.
+        let spaced = edit_toml_key(
+            "[ remote ] # mine\n\"url\" = 1\n[remote.x]\nurl = 2\n",
+            "remote",
+            "url",
+            Some("3"),
+        )
+        .unwrap();
+        assert_eq!(spaced, "[ remote ] # mine\nurl = 3\n[remote.x]\nurl = 2\n");
+        // A multi-line value is refused, not cut.
+        assert!(
+            edit_toml_key("[remote]\nurl = \"\"\"\nx\n\"\"\"\n", "remote", "url", None).is_err()
+        );
     }
 }

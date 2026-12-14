@@ -121,11 +121,35 @@ impl RemoteClient {
     /// prefix the proxy adds included).
     pub fn new(url: &str, headers: HeaderMap, timeout: Duration) -> anyhow::Result<Self> {
         let base = url.trim_end_matches('/').to_string();
-        if !(base.starts_with("http://") || base.starts_with("https://")) {
-            anyhow::bail!("the server URL must start with http:// or https://, got {base}");
+        let Some(rest) = base
+            .strip_prefix("https://")
+            .or_else(|| base.strip_prefix("http://"))
+        else {
+            anyhow::bail!("the server URL must start with http:// or https://");
+        };
+        let authority = rest.split('/').next().unwrap_or_default();
+        if authority.contains('@') {
+            // Credentials in a URL end up in reports and logs: they go in
+            // the headers file.
+            anyhow::bail!(
+                "the server URL must not hold a user name or password; put credentials in \
+                 [remote] headers_file"
+            );
+        }
+        if base.starts_with("http://") && !headers.is_empty() {
+            let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
+            let loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+            if !loopback {
+                tracing::warn!(
+                    "sync: the headers file's values are sent over plain http to {host}; use https"
+                );
+            }
         }
         let http = reqwest::Client::builder()
             .default_headers(headers)
+            // The headers file holds proxy credentials, which reqwest
+            // would send on to whatever host a redirect names.
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .user_agent(concat!("engramdb/", env!("CARGO_PKG_VERSION")))
             .build()?;
@@ -263,5 +287,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.url(), "https://m.example");
+        assert!(RemoteClient::new(
+            "https://me:pw@m.example",
+            HeaderMap::new(),
+            Duration::from_secs(1)
+        )
+        .is_err());
     }
 }

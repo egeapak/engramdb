@@ -357,4 +357,14 @@ fn two_devices_converge_through_the_server_and_a_lost_cursor_rebootstraps() {
         summary_of(&a, &repo_a, &third).as_deref(),
         Some("Written after attaching")
     );
+
+    // An edit made while detached writes no op; attaching again still
+    // sends it (the first scan of a sync run compares every file).
+    a.run(&repo_a, &["update", &third, "-s", "Edited while detached"]);
+    a.json(&repo_a, &["remote", "attach", &server.url]);
+    b.json(&repo_b, &["sync"]);
+    assert_eq!(
+        summary_of(&b, &repo_b, &third).as_deref(),
+        Some("Edited while detached")
+    );
 }

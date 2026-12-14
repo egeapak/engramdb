@@ -321,14 +321,31 @@ lost cursor and `remote detach`).
   skipped.
 - **One cycle** (`engramdb sync`, and `remote attach` after writing the
   settings): `hello` (records the device, answers every head and epoch),
-  then per store: the external-change scan (`ops::sync_apply::scan_external`,
-  so an edit made outside engramdb is an op and has vectors); push every
-  unacknowledged local op in HLC order, in batches of 1,000, moving
-  `acked_local` to each batch's newest op once the server answers; pull when
-  the head or epoch differs from the cursor, page by page, each page applied
-  (`apply_remote`) before `pulled_seq` moves, so a crash re-applies a page
-  (harmless) and never skips one. The device's own ops are filtered out of a
-  page. A store that fails is reported, and the next store goes on.
+  then per store, under the store's `sync.lock` (`OpLog::try_sync_lock`;
+  held by another cycle → the store fails this time, so two cycles never
+  race a cursor):
+  - the external-change scan. The first scan of a store in a process is
+    `scan_external_full`, which also diffs every file whose index row is
+    current against the fold: an edit made while sync was off (detached, or
+    by a process that opened the store before `attach`) refreshed its row
+    but wrote no op, and the cheap scan would miss it.
+  - push every unacknowledged local op in HLC order, in batches of at most
+    1,000 ops and about 4 MiB (a batch the server refuses with 413 is
+    halved). After each answered batch, `OpLog::ack_pushed` moves
+    `acked_local` through the unacknowledged ops **by id**: it stops below
+    the first HLC that has an op the batch did not hold (another process's
+    write, or one stamped in the past, appended meanwhile), so such an op is
+    sent next time, never skipped. The server's feeding of its own writes
+    uses the same call.
+  - pull when the head differs from the cursor (or the server names no feed
+    for a store the device pulled from: a passing failure; a real loss
+    answers 410), page by page, each page applied (`apply_remote`) before
+    `pulled_seq` moves, so a crash re-applies a page (harmless) and never
+    skips one. The device's own ops are applied too (the fold dedupes them),
+    because a restored data dir or a copied device id can leave ops with
+    this device's id on the server that its log lacks. A page that says
+    `more` with no ops is an error, not a loop.
+  A store that fails is reported, and the next store goes on.
 - **Cursors** (`cursors.json` in the store's log): `acked_local`,
   `pulled_seq`, and now `pulled_epoch`, `last_push_ms`, `last_pull_ms`
   (`OpLog::update_cursors`). `sync status` reads them and counts
@@ -340,15 +357,29 @@ lost cursor and `remote detach`).
   snapshot's sequence and epoch; the unacknowledged ops are pushed again. A
   second 410 in one cycle is an error, not a loop.
 - **First sync of an existing store.** Before the device was ever
-  acknowledged (`acked_local` unset), a memory the fold does not know is
-  recorded with HLCs stamped at its `updated_at` (`append_local_stamped`),
-  so an old copy does not win over a newer edit on another device.
-- **Settings writes.** `remote attach` / `detach` edit one key of the
-  global config at a time (`storage::config::set_global_key`), keeping every
-  other line and comment, and refuse an edit whose result would not load.
+  acknowledged (`acked_local` unset, checked under the log's lock), a memory
+  the fold does not know is recorded with HLCs stamped at its `updated_at`
+  (`append_local_stamped`), so an old copy does not win over a newer edit on
+  another device.
+- **Every device keeps its unsent ops** through compaction
+  (`keep_unacked_local` is on for every non-server log, remote or not), so a
+  remote attached later still finds them.
+- **Declared:** a re-bootstrap keeps only ops the server never acknowledged.
+  An edit the server acknowledged and then lost (restored from an older
+  backup) is reverted on the device to the server's state.
+- **Settings writes.** `remote attach` / `detach` edit keys of the global
+  config (`storage::config::set_global_keys`), keeping every other line and
+  comment, and refuse an edit whose result would not load.
 - **Headers.** `[remote] headers_file` holds a proxy's headers; it must be
   the user's and mode 0600. Values are marked sensitive, so they are not
-  printed in debug output.
+  printed in debug output. The client follows no redirect (it would carry
+  the headers to the redirect's host), refuses a URL with a user name or
+  password, and warns when headers go over plain `http` to a host that is
+  not loopback.
+- **Settings writes** (`set_global_keys`): one write per command, through a
+  symlink, keeping the file's mode, temp + fsync + rename. A multi-line
+  value is refused rather than cut. Declared: two concurrent edits can lose
+  one.
 - Declared: the embeds a pull starts run in the background; `engramdb sync`
   waits up to 120 s for them, then warns how many are still running.
 
@@ -502,7 +533,7 @@ and the fold is idempotent, so the extra copy never changes the state.
   already holds those events in its own tables.
 - The new snapshot (next generation) is renamed into place before any
   segment or older snapshot is deleted.
-- **On a device that pushes to a server** (`keep_unacked_local`), its own
+- **On a device** (`keep_unacked_local`, every log but the server's), its own
   memory ops after `cursors.json`'s `acked_local` are first copied into
   carry segments (tag `carry-…`, split at `segment_bytes` so none outgrows the
   read cap). Without this, compaction would fold away the unsent ops that a

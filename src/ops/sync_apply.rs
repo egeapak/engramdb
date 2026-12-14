@@ -41,3 +41,14 @@ pub async fn scan_external(
     let embeds = engine.spawn_embed_applied(report.changed.clone());
     Ok((report, embeds))
 }
+
+/// [`scan_external`] comparing every file with the fold
+/// (`MemoryStore::scan_external_full`): the device sync's first scan of a
+/// store in a process, which catches edits made while sync was off.
+pub async fn scan_external_full(
+    engine: &RetrievalEngine,
+) -> anyhow::Result<(ScanReport, Option<tokio::task::JoinHandle<()>>)> {
+    let report = engine.store().scan_external_full().await?;
+    let embeds = engine.spawn_embed_applied(report.changed.clone());
+    Ok((report, embeds))
+}

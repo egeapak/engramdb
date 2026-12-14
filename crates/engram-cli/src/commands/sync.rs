@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::app::{RemoteCommand, SyncCommand};
 use crate::output::{outln, OutputFormatter};
 use anyhow::{Context, Result};
-use engramdb::storage::config::{load_global_config_or_default, set_global_key};
+use engramdb::storage::config::{load_global_config_or_default, set_global_key, set_global_keys};
 use engramdb::storage::{FileRegistry, RegistryBackend};
 use engramdb::sync::client::RemoteClient;
 use engramdb::sync::device::{CycleReport, DeviceSync};
@@ -41,15 +41,18 @@ pub async fn run_remote(command: RemoteCommand, formatter: &OutputFormatter) -> 
             let heads = client.heads().await.with_context(|| {
                 format!("{} did not answer as an engramdb server", client.url())
             })?;
-            if let Some(h) = &headers_file {
-                let abs = std::path::absolute(h)?;
-                set_global_key(
-                    "remote",
-                    "headers_file",
-                    Some(&toml_string(&abs.to_string_lossy())),
-                )?;
+            // One write, so a failure leaves the file as it was.
+            let url_value = toml_string(client.url());
+            let headers_value = match &headers_file {
+                Some(h) => Some(toml_string(&std::path::absolute(h)?.to_string_lossy())),
+                None => None,
+            };
+            let mut keys: Vec<(&str, Option<&str>)> = vec![("url", Some(url_value.as_str()))];
+            if let Some(v) = &headers_value {
+                keys.push(("headers_file", Some(v.as_str())));
             }
-            set_global_key("remote", "url", Some(&toml_string(client.url())))?;
+            set_global_keys("remote", &keys)?;
+            warn_env_url(formatter);
             if !formatter.is_json() {
                 formatter.print_success(&format!(
                     "Attached to {} ({} store(s) there)",
@@ -69,11 +72,12 @@ pub async fn run_remote(command: RemoteCommand, formatter: &OutputFormatter) -> 
                 }
                 return Ok(());
             }
-            run_cycle(formatter).await
+            run_cycle(formatter, Some(client.url().to_string())).await
         }
         RemoteCommand::Detach => {
             let had = load_global_config_or_default().await.remote.url;
             set_global_key("remote", "url", None)?;
+            warn_env_url(formatter);
             if formatter.is_json() {
                 outln!(formatter, "{}", serde_json::json!({ "detached": had }));
             } else {
@@ -92,7 +96,7 @@ pub async fn run_remote(command: RemoteCommand, formatter: &OutputFormatter) -> 
 /// Run `engramdb sync` (one cycle) or `engramdb sync status`.
 pub async fn run_sync(command: Option<SyncCommand>, formatter: &OutputFormatter) -> Result<()> {
     match command {
-        None => run_cycle(formatter).await,
+        None => run_cycle(formatter, None).await,
         Some(SyncCommand::Status) => {
             let global = load_global_config_or_default().await;
             let stores = engramdb::sync::device::status(registry()?.as_ref(), &global).await?;
@@ -144,7 +148,17 @@ pub async fn run_sync(command: Option<SyncCommand>, formatter: &OutputFormatter)
     }
 }
 
-async fn run_cycle(formatter: &OutputFormatter) -> Result<()> {
+/// `ENGRAMDB_REMOTE_URL` wins over the file, so an edit of the file does
+/// not change which server is used while it is set.
+fn warn_env_url(formatter: &OutputFormatter) {
+    if std::env::var_os("ENGRAMDB_REMOTE_URL").is_some_and(|v| !v.is_empty()) {
+        formatter.print_warning(
+            "ENGRAMDB_REMOTE_URL is set: it still decides the server until you unset it",
+        );
+    }
+}
+
+async fn run_cycle(formatter: &OutputFormatter, attached: Option<String>) -> Result<()> {
     let global = load_global_config_or_default().await;
     let client = RemoteClient::from_config(&global.remote)?;
     let sync = DeviceSync::new(
@@ -157,14 +171,19 @@ async fn run_cycle(formatter: &OutputFormatter) -> Result<()> {
     // Wait for the embeds the applies started, so the process does not
     // exit with memories that have no vectors.
     let left = engramdb::retrieval::drain_ingests(std::time::Duration::from_secs(120)).await;
-    print_report(&report, left, formatter);
+    print_report(&report, left, attached.as_deref(), formatter);
     if report.failed() {
         anyhow::bail!("some stores did not sync");
     }
     Ok(())
 }
 
-fn print_report(report: &CycleReport, embeds_left: usize, formatter: &OutputFormatter) {
+fn print_report(
+    report: &CycleReport,
+    embeds_left: usize,
+    attached: Option<&str>,
+    formatter: &OutputFormatter,
+) {
     if formatter.is_json() {
         outln!(
             formatter,
@@ -174,6 +193,7 @@ fn print_report(report: &CycleReport, embeds_left: usize, formatter: &OutputForm
                 "server_version": report.server_version,
                 "stores": report.stores,
                 "embeds_left": embeds_left,
+                "attached": attached,
             })
         );
         return;
