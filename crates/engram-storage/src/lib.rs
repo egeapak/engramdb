@@ -23,6 +23,7 @@ pub mod oplog;
 pub mod paths;
 pub mod project_id;
 pub mod registry;
+pub mod registry_sync;
 pub mod sql;
 pub mod staleness;
 mod state_file;

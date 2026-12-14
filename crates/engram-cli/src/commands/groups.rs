@@ -128,6 +128,7 @@ pub async fn run_groups(
             // never-created group would otherwise leave a dangling id).
             registry.create_group(&name).await?;
             registry.subscribe(&project_id, &gid).await?;
+            engramdb::storage::registry_sync::record_subscription(&project_id, &name, true).await;
             formatter.print_success(&format!(
                 "Subscribed project '{project_id}' to group '{name}' (id: {gid})."
             ));
@@ -171,6 +172,7 @@ pub async fn run_groups(
             }
 
             registry.unsubscribe(&project_id, &gid).await?;
+            engramdb::storage::registry_sync::record_subscription(&project_id, &name, false).await;
             formatter.print_success(&format!(
                 "Unsubscribed project '{project_id}' from group '{name}' (id: {gid})."
             ));

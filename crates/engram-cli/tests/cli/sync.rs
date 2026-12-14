@@ -450,6 +450,49 @@ fn two_devices_converge_through_the_server_and_a_lost_cursor_rebootstraps() {
     a.json(&repo_a, &["sync"]);
     assert!(!on_server.exists(), "the server kept a removed copy");
 
+    // Registry facts: a subscription made on A reaches B's registry, and
+    // the server learns the project's name for name resolution.
+    let registry_of = |m: &Machine| -> serde_json::Value {
+        let path = m.registry.path().join("registry.json");
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let project_key = report_project_key(&a.json(&repo_a, &["sync"]));
+    let pid = project_key.strip_prefix("p:").unwrap().to_string();
+    let subscribed = |m: &Machine| {
+        registry_of(m)["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["project_id"] == serde_json::json!(pid))
+            .any(|e| e["subscriptions"].as_array().is_some_and(|s| !s.is_empty()))
+    };
+    a.run(&repo_a, &["groups", "subscribe", "team", "--yes"]);
+    a.json(&repo_a, &["sync"]);
+    b.json(&repo_b, &["sync"]);
+    assert!(subscribed(&b), "{}", registry_of(&b));
+    assert!(
+        registry_of(&b)["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["name"] == serde_json::json!("team")),
+        "{}",
+        registry_of(&b)
+    );
+    assert!(
+        subscribed(&server._machine),
+        "{}",
+        registry_of(&server._machine)
+    );
+    assert_eq!(
+        registry_of(&server._machine)["labels"][&pid],
+        serde_json::json!("repo")
+    );
+    a.run(&repo_a, &["groups", "unsubscribe", "team", "--yes"]);
+    a.json(&repo_a, &["sync"]);
+    b.json(&repo_b, &["sync"]);
+    assert!(!subscribed(&b), "{}", registry_of(&b));
+
     // Both devices hold what the server holds, also right after a write
     // (the verify's own push must not read as the server moving).
     add(&a, &repo_a, "Written just before verifying");

@@ -480,6 +480,13 @@ impl SyncHub {
     /// Apply received ops to the store's files and index, and start the
     /// embeds of what changed (no proposals, challenges or usage events).
     async fn apply(&self, key: &StoreKey, ops: &[Op]) -> Result<(), SyncFailure> {
+        // A project new to this server is registered by the open below; the
+        // registry facts already received for it (its subscriptions) are
+        // imported then.
+        let is_new = engramdb::sync::stores::target_for(key, self.state.registry().as_ref())
+            .await
+            .map_err(SyncFailure::internal)?
+            .is_none();
         let store = engramdb::sync::stores::open_or_create(key, self.state.registry().as_ref())
             .await
             .map_err(SyncFailure::internal)?;
@@ -499,6 +506,14 @@ impl SyncHub {
         }
         // Copies whose blob was uploaded become the server's own copies.
         engramdb::sync::blobs::materialize_from_blobs(&store, ops).await;
+        // Registry facts (§7.6) ride the global store's log.
+        if *key == StoreKey::global() || is_new {
+            if let Err(e) =
+                engramdb::storage::registry_sync::import(self.state.registry().as_ref()).await
+            {
+                tracing::warn!("sync: registry facts not applied ({e})");
+            }
+        }
         Ok(())
     }
 

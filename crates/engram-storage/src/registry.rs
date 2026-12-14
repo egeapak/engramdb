@@ -60,6 +60,12 @@ pub struct Registry {
     /// Roster of named group stores known on this machine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<GroupEntry>,
+    /// Project names learned from other devices (`registry_sync`): project
+    /// id → the directory name of a checkout elsewhere. Lets a hosted
+    /// project (no checkout here) be named on the network server. An older
+    /// binary drops this on its next save; the next sync writes it again.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 /// Trait for registry persistence backends.

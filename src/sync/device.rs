@@ -180,6 +180,7 @@ impl DeviceSync {
             server_version: hello.server_version.clone(),
             stores: Vec::new(),
         };
+        let global_key = keys.contains(&StoreKey::global());
         for key in keys {
             let head = hello.heads.get(&key).copied();
             let epoch = hello.epochs.get(&key).cloned();
@@ -188,6 +189,25 @@ impl DeviceSync {
                 r.error = Some(format!("{e:#}"));
             }
             report.stores.push(r);
+        }
+        // Registry facts (§7.6) ride the global store's log. Local facts the
+        // fold has no record for are recorded only after the global store
+        // was pulled in this cycle, so a device that joins late cannot undo
+        // a newer record with a stale fact (the next push carries them), and
+        // then the registry follows the fold.
+        let global_ok = report
+            .stores
+            .iter()
+            .any(|r| r.store == StoreKey::global() && r.error.is_none());
+        if global_key && global_ok {
+            if let Err(e) =
+                crate::storage::registry_sync::export_missing(self.registry.as_ref()).await
+            {
+                tracing::warn!("sync: registry facts not recorded ({e})");
+            }
+            if let Err(e) = crate::storage::registry_sync::import(self.registry.as_ref()).await {
+                tracing::warn!("sync: registry facts not applied ({e})");
+            }
         }
         Ok(report)
     }
