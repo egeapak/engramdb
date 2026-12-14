@@ -454,6 +454,61 @@ Code: `src/sync/agent.rs` (`spawn_sync_loop`, `install_hint_collector`,
   (`storage::config::set_sync_flags`) before anything reads the config, so
   the stores the command opens and the sync it runs read the same values.
 
+## Records: the harvest ledger (Phase 3.4)
+
+Code: `OpBody::Record` (`engram-types/src/sync.rs`), `RecordState`
+(`oplog/state.rs`), `harvest_state::{replicate, append_replicated}`, the
+ledger step of `MemoryStore::{apply_remote, rebootstrap_remote}`
+(`store/apply.rs`). Test: the ledger step of the two-device e2e test.
+
+- **The op.** Non-memory data replicates as `Record` ops (`op` = the record
+  kind: `ledger`, and later `summary`, `transcript`, `registry`), with a
+  `key` (a session id), `at` (the record's own clock reading: a ledger line's
+  `hlc`), `fields` (a patch: absent = unchanged, `null` = cleared) and
+  `remove`. They are in the memory family and fold into
+  `StoreState::records`: per field, last writer wins by `at` (equal `at`:
+  `cmp_values`), and a removal clears every field at or before it. That is
+  the ledger's own fold rule, and it is order-free, so compaction keeps
+  records in the snapshot: a device that re-bootstraps or joins after
+  `keep_ops_days` still gets every entry. Declared: an older binary's
+  compaction drops `records` from its snapshot. A snapshot an older binary
+  wrote that still carries `ledger` ops as an unknown kind is folded into
+  `records` when it is read (`StoreState::absorb_carried_records`), so it
+  reads as if this binary had seen the ops.
+- **What replicates of a ledger line:** `decision`, `memory_ids`,
+  `memories_created`, `note`, and a removal. `stage`, `archive` and
+  `index_failed_at` describe this machine's transcript copy and index and
+  stay local; a line with only those makes no op.
+- **Production.** Every local ledger append (`append`, and an adoption)
+  records its lines in the root project's op log when sync is on for the
+  project and `[sync] ledger` is set. Best-effort, like the append itself
+  (the SessionEnd hook must not fail): a refused op is warned and the line
+  stays on this device. Sync off is decided before the project id is
+  computed.
+- **Apply.** Received ledger patches from other devices are appended to the
+  project's ledger as lines with their HLC (`append_replicated`, no ops, no
+  echo); a re-bootstrap writes every ledger record of the new fold again,
+  one line per clock reading, so fields one line wrote together (such as
+  `memory_ids` and `memories_created`) stay together. The ledger's fold
+  makes both idempotent. Only project stores have a ledger, and
+  `[sync] ledger` off on the receiving device skips this step too.
+- **A received removal keeps a local copy.** When this device has a
+  transcript copy for the session, the removal is written as the reset
+  `clear_harvested` writes (decision `unreviewed`, no memories, no note), so
+  the copy's entry stays and the copy is still reachable. The two ledgers
+  then differ on that session: removed on one device, unreviewed here.
+- **Declared gaps.**
+  - Ledger lines written before sync was turned on are not sent: only a
+    line written after that replicates, and it sends only the fields it
+    writes.
+  - A re-bootstrap does not send local entries the server lacks; it only
+    writes the server's entries here.
+  - A re-bootstrap appends every record of the fold again, so the ledger
+    grows by one line per received field group until compaction.
+  - Adopting a sub-project's ledger records its lines again, including lines
+    that arrived from another device. The fold makes this harmless; it costs
+    ops.
+
 ## Clock
 
 An `Hlc` is `(physical_ms, counter, device)`, ordered as a tuple. Its text

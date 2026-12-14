@@ -368,7 +368,7 @@ impl MemoryState {
                     self.challenges.entry(c.clone()).or_default().clear();
                 }
             }
-            OpBody::Delete { .. } | OpBody::Unknown { .. } => {}
+            OpBody::Delete { .. } | OpBody::Record { .. } | OpBody::Unknown { .. } => {}
         }
     }
 
@@ -411,6 +411,7 @@ impl MemoryState {
 /// The folded state of one store. Equal states mean equal stores: this is
 /// the value the convergence tests compare.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(from = "StoreStateWire")]
 pub struct StoreState {
     /// Memories that are not deleted (including ones with no `create` yet).
     #[serde(default)]
@@ -426,13 +427,179 @@ pub struct StoreState {
     /// compaction does not delete them.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub raw: BTreeSet<String>,
+    /// Non-memory records (§7: harvest ledger, summaries, transcripts,
+    /// registry facts), by record kind, then key. Declared: an older binary
+    /// that compacts a log drops this key from its snapshot.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub records: BTreeMap<String, BTreeMap<String, RecordState>>,
+}
+
+/// [`StoreState`] as read from a snapshot, before
+/// [`StoreState::absorb_carried_records`].
+#[derive(Deserialize)]
+struct StoreStateWire {
+    #[serde(default)]
+    memories: BTreeMap<String, MemoryState>,
+    #[serde(default)]
+    deleted: BTreeMap<String, Hlc>,
+    #[serde(default, with = "carried_ops")]
+    carried: BTreeMap<OpId, Op>,
+    #[serde(default)]
+    raw: BTreeSet<String>,
+    #[serde(default)]
+    records: BTreeMap<String, BTreeMap<String, RecordState>>,
+}
+
+impl From<StoreStateWire> for StoreState {
+    fn from(w: StoreStateWire) -> Self {
+        let mut s = StoreState {
+            memories: w.memories,
+            deleted: w.deleted,
+            carried: w.carried,
+            raw: w.raw,
+            records: w.records,
+        };
+        s.absorb_carried_records();
+        s
+    }
+}
+
+/// One value of a record field and the clock reading that wrote it.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct RecordField {
+    pub at: Hlc,
+    pub val: Value,
+}
+
+/// The folded state of one record: each field last writer wins by `at`,
+/// and a removal clears every field written at or before it. Order-free:
+/// the removal mark only grows, and a field at or below it can never win
+/// again, so dropping it at once or later gives the same state.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct RecordState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<Hlc>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, RecordField>,
+}
+
+impl RecordState {
+    /// Fold one patch in.
+    pub fn apply(&mut self, at: Hlc, fields: &Map<String, Value>, remove: bool) {
+        if remove && self.removed.is_none_or(|r| at > r) {
+            self.removed = Some(at);
+        }
+        for (name, val) in fields {
+            self.put(
+                name,
+                &RecordField {
+                    at,
+                    val: val.clone(),
+                },
+            );
+        }
+        self.prune();
+    }
+
+    fn put(&mut self, name: &str, f: &RecordField) {
+        if self.removed.is_some_and(|r| f.at <= r) {
+            return;
+        }
+        match self.fields.get_mut(name) {
+            None => {
+                self.fields.insert(name.to_string(), f.clone());
+            }
+            Some(cur) => {
+                let wins = match f.at.cmp(&cur.at) {
+                    Ordering::Greater => true,
+                    Ordering::Less => false,
+                    Ordering::Equal => cmp_values(&f.val, &cur.val) == Ordering::Greater,
+                };
+                if wins {
+                    *cur = f.clone();
+                }
+            }
+        }
+    }
+
+    fn prune(&mut self) {
+        if let Some(r) = self.removed {
+            self.fields.retain(|_, f| f.at > r);
+        }
+    }
+
+    /// Join another record's state into this one.
+    pub fn merge(&mut self, other: &RecordState) {
+        if let Some(r) = other.removed {
+            if self.removed.is_none_or(|cur| r > cur) {
+                self.removed = Some(r);
+            }
+        }
+        for (name, f) in &other.fields {
+            self.put(name, f);
+        }
+        self.prune();
+    }
 }
 
 impl StoreState {
+    /// Fold the carried ops this binary now knows as records (a snapshot
+    /// an older binary wrote carries them as unknown kinds), so a state
+    /// read from such a snapshot equals one that saw the ops. An op with
+    /// keys this binary does not know stays carried as well.
+    pub fn absorb_carried_records(&mut self) {
+        let known: Vec<OpId> = self
+            .carried
+            .iter()
+            .filter(|(_, op)| matches!(op.body, OpBody::Record { .. }))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in known {
+            let op = self.carried[&id].clone();
+            if op.extra.is_empty() {
+                self.carried.remove(&id);
+            }
+            if let OpBody::Record {
+                ns,
+                key,
+                at,
+                fields,
+                remove,
+            } = &op.body
+            {
+                self.records
+                    .entry(ns.clone())
+                    .or_default()
+                    .entry(key.clone())
+                    .or_default()
+                    .apply(*at, fields, *remove);
+            }
+        }
+    }
+
     /// Fold one op in. Telemetry-family ops do not belong here and are
     /// ignored (they are routed to their own segments before this).
     pub fn apply(&mut self, op: &Op) {
         if op.family() != engram_types::sync::Family::Memory {
+            return;
+        }
+        if let OpBody::Record {
+            ns,
+            key,
+            at,
+            fields,
+            remove,
+        } = &op.body
+        {
+            if !op.extra.is_empty() {
+                self.carry(op);
+            }
+            self.records
+                .entry(ns.clone())
+                .or_default()
+                .entry(key.clone())
+                .or_default()
+                .apply(*at, fields, *remove);
             return;
         }
         // An op with keys this binary does not know is also kept whole, so
@@ -513,7 +680,14 @@ impl StoreState {
             debug_assert_eq!(*id, op.id);
             self.carry(op);
         }
+        self.absorb_carried_records();
         self.raw.extend(other.raw.iter().cloned());
+        for (ns, recs) in &other.records {
+            let mine = self.records.entry(ns.clone()).or_default();
+            for (key, r) in recs {
+                mine.entry(key.clone()).or_default().merge(r);
+            }
+        }
     }
 
     /// Memories that exist (have a `create`) and are not deleted.

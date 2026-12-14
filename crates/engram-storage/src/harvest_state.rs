@@ -414,6 +414,166 @@ impl LedgerLine {
     }
 }
 
+/// The ledger fields that replicate (server plan §7.2): the review record.
+/// `stage`, `archive` and `index_failed_at` describe this machine's copy and
+/// index, and stay local.
+const REPLICATED_FIELDS: [&str; 4] = ["decision", "memory_ids", "memories_created", "note"];
+
+/// The record kind of ledger ops.
+pub const LEDGER_RECORD: &str = "ledger";
+
+impl LedgerLine {
+    /// The `ledger` record op for this line, when it carries anything that
+    /// replicates.
+    fn record_body(&self) -> Option<engram_types::sync::OpBody> {
+        let mut all = match serde_json::to_value(self) {
+            Ok(serde_json::Value::Object(m)) => m,
+            _ => return None,
+        };
+        let fields: serde_json::Map<String, serde_json::Value> = REPLICATED_FIELDS
+            .iter()
+            .filter_map(|k| all.remove(*k).map(|v| (k.to_string(), v)))
+            .collect();
+        if fields.is_empty() && !self.removed {
+            return None;
+        }
+        Some(engram_types::sync::OpBody::Record {
+            ns: LEDGER_RECORD.to_string(),
+            key: self.session_id.clone(),
+            at: self.order(),
+            fields,
+            remove: self.removed,
+        })
+    }
+
+    /// A line from a received record patch, `None` when it does not make a
+    /// valid line (a bad session id, a field of the wrong type).
+    fn from_record(
+        session_id: &str,
+        at: Hlc,
+        fields: &serde_json::Map<String, serde_json::Value>,
+        removed: bool,
+    ) -> Option<Self> {
+        if !crate::transcripts::is_valid_session_id(session_id) {
+            return None;
+        }
+        let mut obj = serde_json::Map::new();
+        for k in REPLICATED_FIELDS {
+            if let Some(v) = fields.get(k) {
+                obj.insert(k.to_string(), v.clone());
+            }
+        }
+        obj.insert("session_id".into(), session_id.into());
+        obj.insert("at".into(), serde_json::to_value(physical(&at)).ok()?);
+        obj.insert("hlc".into(), serde_json::to_value(at).ok()?);
+        if removed {
+            obj.insert("removed".into(), true.into());
+        }
+        serde_json::from_value(serde_json::Value::Object(obj)).ok()
+    }
+}
+
+/// One received ledger patch: session id, clock reading, fields, removal.
+pub type LedgerPatch = (
+    String,
+    Hlc,
+    serde_json::Map<String, serde_json::Value>,
+    bool,
+);
+
+/// Append ledger patches received from another replica to `project_dir`'s
+/// ledger, as lines the fold orders by their HLC. Produces no ops (the op
+/// log already holds them). A patch that does not make a valid line is
+/// skipped with a warning. Duplicates are harmless: the fold is per field
+/// and idempotent, and compaction folds them away.
+pub fn append_replicated(project_dir: &Path, patches: &[LedgerPatch]) -> Result<usize> {
+    let mut body = String::new();
+    let mut n = 0;
+    // A removal made on another device must not cost this device its
+    // transcript copy's entry: there it becomes the reset `clear_harvested`
+    // writes for an entry with a copy (the review is cleared, the copy stays
+    // reachable). Declared: the ledgers then differ on that session (removed
+    // there, unreviewed here), as two local resets would.
+    let has_copy: std::collections::HashSet<String> = if patches.iter().any(|p| p.3) {
+        read_folded(project_dir)
+            .into_iter()
+            .filter(|(_, f)| f.entry.archive.is_some())
+            .map(|(k, _)| k)
+            .collect()
+    } else {
+        Default::default()
+    };
+    for (session, at, fields, removed) in patches {
+        let reset;
+        let (fields, removed) = if *removed && has_copy.contains(session) {
+            reset = serde_json::json!({
+                "decision": HarvestDecision::Unreviewed,
+                "memory_ids": [],
+                "memories_created": 0,
+                "note": null,
+            })
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+            (&reset, false)
+        } else {
+            (fields, *removed)
+        };
+        let Some(line) = LedgerLine::from_record(session, *at, fields, removed) else {
+            tracing::warn!(
+                "harvest ledger: a received entry for {session:?} is not a valid line; skipped"
+            );
+            continue;
+        };
+        let encoded = serde_json::to_string(&line)
+            .map_err(|e| crate::error::StorageError::Validation(e.to_string()))?;
+        body.push_str(&encoded);
+        body.push('\n');
+        n += 1;
+    }
+    if n == 0 {
+        return Ok(0);
+    }
+    crate::state_file::append_state_file(&ledger_path(project_dir), &body)?;
+    maybe_compact(project_dir);
+    Ok(n)
+}
+
+/// Record the replicable part of `lines`, appended locally to
+/// `project_dir`'s ledger, as `ledger` ops in the project's op log, when
+/// sync is on for it and `[sync] ledger` is set. Best-effort, like the
+/// ledger's own appends on the hook path: a failure is warned and the line
+/// stays local. Declared: such a line replicates only if it is written
+/// again.
+fn replicate(project_dir: &Path, lines: &[LedgerLine]) {
+    let bodies: Vec<_> = lines.iter().filter_map(LedgerLine::record_body).collect();
+    if bodies.is_empty() {
+        return;
+    }
+    let global = crate::config::load_global_config_or_default_sync();
+    let server = crate::config::security_profile() == engram_types::SecurityProfile::Server;
+    // Checked before the project id, which may ask git.
+    if !global.sync.ledger || (!server && !global.sync.is_enabled(&global.remote)) {
+        return;
+    }
+    let id = crate::project_id::compute_project_id(project_dir);
+    match crate::store::sync::open_for(&id, &global) {
+        Ok(Some(sync)) => {
+            if let Err(e) = sync.log().append_local(bodies) {
+                tracing::warn!(
+                    "harvest ledger: the op log refused the entry ({e}); it stays on this device"
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(
+                "harvest ledger: the op log did not open ({e}); the entry stays on this device"
+            )
+        }
+    }
+}
+
 impl LedgerLine {
     /// Where the line sorts: its HLC, or for a line without one,
     /// `(at in ms, 0, device 0)`.
@@ -1209,6 +1369,7 @@ pub fn adopt_ledger(sub_dir: &Path, root_dir: &Path) -> Result<()> {
         body.push('\n');
     }
     crate::state_file::append_state_file(&ledger_path(root_dir), &body)?;
+    replicate(root_dir, &parse_lines(&body));
     maybe_compact(root_dir);
     Ok(())
 }
@@ -1355,6 +1516,7 @@ fn append(project_dir: &Path, lines: &[LedgerLine]) -> Result<()> {
         body.push('\n');
     }
     crate::state_file::append_state_file(&ledger_path(project_dir), &body)?;
+    replicate(project_dir, lines);
     maybe_compact(project_dir);
     Ok(())
 }
@@ -1668,7 +1830,7 @@ mod tests {
             .collect()
     }
 
-    fn sample_archive() -> crate::transcript_archive::ArchiveRef {
+    pub(super) fn sample_archive() -> crate::transcript_archive::ArchiveRef {
         crate::transcript_archive::ArchiveRef {
             file_name: "s1.jsonl.zst".into(),
             bytes: 10,
@@ -3227,6 +3389,88 @@ mod hlc_tests {
 
     fn dev(n: u8) -> DeviceId {
         DeviceId([n; 8])
+    }
+
+    #[test]
+    fn a_ledger_record_carries_the_review_and_not_the_local_copy() {
+        let hlc = Hlc::new(1_765_370_000_000, 1, DeviceId([7; 8]));
+        let mut l = line("sess-1", Some(hlc), Utc::now());
+        l.decision = Some(HarvestDecision::Skipped);
+        l.note = Some(None);
+        l.stage = Some(HarvestStage::Indexed);
+        l.index_failed_at = Some(None);
+        let Some(engram_types::sync::OpBody::Record {
+            ns,
+            key,
+            at,
+            fields,
+            remove,
+        }) = l.record_body()
+        else {
+            panic!("no record");
+        };
+        assert_eq!(
+            (ns.as_str(), key.as_str(), at, remove),
+            ("ledger", "sess-1", hlc, false)
+        );
+        assert_eq!(
+            fields.keys().collect::<Vec<_>>(),
+            vec!["decision", "note"],
+            "stage and index state stay local"
+        );
+        // Back to a line: same review, same clock, nothing local.
+        let back = LedgerLine::from_record(&key, at, &fields, false).unwrap();
+        assert_eq!(back.decision, Some(HarvestDecision::Skipped));
+        assert_eq!(back.note, Some(None));
+        assert_eq!(back.hlc, Some(hlc));
+        assert!(back.stage.is_none() && back.archive.is_none());
+        // A line with only local fields replicates nothing; a removal does.
+        let mut local = line("sess-1", Some(hlc), Utc::now());
+        local.stage = Some(HarvestStage::Indexed);
+        assert!(local.record_body().is_none());
+        local.removed = true;
+        assert!(local.record_body().is_some());
+        // A received entry with a bad session id makes no line.
+        assert!(LedgerLine::from_record("../x", at, &fields, false).is_none());
+    }
+
+    #[test]
+    fn a_received_removal_keeps_an_entry_that_has_a_copy() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        set_archive(dir, "with-copy", super::tests::sample_archive()).unwrap();
+        let mut reviewed = LedgerLine::touching("with-copy");
+        reviewed.decision = Some(HarvestDecision::Harvested);
+        reviewed.memory_ids = Some(vec!["m1".into()]);
+        reviewed.memories_created = Some(1);
+        let mut plain = LedgerLine::touching("plain");
+        plain.decision = Some(HarvestDecision::Skipped);
+        append(dir, &[reviewed, plain]).unwrap();
+
+        let at = Hlc::new(
+            Utc::now().timestamp_millis() as u64 + 1_000,
+            0,
+            DeviceId([9; 8]),
+        );
+        let n = append_replicated(
+            dir,
+            &[
+                ("with-copy".into(), at, Default::default(), true),
+                ("plain".into(), at, Default::default(), true),
+            ],
+        )
+        .unwrap();
+        assert_eq!(n, 2);
+        let folded = read_folded(dir);
+        assert!(!folded.contains_key("plain"), "a removal removes");
+        let kept = &folded
+            .get("with-copy")
+            .expect("a remote removal erased the entry of a local transcript copy")
+            .entry;
+        assert!(kept.archive.is_some(), "the copy stays reachable");
+        assert_eq!(kept.decision, Some(HarvestDecision::Unreviewed));
+        assert!(kept.memory_ids.is_empty());
+        assert_eq!(kept.memories_created, 0);
     }
 
     fn line(session: &str, hlc: Option<Hlc>, at: DateTime<Utc>) -> LedgerLine {

@@ -368,6 +368,18 @@ fn two_devices_converge_through_the_server_and_a_lost_cursor_rebootstraps() {
         Some("Edited while detached")
     );
 
+    // A review recorded on A reaches B's harvest ledger.
+    let session = "5b0c3d7e-1f2a-4b6c-8d9e-0a1b2c3d4e5f";
+    write_transcript(&a, &repo_a, session);
+    a.run(
+        &repo_a,
+        &["harvest", "mark", session, "--note", "Nothing durable"],
+    );
+    a.json(&repo_a, &["sync"]);
+    b.json(&repo_b, &["sync"]);
+    let ledger = b.json(&repo_b, &["harvest", "ledger", "show", session]);
+    assert!(ledger.to_string().contains("Nothing durable"), "{ledger}");
+
     // Both devices hold what the server holds, also right after a write
     // (the verify's own push must not read as the server moving).
     add(&a, &repo_a, "Written just before verifying");
@@ -414,6 +426,44 @@ fn two_devices_converge_through_the_server_and_a_lost_cursor_rebootstraps() {
                 && s["same"] == serde_json::json!(true)),
         "{v}"
     );
+}
+
+/// A Claude Code transcript of one short session in `cwd`, where `harvest`
+/// looks for it on machine `m`.
+fn write_transcript(m: &Machine, cwd: &Path, session: &str) {
+    let encoded: String = cwd
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let dir = m.home.path().join(".claude").join("projects").join(encoded);
+    std::fs::create_dir_all(&dir).unwrap();
+    let line = |kind: &str, ts: &str, content: serde_json::Value| {
+        serde_json::json!({
+            "type": kind,
+            "cwd": cwd.to_string_lossy(),
+            "timestamp": ts,
+            "message": { "role": kind, "content": content },
+        })
+        .to_string()
+    };
+    std::fs::write(
+        dir.join(format!("{session}.jsonl")),
+        format!(
+            "{}\n{}\n",
+            line(
+                "user",
+                "2026-12-01T10:00:00Z",
+                serde_json::json!("Where is the config?")
+            ),
+            line(
+                "assistant",
+                "2026-12-01T10:00:05Z",
+                serde_json::json!([{ "type": "text", "text": "In config.toml." }])
+            )
+        ),
+    )
+    .unwrap();
 }
 
 /// The project store's key in a sync report.

@@ -158,7 +158,22 @@ fn op_set(g: &mut Gen, n: usize) -> Vec<Op> {
                 .collect()
         };
         let pick_cids = |_: &str| CIDS[..2].iter().map(|c| c.to_string()).collect();
-        let b = if g.chance(4) {
+        let b = if g.chance(10) {
+            // A non-memory record patch (§7), clocked by its own `at`.
+            let mut fields = Map::new();
+            for f in ["decision", "note"] {
+                if g.chance(60) {
+                    fields.insert(f.to_string(), value(g));
+                }
+            }
+            OpBody::Record {
+                ns: g.pick(&["ledger", "summary"]).to_string(),
+                key: g.pick(&["s1", "s2"]).to_string(),
+                at: Hlc::new(T0 + g.below(6), g.below(2) as u16, dev(g.below(3) as u8)),
+                fields,
+                remove: g.chance(20),
+            }
+        } else if g.chance(4) {
             // A kind from a newer binary.
             let mut fields = Map::new();
             fields.insert("op".into(), json!("ledger"));
@@ -1251,4 +1266,34 @@ fn acknowledging_by_id_never_skips_an_op_appended_with_an_older_hlc() {
         .unwrap();
     assert!(after[0].hlc > old[0].hlc);
     assert_eq!(log.unacked_local().unwrap(), after);
+}
+
+#[test]
+fn a_snapshot_that_carries_a_ledger_op_folds_it_on_read() {
+    // An older binary carried `ledger` ops verbatim as an unknown kind.
+    let mut fields = Map::new();
+    fields.insert("note".into(), json!("kept"));
+    let at = Hlc::new(T0, 0, dev(1));
+    let op = Op::new(
+        at,
+        store(),
+        OpBody::Record {
+            ns: "ledger".into(),
+            key: "s1".into(),
+            at,
+            fields,
+            remove: false,
+        },
+    );
+    let mut old = StoreState::default();
+    old.carried.insert(op.id, op.clone());
+    let text = serde_json::to_string(&old).unwrap();
+    let read: StoreState = serde_json::from_str(&text).unwrap();
+    assert!(
+        read.carried.is_empty(),
+        "a known record kind is not carried"
+    );
+    let mut seen = StoreState::default();
+    seen.apply(&op);
+    assert_eq!(read, seen, "the snapshot reads as the op folded");
 }
