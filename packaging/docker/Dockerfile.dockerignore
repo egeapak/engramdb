@@ -1,0 +1,7 @@
+# Used by `docker build -f packaging/docker/Dockerfile .` (BuildKit reads
+# <Dockerfile>.dockerignore beside the Dockerfile). Keeps build output and
+# git history out of the context; dist/ stays, the prebuilt stage needs it.
+.git
+target
+fuzz/target
+**/node_modules

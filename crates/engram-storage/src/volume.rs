@@ -201,10 +201,18 @@ fn windows_volume_root(path: &Path) -> Option<PathBuf> {
 /// Linux reads `statfs`'s filesystem magic number; macOS and the BSDs read
 /// its type name. A FUSE mount is reported, because the common ones (sshfs,
 /// rclone, s3fs) are network mounts, though a local FUSE filesystem is too.
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd"
+))]
 pub fn network_filesystem(path: &Path) -> Option<&'static str> {
     use std::os::unix::ffi::OsStrExt;
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // The data directory may not exist yet (the first start creates it):
+    // check the nearest ancestor that does.
+    let existing = path.ancestors().find(|p| p.exists())?;
+    let c_path = std::ffi::CString::new(existing.as_os_str().as_bytes()).ok()?;
     let mut buf = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: `c_path` is a valid NUL-terminated string and `buf` is a
     // writable `statfs` that the call fills on success.
@@ -240,7 +248,7 @@ fn network_fs_kind(st: &libc::statfs) -> Option<&'static str> {
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
 fn network_fs_kind(st: &libc::statfs) -> Option<&'static str> {
     let name: Vec<u8> = st
         .f_fstypename
@@ -260,8 +268,13 @@ fn network_fs_kind(st: &libc::statfs) -> Option<&'static str> {
     }
 }
 
-/// Windows: not checked.
-#[cfg(not(unix))]
+/// Windows and other systems: not checked.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd"
+)))]
 pub fn network_filesystem(_path: &Path) -> Option<&'static str> {
     None
 }
@@ -269,6 +282,16 @@ pub fn network_filesystem(_path: &Path) -> Option<&'static str> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_temp_dir_is_not_a_network_filesystem() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // The sandbox and CI temp dirs are local (tmpfs, ext4, APFS).
+        assert_eq!(network_filesystem(tmp.path()), None);
+        // A path that does not exist yet is checked at its nearest
+        // existing ancestor, here the same local temp dir.
+        assert_eq!(network_filesystem(&tmp.path().join("missing/deeper")), None);
+    }
     use std::collections::HashSet;
 
     /// A fake filesystem: the set of directories that exist, and the subset of
@@ -435,14 +458,5 @@ mod windows_tests {
         let path = tmp.path().join("deleted-project");
         assert!(!path.exists());
         assert!(!on_unmounted_volume(&path), "{}", path.display());
-    }
-
-    #[test]
-    fn a_temp_dir_is_not_a_network_filesystem() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        // The sandbox and CI temp dirs are local (tmpfs, ext4, APFS).
-        assert_eq!(network_filesystem(tmp.path()), None);
-        // A path that does not exist cannot be checked: no warning.
-        assert_eq!(network_filesystem(&tmp.path().join("missing")), None);
     }
 }

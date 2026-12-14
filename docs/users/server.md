@@ -54,9 +54,11 @@ warns at start when its data directory is on a network filesystem.
 
 The unit file is [`packaging/systemd/engramdb-server.service`](../../packaging/systemd/engramdb-server.service).
 It runs the server as the system user `engramdb`, listens on
-`127.0.0.1:7443`, and keeps its data in `/var/lib/engramdb`, the model cache in
-`/var/cache/engramdb/models` and the global config file in
-`/etc/engramdb/config.toml`.
+`127.0.0.1:7443`, and keeps its data in `/var/lib/engramdb/data`, the model
+cache in `/var/cache/engramdb/models` and its config directory in
+`/var/lib/engramdb/config`. The config directory holds the global
+`config.toml` and the registry (`registry.json`), which the server writes, so
+it is under `/var/lib` and not under `/etc`.
 
 ```bash
 sudo install -m 0755 engramdb /usr/bin/engramdb
@@ -69,7 +71,7 @@ journalctl -u engramdb-server -f      # the log
 ```
 
 To change a setting, run `sudo systemctl edit engramdb-server` and add
-`Environment=` lines, or edit `/etc/engramdb/config.toml`. Then
+`Environment=` lines, or edit `/var/lib/engramdb/config/config.toml`. Then
 `sudo systemctl restart engramdb-server`.
 
 ### With Docker
@@ -85,15 +87,23 @@ docker run -d --name engramdb --restart unless-stopped \
 Or with Compose: [`packaging/docker/compose.yaml`](../../packaging/docker/compose.yaml).
 
 - The image runs as uid 10001, not root.
-- Three volumes: `/data` (every store, op log and transcript copy, and the
-  registry), `/config` (the global `config.toml`, optional) and `/models` (the
-  model cache, so a new container does not download the models again).
+- Three volumes: `/data` (every store, op log and transcript copy), `/config`
+  (the registry `registry.json`, which the server writes, and the optional
+  global `config.toml`) and `/models` (the model cache, so a new container
+  does not download the models again). Keep `/data` and `/config` on
+  persistent volumes: without the registry, the server does not know its
+  projects.
 - Inside the container the server listens on `0.0.0.0:7443`
   (`ENGRAMDB_SERVER_LISTEN`). Publish the port on loopback only, as above,
   unless a proxy container on the same Docker network reaches it.
-- The health check asks `/readyz`.
+- The health check asks `/readyz`. When you move the listen port with
+  `ENGRAMDB_SERVER_LISTEN`, set `ENGRAMDB_HEALTH_PORT` to the same port.
 - Every setting comes from an `ENGRAMDB_*` variable or from `/config/config.toml`.
   Flags go after the command: `docker run … ghcr.io/egeapak/engramdb serve --listen --fan-in-max-stores 200`.
+
+The image is published to the GitHub Container Registry for each release
+tag. A new package there is private. To pull it without signing in, make the
+package public once in its GitHub package settings.
 
 To build the image from a checkout instead:
 `docker build -f packaging/docker/Dockerfile -t engramdb .`
@@ -123,7 +133,8 @@ The settings you are most likely to change:
 | `server.allowed_hosts` | The host names your proxy forwards. |
 | `server.fan_in_max_stores` | How many stores a `query` on `/mcp` with no `project` searches (default 1000). |
 | `server.max_concurrent_ingests` | How many memories are embedded at once (default 2). Raise it on a machine with many cores. |
-| `server.keep_all_transcripts` | Keep every transcript copy (default `true`). |
+| `server.keep_all_transcripts` | Keep every transcript copy (default `true`). With `false`, each project's maintenance pass applies the `[harvest]` retention limits to the transcript copies. The uploaded blobs under `sync_blobs/` are not pruned. |
+| `server.local_daemon` | Serve the model daemon socket from the server process, so the `engramdb` commands and hooks on the server machine use the server's models. The socket admits only the server's own user, so this helps only when you run the server as your own user, not as the `engramdb` system user. |
 | `daemon.idle_timeout_secs` | How long an unused model stays loaded (the server hosts its own models). |
 
 How often a store gets its maintenance pass is that store's own
@@ -197,8 +208,8 @@ secret out of any repository.
 ## Back up
 
 Every device holds a full copy of what it replicates, and the server holds
-everything. To back up the server, stop it and copy its data directory
-(`/var/lib/engramdb`, or the `/data` volume). The model cache needs no backup:
+everything. To back up the server, stop it and copy its data and config
+directories (`/var/lib/engramdb`, or the `/data` and `/config` volumes). The model cache needs no backup:
 the models download again.
 
 ## The dashboard behind the proxy

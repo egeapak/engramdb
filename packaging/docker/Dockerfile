@@ -72,7 +72,8 @@ USER 10001:10001
 
 # /readyz answers 200 once every store was opened (and migrated) at start.
 # Plain bash, so the image needs no HTTP client. The Host header must be one
-# the server accepts; localhost always is.
+# the server accepts; localhost always is. When ENGRAMDB_SERVER_LISTEN moves
+# the port, set ENGRAMDB_HEALTH_PORT to the same port.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
   CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/${ENGRAMDB_HEALTH_PORT:-7443} && printf 'GET /readyz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
 

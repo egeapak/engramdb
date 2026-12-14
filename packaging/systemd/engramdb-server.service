@@ -37,15 +37,16 @@ Environment=RUST_LOG=info
 # The model cache: /var/cache/engramdb. The global config: /etc/engramdb.
 # EngramDB makes each store's own folder 0700 itself; the top folders are
 # private too.
-StateDirectory=engramdb
+# The config directory holds registry.json, which the server writes, so it
+# lives under the state directory (/etc is read-only under ProtectSystem).
+# Put config.toml in /var/lib/engramdb/config/.
+StateDirectory=engramdb engramdb/data engramdb/config
 StateDirectoryMode=0700
 CacheDirectory=engramdb
 CacheDirectoryMode=0700
-ConfigurationDirectory=engramdb
-ConfigurationDirectoryMode=0750
-Environment=ENGRAMDB_DATA_DIR=%S/engramdb
+Environment=ENGRAMDB_DATA_DIR=%S/engramdb/data
 Environment=ENGRAMDB_MODEL_CACHE_DIR=%C/engramdb/models
-Environment=ENGRAMDB_CONFIG_DIR=%E/engramdb
+Environment=ENGRAMDB_CONFIG_DIR=%S/engramdb/config
 Environment=HOME=%S/engramdb
 
 # Every shutdown step is bounded (requests 15 s, each background task 15 s,

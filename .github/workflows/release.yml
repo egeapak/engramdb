@@ -358,13 +358,12 @@ jobs:
   # the archives hold and that the smoke run tested. Pushed to
   # ghcr.io/<owner>/engramdb only for a tag; a workflow_dispatch dry run
   # builds the images and pushes nothing.
+  # Build the multi-arch image from the release binaries and check that it
+  # starts. It pushes nothing: `docker-publish` pushes after the release exists.
   docker:
     needs: [version-check, build-linux, build-linux-arm]
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    permissions:
-      contents: read
-      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -384,35 +383,14 @@ jobs:
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to the GitHub container registry
-        if: github.ref_type == 'tag'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Image name and tags
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/engramdb
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ github.ref_type == 'tag' }}
-            type=sha
-
-      - name: Build (and, for a tag, push) the images
+      - name: Build both images
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: packaging/docker/Dockerfile
           build-args: BINARY_SOURCE=prebuilt
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.ref_type == 'tag' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          push: false
 
       - name: Check the amd64 image starts and reports its version
         env:
@@ -722,3 +700,61 @@ jobs:
             engram-train-*.tar.gz.sha256
             engram-train-*.zip
             engram-train-*.zip.sha256
+
+  # Push the image to ghcr.io/<owner>/engramdb, only for a tag and only after
+  # the release exists, so a failed release publishes no image. `latest`
+  # moves only for a version without a pre-release suffix (flavor latest=auto).
+  # A new package on ghcr.io is private until it is made public once in its
+  # package settings.
+  docker-publish:
+    needs: [version-check, release]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: 'engramdb-*-unknown-linux-gnu'
+          merge-multiple: true
+
+      - name: Lay out the binaries by Docker architecture
+        run: |
+          mkdir -p dist/amd64 dist/arm64
+          tar xzf engramdb-x86_64-unknown-linux-gnu.tar.gz -C dist/amd64
+          tar xzf engramdb-aarch64-unknown-linux-gnu.tar.gz -C dist/arm64
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to the GitHub container registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image name and tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/engramdb
+          flavor: latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push the images
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: packaging/docker/Dockerfile
+          build-args: BINARY_SOURCE=prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
