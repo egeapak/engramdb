@@ -134,6 +134,32 @@ fn tick(clock: &mut HlcClock, wall_ms: u64) -> Result<Hlc> {
     })
 }
 
+/// An op id derived from `parts` (SHA-256, shaped as a UUID of version 8):
+/// the same parts give the same id, so ops a process re-derives (the
+/// server's alias merge) are recognized as the ones it sent before.
+pub fn derived_op_id(parts: &[&[u8]]) -> engram_types::sync::OpId {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p);
+    }
+    let d = h.finalize();
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&d[..16]);
+    b[6] = (b[6] & 0x0f) | 0x80;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(b)
+}
+
+/// [`OpLog::merged_into`] for the log in `dir`, without opening it (the
+/// network server's name resolution reads it).
+pub fn merged_into(dir: &Path) -> Result<Option<String>> {
+    Ok(state_file::read_state_file(&dir.join("merged_into"))?
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty()))
+}
+
 /// Processes that want to know when this process appended local ops (the
 /// server feeds its own writes to devices; the daemon's sync loop pushes
 /// them). Each gets the store key of every local append.
@@ -772,6 +798,20 @@ impl OpLog {
             state,
             extra: Map::new(),
         })
+    }
+
+    // -- alias merge marker (server) ---------------------------------------
+
+    /// The store this log's state was merged into when its project became
+    /// an alias (server plan §5.3), or `None` when it never was. Only the
+    /// server writes it ([`Self::set_merged_into`]).
+    pub fn merged_into(&self) -> Result<Option<String>> {
+        merged_into(&self.dir)
+    }
+
+    /// Record that this log's state was merged into `target`.
+    pub fn set_merged_into(&self, target: &StoreKey) -> Result<()> {
+        state_file::write_state_file(&self.dir.join("merged_into"), &format!("{target}\n"))
     }
 
     // -- cursors -----------------------------------------------------------

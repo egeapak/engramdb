@@ -83,6 +83,13 @@ impl Machine {
 /// A checkout of the same repository on one machine: a git repository with
 /// the shared remote, so every device computes the same project id.
 fn checkout(m: &Machine) -> PathBuf {
+    folder(m, true)
+}
+
+/// A project folder on one machine: a checkout of the shared repository
+/// (`git`), or a plain folder, whose id comes from its path and so differs
+/// on every machine.
+fn folder(m: &Machine, with_git: bool) -> PathBuf {
     let dir = m.home.path().join("repo");
     std::fs::create_dir_all(&dir).unwrap();
     let git = |args: &[&str]| {
@@ -96,13 +103,15 @@ fn checkout(m: &Machine) -> PathBuf {
             .success();
         assert!(ok, "git {args:?}");
     };
-    git(&["init", "-q"]);
-    git(&[
-        "remote",
-        "add",
-        "origin",
-        "https://example.com/team/notes.git",
-    ]);
+    if with_git {
+        git(&["init", "-q"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://example.com/team/notes.git",
+        ]);
+    }
     m.run(&dir, &["init", "--no-embeddings"]);
     // No model is cached and nothing is downloaded: the local backend with
     // no fallback leaves embeddings off rather than trying Ollama.
@@ -539,6 +548,76 @@ fn two_devices_converge_through_the_server_and_a_lost_cursor_rebootstraps() {
                 && s["same"] == serde_json::json!(true)),
         "{v}"
     );
+}
+
+/// A plain folder synced from two machines has two project ids, so two
+/// stores on the server. `projects alias` on one machine makes the server
+/// merge them, and from then on both machines share one memory set.
+#[test]
+fn an_alias_joins_one_folder_with_two_ids() {
+    let server = start_server();
+    let a = Machine::new();
+    let b = Machine::new();
+    let dir_a = folder(&a, false);
+    let dir_b = folder(&b, false);
+    let on_a = add(&a, &dir_a, "Written in the folder on the first laptop");
+    let on_b = add(&b, &dir_b, "Written in the folder on the second laptop");
+    let id_a = report_project_key(&a.json(&dir_a, &["remote", "attach", &server.url]))
+        .strip_prefix("p:")
+        .unwrap()
+        .to_string();
+    let id_b = report_project_key(&b.json(&dir_b, &["remote", "attach", &server.url]))
+        .strip_prefix("p:")
+        .unwrap()
+        .to_string();
+    assert_ne!(id_a, id_b);
+    assert_eq!(summary_of(&b, &dir_b, &on_a), None);
+
+    // A refused alias says why and records nothing.
+    let out = b
+        .cmd()
+        .arg("--dir")
+        .arg(&dir_b)
+        .args(["projects", "alias", &id_b, &id_b])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("itself"));
+
+    b.run(&dir_b, &["projects", "alias", &id_b, &id_a]);
+    b.json(&dir_b, &["sync"]);
+    b.json(&dir_b, &["sync"]);
+    a.json(&dir_a, &["sync"]);
+    for (m, dir) in [(&a, &dir_a), (&b, &dir_b)] {
+        assert_eq!(
+            summary_of(m, dir, &on_a).as_deref(),
+            Some("Written in the folder on the first laptop")
+        );
+        assert_eq!(
+            summary_of(m, dir, &on_b).as_deref(),
+            Some("Written in the folder on the second laptop")
+        );
+    }
+
+    // Later writes on either side reach the other.
+    let later = add(&b, &dir_b, "Written on the second laptop after the alias");
+    b.json(&dir_b, &["sync"]);
+    a.json(&dir_a, &["sync"]);
+    assert_eq!(
+        summary_of(&a, &dir_a, &later).as_deref(),
+        Some("Written on the second laptop after the alias")
+    );
+    for (m, dir) in [(&a, &dir_a), (&b, &dir_b)] {
+        let v = m.json(dir, &["sync", "verify"]);
+        assert!(
+            v["stores"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["same"] == serde_json::json!(true)),
+            "{v}"
+        );
+    }
 }
 
 /// A Claude Code transcript of one short session in `cwd`, where `harvest`

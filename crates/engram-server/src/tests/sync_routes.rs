@@ -420,3 +420,125 @@ async fn blobs_are_stored_under_their_digest_and_served_back() {
         assert_eq!(mode & 0o777, 0o700);
     }
 }
+
+/// A record op a device would push.
+fn record_op(store: &StoreKey, ns: &str, key: &str, fields: Value, n: u16) -> Op {
+    let hlc = Hlc::new(1_765_000_100_000, n, DEVICE);
+    Op::new(
+        hlc,
+        store.clone(),
+        engramdb::types::sync::OpBody::Record {
+            ns: ns.into(),
+            key: key.into(),
+            at: hlc,
+            fields: fields.as_object().unwrap().clone(),
+            remove: false,
+        },
+    )
+}
+
+/// `projects alias A B` (§5.3): once the alias reaches the server through
+/// the global store, what it held of A is merged into B, and A is served
+/// from B in A's name, with B's epoch, so a device of A re-bootstraps into
+/// the union.
+#[tokio::test]
+async fn an_alias_is_merged_once_and_served_from_its_target() {
+    let _models = no_models();
+    let f = fixture().await;
+    let a = StoreKey::project("00000000000000b1").unwrap();
+    let b = StoreKey::project("00000000000000b2").unwrap();
+    let (in_a, mut ops_a) = create_ops(&a, "Written in the copy with the old id");
+    ops_a.push(record_op(
+        &a,
+        "ledger",
+        "0f0e0d0c-0000-4000-8000-000000000001",
+        json!({ "decision": "skipped" }),
+        90,
+    ));
+    // A memory deleted in A stays deleted in B.
+    let (gone, mut ops_gone) = create_ops(&a, "Deleted in the copy with the old id");
+    ops_gone.push(Op::new(
+        Hlc::new(1_765_000_050_000, 0, DEVICE),
+        a.clone(),
+        engramdb::types::sync::OpBody::Delete { mem: gone.clone() },
+    ));
+    ops_a.extend(ops_gone);
+    let (in_b, ops_b) = create_ops(&b, "Written in the copy with the new id");
+    let (st, body) = push(&f, &a, &ops_a).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(push(&f, &b, &ops_b).await.0, 200);
+    let (_, before): (_, Heads) = get_json(&f, "/sync/v1/heads").await;
+    let epoch_a = before.epochs[&a].clone();
+
+    let alias = record_op(
+        &StoreKey::global(),
+        "registry",
+        "alias:00000000000000b1:00000000000000b2",
+        json!({ "on": true }),
+        91,
+    );
+    let (status, body) = push(&f, &StoreKey::global(), std::slice::from_ref(&alias)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        f.registry
+            .load()
+            .await
+            .unwrap()
+            .aliases
+            .get("00000000000000b1"),
+        Some(&"00000000000000b2".to_string())
+    );
+
+    // B holds both memories and A's ledger record now.
+    let (_, snap_b): (_, SnapshotReply<Snapshot>) =
+        get_json(&f, &format!("/sync/v1/stores/{b}/snapshot")).await;
+    let state = &snap_b.snapshot.state;
+    assert!(state.memories.contains_key(&in_a) && state.memories.contains_key(&in_b));
+    assert!(state.records["ledger"].contains_key("0f0e0d0c-0000-4000-8000-000000000001"));
+    assert!(state.deleted.contains_key(&gone), "{:?}", state.deleted);
+    let hosted_b = engramdb::storage::paths::hosted_project_dir("00000000000000b2").unwrap();
+    let opened = MemoryStore::open(&hosted_b).await.unwrap();
+    assert_eq!(
+        opened.get(&in_a).await.unwrap().summary,
+        "Written in the copy with the old id"
+    );
+
+    // A is served from B: same head and epoch (a new one for A's devices),
+    // and its snapshot and ops carry A's name.
+    let (_, heads): (_, Heads) = get_json(&f, "/sync/v1/heads").await;
+    assert_eq!(heads.heads[&a], heads.heads[&b]);
+    assert_eq!(heads.epochs[&a], heads.epochs[&b]);
+    assert_ne!(heads.epochs[&a], epoch_a);
+    let (_, snap_a): (_, SnapshotReply<Snapshot>) =
+        get_json(&f, &format!("/sync/v1/stores/{a}/snapshot")).await;
+    assert_eq!(snap_a.snapshot.store, a);
+    assert_eq!(snap_a.seq, snap_b.seq);
+    let (_, pulled): (_, PullReply) =
+        get_json(&f, &format!("/sync/v1/stores/{a}/ops?after=0&limit=1000")).await;
+    assert!(pulled.ops.iter().all(|o| o.op.store == a));
+    assert!(pulled
+        .ops
+        .iter()
+        .any(|o| o.op.body.mem() == Some(in_b.as_str())));
+
+    // A push in A's name lands in B.
+    let (later, ops) = create_ops(&a, "Written after the alias");
+    let (status, body) = push(&f, &a, &ops).await;
+    assert_eq!(status, 200, "{body}");
+    let (_, snap_b): (_, SnapshotReply<Snapshot>) =
+        get_json(&f, &format!("/sync/v1/stores/{b}/snapshot")).await;
+    assert!(snap_b.snapshot.state.memories.contains_key(&later));
+
+    // The merge ran once: the alias again merges nothing.
+    let head = snap_b.seq;
+    let again = record_op(
+        &StoreKey::global(),
+        "registry",
+        "label:00000000000000b2",
+        json!({ "name": "notes" }),
+        92,
+    );
+    assert_eq!(push(&f, &StoreKey::global(), &[again]).await.0, 200);
+    let (_, heads): (_, Heads) = get_json(&f, "/sync/v1/heads").await;
+    assert_eq!(heads.heads[&b], head);
+}

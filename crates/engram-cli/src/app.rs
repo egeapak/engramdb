@@ -482,6 +482,20 @@ pub enum ProjectsCommand {
         /// Project ID of the child
         project_id: String,
     },
+    /// Make one project an alias of another on the sync server.
+    ///
+    /// Use it when two machines gave the same project two ids (a folder
+    /// with no git remote has an id derived from its path). The server
+    /// merges what it holds of <FROM> into <TO> once and from then on serves
+    /// <FROM> from <TO>: both machines see one memory set. No local file
+    /// moves. Needs sync on for the global store (`engramdb remote attach`).
+    /// An alias cannot be removed, and aliases do not chain.
+    Alias {
+        /// Project ID that becomes the alias
+        from: String,
+        /// Project ID it is an alias of
+        to: String,
+    },
 }
 
 /// Subcommands for `engramdb groups` (multi-project memory group stores).

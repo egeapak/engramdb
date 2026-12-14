@@ -792,6 +792,116 @@ impl StoreState {
     }
 }
 
+impl StoreState {
+    /// [`Self::recreate_ops`], each op at the HLC its part of the state
+    /// carries: the `create` at the memory's `created` with the fields
+    /// written at that instant, a `set` per other field at its own HLC, a
+    /// `link_put` per distinct HLC among a link's attributes (the newest at
+    /// the put itself) or its proposal, a challenge at its own HLC, and an
+    /// `elem_add` per add tag with that tag as its op id (so the element is
+    /// the same element, and a removal of that tag still removes it).
+    /// Replayed into a store that has a newer write of any part, the newer
+    /// write wins. The server's alias merge (§5.3) uses it. `make` builds
+    /// the op from an HLC and a body; the `elem_add` ids are set here.
+    pub fn recreate_ops_at(
+        m: &MemoryState,
+        mem: &str,
+        mut make: impl FnMut(Hlc, OpBody) -> Op,
+    ) -> Vec<Op> {
+        let Some(created) = m.created else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let (at_create, other): (Vec<_>, Vec<_>) =
+            m.fields.iter().partition(|(_, f)| f.hlc == created);
+        out.push(make(
+            created,
+            OpBody::Create {
+                mem: mem.to_string(),
+                fields: at_create
+                    .into_iter()
+                    .map(|(k, f)| (k.clone(), f.val.clone()))
+                    .collect(),
+            },
+        ));
+        for (k, f) in other {
+            out.push(make(
+                f.hlc,
+                OpBody::Set {
+                    mem: mem.to_string(),
+                    field: k.clone(),
+                    val: f.val.clone(),
+                },
+            ));
+        }
+        for (key, l) in &m.links {
+            if !l.present() {
+                continue;
+            }
+            match (l.put, &l.proposal) {
+                (Some(put), _) => {
+                    let mut by_hlc: BTreeMap<Hlc, Map<String, Value>> = BTreeMap::new();
+                    by_hlc.entry(put).or_default();
+                    for (k, a) in &l.attrs {
+                        by_hlc
+                            .entry(a.hlc)
+                            .or_default()
+                            .insert(k.clone(), a.val.clone());
+                    }
+                    for (hlc, attrs) in by_hlc {
+                        out.push(make(
+                            hlc,
+                            OpBody::LinkPut {
+                                mem: mem.to_string(),
+                                key: key.clone(),
+                                attrs,
+                            },
+                        ));
+                    }
+                }
+                (None, Some(p)) => out.push(make(
+                    p.hlc,
+                    OpBody::LinkPropose {
+                        mem: mem.to_string(),
+                        key: key.clone(),
+                        attrs: p.attrs.clone(),
+                    },
+                )),
+                (None, None) => {}
+            }
+        }
+        for (set, elems) in &m.sets {
+            for (elem, e) in elems {
+                for tag in &e.adds {
+                    let mut op = make(
+                        created,
+                        OpBody::ElemAdd {
+                            mem: mem.to_string(),
+                            set: set.clone(),
+                            elem: elem.clone(),
+                        },
+                    );
+                    op.id = *tag;
+                    out.push(op);
+                }
+            }
+        }
+        for (cid, c) in &m.challenges {
+            if let (true, Some(v)) = (c.present(), &c.val) {
+                out.push(make(
+                    v.hlc,
+                    OpBody::ChallengeAdd {
+                        mem: mem.to_string(),
+                        cid: cid.clone(),
+                        challenge: v.val.clone(),
+                    },
+                ));
+            }
+        }
+        out
+    }
+}
+
 /// `BTreeMap<LinkKey, LinkState>` as a list: JSON object keys must be
 /// strings.
 mod link_map {

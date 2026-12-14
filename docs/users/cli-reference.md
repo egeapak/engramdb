@@ -587,8 +587,18 @@ engramdb projects stats                         # cross-project aggregate stats
 engramdb projects delete <project_id> [-f] [--cascade] [--purge]
 engramdb projects link <child_id> --parent <parent_id>
 engramdb projects unlink <project_id>
+engramdb projects alias <from_id> <to_id>          # one project, two ids (sync server)
 engramdb projects prune [-f]
 ```
+
+`projects alias` is for a project that has two ids on two machines (a
+folder with no git remote gets an id from its path). It needs sync on for
+the global store (`engramdb remote attach`). The sync server merges what it
+holds of `<from_id>` into `<to_id>` once, then serves `<from_id>` from
+`<to_id>`, so every machine sees one memory set; no local file moves, and
+the network server resolves `<from_id>` to `<to_id>`. An alias cannot be
+removed, `<to_id>` may not itself be an alias, and a project that others
+are aliases of cannot become one.
 
 `projects list` renders a directory tree: projects are grouped under
 filesystem-folder headers and worktree sub-projects nest under their real

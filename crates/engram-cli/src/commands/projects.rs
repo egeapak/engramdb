@@ -237,6 +237,13 @@ pub async fn run_projects(
                 project_id
             ));
         }
+        ProjectsCommand::Alias { from, to } => {
+            engramdb::storage::registry_sync::record_alias(&from, &to).await?;
+            formatter.print_success(&format!(
+                "Project '{from}' is now an alias of '{to}'. The server merges them at the \
+                 next sync."
+            ));
+        }
         ProjectsCommand::Stats => {
             let stats = projects::aggregate_stats(registry).await?;
             formatter.print_aggregate_stats(&AggregateStatsOutput {

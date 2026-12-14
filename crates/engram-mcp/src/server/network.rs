@@ -150,6 +150,33 @@ impl std::fmt::Debug for NetworkState {
 }
 
 /// The error a request gets for a `project` it cannot use.
+/// The project an alias `id` is served as (§5.3): its target, once the
+/// target is registered here and the sync hub merged `id` into it (or holds
+/// no log and no store of `id`, so there is nothing to merge). Before
+/// that, `id` is served as itself, so its memories are never out of every
+/// route. Reads one small marker file per aliased project.
+fn alias_target(registry: &engramdb::storage::Registry, id: &str) -> Option<String> {
+    let to = registry.aliases.get(id)?;
+    if !registry.projects.iter().any(|e| e.project_id == *to) {
+        return None;
+    }
+    let key = engramdb::types::sync::StoreKey::project(id).ok()?;
+    let dir = engramdb::storage::oplog::oplog_dir(&key).ok()?;
+    if !dir.is_dir() {
+        // No log, so nothing was merged: only a project with no store of
+        // its own here is served as its target. A checkout of `from` on
+        // this server with sync off is served as itself.
+        let has_store = registry.projects.iter().any(|e| {
+            e.project_id == id
+                && engramdb::storage::paths::project_dir(std::path::Path::new(&e.project_path))
+                    .is_dir()
+        });
+        return (!has_store).then(|| to.clone());
+    }
+    let merged = engramdb::storage::oplog::merged_into(&dir).ok().flatten()?;
+    (merged == format!("p:{to}")).then(|| to.clone())
+}
+
 fn not_found(msg: String) -> String {
     error_response(ErrorCode::ProjectNotFound, &msg)
 }
@@ -302,13 +329,17 @@ impl NetworkState {
                 ),
             ));
         }
+        // A project that is an alias of another (§5.3) is served by it.
         let root_of = |id: &str| {
+            if let Some(to) = alias_target(&registry, id) {
+                return Some(to);
+            }
             let root = engramdb::storage::resolve_root_project_id(&registry, id);
             registry
                 .projects
                 .iter()
                 .any(|e| e.project_id == root)
-                .then_some(root)
+                .then(|| alias_target(&registry, &root).unwrap_or(root))
         };
         if input.len() == 16 && input.chars().all(|c| c.is_ascii_hexdigit()) {
             let id = input.to_ascii_lowercase();
@@ -333,6 +364,15 @@ impl NetworkState {
                         || registry.labels.get(&e.project_id).map(String::as_str) == Some(input))
             })
             .collect();
+        let mut served: Vec<String> = matches
+            .iter()
+            .map(|e| alias_target(&registry, &e.project_id).unwrap_or_else(|| e.project_id.clone()))
+            .collect();
+        served.sort();
+        served.dedup();
+        if let [one] = served.as_slice() {
+            return Ok(one.clone());
+        }
         match matches.as_slice() {
             [one] => Ok(one.project_id.clone()),
             [] => Err(self.unknown(input, &registry)),
@@ -417,7 +457,12 @@ impl NetworkState {
         }
         let mut seen = HashSet::new();
         for e in &registry.projects {
-            if e.parent_project_id.is_none() && seen.insert(e.project_id.clone()) {
+            // An alias's memories were merged into its target (§5.3);
+            // searching both would list them twice.
+            if e.parent_project_id.is_none()
+                && alias_target(&registry, &e.project_id).is_none()
+                && seen.insert(e.project_id.clone())
+            {
                 keys.push(StoreKey::Project {
                     id: e.project_id.clone(),
                     dir: PathBuf::from(&e.project_path),

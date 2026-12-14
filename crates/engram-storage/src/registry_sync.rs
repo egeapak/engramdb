@@ -47,6 +47,10 @@ pub struct Facts {
     pub subscriptions: BTreeMap<(String, String), bool>,
     /// Project id → label.
     pub labels: BTreeMap<String, String>,
+    /// Project id → the project it is an alias of (§5.3). No chains: an
+    /// alias whose target is itself aliased, or that another alias
+    /// targets, is left out.
+    pub aliases: BTreeMap<String, String>,
 }
 
 fn group_key(gid: &str) -> String {
@@ -57,6 +61,11 @@ fn sub_key(pid: &str, gid: &str) -> String {
 }
 fn label_key(pid: &str) -> String {
     format!("label:{pid}")
+}
+/// One record per (from, to) pair, so two devices that alias one project to
+/// two targets keep both records and the fold can pick the first.
+fn alias_key(from: &str, to: &str) -> String {
+    format!("alias:{from}:{to}")
 }
 
 fn named(name: &str) -> Map<String, Value> {
@@ -133,6 +142,7 @@ pub fn facts() -> Result<Option<Facts>> {
 
 fn facts_of(records: &BTreeMap<String, crate::oplog::RecordState>) -> Facts {
     let mut f = Facts::default();
+    let mut alias_records = Vec::new();
     for (key, r) in records {
         let name = r
             .fields
@@ -170,9 +180,105 @@ fn facts_of(records: &BTreeMap<String, crate::oplog::RecordState>) -> Facts {
             if let Some(name) = name.filter(|n| valid_label(n) && n != pid) {
                 f.labels.insert(pid.to_string(), name);
             }
+        } else if let Some(rest) = key.strip_prefix("alias:") {
+            let Some((from, to)) = rest.split_once(':') else {
+                continue;
+            };
+            let on = r.fields.get("on").filter(|v| v.val.as_bool() == Some(true));
+            if let Some(on) = on.filter(|_| {
+                crate::project_id::is_canonical_project_id(from)
+                    && crate::project_id::is_canonical_project_id(to)
+                    && to != from
+            }) {
+                alias_records.push((on.at, from.to_string(), to.to_string()));
+            }
         }
     }
+    f.aliases = first_aliases(alias_records);
     f
+}
+
+/// The aliases that hold, from every alias record `(at, from, to)`: taken
+/// in the order they were recorded, each is kept unless its source is
+/// already an alias or a target, or its target is already an alias. So a
+/// kept alias stays kept when later records arrive (no chain, no cycle, no
+/// move), and every device picks the same set whatever order the records
+/// arrived in. Only a record stamped earlier that arrives later can
+/// displace one (declared).
+pub fn first_aliases(
+    mut records: Vec<(engram_types::sync::Hlc, String, String)>,
+) -> BTreeMap<String, String> {
+    records.sort();
+    let mut aliases = BTreeMap::new();
+    let mut targets = BTreeSet::new();
+    for (_, from, to) in records {
+        if aliases.contains_key(&from) || targets.contains(&from) || aliases.contains_key(&to) {
+            continue;
+        }
+        targets.insert(to.clone());
+        aliases.insert(from, to);
+    }
+    aliases
+}
+
+/// Why `from` cannot become an alias of `to` given the fold's `facts`, or
+/// `None` when it can.
+pub fn alias_refusal(facts: &Facts, from: &str, to: &str) -> Option<String> {
+    if !crate::project_id::is_canonical_project_id(from)
+        || !crate::project_id::is_canonical_project_id(to)
+    {
+        return Some("both must be project ids (16 lowercase hex characters)".into());
+    }
+    if from == to {
+        return Some("a project cannot be an alias of itself".into());
+    }
+    if let Some(t) = facts.aliases.get(from) {
+        return Some(format!("{from} is already an alias of {t}"));
+    }
+    if let Some(t) = facts.aliases.get(to) {
+        return Some(format!(
+            "{to} is itself an alias of {t}; name {t} instead (aliases do not chain)"
+        ));
+    }
+    if facts.aliases.values().any(|t| t == from) {
+        return Some(format!(
+            "other projects are aliases of {from}; it cannot become an alias itself"
+        ));
+    }
+    None
+}
+
+/// Record that `from` is an alias of `to` (`projects alias`). Errors when
+/// the rules refuse it or the global store does not replicate (an alias
+/// means nothing without a server).
+pub async fn record_alias(from: &str, to: &str) -> Result<()> {
+    let (from, to) = (from.to_string(), to.to_string());
+    tokio::task::spawn_blocking(move || {
+        let Some(facts) = facts()? else {
+            return Err(crate::error::StorageError::Validation(
+                "sync is off for the global store, where aliases are kept; attach a remote \
+                 first (`engramdb remote attach <url>`)"
+                    .into(),
+            ));
+        };
+        if let Some(why) = alias_refusal(&facts, &from, &to) {
+            return Err(crate::error::StorageError::Validation(why));
+        }
+        let mut m = Map::new();
+        m.insert("on".into(), Value::Bool(true));
+        append(vec![set(alias_key(&from, &to), m)]);
+        // `append` only warns when the log refuses the op; an alias the
+        // user asked for must not be reported as made when it was not.
+        match self::facts()? {
+            Some(f) if f.aliases.get(&from) == Some(&to) => Ok(()),
+            _ => Err(crate::error::StorageError::Validation(
+                "the alias was not recorded in the global store's op log (see the warning above)"
+                    .into(),
+            )),
+        }
+    })
+    .await
+    .map_err(|e| crate::error::StorageError::Validation(format!("registry facts: {e}")))?
 }
 
 /// A label is a directory name: one line, no separator, bounded.
@@ -289,6 +395,10 @@ fn apply(reg: &mut Registry, facts: &Facts) -> bool {
             reg.labels.insert(pid.clone(), name.clone());
             changed = true;
         }
+    }
+    if reg.aliases != facts.aliases {
+        reg.aliases = facts.aliases.clone();
+        changed = true;
     }
     changed
 }
@@ -456,5 +566,63 @@ mod tests {
         ]);
         assert_eq!(facts.labels.len(), 1);
         assert!(facts.labels.contains_key("00000000000000a2"));
+    }
+
+    fn alias(from: &str, to: &str) -> OpBody {
+        let mut m = Map::new();
+        m.insert("on".into(), Value::Bool(true));
+        set(alias_key(from, to), m)
+    }
+
+    #[test]
+    fn the_first_alias_holds_and_later_conflicts_are_ignored() {
+        let (a, b, c) = ("00000000000000a1", "00000000000000a2", "00000000000000a3");
+        let facts = fold(&[alias(a, b)]);
+        assert_eq!(facts.aliases.get(a).map(String::as_str), Some(b));
+        // Each list is in recording order; every arrival order folds the
+        // same (`fold` applies records by key, so the order here is the
+        // stamps' order, not the arrival order).
+        let expect = |ops: &[OpBody], want: &[(&str, &str)]| {
+            let want: BTreeMap<String, String> = want
+                .iter()
+                .map(|(f, t)| (f.to_string(), t.to_string()))
+                .collect();
+            let mut rev = ops.to_vec();
+            rev.reverse();
+            assert_eq!(fold(ops).aliases, want);
+            // Reversed arrival, same stamps: same answer.
+            assert_eq!(fold(&rev).aliases, want);
+        };
+        // A later chain link, a later move and a later cycle are ignored.
+        expect(&[alias(a, b), alias(b, c)], &[(a, b)]);
+        expect(&[alias(a, b), alias(a, c)], &[(a, b)]);
+        expect(&[alias(a, b), alias(b, a)], &[(a, b)]);
+        expect(&[alias(a, b), alias(c, a)], &[(a, b)]);
+        // Two aliases of one target are fine.
+        expect(&[alias(a, b), alias(c, b)], &[(a, b), (c, b)]);
+        // Self aliases and ids that are not project ids never count.
+        assert!(fold(&[alias(a, a)]).aliases.is_empty());
+        assert!(fold(&[alias("../../etc", b)]).aliases.is_empty());
+        assert!(fold(&[alias(a, "global")]).aliases.is_empty());
+    }
+
+    #[test]
+    fn alias_refusal_names_the_rule() {
+        let (a, b, c) = ("00000000000000a1", "00000000000000a2", "00000000000000a3");
+        let facts = fold(&[alias(a, b)]);
+        assert!(alias_refusal(&facts, c, c).unwrap().contains("itself"));
+        assert!(alias_refusal(&facts, "global", b)
+            .unwrap()
+            .contains("project ids"));
+        assert!(alias_refusal(&facts, a, c)
+            .unwrap()
+            .contains("already an alias"));
+        assert!(alias_refusal(&facts, c, a)
+            .unwrap()
+            .contains("do not chain"));
+        assert!(alias_refusal(&facts, b, c)
+            .unwrap()
+            .contains("other projects"));
+        assert_eq!(alias_refusal(&facts, c, b), None);
     }
 }

@@ -44,7 +44,7 @@
 //! Pushes to one store are serialized. Requests for different stores run in
 //! parallel. Feed reads and writes run on the blocking pool.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -75,11 +75,22 @@ struct HubStore {
     /// The server may have local ops not fed yet. Starts set: a restart does
     /// not know what the last run fed.
     dirty: AtomicBool,
+    /// The store this one was merged into as an alias (§5.3): from then on
+    /// every request for it is served from that store. Read from the log's
+    /// marker when the store is loaded; set under `serial`.
+    merged_into: Mutex<Option<StoreKey>>,
 }
 
 impl HubStore {
     fn head(&self) -> u64 {
         self.head.load(Ordering::Acquire)
+    }
+
+    fn merged_into(&self) -> Option<StoreKey> {
+        self.merged_into
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -97,6 +108,34 @@ pub struct SyncHub {
     /// Stores this process appended local ops to since the last request,
     /// filled by a background task from [`oplog::subscribe_local_appends`].
     pending: Arc<Mutex<HashSet<StoreKey>>>,
+    /// The alias map (§5.3) and when it was read from the registry.
+    /// Read under a plain lock that is never held across an await; one
+    /// request at a time re-reads the registry (`refreshing`), the others
+    /// use the map read last.
+    aliases: std::sync::RwLock<(Option<std::time::Instant>, AliasMap)>,
+    refreshing: tokio::sync::Mutex<()>,
+    /// An import changed the registry: merge pending aliases. Cleared only
+    /// by [`SyncHub::merge_pending_aliases`], set again when a merge fails.
+    merge_pending: AtomicBool,
+    /// Alias pairs whose merge failed: retried only by maintenance
+    /// ([`SyncHub::merge_pending_aliases`] with `force`), not after every push.
+    failed_merges: Mutex<HashSet<(StoreKey, StoreKey)>>,
+    /// Alias merges, one at a time.
+    merging: tokio::sync::Mutex<()>,
+}
+
+/// Project id → the project it is an alias of.
+type AliasMap = Arc<BTreeMap<String, String>>;
+
+/// How long the alias map read from the registry is used before it is
+/// read again. An import by this process clears it at once.
+const ALIAS_REFRESH: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What [`SyncHub::push_ops`] did.
+enum Pushed {
+    Done(PushReply),
+    /// The store was merged into this one; nothing was applied.
+    Moved(StoreKey),
 }
 
 /// An error answer.
@@ -224,6 +263,11 @@ impl SyncHub {
             stores: tokio::sync::Mutex::new(HashMap::new()),
             loading: tokio::sync::Mutex::new(()),
             pending,
+            aliases: std::sync::RwLock::new((None, AliasMap::default())),
+            refreshing: tokio::sync::Mutex::new(()),
+            merge_pending: AtomicBool::new(true),
+            failed_merges: Mutex::new(HashSet::new()),
+            merging: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -270,10 +314,11 @@ impl SyncHub {
         // Loaded without the map lock (it reads the kept segments), so
         // requests for stores already loaded are not held up.
         let (k, device, opts) = (key.clone(), self.device, self.opts.clone());
-        let (log, feed) = blocking(move || {
+        let (log, feed, merged) = blocking(move || {
             let log = OpLog::open(&dir, k, device, opts.clone())?;
             let feed = Feed::open(&dir, opts.segment_bytes, opts.keep_ops_days)?;
-            Ok((log, feed))
+            let merged = log.merged_into()?.and_then(|m| m.parse::<StoreKey>().ok());
+            Ok((log, feed, merged))
         })
         .await?;
         let s = Arc::new(HubStore {
@@ -284,6 +329,7 @@ impl SyncHub {
             feed: Arc::new(Mutex::new(feed)),
             serial: tokio::sync::Mutex::new(()),
             dirty: AtomicBool::new(true),
+            merged_into: Mutex::new(merged),
         });
         self.stores.lock().await.insert(key.clone(), s.clone());
         Ok(Some(s))
@@ -357,6 +403,8 @@ impl SyncHub {
             .map_err(SyncFailure::internal)?
             .map_err(SyncFailure::internal)?;
         let mut heads = Heads::default();
+        let mut routed = Vec::new();
+        let logged: HashSet<StoreKey> = keys.iter().cloned().collect();
         for key in keys {
             // One store whose feed will not open must not hide every other
             // store's head.
@@ -374,10 +422,292 @@ impl SyncHub {
                     tracing::warn!("sync: feeding {key} failed: {}", e.message());
                 }
             }
+            if let Some(to) = s.merged_into() {
+                routed.push((key, to));
+                continue;
+            }
             heads.heads.insert(key.clone(), s.head());
             heads.epochs.insert(key, s.epoch.clone());
         }
+        // An alias with no log here is served from its target too.
+        for (from, to) in self.refresh_aliases(false).await.iter() {
+            if let (Ok(from), Ok(to)) = (StoreKey::project(from), StoreKey::project(to)) {
+                // Only a project with no log here at all: one whose log did
+                // not open is not merged, so it is not routed either.
+                if !logged.contains(&from) {
+                    routed.push((from, to));
+                }
+            }
+        }
+        // An alias is served from its target: same head, same epoch.
+        for (from, to) in routed {
+            if let (Some(h), Some(e)) = (heads.heads.get(&to), heads.epochs.get(&to)) {
+                let (h, e) = (*h, e.clone());
+                heads.heads.insert(from.clone(), h);
+                heads.epochs.insert(from, e);
+            }
+        }
         Ok(heads)
+    }
+
+    /// The alias map, re-read from the registry when older than
+    /// [`ALIAS_REFRESH`] by one request while the others use the map read
+    /// last. A registry that will not load keeps that map.
+    async fn refresh_aliases(&self, force: bool) -> AliasMap {
+        let (fresh, map) = {
+            let g = self.aliases.read().unwrap_or_else(|e| e.into_inner());
+            (
+                g.0.is_some_and(|t| t.elapsed() < ALIAS_REFRESH),
+                g.1.clone(),
+            )
+        };
+        if fresh && !force {
+            return map;
+        }
+        let _refreshing = if force {
+            self.refreshing.lock().await
+        } else {
+            match self.refreshing.try_lock() {
+                Ok(g) => g,
+                Err(_) => return map,
+            }
+        };
+        match self.state.registry().load().await {
+            Ok(reg) => {
+                let map = Arc::new(reg.aliases);
+                *self.aliases.write().unwrap_or_else(|e| e.into_inner()) =
+                    (Some(std::time::Instant::now()), map.clone());
+                map
+            }
+            Err(e) => {
+                tracing::warn!("sync: the registry did not load; aliases as last read ({e})");
+                map
+            }
+        }
+    }
+
+    /// The store a request for `key` is served from (§5.3). A store merged
+    /// into another is served from it (the marker pins it, whatever the
+    /// registry says later). A project with no log here that the registry
+    /// names as an alias is served from its target. Anything else, an alias
+    /// not merged yet included, is served from itself.
+    async fn route(&self, key: &StoreKey) -> Result<StoreKey, SyncFailure> {
+        let Some(id) = key.as_str().strip_prefix("p:") else {
+            return Ok(key.clone());
+        };
+        if let Some(s) = self.store(key, false).await? {
+            return Ok(s.merged_into().unwrap_or_else(|| key.clone()));
+        }
+        Ok(self
+            .refresh_aliases(false)
+            .await
+            .get(id)
+            .and_then(|to| StoreKey::project(to).ok())
+            .unwrap_or_else(|| key.clone()))
+    }
+
+    /// Merge every alias whose project still has an unmerged log here
+    /// ([`Self::merge_alias`]). `force` runs it even when no import asked
+    /// for it (maintenance retries). A failure is warned and leaves the
+    /// alias unserved until a later run merges it.
+    pub async fn merge_pending_aliases(&self, force: bool) {
+        if !self.merge_pending.swap(false, Ordering::AcqRel) && !force {
+            return;
+        }
+        // A request dropped mid-merge (the client went away) must not lose
+        // the merge: the flag goes back up unless the run finished.
+        struct Rearm<'a>(&'a AtomicBool, bool);
+        impl Drop for Rearm<'_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+        }
+        let mut rearm = Rearm(&self.merge_pending, false);
+        let _merging = self.merging.lock().await;
+        let aliases = self.refresh_aliases(true).await;
+        for (from, to) in aliases.iter() {
+            let (Ok(from), Ok(to)) = (StoreKey::project(from), StoreKey::project(to)) else {
+                continue;
+            };
+            let pair = (from.clone(), to.clone());
+            let failed = |set: &Mutex<HashSet<_>>| {
+                set.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&pair)
+            };
+            if !force && failed(&self.failed_merges) {
+                continue;
+            }
+            let r = self.merge_alias(&from, &to).await;
+            let mut set = self.failed_merges.lock().unwrap_or_else(|e| e.into_inner());
+            match r {
+                Ok(()) => {
+                    set.remove(&pair);
+                }
+                Err(e) => {
+                    set.insert(pair);
+                    tracing::warn!(
+                        "sync: merging {from} into {to} failed (retried at the next maintenance \
+                         pass): {}",
+                        e.message()
+                    );
+                }
+            }
+        }
+        rearm.1 = true;
+    }
+
+    /// Fold what this server holds of `from` into `to`, then serve `from`
+    /// from `to` (§5.3). Every live memory of `from` that `to` did not
+    /// delete and does not hold under another create is pushed into `to`
+    /// at the HLCs its parts carry ([`StoreState::recreate_ops_at`]: a newer
+    /// write in `to` wins); every record field at its own `at`; the
+    /// telemetry rows the log still keeps, with their ids. Memory ids are
+    /// UUIDv7, so the two sets merge as a union. A memory's ops are never
+    /// split across two pushes. `from.serial` is held throughout, so no
+    /// push lands in `from` after its state was read; the marker
+    /// `merged_into`, written last, switches the routing. `from`'s files
+    /// and log stay, unserved. A run that failed is repeated whole: the
+    /// same ops at the same HLCs change nothing.
+    ///
+    /// [`StoreState::recreate_ops_at`]: oplog::StoreState::recreate_ops_at
+    async fn merge_alias(&self, from: &StoreKey, to: &StoreKey) -> Result<(), SyncFailure> {
+        let Some(a) = self.store(from, false).await? else {
+            return Ok(());
+        };
+        let _serial = a.serial.lock().await;
+        if a.merged_into().is_none() {
+            // The marker may be on disk from a run that was dropped before
+            // it set the in-memory copy.
+            let log = a.log.clone();
+            let on_disk = blocking(move || log.merged_into()).await?;
+            if let Some(t) = on_disk.and_then(|t| t.parse::<StoreKey>().ok()) {
+                *a.merged_into.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+            }
+        }
+        match a.merged_into() {
+            Some(t) if t == *to => return Ok(()),
+            Some(t) => {
+                tracing::warn!("sync: {from} was merged into {t}; the alias to {to} is ignored");
+                return Ok(());
+            }
+            None => {}
+        }
+        if let Some(t) = self.store(to, false).await?.and_then(|b| b.merged_into()) {
+            // A record stamped earlier than a merged alias of `to` (declared).
+            tracing::warn!("sync: {to} was merged into {t}; the alias {from} → {to} is ignored");
+            return Ok(());
+        }
+        self.feed_local(&a).await?;
+        let log = a.log.clone();
+        let (state, telemetry) = blocking(move || {
+            let state = log.snapshot()?.state;
+            let telemetry = log.read_family(Family::Telemetry)?.ops;
+            Ok((state, telemetry))
+        })
+        .await?;
+        let known = match self.store(to, false).await? {
+            Some(b) => {
+                let log = b.log.clone();
+                Some(blocking(move || Ok(log.snapshot()?.state)).await?)
+            }
+            None => None,
+        };
+        // Ids derived from what each op says, so a repeated run sends the
+        // very same ops and the feed numbers nothing twice.
+        let stamp = |hlc, body| {
+            let mut op = Op::new(hlc, to.clone(), body);
+            op.id = engramdb::types::sync::OpId::nil();
+            let bytes = serde_json::to_vec(&op).unwrap_or_default();
+            op.id = oplog::derived_op_id(&[b"alias-merge", from.as_str().as_bytes(), &bytes]);
+            op
+        };
+        let mut groups: Vec<Vec<Op>> = Vec::new();
+        // A deletion is final everywhere: without it a device of `from`
+        // that still holds the memory would push it back as new.
+        for (id, hlc) in &state.deleted {
+            if !known.as_ref().is_some_and(|k| k.deleted.contains_key(id)) {
+                groups.push(vec![stamp(
+                    *hlc,
+                    engramdb::types::sync::OpBody::Delete { mem: id.clone() },
+                )]);
+            }
+        }
+        for (id, m) in state.live() {
+            let skip = known.as_ref().is_some_and(|k| {
+                k.deleted.contains_key(id)
+                    || k.memories
+                        .get(id)
+                        .is_some_and(|t| t.exists() && t.created != m.created)
+            });
+            if skip {
+                tracing::warn!(
+                    "sync: memory {id} of {from} not merged: {to} deleted it or holds another copy"
+                );
+                continue;
+            }
+            groups.push(oplog::StoreState::recreate_ops_at(m, id, &stamp));
+        }
+        for (ns, records) in &state.records {
+            for (key, r) in records {
+                let record = |at, fields, remove| {
+                    stamp(
+                        at,
+                        engramdb::types::sync::OpBody::Record {
+                            ns: ns.clone(),
+                            key: key.clone(),
+                            at,
+                            fields,
+                            remove,
+                        },
+                    )
+                };
+                let mut group = Vec::new();
+                if let Some(at) = r.removed {
+                    group.push(record(at, Default::default(), true));
+                }
+                for (name, f) in &r.fields {
+                    let mut fields = serde_json::Map::new();
+                    fields.insert(name.clone(), f.val.clone());
+                    group.push(record(f.at, fields, false));
+                }
+                groups.push(group);
+            }
+        }
+        // Telemetry rows keep their op ids and HLCs: a device that already
+        // sent them to `to` adds nothing.
+        groups.extend(telemetry.into_iter().map(|mut op| {
+            op.store = to.clone();
+            vec![op]
+        }));
+        let count: usize = groups.iter().map(Vec::len).sum();
+        let mut chunk: Vec<Op> = Vec::new();
+        for group in groups {
+            if !chunk.is_empty() && chunk.len() + group.len() > MAX_PUSH_OPS {
+                self.push_into(to, std::mem::take(&mut chunk)).await?;
+            }
+            chunk.extend(group);
+        }
+        if !chunk.is_empty() {
+            self.push_into(to, chunk).await?;
+        }
+        let (log, target) = (a.log.clone(), to.clone());
+        blocking(move || log.set_merged_into(&target)).await?;
+        *a.merged_into.lock().unwrap_or_else(|e| e.into_inner()) = Some(to.clone());
+        tracing::info!("sync: merged {from} into {to} ({count} op(s)); {from} is now an alias");
+        Ok(())
+    }
+
+    /// [`Self::push_ops`] into a store that must not itself be merged away.
+    async fn push_into(&self, key: &StoreKey, ops: Vec<Op>) -> Result<PushReply, SyncFailure> {
+        match self.push_ops(key, ops).await? {
+            Pushed::Done(r) => Ok(r),
+            Pushed::Moved(t) => Err(SyncFailure::internal(format!(
+                "{key} was itself merged into {t}"
+            ))),
+        }
     }
 
     /// Record a device and answer with the heads.
@@ -419,13 +749,39 @@ impl SyncHub {
                 format!("op {} is for store {}, not {key}", op.id, op.store),
             ));
         }
-        let acked = batch.ops.iter().map(|op| op.id).collect();
+        // An alias's ops go to its target, keeping ids and HLCs. A push that
+        // found its store merged away once it held the store's lock goes
+        // round once more.
+        let mut target = self.route(key).await?;
+        let reply = loop {
+            let mut ops = batch.ops.clone();
+            if target != *key {
+                for op in &mut ops {
+                    op.store = target.clone();
+                }
+            }
+            match self.push_ops(&target, ops).await? {
+                Pushed::Done(r) => break r,
+                Pushed::Moved(t) if t != target => target = t,
+                Pushed::Moved(t) => {
+                    return Err(SyncFailure::internal(format!(
+                        "{target} is merged into {t}"
+                    )))
+                }
+            }
+        };
+        // An import this push started (the global store, or a project new
+        // here) may have brought an alias.
+        self.merge_pending_aliases(false).await;
+        Ok(reply)
+    }
+
+    /// Apply and number `ops` of store `key` (every op's store is `key`),
+    /// or `Moved` when `key` was merged into another store (nothing done).
+    async fn push_ops(&self, key: &StoreKey, ops: Vec<Op>) -> Result<Pushed, SyncFailure> {
+        let acked = ops.iter().map(|op| op.id).collect();
         let mut seen = HashSet::new();
-        let ops: Vec<Op> = batch
-            .ops
-            .into_iter()
-            .filter(|op| seen.insert(op.id))
-            .collect();
+        let ops: Vec<Op> = ops.into_iter().filter(|op| seen.insert(op.id)).collect();
         // A store the server does not have yet: apply first, so a push that
         // fails leaves no feed behind. Applying is idempotent, so a
         // concurrent first push applying the same ops is harmless.
@@ -433,22 +789,39 @@ impl SyncHub {
         let s = match self.store(key, false).await? {
             Some(s) => s,
             None if ops.is_empty() => {
-                return Ok(PushReply {
+                return Ok(Pushed::Done(PushReply {
                     acked,
                     new: 0,
                     head: 0,
                     extra: Default::default(),
-                })
+                }))
             }
             None => {
                 self.apply(key, &ops).await?;
                 applied = true;
-                self.store(key, true)
+                let s = self
+                    .store(key, true)
                     .await?
-                    .ok_or_else(|| SyncFailure::internal("the store's op log did not open"))?
+                    .ok_or_else(|| SyncFailure::internal("the store's op log did not open"))?;
+                // A push that routed on an alias map read before the alias
+                // arrived made a log the merge has to take in.
+                let aliased = key.as_str().strip_prefix("p:").is_some_and(|id| {
+                    self.aliases
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .1
+                        .contains_key(id)
+                });
+                if aliased {
+                    self.merge_pending.store(true, Ordering::Release);
+                }
+                s
             }
         };
         let _serial = s.serial.lock().await;
+        if let Some(t) = s.merged_into() {
+            return Ok(Pushed::Moved(t));
+        }
         let feed = s.feed.clone();
         let new: Vec<Op> = blocking(move || {
             let feed = feed.lock().unwrap_or_else(|e| e.into_inner());
@@ -469,12 +842,12 @@ impl SyncHub {
         if let Err(e) = self.feed_local(&s).await {
             tracing::warn!("sync: feeding {key} failed: {}", e.message());
         }
-        Ok(PushReply {
+        Ok(Pushed::Done(PushReply {
             acked,
             new: count,
             head: s.head(),
             extra: Default::default(),
-        })
+        }))
     }
 
     /// Apply received ops to the store's files and index, and start the
@@ -508,10 +881,10 @@ impl SyncHub {
         engramdb::sync::blobs::materialize_from_blobs(&store, ops).await;
         // Registry facts (§7.6) ride the global store's log.
         if *key == StoreKey::global() || is_new {
-            if let Err(e) =
-                engramdb::storage::registry_sync::import(self.state.registry().as_ref()).await
-            {
-                tracing::warn!("sync: registry facts not applied ({e})");
+            match engramdb::storage::registry_sync::import(self.state.registry().as_ref()).await {
+                Ok(true) => self.merge_pending.store(true, Ordering::Release),
+                Ok(false) => {}
+                Err(e) => tracing::warn!("sync: registry facts not applied ({e})"),
             }
         }
         Ok(())
@@ -525,6 +898,24 @@ impl SyncHub {
         limit: usize,
     ) -> Result<PullReply, SyncFailure> {
         check_key(key)?;
+        // An alias reads its target's feed (another epoch, so a device that
+        // pulled the alias before re-bootstraps), in the alias's name.
+        let target = self.route(key).await?;
+        let mut reply = self.pull_from(&target, after, limit).await?;
+        if target != *key {
+            for s in &mut reply.ops {
+                s.op.store = key.clone();
+            }
+        }
+        Ok(reply)
+    }
+
+    async fn pull_from(
+        &self,
+        key: &StoreKey,
+        after: u64,
+        limit: usize,
+    ) -> Result<PullReply, SyncFailure> {
         self.drain_local().await;
         let Some(s) = self.store(key, false).await? else {
             if after > 0 {
@@ -590,8 +981,9 @@ impl SyncHub {
     /// snapshot can be tens of MB, so it is not built as a JSON value).
     pub async fn snapshot(&self, key: &StoreKey) -> Result<Vec<u8>, SyncFailure> {
         check_key(key)?;
+        let target = self.route(key).await?;
         self.drain_local().await;
-        let Some(s) = self.store(key, false).await? else {
+        let Some(s) = self.store(&target, false).await? else {
             let empty = Snapshot {
                 v: oplog::SNAPSHOT_FORMAT_VERSION,
                 store: key.clone(),
@@ -607,13 +999,19 @@ impl SyncHub {
         // read after the head covers every sequence up to it.
         let seq = s.head();
         let log = s.log.clone();
-        let snap = blocking(move || log.snapshot()).await?;
+        let mut snap = blocking(move || log.snapshot()).await?;
+        // An alias's snapshot is its target's state, in the alias's name.
+        snap.store = key.clone();
         snapshot_body(seq, Some(&s.epoch), &snap)
     }
 
     /// Feed the server's own ops and every other op of the log the feed
     /// does not hold, then compact the store's log and feed (maintenance).
     pub async fn compact(&self, key: &StoreKey) {
+        if *key == StoreKey::global() {
+            // Retries a merge that failed after the push that brought it.
+            self.merge_pending_aliases(true).await;
+        }
         let Ok(Some(s)) = self.store(key, false).await else {
             return;
         };

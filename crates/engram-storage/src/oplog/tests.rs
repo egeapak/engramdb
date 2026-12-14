@@ -1305,3 +1305,64 @@ fn a_snapshot_that_carries_a_ledger_op_folds_it_on_read() {
     seen.apply(&op);
     assert_eq!(read, seen, "the snapshot reads as the op folded");
 }
+
+/// What a memory reads as: values, links, elements and challenges, without
+/// the HLCs.
+fn visible(m: &MemoryState) -> String {
+    let sets: Vec<(String, Vec<&str>)> = m
+        .sets
+        .keys()
+        .map(|s| (s.clone(), m.set_elems(s)))
+        .filter(|(_, e)| !e.is_empty())
+        .collect();
+    format!(
+        "{:?} {:?} {:?} {:?}",
+        m.values(),
+        m.present_links(),
+        sets,
+        m.present_challenges()
+    )
+}
+
+#[test]
+fn recreated_ops_at_their_own_hlcs_rebuild_the_memory_and_lose_to_newer_writes() {
+    for seed in 0..200 {
+        let mut g = Gen(seed);
+        let ops = op_set(&mut g, 60);
+        let state = fold_of(&ops);
+        for (id, m) in state.live() {
+            let again = StoreState::recreate_ops_at(m, id, |hlc, body| Op::new(hlc, store(), body));
+            // Into an empty store: the same memory.
+            let rebuilt = fold_of(&again);
+            assert_eq!(
+                visible(&rebuilt.memories[id]),
+                visible(m),
+                "seed {seed} {id}"
+            );
+            // Into the store it came from: nothing changes.
+            let mut replayed = state.clone();
+            replayed.apply_all(&again);
+            assert_eq!(
+                visible(&replayed.memories[id]),
+                visible(m),
+                "seed {seed} {id}"
+            );
+        }
+    }
+    // A write newer than the recreated state keeps its value.
+    let create = mk(
+        (T0, 0, 1),
+        OpBody::Create {
+            mem: "m".into(),
+            fields: json!({"summary": "old"}).as_object().unwrap().clone(),
+        },
+    );
+    let edit = mk((T0 + 5, 0, 2), set_op("m", "summary", json!("newer")));
+    let state = fold_of([&create]);
+    let again = StoreState::recreate_ops_at(&state.memories["m"], "m", |hlc, body| {
+        Op::new(hlc, store(), body)
+    });
+    let mut target = fold_of([&edit]);
+    target.apply_all(&again);
+    assert_eq!(target.memories["m"].values()["summary"], json!("newer"));
+}
