@@ -3,16 +3,16 @@
 //!
 //! | Route | Does |
 //! |---|---|
-//! | `POST /sync/v1/hello` | Records the device; answers the server's version and every store's head. |
-//! | `GET /sync/v1/heads` | Every store's head: one small request answers "did anything change?". |
+//! | `POST /sync/v1/hello` | Records the device; answers the server's version and every store's head and epoch. |
+//! | `GET /sync/v1/heads` | Every store's head and epoch: one small request answers "did anything change?". |
 //! | `POST /sync/v1/stores/{store}/ops` | Applies the ops the server does not hold yet, then numbers them. Retries are safe. |
-//! | `GET /sync/v1/stores/{store}/ops?after=&limit=` | The ops after a sequence, or 410 `snapshot_required` below the floor. |
-//! | `GET /sync/v1/stores/{store}/snapshot` | The store's folded state and the sequence it stands for. |
+//! | `GET /sync/v1/stores/{store}/ops?after=&limit=` | The ops after a sequence, or 410 `snapshot_required` below the floor or past the head. |
+//! | `GET /sync/v1/stores/{store}/snapshot` | The store's folded state, the sequence it stands for and the epoch. |
 //!
 //! # How a store's ops reach the feed
 //!
 //! Each store has a [`Feed`] next to its op log: the ops in the order the
-//! server took them, numbered. Two things add to it:
+//! server took them, numbered. Three things add to it:
 //!
 //! - **A push.** The new ops are applied first (`ops::sync_apply`: the log,
 //!   the files, the index, then background embeds with no follow-ups), and
@@ -23,14 +23,29 @@
 //!   (`OpLog::unacked_local`, then `mark_acked`) before it answers a heads,
 //!   pull or snapshot request for that store. This process is told of its
 //!   own appends ([`engramdb::storage::oplog::subscribe_local_appends`]).
-//!   A write by another process on the server machine (a CLI) is taken at
-//!   the store's next maintenance pass, or the next push to it (declared).
+//! - **Reconciliation** at each maintenance pass ([`SyncHub::compact`]):
+//!   every op in the log that the feed does not hold is numbered. That
+//!   covers a write by another process on the server machine (a CLI),
+//!   and an op an earlier failure left applied but unnumbered.
+//!
+//! An op the feed dropped by its retention but the log still keeps (an op
+//! that arrived long after it was made) is numbered again by the
+//! reconciliation. A device that already holds it ignores it (the fold is
+//! idempotent); declared.
+//!
+//! # Epochs
+//!
+//! A feed has a random epoch, made when it is first created. A device keeps
+//! the epoch with its cursor; a different epoch (the server's data was
+//! deleted or restored from a backup) means its cursor is meaningless, and
+//! it re-bootstraps from the snapshot. A cursor past the head is answered
+//! with 410 for the same reason.
 //!
 //! Pushes to one store are serialized. Requests for different stores run in
-//! parallel.
+//! parallel. Feed reads and writes run on the blocking pool.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
@@ -41,7 +56,7 @@ use engram_mcp::server::NetworkState;
 use engramdb::ops::ProviderCache;
 use engramdb::storage::oplog::feed::{Feed, Pulled};
 use engramdb::storage::oplog::{self, DeviceRecord, OpLog, OplogOptions, Snapshot};
-use engramdb::types::sync::{DeviceId, Op, StoreKey};
+use engramdb::types::sync::{DeviceId, Family, Op, StoreKey};
 use engramdb::types::sync_wire::{
     Heads, Hello, HelloReply, PullReply, PushBatch, PushReply, SeqOp, SyncError,
     DEFAULT_PULL_LIMIT, MAX_PULL_LIMIT, MAX_PUSH_OPS, SNAPSHOT_REQUIRED,
@@ -52,11 +67,20 @@ struct HubStore {
     key: StoreKey,
     log: OpLog,
     feed: Arc<Mutex<Feed>>,
+    epoch: String,
+    /// The feed's head, readable without its lock.
+    head: AtomicU64,
     /// Pushes, feeding and snapshots of this store, one at a time.
     serial: tokio::sync::Mutex<()>,
     /// The server may have local ops not fed yet. Starts set: a restart does
     /// not know what the last run fed.
     dirty: AtomicBool,
+}
+
+impl HubStore {
+    fn head(&self) -> u64 {
+        self.head.load(Ordering::Acquire)
+    }
 }
 
 /// The server side of sync: every store's feed, the apply path and the
@@ -67,25 +91,30 @@ pub struct SyncHub {
     device: DeviceId,
     opts: OplogOptions,
     stores: tokio::sync::Mutex<HashMap<StoreKey, Arc<HubStore>>>,
-    local: Mutex<tokio::sync::mpsc::UnboundedReceiver<StoreKey>>,
+    /// Loads of a store's feed, one at a time (the feed's lock is
+    /// exclusive, so two loads of one store would fail one of them).
+    loading: tokio::sync::Mutex<()>,
+    /// Stores this process appended local ops to since the last request,
+    /// filled by a background task from [`oplog::subscribe_local_appends`].
+    pending: Arc<Mutex<HashSet<StoreKey>>>,
 }
 
 /// An error answer.
 #[derive(Debug)]
 pub struct SyncFailure {
     status: StatusCode,
-    body: SyncError,
+    body: Box<SyncError>,
 }
 
 impl SyncFailure {
     fn new(status: StatusCode, code: &str, message: impl Into<String>) -> Self {
         Self {
             status,
-            body: SyncError {
+            body: Box::new(SyncError {
                 error: code.to_string(),
                 message: message.into(),
                 ..Default::default()
-            },
+            }),
         }
     }
 
@@ -96,13 +125,24 @@ impl SyncFailure {
     fn internal(e: impl std::fmt::Display) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
     }
+
+    fn snapshot_required(message: impl Into<String>, floor: u64) -> Self {
+        let mut f = Self::new(StatusCode::GONE, SNAPSHOT_REQUIRED, message);
+        f.body.floor = Some(floor);
+        f
+    }
+
+    /// The error's message.
+    pub fn message(&self) -> &str {
+        &self.body.message
+    }
 }
 
 impl IntoResponse for SyncFailure {
     fn into_response(self) -> Response {
         json_bytes(
             self.status,
-            serde_json::to_vec(&self.body).unwrap_or_default(),
+            serde_json::to_vec(&*self.body).unwrap_or_default(),
         )
     }
 }
@@ -134,15 +174,44 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Append `ops` to the store's feed on the blocking pool and move the head.
+async fn feed_append(s: &Arc<HubStore>, ops: Vec<Op>) -> Result<(), SyncFailure> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let feed = s.feed.clone();
+    let (r, head) = blocking(move || {
+        let mut feed = feed.lock().unwrap_or_else(|e| e.into_inner());
+        let r = feed.append(&ops).map(drop);
+        // Also after a failure: the feed re-read its directory.
+        Ok((r, feed.head()))
+    })
+    .await?;
+    s.head.store(head, Ordering::Release);
+    r.map_err(SyncFailure::internal)
+}
+
 impl SyncHub {
     /// The hub over `state`'s registry, with this process's models for the
-    /// embeds an apply starts, and the op log settings of `[sync]`.
+    /// embeds an apply starts, and the op log settings of `[sync]`. Must be
+    /// called inside a Tokio runtime.
     pub fn new(
         state: Arc<NetworkState>,
         cache: ProviderCache,
         sync: &engramdb::types::SyncConfig,
     ) -> anyhow::Result<Arc<Self>> {
         let device = oplog::load_or_create_device_id(&oplog::device_id_path()?)?;
+        let pending = Arc::new(Mutex::new(HashSet::new()));
+        let mut rx = oplog::subscribe_local_appends();
+        let sink = Arc::downgrade(&pending);
+        // Keeps the channel empty between requests; the set holds each
+        // store once however many writes it had.
+        tokio::spawn(async move {
+            while let Some(key) = rx.recv().await {
+                let Some(set) = sink.upgrade() else { break };
+                set.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+            }
+        });
         Ok(Arc::new(Self {
             state,
             cache,
@@ -153,7 +222,8 @@ impl SyncHub {
                 keep_unacked_local: false,
             },
             stores: tokio::sync::Mutex::new(HashMap::new()),
-            local: Mutex::new(oplog::subscribe_local_appends()),
+            loading: tokio::sync::Mutex::new(()),
+            pending,
         }))
     }
 
@@ -165,8 +235,8 @@ impl SyncHub {
     /// Mark the stores this process appended local ops to.
     async fn drain_local(&self) {
         let keys: Vec<StoreKey> = {
-            let mut rx = self.local.lock().unwrap_or_else(|e| e.into_inner());
-            std::iter::from_fn(|| rx.try_recv().ok()).collect()
+            let mut set = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            set.drain().collect()
         };
         if keys.is_empty() {
             return;
@@ -189,41 +259,33 @@ impl SyncHub {
         if let Some(s) = self.stores.lock().await.get(key) {
             return Ok(Some(s.clone()));
         }
+        let _loading = self.loading.lock().await;
+        if let Some(s) = self.stores.lock().await.get(key) {
+            return Ok(Some(s.clone()));
+        }
         let dir = oplog::oplog_dir(key).map_err(SyncFailure::internal)?;
         if !create && !dir.is_dir() {
             return Ok(None);
         }
+        // Loaded without the map lock (it reads the kept segments), so
+        // requests for stores already loaded are not held up.
         let (k, device, opts) = (key.clone(), self.device, self.opts.clone());
-        let opened = blocking(move || {
-            let log = OpLog::open(&dir, k.clone(), device, opts.clone())?;
+        let (log, feed) = blocking(move || {
+            let log = OpLog::open(&dir, k, device, opts.clone())?;
             let feed = Feed::open(&dir, opts.segment_bytes, opts.keep_ops_days)?;
             Ok((log, feed))
-        });
-        // Loaded outside the map lock (it reads the kept segments); the
-        // first to finish wins, and a loser's feed lock is dropped with it.
-        let mut stores = self.stores.lock().await;
-        if let Some(s) = stores.get(key) {
-            return Ok(Some(s.clone()));
-        }
-        let (log, feed) = match opened.await {
-            Ok(v) => v,
-            Err(e) => {
-                // Another load of the same store holds the feed lock; it is
-                // in the map by now, or will be.
-                if let Some(s) = stores.get(key) {
-                    return Ok(Some(s.clone()));
-                }
-                return Err(e);
-            }
-        };
+        })
+        .await?;
         let s = Arc::new(HubStore {
             key: key.clone(),
             log,
+            epoch: feed.epoch().to_string(),
+            head: AtomicU64::new(feed.head()),
             feed: Arc::new(Mutex::new(feed)),
             serial: tokio::sync::Mutex::new(()),
             dirty: AtomicBool::new(true),
         });
-        stores.insert(key.clone(), s.clone());
+        self.stores.lock().await.insert(key.clone(), s.clone());
         Ok(Some(s))
     }
 
@@ -233,26 +295,21 @@ impl SyncHub {
         if !s.dirty.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
-        let (log, feed) = (s.log.clone(), s.feed.clone());
-        let r = blocking(move || {
-            let ops = log.unacked_local()?;
+        let log = s.log.clone();
+        let r = async {
+            let ops = blocking(move || log.unacked_local()).await?;
             let Some(last) = ops.iter().map(|op| op.hlc).max() else {
                 return Ok(());
             };
-            feed.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .append(&ops)?;
-            log.mark_acked(last)
-        })
+            feed_append(s, ops).await?;
+            let log = s.log.clone();
+            blocking(move || log.mark_acked(last)).await
+        }
         .await;
         if r.is_err() {
             s.dirty.store(true, Ordering::Release);
         }
         r
-    }
-
-    fn head_of(s: &HubStore) -> u64 {
-        s.feed.lock().unwrap_or_else(|e| e.into_inner()).head()
     }
 
     /// Every store with an op log on this server.
@@ -278,7 +335,9 @@ impl SyncHub {
                 };
                 if e.path().join("oplog").is_dir() {
                     if let Ok(k) = make(&name) {
-                        keys.push(k);
+                        if engramdb::sync::stores::is_valid_key(&k) {
+                            keys.push(k);
+                        }
                     }
                 }
             }
@@ -287,7 +346,7 @@ impl SyncHub {
         Ok(keys)
     }
 
-    /// Every store's head, after feeding the server's own new ops.
+    /// Every store's head and epoch, after feeding the server's own new ops.
     pub async fn heads(&self) -> Result<Heads, SyncFailure> {
         self.drain_local().await;
         let keys = tokio::task::spawn_blocking(Self::known_keys)
@@ -302,20 +361,18 @@ impl SyncHub {
                 Ok(Some(s)) => s,
                 Ok(None) => continue,
                 Err(e) => {
-                    tracing::warn!(
-                        "sync: store {key} left out of the heads: {}",
-                        e.body.message
-                    );
+                    tracing::warn!("sync: store {key} left out of the heads: {}", e.message());
                     continue;
                 }
             };
             if s.dirty.load(Ordering::Acquire) {
                 let _serial = s.serial.lock().await;
                 if let Err(e) = self.feed_local(&s).await {
-                    tracing::warn!("sync: feeding {} failed: {}", key, e.body.message);
+                    tracing::warn!("sync: feeding {key} failed: {}", e.message());
                 }
             }
-            heads.heads.insert(key, Self::head_of(&s));
+            heads.heads.insert(key.clone(), s.head());
+            heads.epochs.insert(key, s.epoch.clone());
         }
         Ok(heads)
     }
@@ -337,12 +394,14 @@ impl SyncHub {
             op_format: engramdb::types::sync::OP_FORMAT_VERSION,
             server_device: Some(self.device),
             heads: heads.heads,
+            epochs: heads.epochs,
             extra: Default::default(),
         })
     }
 
     /// Apply and number the ops of a push that the server does not hold.
     pub async fn push(&self, key: &StoreKey, batch: PushBatch) -> Result<PushReply, SyncFailure> {
+        check_key(key)?;
         if batch.ops.len() > MAX_PUSH_OPS {
             return Err(SyncFailure::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -358,40 +417,59 @@ impl SyncHub {
             ));
         }
         let acked = batch.ops.iter().map(|op| op.id).collect();
-        let s = self
-            .store(key, true)
-            .await?
-            .ok_or_else(|| SyncFailure::internal("the store's op log did not open"))?;
-        let _serial = s.serial.lock().await;
-        let new: Vec<Op> = {
-            let feed = s.feed.lock().unwrap_or_else(|e| e.into_inner());
-            let mut seen = std::collections::HashSet::new();
-            batch
-                .ops
-                .into_iter()
-                .filter(|op| !feed.contains(&op.id) && seen.insert(op.id))
-                .collect()
+        let mut seen = HashSet::new();
+        let ops: Vec<Op> = batch
+            .ops
+            .into_iter()
+            .filter(|op| seen.insert(op.id))
+            .collect();
+        // A store the server does not have yet: apply first, so a push that
+        // fails leaves no feed behind. Applying is idempotent, so a
+        // concurrent first push applying the same ops is harmless.
+        let mut applied = false;
+        let s = match self.store(key, false).await? {
+            Some(s) => s,
+            None if ops.is_empty() => {
+                return Ok(PushReply {
+                    acked,
+                    new: 0,
+                    head: 0,
+                    extra: Default::default(),
+                })
+            }
+            None => {
+                self.apply(key, &ops).await?;
+                applied = true;
+                self.store(key, true)
+                    .await?
+                    .ok_or_else(|| SyncFailure::internal("the store's op log did not open"))?
+            }
         };
+        let _serial = s.serial.lock().await;
+        let feed = s.feed.clone();
+        let new: Vec<Op> = blocking(move || {
+            let feed = feed.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(ops
+                .into_iter()
+                .filter(|op| !feed.contains(&op.id))
+                .collect())
+        })
+        .await?;
         let count = new.len();
         if !new.is_empty() {
-            self.apply(key, &new).await?;
-            let feed = s.feed.clone();
-            blocking(move || {
-                feed.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .append(&new)
-                    .map(drop)
-            })
-            .await?;
+            if !applied {
+                self.apply(key, &new).await?;
+            }
+            feed_append(&s, new).await?;
         }
         self.drain_local().await;
         if let Err(e) = self.feed_local(&s).await {
-            tracing::warn!("sync: feeding {key} failed: {}", e.body.message);
+            tracing::warn!("sync: feeding {key} failed: {}", e.message());
         }
         Ok(PushReply {
             acked,
             new: count,
-            head: Self::head_of(&s),
+            head: s.head(),
             extra: Default::default(),
         })
     }
@@ -426,46 +504,62 @@ impl SyncHub {
         after: u64,
         limit: usize,
     ) -> Result<PullReply, SyncFailure> {
+        check_key(key)?;
         self.drain_local().await;
         let Some(s) = self.store(key, false).await? else {
-            return Ok(PullReply {
-                next: 0,
-                ..Default::default()
-            });
+            if after > 0 {
+                // The device pulled from a store this server no longer has.
+                return Err(SyncFailure::snapshot_required(
+                    format!("this server holds no ops for {key}; re-bootstrap from the snapshot"),
+                    0,
+                ));
+            }
+            return Ok(PullReply::default());
         };
         {
             let _serial = s.serial.lock().await;
             self.feed_local(&s).await?;
         }
         let feed = s.feed.clone();
-        let limit = limit.clamp(1, MAX_PULL_LIMIT);
-        let (pulled, head) = blocking(move || {
+        let (plan, head) = blocking(move || {
             let feed = feed.lock().unwrap_or_else(|e| e.into_inner());
-            Ok((feed.after(after, limit)?, feed.head()))
+            Ok((feed.pull_plan(after), feed.head()))
         })
         .await?;
-        match pulled {
-            Pulled::SnapshotRequired { floor } => Err(SyncFailure {
-                status: StatusCode::GONE,
-                body: SyncError {
-                    error: SNAPSHOT_REQUIRED.to_string(),
-                    message: format!(
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(floor) => {
+                return Err(SyncFailure::snapshot_required(
+                    format!(
                         "ops after {after} are no longer kept (floor {floor}); \
                          re-bootstrap from the snapshot"
                     ),
-                    floor: Some(floor),
-                    ..Default::default()
-                },
-            }),
+                    floor,
+                ))
+            }
+        };
+        if after > head {
+            // This server lost ops the device pulled (a restore from an
+            // older backup): the device's cursor means nothing here.
+            return Err(SyncFailure::snapshot_required(
+                format!("cursor {after} is past this server's head {head}; re-bootstrap"),
+                head,
+            ));
+        }
+        let limit = limit.clamp(1, MAX_PULL_LIMIT);
+        match blocking(move || plan.read(limit)).await? {
+            Pulled::SnapshotRequired { floor } => Err(SyncFailure::snapshot_required(
+                format!("ops after {after} are no longer kept (floor {floor})"),
+                floor,
+            )),
             Pulled::Ops { ops, more } => {
-                // A cursor past the head: this server lost ops (a restore
-                // from an older backup). Start over from its head.
-                let next = ops.last().map(|(s, _)| *s).unwrap_or(after.min(head));
+                let next = ops.last().map(|(s, _)| *s).unwrap_or(after);
                 Ok(PullReply {
                     ops: ops.into_iter().map(|(seq, op)| SeqOp { seq, op }).collect(),
                     next,
                     head,
                     more,
+                    epoch: Some(s.epoch.clone()),
                     extra: Default::default(),
                 })
             }
@@ -475,6 +569,7 @@ impl SyncHub {
     /// The store's fold and the sequence it covers, as response bytes (a
     /// snapshot can be tens of MB, so it is not built as a JSON value).
     pub async fn snapshot(&self, key: &StoreKey) -> Result<Vec<u8>, SyncFailure> {
+        check_key(key)?;
         self.drain_local().await;
         let Some(s) = self.store(key, false).await? else {
             let empty = Snapshot {
@@ -484,20 +579,20 @@ impl SyncHub {
                 state: Default::default(),
                 extra: Default::default(),
             };
-            return snapshot_body(0, &empty);
+            return snapshot_body(0, None, &empty);
         };
         let _serial = s.serial.lock().await;
         self.feed_local(&s).await?;
         // Every op the feed numbered is in the log already, so the fold
         // read after the head covers every sequence up to it.
-        let seq = Self::head_of(&s);
+        let seq = s.head();
         let log = s.log.clone();
         let snap = blocking(move || log.snapshot()).await?;
-        snapshot_body(seq, &snap)
+        snapshot_body(seq, Some(&s.epoch), &snap)
     }
 
-    /// Feed the server's own ops, then compact the store's log and feed
-    /// (maintenance).
+    /// Feed the server's own ops and every other op of the log the feed
+    /// does not hold, then compact the store's log and feed (maintenance).
     pub async fn compact(&self, key: &StoreKey) {
         let Ok(Some(s)) = self.store(key, false).await else {
             return;
@@ -505,31 +600,87 @@ impl SyncHub {
         let _serial = s.serial.lock().await;
         s.dirty.store(true, Ordering::Release);
         if let Err(e) = self.feed_local(&s).await {
-            tracing::warn!("sync: feeding {key} failed: {}", e.body.message);
+            tracing::warn!("sync: feeding {key} failed: {}", e.message());
             return;
+        }
+        if let Err(e) = self.reconcile(&s).await {
+            tracing::warn!("sync: reconciling {key} failed: {}", e.message());
         }
         let (log, feed) = (s.log.clone(), s.feed.clone());
         let r = blocking(move || {
             log.compact()?;
-            feed.lock().unwrap_or_else(|e| e.into_inner()).compact()
+            let mut feed = feed.lock().unwrap_or_else(|e| e.into_inner());
+            feed.compact()?;
+            Ok(feed.head())
         })
         .await;
-        if let Err(e) = r {
-            tracing::warn!("sync: compacting {} failed: {}", s.key, e.body.message);
+        match r {
+            Ok(head) => s.head.store(head, Ordering::Release),
+            Err(e) => tracing::warn!("sync: compacting {} failed: {}", s.key, e.message()),
         }
+    }
+
+    /// Number every op in the log the feed does not hold: a write by
+    /// another process, or an op an earlier failure left unnumbered.
+    /// Caller holds `s.serial`.
+    async fn reconcile(&self, s: &Arc<HubStore>) -> Result<(), SyncFailure> {
+        let (log, feed) = (s.log.clone(), s.feed.clone());
+        let missing = blocking(move || {
+            let mut ops = Vec::new();
+            for family in Family::ALL {
+                ops.extend(log.read_family(family)?.ops);
+            }
+            let feed = feed.lock().unwrap_or_else(|e| e.into_inner());
+            let mut missing: Vec<Op> = ops
+                .into_iter()
+                .filter(|op| !feed.contains(&op.id))
+                .collect();
+            missing.sort_by(|a, b| a.hlc.cmp(&b.hlc).then(a.id.cmp(&b.id)));
+            Ok(missing)
+        })
+        .await?;
+        if !missing.is_empty() {
+            tracing::info!(
+                "sync: numbering {} op(s) of {} written outside this process",
+                missing.len(),
+                s.key
+            );
+        }
+        feed_append(s, missing).await
     }
 }
 
-fn snapshot_body(seq: u64, snap: &Snapshot) -> Result<Vec<u8>, SyncFailure> {
-    let mut out = format!("{{\"seq\":{seq},\"snapshot\":").into_bytes();
+fn snapshot_body(seq: u64, epoch: Option<&str>, snap: &Snapshot) -> Result<Vec<u8>, SyncFailure> {
+    let mut out = format!("{{\"seq\":{seq},").into_bytes();
+    if let Some(epoch) = epoch {
+        out.extend_from_slice(b"\"epoch\":");
+        serde_json::to_writer(&mut out, epoch).map_err(SyncFailure::internal)?;
+        out.push(b',');
+    }
+    out.extend_from_slice(b"\"snapshot\":");
     serde_json::to_writer(&mut out, snap).map_err(SyncFailure::internal)?;
     out.push(b'}');
     Ok(out)
 }
 
+/// A key that names no store this server could hold is the caller's
+/// mistake, and must not create anything.
+fn check_key(key: &StoreKey) -> Result<(), SyncFailure> {
+    if engramdb::sync::stores::is_valid_key(key) {
+        Ok(())
+    } else {
+        Err(SyncFailure::bad_request(format!(
+            "store: {key} is not global, a canonical project id or a canonical group id"
+        )))
+    }
+}
+
 fn parse_key(raw: &str) -> Result<StoreKey, SyncFailure> {
-    raw.parse()
-        .map_err(|e: String| SyncFailure::bad_request(format!("store: {e}")))
+    let key: StoreKey = raw
+        .parse()
+        .map_err(|e: String| SyncFailure::bad_request(format!("store: {e}")))?;
+    check_key(&key)?;
+    Ok(key)
 }
 
 fn parse_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, SyncFailure> {

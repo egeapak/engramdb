@@ -191,11 +191,27 @@ async fn bad_pushes_and_unknown_stores_are_answered_plainly() {
         .unwrap();
     assert_eq!(r.status().as_u16(), 400);
 
-    // A store the server never saw: nothing after 0, no directory made.
+    // A key that names no store this server could hold: 400, nothing made.
+    for bad in ["p:zz", "g:__g_x", "p:00000000000000AD"] {
+        let (status, _) = push(
+            &f,
+            &bad.parse().unwrap(),
+            &create_ops(&bad.parse().unwrap(), "Bad key").1,
+        )
+        .await;
+        assert_eq!(status, 400, "{bad}");
+    }
+
+    // A store the server never saw: nothing after 0, and 410 after a
+    // sequence (the device's cursor is from data this server lost). No
+    // directory is made either way.
     let (status, empty): (_, PullReply) =
-        get_json(&f, "/sync/v1/stores/p:00000000000000ad/ops?after=5").await;
+        get_json(&f, "/sync/v1/stores/p:00000000000000ad/ops?after=0").await;
     assert_eq!(status, 200);
     assert!(empty.ops.is_empty());
+    let (status, err): (_, SyncError) =
+        get_json(&f, "/sync/v1/stores/p:00000000000000ad/ops?after=5").await;
+    assert_eq!((status, err.error.as_str()), (410, "snapshot_required"));
     assert!(
         !engramdb::storage::oplog::oplog_dir(&StoreKey::project("00000000000000ad").unwrap())
             .unwrap()
@@ -257,14 +273,26 @@ async fn memories_from_before_sync_reach_the_feed_at_start() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(ready, "never ready");
-    let reply: PullReply = http()
-        .get(format!("{base}/sync/v1/stores/{key}/ops?after=0"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    // The scan runs after readiness, so poll.
+    let mut reply = PullReply::default();
+    for _ in 0..200 {
+        reply = http()
+            .get(format!("{base}/sync/v1/stores/{key}/ops?after=0"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if reply
+            .ops
+            .iter()
+            .any(|o| o.op.body.mem() == Some(id.as_str()))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(
         reply
             .ops
@@ -273,4 +301,74 @@ async fn memories_from_before_sync_reach_the_feed_at_start() {
         "{reply:?}"
     );
     serve.abort();
+}
+
+/// A hub of its own, with no HTTP: the epoch, a cursor past the head, and
+/// the reconciliation of ops that reached the log some other way.
+#[tokio::test]
+async fn the_feed_has_an_epoch_and_maintenance_numbers_what_it_missed() {
+    let _models = no_models();
+    engramdb::storage::config::set_security_profile(
+        engramdb::types::config::SecurityProfile::Server,
+    );
+    let registry: Arc<dyn RegistryBackend> = Arc::new(InMemoryRegistry::new());
+    let state = Arc::new(engram_mcp::server::NetworkState::new(registry, 16));
+    let hub = crate::sync::SyncHub::new(state, ProviderCache::new(), &Default::default()).unwrap();
+    let store = StoreKey::project("00000000000000ba").unwrap();
+    let (_, ops) = create_ops(&store, "First");
+    let reply = hub
+        .push(
+            &store,
+            engramdb::types::sync_wire::PushBatch {
+                ops: ops.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.head, ops.len() as u64);
+
+    let heads = hub.heads().await.unwrap();
+    let epoch = heads.epochs.get(&store).cloned().expect("an epoch");
+    assert_eq!(epoch.len(), 16);
+    let pulled = hub.pull(&store, 0, 100).await.unwrap();
+    assert_eq!(pulled.epoch.as_deref(), Some(epoch.as_str()));
+    let snap: SnapshotReply = serde_json::from_slice(&hub.snapshot(&store).await.unwrap()).unwrap();
+    assert_eq!(snap.epoch.as_deref(), Some(epoch.as_str()));
+    assert_eq!(snap.seq, reply.head);
+
+    // A cursor past the head is a cursor from other data: 410.
+    let past = hub.pull(&store, reply.head + 5, 100).await.unwrap_err();
+    let body = axum::response::IntoResponse::into_response(past);
+    assert_eq!(body.status().as_u16(), 410);
+
+    // Ops that reached the log without the hub (another process): numbered
+    // at the next maintenance pass, after the ones already fed.
+    let (_, later) = create_ops(&store, "Written by another process");
+    let log = engramdb::storage::oplog::OpLog::open(
+        &engramdb::storage::oplog::oplog_dir(&store).unwrap(),
+        store.clone(),
+        DEVICE,
+        Default::default(),
+    )
+    .unwrap();
+    log.append_received(&later).unwrap();
+    assert!(hub
+        .pull(&store, reply.head, 100)
+        .await
+        .unwrap()
+        .ops
+        .is_empty());
+    hub.compact(&store).await;
+    let pulled = hub.pull(&store, reply.head, 100).await.unwrap();
+    assert_eq!(
+        pulled.ops.into_iter().map(|o| o.op).collect::<Vec<_>>(),
+        later
+    );
+    // Once only.
+    hub.compact(&store).await;
+    assert_eq!(
+        hub.pull(&store, 0, 100).await.unwrap().head,
+        (ops.len() + later.len()) as u64
+    );
 }

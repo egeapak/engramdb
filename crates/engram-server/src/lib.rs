@@ -234,7 +234,9 @@ const READY_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn spawn_readiness(
     state: Arc<NetworkState>,
+    cache: ProviderCache,
     tx: tokio::sync::watch::Sender<Readiness>,
+    stop: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let stores = match state.all_stores().await {
@@ -247,29 +249,20 @@ fn spawn_readiness(
         let total = stores.len();
         let _ = tx.send(Readiness::Starting { done: 0, total });
         let mut failed = Vec::new();
+        let mut to_scan = Vec::new();
         for (i, key) in stores.iter().enumerate() {
             // Its own task, so a store on a stalled mount cannot hold the
             // server at "starting" forever: after READY_OPEN_TIMEOUT it counts
             // as failed and the next store goes on. The open itself is left
             // running, never cancelled, because it may be inside a migration.
             let k = key.clone();
-            let open = tokio::spawn(async move {
-                let store = k.open(OpenMode::ReadWrite).await?;
-                // Memories written before sync was on, or while the server
-                // was down (an editor, a CLI), become ops now, so devices
-                // receive them.
-                if store.sync().is_some() {
-                    if let Err(e) = store.scan_external().await {
-                        tracing::warn!(
-                            "engramdb server: the external-change scan of {} failed: {e}",
-                            k.spec()
-                        );
+            let open = tokio::spawn(async move { k.open(OpenMode::ReadWrite).await });
+            match tokio::time::timeout(READY_OPEN_TIMEOUT, open).await {
+                Ok(Ok(Ok(store))) => {
+                    if store.sync().is_some() {
+                        to_scan.push((key.spec(), store));
                     }
                 }
-                Ok::<_, engramdb::storage::StorageError>(())
-            });
-            match tokio::time::timeout(READY_OPEN_TIMEOUT, open).await {
-                Ok(Ok(Ok(()))) => {}
                 Ok(Ok(Err(e))) => {
                     tracing::warn!("engramdb server: store {} did not open: {e}", key.spec());
                     failed.push(key.spec());
@@ -293,6 +286,21 @@ fn spawn_readiness(
             stores: total,
             failed,
         });
+        // After readiness, one store at a time: memories written before
+        // sync was on, or while the server was down (an editor, a CLI),
+        // become ops, so devices receive them, and are embedded like an
+        // edit. Not part of readiness: a scan of a large store with an
+        // embed per change must not hold the server at "starting", and an
+        // unscanned change replicates at the store's next maintenance pass.
+        for (spec, store) in to_scan {
+            if *stop.borrow() {
+                break;
+            }
+            let engine = engramdb::sync::stores::engine_for(store, &cache).await;
+            if let Err(e) = engramdb::ops::sync_apply::scan_external(&engine).await {
+                tracing::warn!("engramdb server: the external-change scan of {spec} failed: {e}");
+            }
+        }
     })
 }
 
@@ -357,7 +365,12 @@ impl Server {
         let hub = sync::SyncHub::new(state.clone(), provider_cache.clone(), &options.sync)?;
         let (ready_tx, ready_rx) =
             tokio::sync::watch::channel(Readiness::Starting { done: 0, total: 0 });
-        background.push(spawn_readiness(state.clone(), ready_tx));
+        background.push(spawn_readiness(
+            state.clone(),
+            provider_cache.clone(),
+            ready_tx,
+            stop_rx.clone(),
+        ));
         if options.maintenance {
             background.push(maintenance::spawn(
                 state.clone(),

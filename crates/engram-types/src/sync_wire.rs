@@ -31,7 +31,8 @@ pub const DEFAULT_PULL_LIMIT: usize = 1000;
 pub const MAX_PULL_LIMIT: usize = 5000;
 
 /// The error code of a pull whose `after` is older than the oldest op the
-/// server keeps (HTTP 410). The device re-bootstraps from the snapshot.
+/// server keeps, or past its head (HTTP 410). The device re-bootstraps from
+/// the snapshot.
 pub const SNAPSHOT_REQUIRED: &str = "snapshot_required";
 
 /// `POST /sync/v1/hello`: a device introduces itself.
@@ -64,6 +65,9 @@ pub struct HelloReply {
     /// Every store the server has a feed for, with its head.
     #[serde(default)]
     pub heads: BTreeMap<StoreKey, u64>,
+    /// Each store's feed epoch (see [`Heads::epochs`]).
+    #[serde(default)]
+    pub epochs: BTreeMap<StoreKey, String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -74,6 +78,10 @@ pub struct HelloReply {
 pub struct Heads {
     #[serde(default)]
     pub heads: BTreeMap<StoreKey, u64>,
+    /// Each store's feed epoch: the id of its numbering. A device whose
+    /// cursor came from another epoch re-bootstraps.
+    #[serde(default)]
+    pub epochs: BTreeMap<StoreKey, String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -119,6 +127,9 @@ pub struct PullReply {
     pub head: u64,
     /// Whether more ops follow `next` (the `limit` was reached).
     pub more: bool,
+    /// The feed's epoch (see [`Heads::epochs`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -129,6 +140,9 @@ pub struct PullReply {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotReply<S = Value> {
     pub seq: u64,
+    /// The feed's epoch `seq` belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
     pub snapshot: S,
     #[serde(flatten)]
     pub extra: Map<String, Value>,

@@ -15,6 +15,18 @@ use crate::storage::{paths, MemoryStore, OpenMode, RegistryBackend, StoreTarget}
 use engram_types::sync::StoreKey;
 use std::path::PathBuf;
 
+/// Whether a key names a store this machine could hold: `global`, a
+/// canonical group id or a canonical project id. Checked before a key
+/// creates anything.
+pub fn is_valid_key(key: &StoreKey) -> bool {
+    let s = key.as_str();
+    s == StoreKey::GLOBAL
+        || s.strip_prefix("g:")
+            .is_some_and(paths::is_canonical_group_id)
+        || s.strip_prefix("p:")
+            .is_some_and(crate::storage::project_id::is_canonical_project_id)
+}
+
 /// The store a key names, as an open target. `None` for a project this
 /// machine has neither registered nor hosts yet.
 pub async fn target_for(
@@ -60,6 +72,9 @@ pub async fn open_or_create(
     key: &StoreKey,
     registry: &dyn RegistryBackend,
 ) -> anyhow::Result<MemoryStore> {
+    if !is_valid_key(key) {
+        anyhow::bail!("{key} does not name a store (a canonical project or group id)");
+    }
     if let Some(target) = target_for(key, registry).await? {
         return Ok(MemoryStore::open_target(&target, OpenMode::ReadWrite).await?);
     }

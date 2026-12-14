@@ -228,11 +228,15 @@ and `oplog::feed::tests`.
 
 | Route | Does |
 |---|---|
-| `POST /sync/v1/hello` | Records the device in `<data>/sync/devices.json`; answers the server's version, op format, device id and every store's head. |
-| `GET /sync/v1/heads` | Every store's head. |
+| `POST /sync/v1/hello` | Records the device in `<data>/sync/devices.json`; answers the server's version, op format, device id and every store's head and epoch. |
+| `GET /sync/v1/heads` | Every store's head and epoch. |
 | `POST /sync/v1/stores/{store}/ops` | A push (at most 1,000 ops, body at most `server.max_sync_body_bytes`). |
 | `GET /sync/v1/stores/{store}/ops?after=&limit=` | The ops after a sequence (default 1,000, at most 5,000), or 410 `snapshot_required`. |
-| `GET /sync/v1/stores/{store}/snapshot` | The fold and the sequence it covers. |
+| `GET /sync/v1/stores/{store}/snapshot` | The fold, the sequence it covers and the epoch. |
+
+A store key that is not `global`, `p:<canonical project id>` or
+`g:<canonical group id>` is a 400 and creates nothing
+(`sync::stores::is_valid_key`).
 
 - **The feed.** Each store's op log on the server has a `feed/` directory:
   every op the server holds, in the order it took them, with a sequence
@@ -243,12 +247,25 @@ and `oplog::feed::tests`.
   numbered once: the feed dedupes by op id (an in-memory set rebuilt from
   the kept segments when the feed opens). The feed's `lock` is held for the
   process's life, so a second server on one data dir fails to open it.
+  A `floor` file that does not parse is an error, never 0. A failed append
+  re-reads the directory, so the next append numbers after any lines that
+  reached the disk. A plain segment that a closed segment already starts at
+  (a crash inside a rotation) is removed when the feed opens.
+- **The epoch.** `feed/epoch` holds a random id made when the feed is
+  created. Heads, pulls and snapshots carry it. A device keeps it with its
+  cursor; another epoch (the server's data was deleted or restored from a
+  backup) means the cursor is meaningless, and the device re-bootstraps.
+- **Feed I/O** runs on the blocking pool. A pull takes the list of
+  segments it needs under the feed's lock (`Feed::pull_plan`) and reads
+  them without it; a compaction that deletes a listed segment meanwhile
+  makes the read fail (the device retries), never return a gap.
 - **A push** is applied first (`ops::sync_apply::apply_remote`: log, files,
   index, then background embeds with no follow-ups) and numbered after.
   A crash between the two leaves the ops unacknowledged; the device pushes
   them again and the server numbers them then. The reply acknowledges every
   op of the batch, new or not. A push to a store the server does not have
-  creates it: a project with no registered checkout becomes a hosted store
+  is applied before the store's feed exists, so a push that fails leaves no
+  feed behind; the apply creates it: a project with no registered checkout becomes a hosted store
   in `<data>/hosted/<id>` (`hosted/` made 0700), a group or the global
   store is created by its writable open.
 - **The server's own writes** (`/mcp`, maintenance) are local ops in its
@@ -256,27 +273,37 @@ and `oplog::feed::tests`.
   `mark_acked`, so on the server `acked_local` means "fed") before it
   answers a heads, pull or snapshot request for that store. This process
   learns of its own appends through `oplog::subscribe_local_appends`; a
-  store loaded after a restart starts as "may have unfed ops". Declared: a
-  write by another process on the server machine (a CLI) is fed at the
-  store's next maintenance pass or the next push to it.
+  store loaded after a restart starts as "may have unfed ops". A
+  background task moves those notices into a set, so the channel stays
+  empty between requests.
+- **Reconciliation.** The maintenance full pass numbers every op in the
+  log that the feed does not hold (both families, in HLC order): a write by
+  another process on the server machine (a CLI), or an op that an earlier
+  failure left applied but unnumbered. Declared: such a write reaches
+  devices only at the store's next maintenance pass. Declared: an op the
+  feed dropped by its retention while the log still keeps it (an op that
+  arrived long after it was made) is numbered again; a device that holds
+  it already ignores it, because the fold is idempotent.
 - **Retention.** The maintenance full pass feeds the store, then compacts
   the log and the feed (`SyncHub::compact`). The feed deletes its oldest
   closed segments whose newest op *arrived* more than `keep_ops_days` ago
   (arrival, not HLC, so ops a long-offline device pushes are kept for the
   window), raising `floor` first. A pull after a sequence below `floor`
   answers 410 `snapshot_required` with the floor.
-- **External changes on the server.** The start-up pass runs
-  `scan_external` on each store after opening it, and the maintenance full
-  pass runs `ops::sync_apply::scan_external`, so memories written before
-  sync was on, or edited while the server was down, become ops.
+- **External changes on the server.** After `/readyz` reports ready, the
+  start-up pass runs `ops::sync_apply::scan_external` on each store with
+  sync on, one at a time (not part of readiness: a scan embeds each change,
+  and a large store must not hold the server at "starting"). The
+  maintenance full pass runs it too. So memories written before sync was
+  on, or edited while the server was down, become ops and get vectors.
 - **A snapshot** is read after the head under the store's serial lock:
   every op the feed numbered is already in the log, so the fold covers
   every sequence up to the head. It is written straight to the response
   bytes (it can be tens of MB).
-- **A cursor past the head** (the server was restored from an older backup)
-  pulls nothing and gets `next` = the head, so the device continues from
-  there. Declared: ops the server lost that the device had seen
-  acknowledged are not re-sent.
+- **A cursor past the head** (the server was restored from an older
+  backup), or any cursor above 0 for a store the server does not have,
+  answers 410 `snapshot_required`, like a cursor below the floor. The device
+  re-bootstraps from the snapshot and pushes its unacknowledged ops again.
 
 ## Clock
 

@@ -14,6 +14,7 @@
 //! <oplog>/feed/                      0700
 //!   lock                             flock held for the feed's lifetime (one server)
 //!   floor                            every sequence at or below it is gone
+//!   epoch                            random id of this feed's numbering
 //!   <first>.jsonl                    the open segment: {"seq","at","op"} lines
 //!   <first>_<last>_<newest_at>.jsonl.zst   closed segments
 //! ```
@@ -86,6 +87,50 @@ pub enum Pulled {
     SnapshotRequired { floor: u64 },
 }
 
+/// The segments one pull reads ([`Feed::pull_plan`]).
+#[derive(Debug, Clone)]
+pub struct PullPlan {
+    after: u64,
+    /// Path, and whether it is a closed (compressed) segment.
+    files: Vec<(PathBuf, bool)>,
+}
+
+impl PullPlan {
+    /// The ops after the plan's sequence, at most `limit`, in order.
+    pub fn read(&self, limit: usize) -> Result<Pulled> {
+        let limit = limit.max(1);
+        let mut out: Vec<(u64, Op)> = Vec::new();
+        for (path, closed) in &self.files {
+            let bytes = if *closed {
+                read_zst(path, MAX_SEGMENT_BYTES)?
+            } else {
+                match state_file::read_state_bytes(path)? {
+                    Some(b) => b,
+                    None => continue,
+                }
+            };
+            for l in parse(&bytes).0 {
+                if l.seq <= self.after {
+                    continue;
+                }
+                if out.len() == limit {
+                    out.sort_by_key(|(s, _)| *s);
+                    return Ok(Pulled::Ops {
+                        ops: out,
+                        more: true,
+                    });
+                }
+                out.push((l.seq, l.op));
+            }
+        }
+        out.sort_by_key(|(s, _)| *s);
+        Ok(Pulled::Ops {
+            ops: out,
+            more: false,
+        })
+    }
+}
+
 /// What one compaction of the feed did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FeedCompactReport {
@@ -102,6 +147,7 @@ pub struct Feed {
     keep_ops_days: u32,
     /// Held for the feed's lifetime: one server process per data dir.
     _lock: std::fs::File,
+    epoch: String,
     floor: u64,
     head: u64,
     /// Every kept op id, with its sequence.
@@ -162,14 +208,35 @@ impl Feed {
             }
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
-        let floor = state_file::read_state_file(&dir.join("floor"))?
-            .and_then(|t| t.trim().parse().ok())
-            .unwrap_or(0);
+        // A floor that does not read is an error, never 0: numbering again
+        // from 1 would hand devices sequences they already pulled past.
+        let floor = match state_file::read_state_file(&dir.join("floor"))? {
+            None => 0,
+            Some(t) => t.trim().parse().map_err(|_| {
+                StorageError::InvalidFormat(format!(
+                    "{}: not a sequence number",
+                    dir.join("floor").display()
+                ))
+            })?,
+        };
+        // The numbering's identity. A device that pulled from another epoch
+        // (the feed was deleted, or the server restored from a backup)
+        // re-bootstraps rather than trust its cursor.
+        let epoch_path = dir.join("epoch");
+        let epoch = match state_file::read_state_file(&epoch_path)? {
+            Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+            _ => {
+                let e = format!("{:016x}", uuid::Uuid::now_v7().as_u128() as u64);
+                state_file::write_state_file(&epoch_path, &format!("{e}\n"))?;
+                e
+            }
+        };
         let mut feed = Feed {
             dir,
             segment_bytes,
             keep_ops_days,
             _lock: lock,
+            epoch,
             floor,
             head: floor,
             ids: HashMap::new(),
@@ -180,13 +247,19 @@ impl Feed {
         Ok(feed)
     }
 
+    /// Read the directory into memory, from scratch (also after a failed
+    /// append, whose bytes may be on disk in part).
     fn load(&mut self) -> Result<()> {
+        self.head = self.floor;
+        self.ids.clear();
+        self.closed.clear();
+        self.open = None;
         let mut opens = Vec::new();
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name.starts_with('.') || name == "lock" || name == "floor" {
+            if name.starts_with('.') || matches!(name, "lock" | "floor" | "epoch") {
                 continue;
             }
             if let Some((first, last, newest_at)) = parse_closed(name) {
@@ -210,6 +283,17 @@ impl Feed {
         }
         self.closed.sort_by_key(|c| c.first);
         opens.sort();
+        // A plain file a closed segment already starts at was rotated, and
+        // the crash came before its removal.
+        let mut kept = Vec::new();
+        for (first, path) in opens {
+            if self.closed.iter().any(|c| c.first == first) {
+                remove_file(&path)?;
+            } else {
+                kept.push((first, path));
+            }
+        }
+        let mut opens = kept;
         // Several plain files only after a crash in a rotation: all but the
         // newest are closed now.
         while opens.len() > 1 {
@@ -261,6 +345,11 @@ impl Feed {
         self.floor
     }
 
+    /// The random id of this feed's numbering.
+    pub fn epoch(&self) -> &str {
+        &self.epoch
+    }
+
     /// Whether the feed holds an op with this id.
     pub fn contains(&self, id: &OpId) -> bool {
         self.ids.contains_key(id)
@@ -309,10 +398,13 @@ impl Feed {
         let len = match state_file::append_state_bytes_durable(&path, &buf) {
             Ok(len) => len,
             Err(e) => {
-                // Keep the segment we had; nothing new is counted.
-                if path.exists() {
-                    self.open = Some((path.clone(), first, 0, newest));
-                    self.refresh_open_len();
+                // Some lines may be on disk: read the directory again, so
+                // the next append numbers after them, never over them.
+                if let Err(reload) = self.load() {
+                    tracing::warn!(
+                        "{}: re-reading after a failed append: {reload}",
+                        self.dir.display()
+                    );
                 }
                 return Err(e);
             }
@@ -329,12 +421,6 @@ impl Feed {
             }
         }
         Ok(n)
-    }
-
-    fn refresh_open_len(&mut self) {
-        if let Some((path, _, len, _)) = self.open.as_mut() {
-            *len = std::fs::metadata(&*path).map(|m| m.len()).unwrap_or(0);
-        }
     }
 
     /// Close the open segment: compress it into place, then remove it.
@@ -381,40 +467,30 @@ impl Feed {
 
     /// The ops after `after`, at most `limit`.
     pub fn after(&self, after: u64, limit: usize) -> Result<Pulled> {
+        match self.pull_plan(after) {
+            Ok(plan) => plan.read(limit),
+            Err(floor) => Ok(Pulled::SnapshotRequired { floor }),
+        }
+    }
+
+    /// The files a pull after `after` reads, so the reading can happen
+    /// without the feed's lock. `Err(floor)` when `after` is below the
+    /// floor. A compaction that deletes a listed file meanwhile makes the
+    /// read fail (the device retries), never return a gap.
+    pub fn pull_plan(&self, after: u64) -> std::result::Result<PullPlan, u64> {
         if after < self.floor {
-            return Ok(Pulled::SnapshotRequired { floor: self.floor });
+            return Err(self.floor);
         }
-        let limit = limit.max(1);
-        let mut out: Vec<(u64, Op)> = Vec::new();
-        let mut more = false;
-        let take = |bytes: &[u8], out: &mut Vec<(u64, Op)>| -> bool {
-            for l in parse(bytes).0 {
-                if l.seq <= after {
-                    continue;
-                }
-                if out.len() == limit {
-                    return true;
-                }
-                out.push((l.seq, l.op));
-            }
-            false
-        };
-        for c in self.closed.iter().filter(|c| c.last > after) {
-            let bytes = read_zst(&c.path, MAX_SEGMENT_BYTES)?;
-            if take(&bytes, &mut out) {
-                more = true;
-                break;
-            }
+        let mut files: Vec<(PathBuf, bool)> = self
+            .closed
+            .iter()
+            .filter(|c| c.last > after)
+            .map(|c| (c.path.clone(), true))
+            .collect();
+        if let Some((path, _, _, _)) = &self.open {
+            files.push((path.clone(), false));
         }
-        if !more {
-            if let Some((path, _, _, _)) = &self.open {
-                if let Some(bytes) = state_file::read_state_bytes(path)? {
-                    more = take(&bytes, &mut out);
-                }
-            }
-        }
-        out.sort_by_key(|(s, _)| *s);
-        Ok(Pulled::Ops { ops: out, more })
+        Ok(PullPlan { after, files })
     }
 
     /// Retention by the wall clock. See [`Self::compact_at`].
@@ -510,6 +586,54 @@ mod tests {
         assert_eq!(seqs(feed.after(5, 100).unwrap()).0, Vec::<u64>::new());
         // Small segments rotated into closed files along the way.
         assert!(!feed.closed.is_empty());
+    }
+
+    #[test]
+    fn the_epoch_survives_a_reopen_and_a_bad_floor_is_an_error() {
+        let tmp = TempDir::new().unwrap();
+        let epoch = {
+            let mut feed = Feed::open(tmp.path(), 300, 30).unwrap();
+            feed.append(&[op(1)]).unwrap();
+            feed.epoch().to_string()
+        };
+        assert_eq!(epoch.len(), 16);
+        let feed = Feed::open(tmp.path(), 300, 30).unwrap();
+        assert_eq!(feed.epoch(), epoch);
+        let dir = feed.dir.clone();
+        drop(feed);
+        // Numbering again from 0 would hand out sequences devices already
+        // pulled past.
+        std::fs::write(dir.join("floor"), "not a number\n").unwrap();
+        assert!(Feed::open(tmp.path(), 300, 30).is_err());
+    }
+
+    #[test]
+    fn a_rotation_cut_short_does_not_number_ops_twice() {
+        let tmp = TempDir::new().unwrap();
+        let ops: Vec<Op> = (1..=6).map(op).collect();
+        let dir = {
+            let mut feed = Feed::open(tmp.path(), 300, 30).unwrap();
+            feed.append(&ops).unwrap();
+            assert!(!feed.closed.is_empty());
+            feed.dir.clone()
+        };
+        // The crash came after the closed segment was written and before
+        // the plain one was removed: put the plain one back.
+        let closed = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.to_string_lossy().ends_with(".jsonl.zst"))
+            .unwrap();
+        let name = closed.file_name().unwrap().to_str().unwrap().to_string();
+        let first = &name[..20];
+        let plain = read_zst(&closed, MAX_SEGMENT_BYTES).unwrap();
+        std::fs::write(dir.join(format!("{first}.jsonl")), plain).unwrap();
+
+        let feed = Feed::open(tmp.path(), 300, 30).unwrap();
+        assert_eq!(feed.head(), 6);
+        assert_eq!(seqs(feed.after(0, 100).unwrap()).0, vec![1, 2, 3, 4, 5, 6]);
+        assert!(!dir.join(format!("{first}.jsonl")).exists());
     }
 
     #[test]
