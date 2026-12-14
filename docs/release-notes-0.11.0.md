@@ -113,6 +113,11 @@ Usage counts and hook statistics replicate as well: `stats` on one device counts
 the reads and hook calls of every device. A device that joins later gets the
 last `[sync] keep_ops_days` (30) days of them.
 
+Transcript copies replicate too. The device that took a copy uploads it with
+its record, the server keeps every copy, and another device downloads a copy
+when a harvest command needs it (`[sync] transcripts_fetch = "eager"` downloads
+each one as it is announced).
+
 `serve --transport sse [--port <N>]` still works for this release, as an alias
 of `--listen 127.0.0.1:<N>`, and prints a deprecation warning. The alias keeps
 its old behaviour: the local security profile, loopback only, and no

@@ -33,6 +33,7 @@ pub mod telemetry;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod transcript_archive;
+pub mod transcript_sync;
 pub mod transcripts;
 pub mod volume;
 pub mod worktree;

@@ -55,6 +55,11 @@ pub struct ArchiveRef {
     /// round-trip intact.
     pub sha256: String,
     pub archived_at: DateTime<Utc>,
+    /// SHA-256 of the *compressed* file: the blob the copy travels as
+    /// between devices (`/sync/v1/blobs/{sha256}`). `None` in a reference
+    /// written before copies replicated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_sha256: Option<String>,
 }
 
 impl ArchiveRef {
@@ -136,7 +141,12 @@ pub fn archive_transcript(
         .prefix(&format!(".{session_id}."))
         .suffix(".tmp")
         .tempfile_in(parent)?;
-    let (hasher, original_bytes) = compress_into(transcript, tmp.as_file())?;
+    let mut out = HashingWriter {
+        inner: tmp.as_file(),
+        hasher: Sha256::new(),
+    };
+    let (hasher, original_bytes) = compress_into(transcript, &mut out)?;
+    let blob_hasher = out.hasher;
     // Before the rename: a rename that reaches the disk ahead of the data it
     // names is a truncated archive after a power cut, and the ledger would
     // record it as collected.
@@ -155,6 +165,115 @@ pub fn archive_transcript(
         original_bytes,
         sha256: hex_digest(hasher),
         archived_at: Utc::now(),
+        blob_sha256: Some(hex_digest(blob_hasher)),
+    })
+}
+
+/// A writer that hashes what passes through it.
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// SHA-256 of bytes, lowercase hex.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    hex_digest(h)
+}
+
+/// What a replicated copy must be: the compressed blob's digest and size,
+/// and the plaintext's digest and size (server plan §7.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobExpect<'a> {
+    pub blob_sha256: &'a str,
+    pub sha256: &'a str,
+    pub original_bytes: u64,
+}
+
+/// Install a copy received from another replica as this project's copy of
+/// the session. The compressed bytes must hash to `expect.blob_sha256`,
+/// and they must decompress, within the recorded size, to bytes that hash
+/// to `expect.sha256` (the bounded decoder of [`export_archive_bounded`]).
+/// Written through a temp file and renamed, 0600 in a 0700 directory, like
+/// [`archive_transcript`]. Returns the reference the ledger records.
+pub fn install_blob(
+    project_id: &str,
+    session_id: &str,
+    compressed: &[u8],
+    expect: &BlobExpect<'_>,
+) -> Result<ArchiveRef> {
+    use std::io::{Read, Write};
+    let invalid = |m: String| crate::error::StorageError::Validation(m);
+    if sha256_hex(compressed) != expect.blob_sha256 {
+        return Err(invalid(format!(
+            "the copy of session {session_id} does not match its digest"
+        )));
+    }
+    let limit = expect
+        .original_bytes
+        .saturating_add(64 * 1024)
+        .min(MAX_RESTORED_BYTES);
+    let mut decoder = zstd::stream::Decoder::new(compressed)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = decoder.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > limit {
+            return Err(invalid(format!(
+                "the copy of session {session_id} expands past {limit} bytes"
+            )));
+        }
+        hasher.update(&buf[..n]);
+    }
+    if hex_digest(hasher) != expect.sha256 {
+        return Err(invalid(format!(
+            "the copy of session {session_id} does not decompress to its transcript"
+        )));
+    }
+    let dest = archive_path(project_id, session_id)?;
+    let parent = dest
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    std::fs::create_dir_all(&parent)?;
+    restrict_to_owner(&parent, 0o700);
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".{session_id}."))
+        .suffix(".tmp")
+        .tempfile_in(&parent)?;
+    tmp.as_file_mut().write_all(compressed)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&dest).map_err(|e| e.error)?;
+    sync_dir(&parent);
+    restrict_to_owner(&dest, 0o600);
+    Ok(ArchiveRef {
+        file_name: dest
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        bytes: compressed.len() as u64,
+        original_bytes: total,
+        sha256: expect.sha256.to_string(),
+        archived_at: Utc::now(),
+        blob_sha256: Some(expect.blob_sha256.to_string()),
     })
 }
 
@@ -193,7 +312,7 @@ fn sync_dir(dir: &Path) {
 /// second read of a file that can be tens of megabytes. `out` is the caller's
 /// temp file, created owner-only: the archive is a verbatim conversation and
 /// must never be 0644, not even for the compression window.
-fn compress_into(src: &Path, out: &std::fs::File) -> Result<(Sha256, u64)> {
+fn compress_into(src: &Path, out: impl std::io::Write) -> Result<(Sha256, u64)> {
     use std::io::{Read, Write};
 
     let mut input = std::fs::File::open(src)?;

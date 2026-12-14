@@ -398,21 +398,7 @@ fn two_devices_converge_through_the_server_and_a_lost_cursor_rebootstraps() {
         "cwd": repo_a,
         "hook_event_name": "SessionStart",
     });
-    let mut hook = a
-        .cmd()
-        .arg("--dir")
-        .arg(&repo_a)
-        .args(["hook", "session-start"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    {
-        use std::io::Write;
-        let mut stdin = hook.stdin.take().unwrap();
-        stdin.write_all(input.to_string().as_bytes()).unwrap();
-    }
-    assert!(hook.wait().unwrap().success());
+    run_hook(&a, &repo_a, "session-start", &input);
     a.run(&repo_a, &["gc", "--confirm"]);
     let (on_a, on_b) = (fetched(&a, &repo_a), fetched(&b, &repo_b));
     assert!(on_a >= 1);
@@ -425,6 +411,44 @@ fn two_devices_converge_through_the_server_and_a_lost_cursor_rebootstraps() {
     a.json(&repo_a, &["sync"]);
     assert_eq!(fetched(&a, &repo_a), on_a);
     assert_eq!(hook_calls(&a, &repo_a), 1);
+
+    // A transcript copy taken on A reaches the server with its record, and
+    // B fetches it when a harvest command needs it.
+    let copied = "6c1d4e8f-2a3b-4c5d-9e0f-1a2b3c4d5e6f";
+    let transcript = write_transcript(&a, &repo_a, copied);
+    run_hook(
+        &a,
+        &repo_a,
+        "session-end",
+        &serde_json::json!({
+            "session_id": copied,
+            "transcript_path": transcript,
+            "cwd": repo_a,
+            "hook_event_name": "SessionEnd",
+            "reason": "exit",
+        }),
+    );
+    a.json(&repo_a, &["sync"]);
+    let id = report_project_key(&a.json(&repo_a, &["sync"]));
+    let on_server = server
+        ._machine
+        .data
+        .path()
+        .join("projects")
+        .join(id.strip_prefix("p:").unwrap())
+        .join("transcripts")
+        .join(format!("{copied}.jsonl.zst"));
+    assert!(
+        on_server.exists(),
+        "the server holds no copy at {on_server:?}"
+    );
+    b.json(&repo_b, &["sync"]);
+    let shown = b.run(&repo_b, &["harvest", "show", copied]);
+    assert!(shown.contains("Where is the config?"), "{shown}");
+    // A full `ledger rm` on A retracts the server's copy too.
+    a.run(&repo_a, &["harvest", "ledger", "rm", copied, "--force"]);
+    a.json(&repo_a, &["sync"]);
+    assert!(!on_server.exists(), "the server kept a removed copy");
 
     // Both devices hold what the server holds, also right after a write
     // (the verify's own push must not read as the server moving).
@@ -476,7 +500,27 @@ fn two_devices_converge_through_the_server_and_a_lost_cursor_rebootstraps() {
 
 /// A Claude Code transcript of one short session in `cwd`, where `harvest`
 /// looks for it on machine `m`.
-fn write_transcript(m: &Machine, cwd: &Path, session: &str) {
+/// Run hook `name` on machine `m` with `input` on stdin.
+fn run_hook(m: &Machine, dir: &Path, name: &str, input: &serde_json::Value) {
+    let mut hook = m
+        .cmd()
+        .arg("--dir")
+        .arg(dir)
+        .args(["hook", name])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = hook.stdin.take().unwrap();
+        stdin.write_all(input.to_string().as_bytes()).unwrap();
+    }
+    assert!(hook.wait().unwrap().success());
+}
+
+/// Returns the transcript's path.
+fn write_transcript(m: &Machine, cwd: &Path, session: &str) -> PathBuf {
     let encoded: String = cwd
         .to_string_lossy()
         .chars()
@@ -510,6 +554,7 @@ fn write_transcript(m: &Machine, cwd: &Path, session: &str) {
         ),
     )
     .unwrap();
+    dir.join(format!("{session}.jsonl"))
 }
 
 /// The project store's key in a sync report.

@@ -372,3 +372,51 @@ async fn the_feed_has_an_epoch_and_maintenance_numbers_what_it_missed() {
         (ops.len() + later.len()) as u64
     );
 }
+
+#[tokio::test]
+async fn blobs_are_stored_under_their_digest_and_served_back() {
+    let f = fixture().await;
+    let bytes = b"compressed transcript bytes".to_vec();
+    let sha = engramdb::storage::transcript_archive::sha256_hex(&bytes);
+    let put = |name: String, body: Vec<u8>| {
+        let u = url(&f, &format!("/sync/v1/blobs/{name}"));
+        async move {
+            let r = http().put(u).body(body).send().await.unwrap();
+            let status = r.status().as_u16();
+            (status, r.json::<Value>().await.unwrap())
+        }
+    };
+    // Bytes that do not match their name are refused.
+    let wrong = "0".repeat(64);
+    assert_eq!(put(wrong.clone(), bytes.clone()).await.0, 422);
+    assert_eq!(put("not-a-digest".into(), bytes.clone()).await.0, 400);
+    let (status, body) = put(sha.clone(), bytes.clone()).await;
+    assert_eq!((status, &body["stored"]), (200, &json!(true)));
+    let (status, body) = put(sha.clone(), bytes.clone()).await;
+    assert_eq!(
+        (status, &body["stored"]),
+        (200, &json!(false)),
+        "stored once"
+    );
+
+    let r = http()
+        .get(url(&f, &format!("/sync/v1/blobs/{sha}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(r.bytes().await.unwrap().to_vec(), bytes);
+    let r = http()
+        .get(url(&f, &format!("/sync/v1/blobs/{wrong}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 404);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = engramdb::sync::blobs::blob_dir().unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+}

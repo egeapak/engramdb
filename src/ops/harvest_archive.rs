@@ -102,6 +102,8 @@ pub async fn archive_session_end(
             &transcript,
         ) {
             Ok(archive) => {
+                // The copy travels to the other replicas (best-effort).
+                crate::storage::transcript_sync::record(&project_id, session_id, &archive);
                 if let Err(e) =
                     crate::storage::harvest_state::set_archive(&ledger_dir, session_id, archive)
                 {

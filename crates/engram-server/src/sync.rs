@@ -497,6 +497,8 @@ impl SyncHub {
         for m in &outcome.written {
             self.state.remember_store(&m.id, &store).await;
         }
+        // Copies whose blob was uploaded become the server's own copies.
+        engramdb::sync::blobs::materialize_from_blobs(&store, ops).await;
         Ok(())
     }
 
@@ -748,6 +750,56 @@ async fn snapshot(
     Ok(json_bytes(StatusCode::OK, hub.snapshot(&key).await?))
 }
 
+fn blob_name(raw: &str) -> Result<String, SyncFailure> {
+    if engramdb::storage::transcript_sync::is_sha256(raw) {
+        Ok(raw.to_string())
+    } else {
+        Err(SyncFailure::new(
+            StatusCode::BAD_REQUEST,
+            "bad_blob",
+            "a blob is named by its lowercase hex SHA-256",
+        ))
+    }
+}
+
+/// Store a transcript copy's compressed bytes (§7.4). The bytes must hash
+/// to the name; storing a blob the server holds changes nothing.
+async fn put_blob(
+    Path(sha): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Response, SyncFailure> {
+    let sha = blob_name(&sha)?;
+    let stored =
+        tokio::task::spawn_blocking(move || engramdb::sync::blobs::store_blob(&sha, &body))
+            .await
+            .map_err(SyncFailure::internal)?
+            .map_err(|e| {
+                SyncFailure::new(StatusCode::UNPROCESSABLE_ENTITY, "bad_blob", e.to_string())
+            })?;
+    json_ok(&serde_json::json!({ "stored": stored }))
+}
+
+async fn get_blob(Path(sha): Path<String>) -> Result<Response, SyncFailure> {
+    let sha = blob_name(&sha)?;
+    let bytes = tokio::task::spawn_blocking(move || engramdb::sync::blobs::read_blob(&sha))
+        .await
+        .map_err(SyncFailure::internal)?
+        .map_err(SyncFailure::internal)?;
+    match bytes {
+        Some(b) => Ok((
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            b,
+        )
+            .into_response()),
+        None => Err(SyncFailure::new(
+            StatusCode::NOT_FOUND,
+            "unknown_blob",
+            "the server holds no such blob",
+        )),
+    }
+}
+
 /// The `/sync/v1` routes, with the push body capped at `max_body_bytes`.
 pub fn router(hub: Arc<SyncHub>, max_body_bytes: usize) -> axum::Router {
     use axum::routing::{get, post};
@@ -756,6 +808,10 @@ pub fn router(hub: Arc<SyncHub>, max_body_bytes: usize) -> axum::Router {
         .route("/sync/v1/heads", get(heads))
         .route("/sync/v1/stores/{store}/ops", post(push).get(pull))
         .route("/sync/v1/stores/{store}/snapshot", get(snapshot))
+        .route(
+            "/sync/v1/blobs/{sha}",
+            axum::routing::put(put_blob).get(get_blob),
+        )
         .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes))
         .with_state(hub)
 }

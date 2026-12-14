@@ -1084,6 +1084,12 @@ citation{}.",
             }
 
             let removed_archive = transcript_archive::remove_archive(project_id, &key)?;
+            if !archive_only {
+                // A full removal retracts the copy on every replica: they
+                // stop fetching it. `--archive-only` only frees this
+                // device's bytes, which replicates nothing.
+                engramdb::storage::transcript_sync::record_removed(project_id, &key);
+            }
             if archive_only {
                 // Keep the review record, drop the now-dangling file pointer.
                 harvest_state::clear_archive_refs(dir, std::slice::from_ref(&key))?;
@@ -1611,6 +1617,7 @@ mod tests {
                 original_bytes: 100,
                 sha256: "dead\u{1b}[2K\rbeef".into(),
                 archived_at: chrono::Utc::now(),
+                blob_sha256: None,
             }),
             index_failed_at: None,
         }
