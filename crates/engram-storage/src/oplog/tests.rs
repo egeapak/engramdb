@@ -1,0 +1,1213 @@
+use super::*;
+use engram_types::sync::LinkKey;
+use serde_json::json;
+use std::collections::HashSet;
+use tempfile::TempDir;
+
+const DAY: u64 = MS_PER_DAY;
+/// 2026-01-01, so generated times look like real ones.
+const T0: u64 = 1_767_225_600_000;
+
+/// splitmix64: a small deterministic generator, as in the ledger's tests.
+struct Gen(u64);
+
+impl Gen {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n.max(1)
+    }
+    fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len() as u64) as usize]
+    }
+}
+
+fn dev(n: u8) -> DeviceId {
+    DeviceId([n; 8])
+}
+
+fn store() -> StoreKey {
+    StoreKey::project("0123456789abcdef").unwrap()
+}
+
+const MEMS: [&str; 5] = ["m0", "m1", "m2", "m3", "m4"];
+const FIELDS: [&str; 4] = ["summary", "tags", "criticality", "status"];
+const TARGETS: [&str; 3] = ["m0", "m1", "m9"];
+const ELEMS: [&str; 3] = ["a", "b", "c"];
+const CIDS: [&str; 3] = ["c1", "c2", "c3"];
+
+fn value(g: &mut Gen) -> Value {
+    match g.below(4) {
+        0 => json!(format!("text {}", g.below(5))),
+        1 => json!((0..g.below(3)).map(|i| format!("t{i}")).collect::<Vec<_>>()),
+        2 => json!(g.below(10) as f64 / 10.0),
+        _ => json!({"k": g.below(3)}),
+    }
+}
+
+fn attrs(g: &mut Gen) -> Map<String, Value> {
+    let mut m = Map::new();
+    if g.chance(70) {
+        m.insert(
+            "status".into(),
+            json!(*g.pick(&["proposed", "confirmed", "rejected"])),
+        );
+    }
+    if g.chance(40) {
+        m.insert("note".into(), value(g));
+    }
+    m
+}
+
+fn link_key(g: &mut Gen) -> LinkKey {
+    LinkKey {
+        to: g.pick(&TARGETS).to_string(),
+        kind: g.pick(&["supports", "related_to"]).to_string(),
+        store: g.chance(20).then(|| "__global_store__".to_string()),
+    }
+}
+
+/// A random body. `observed` gives the tags/cids a remove may name: the
+/// writer's view for a device, or anything generated so far for pure tests.
+fn body(
+    g: &mut Gen,
+    observed_tags: &dyn Fn(&str, &str, &str) -> Vec<OpId>,
+    observed_cids: &dyn Fn(&str) -> Vec<String>,
+) -> OpBody {
+    let mem = g.pick(&MEMS).to_string();
+    match g.below(100) {
+        0..=17 => {
+            let mut fields = Map::new();
+            for f in FIELDS {
+                if g.chance(60) {
+                    fields.insert(f.to_string(), value(g));
+                }
+            }
+            OpBody::Create { mem, fields }
+        }
+        18..=44 => OpBody::Set {
+            mem,
+            field: g.pick(&FIELDS).to_string(),
+            val: value(g),
+        },
+        45..=52 => OpBody::LinkPut {
+            mem,
+            key: link_key(g),
+            attrs: attrs(g),
+        },
+        53..=58 => OpBody::LinkPropose {
+            mem,
+            key: link_key(g),
+            attrs: attrs(g),
+        },
+        59..=63 => OpBody::LinkDel {
+            mem,
+            key: link_key(g),
+        },
+        64..=73 => OpBody::ElemAdd {
+            mem,
+            set: g.pick(&engram_types::sync::OR_SETS).to_string(),
+            elem: g.pick(&ELEMS).to_string(),
+        },
+        74..=80 => {
+            let set = g.pick(&engram_types::sync::OR_SETS).to_string();
+            let elem = g.pick(&ELEMS).to_string();
+            let tags = observed_tags(&mem, &set, &elem);
+            OpBody::ElemDel {
+                mem,
+                set,
+                elem,
+                tags,
+            }
+        }
+        81..=88 => OpBody::ChallengeAdd {
+            mem,
+            cid: g.pick(&CIDS).to_string(),
+            challenge: json!({"evidence": format!("e{}", g.below(3))}),
+        },
+        89..=94 => {
+            let cids = observed_cids(&mem);
+            OpBody::ChallengeClear { mem, cids }
+        }
+        _ => OpBody::Delete { mem },
+    }
+}
+
+/// A random op set for the pure fold tests: HLCs drawn from a small range,
+/// so equal HLCs (and the tie-break) are common.
+fn op_set(g: &mut Gen, n: usize) -> Vec<Op> {
+    let mut ops: Vec<Op> = Vec::new();
+    for _ in 0..n {
+        let adds: Vec<OpId> = ops
+            .iter()
+            .filter(|o| matches!(o.body, OpBody::ElemAdd { .. }))
+            .map(|o| o.id)
+            .collect();
+        let pick_tags = |_: &str, _: &str, _: &str| -> Vec<OpId> {
+            adds.iter()
+                .copied()
+                .filter(|t| t.as_u128() % 2 == 0)
+                .collect()
+        };
+        let pick_cids = |_: &str| CIDS[..2].iter().map(|c| c.to_string()).collect();
+        let b = if g.chance(4) {
+            // A kind from a newer binary.
+            let mut fields = Map::new();
+            fields.insert("op".into(), json!("ledger"));
+            fields.insert("line".into(), value(g));
+            OpBody::Unknown { fields }
+        } else {
+            body(g, &pick_tags, &pick_cids)
+        };
+        let hlc = Hlc::new(T0 + g.below(6), g.below(2) as u16, dev(g.below(3) as u8));
+        let mut op = Op::new(hlc, store(), b);
+        if g.chance(5) && !matches!(op.body, OpBody::Unknown { .. }) {
+            // A key a newer binary added to a known kind.
+            op.extra.insert("future".into(), value(g));
+        }
+        ops.push(op);
+    }
+    ops
+}
+
+fn fold_of<'a>(ops: impl IntoIterator<Item = &'a Op>) -> StoreState {
+    let mut s = StoreState::default();
+    s.apply_all(ops);
+    s
+}
+
+fn shuffled<T: Clone>(g: &mut Gen, items: &[T]) -> Vec<T> {
+    let mut v = items.to_vec();
+    for i in (1..v.len()).rev() {
+        let j = g.below(i as u64 + 1) as usize;
+        v.swap(i, j);
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// The pure fold
+// ---------------------------------------------------------------------------
+
+#[test]
+fn any_order_with_duplicates_folds_equal() {
+    for case in 0..400u64 {
+        let mut g = Gen(case);
+        let n = 1 + g.below(60) as usize;
+        let ops = op_set(&mut g, n);
+        let expected = fold_of(&ops);
+        for _ in 0..4 {
+            let mut again = shuffled(&mut g, &ops);
+            for _ in 0..g.below(10) {
+                let dup = ops[g.below(ops.len() as u64) as usize].clone();
+                again.insert(g.below(again.len() as u64 + 1) as usize, dup);
+            }
+            assert_eq!(fold_of(&again), expected, "case {case}");
+        }
+    }
+}
+
+#[test]
+fn compaction_at_any_cut_preserves_the_fold() {
+    for case in 0..400u64 {
+        let mut g = Gen(1000 + case);
+        let n = 1 + g.below(60) as usize;
+        let ops = op_set(&mut g, n);
+        let ops = shuffled(&mut g, &ops);
+        let expected = fold_of(&ops);
+        // Fold a prefix into a "snapshot" (through serde, as on disk), then
+        // apply the rest — and also join two independently folded halves.
+        let cut = g.below(ops.len() as u64 + 1) as usize;
+        let snap = fold_of(&ops[..cut]);
+        let snap: StoreState =
+            serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+        let mut resumed = snap.clone();
+        resumed.apply_all(&ops[cut..]);
+        assert_eq!(resumed, expected, "case {case}: snapshot + tail");
+        let mut joined = fold_of(&ops[cut..]);
+        joined.merge(&snap);
+        assert_eq!(joined, expected, "case {case}: join of halves");
+        let mut twice = expected.clone();
+        twice.merge(&expected);
+        assert_eq!(twice, expected, "case {case}: join is idempotent");
+    }
+}
+
+fn mk(hlc: (u64, u16, u8), body: OpBody) -> Op {
+    Op::new(Hlc::new(hlc.0, hlc.1, dev(hlc.2)), store(), body)
+}
+
+#[test]
+fn deletes_are_final() {
+    let create = mk(
+        (T0, 0, 1),
+        OpBody::Create {
+            mem: "m".into(),
+            fields: json!({"summary": "a"}).as_object().unwrap().clone(),
+        },
+    );
+    let delete = mk((T0 + 5, 0, 1), OpBody::Delete { mem: "m".into() });
+    let later = mk(
+        (T0 + 10, 0, 2),
+        OpBody::Set {
+            mem: "m".into(),
+            field: "summary".into(),
+            val: json!("revived?"),
+        },
+    );
+    let recreate = mk(
+        (T0 + 11, 0, 2),
+        OpBody::Create {
+            mem: "m".into(),
+            fields: Map::new(),
+        },
+    );
+    let all = [create, delete, later, recreate];
+    for order in [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1]] {
+        let s = fold_of(order.iter().map(|i| &all[*i]));
+        assert!(s.memories.is_empty(), "{order:?}");
+        assert_eq!(s.deleted.get("m"), Some(&Hlc::new(T0 + 5, 0, dev(1))));
+    }
+}
+
+#[test]
+fn a_proposal_never_changes_a_decided_link() {
+    let key = LinkKey {
+        to: "t".into(),
+        kind: "related_to".into(),
+        store: None,
+    };
+    let reject = mk(
+        (T0, 0, 1),
+        OpBody::LinkPut {
+            mem: "m".into(),
+            key: key.clone(),
+            attrs: json!({"status": "rejected"}).as_object().unwrap().clone(),
+        },
+    );
+    let propose = mk(
+        (T0 + 100, 0, 2),
+        OpBody::LinkPropose {
+            mem: "m".into(),
+            key: key.clone(),
+            attrs: json!({"status": "proposed", "origin": "nli"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        },
+    );
+    for ops in [vec![&reject, &propose], vec![&propose, &reject]] {
+        let s = fold_of(ops);
+        let attrs = s.memories["m"].links[&key].visible_attrs().unwrap();
+        assert_eq!(attrs.get("status"), Some(&json!("rejected")));
+        assert!(!attrs.contains_key("origin"));
+    }
+    // With no decision, the newest proposal stands.
+    let older = mk(
+        (T0 + 1, 0, 3),
+        OpBody::LinkPropose {
+            mem: "m".into(),
+            key: key.clone(),
+            attrs: json!({"origin": "similarity"}).as_object().unwrap().clone(),
+        },
+    );
+    let s = fold_of([&older, &propose]);
+    assert_eq!(
+        s.memories["m"].links[&key].visible_attrs().unwrap()["origin"],
+        json!("nli")
+    );
+    // A delete, even an old one, also decides the key.
+    let del = mk(
+        (T0 - 50, 0, 1),
+        OpBody::LinkDel {
+            mem: "m".into(),
+            key: key.clone(),
+        },
+    );
+    let s = fold_of([&propose, &del]);
+    assert!(!s.memories["m"].links[&key].present());
+}
+
+#[test]
+fn observed_remove_sets_keep_concurrent_adds() {
+    let add = |h: (u64, u16, u8)| {
+        mk(
+            h,
+            OpBody::ElemAdd {
+                mem: "m".into(),
+                set: "source_sessions".into(),
+                elem: "s1".into(),
+            },
+        )
+    };
+    let a1 = add((T0, 0, 1));
+    let a2 = add((T0 + 1, 0, 2)); // concurrent: device 1 has not seen it
+    let rm = mk(
+        (T0 + 2, 0, 1),
+        OpBody::ElemDel {
+            mem: "m".into(),
+            set: "source_sessions".into(),
+            elem: "s1".into(),
+            tags: vec![a1.id],
+        },
+    );
+    for ops in [
+        vec![&a1, &a2, &rm],
+        vec![&rm, &a2, &a1],
+        vec![&a2, &rm, &a1],
+    ] {
+        assert_eq!(
+            fold_of(ops).memories["m"].set_elems("source_sessions"),
+            ["s1"]
+        );
+    }
+    let rm_all = mk(
+        (T0 + 3, 0, 1),
+        OpBody::ElemDel {
+            mem: "m".into(),
+            set: "source_sessions".into(),
+            elem: "s1".into(),
+            tags: vec![a1.id, a2.id],
+        },
+    );
+    // A removed add stays removed even when it is delivered again later.
+    let s = fold_of([&rm_all, &a1, &a2, &rm]);
+    assert!(s.memories["m"].set_elems("source_sessions").is_empty());
+}
+
+#[test]
+fn a_cleared_challenge_stays_cleared_and_a_new_one_survives() {
+    let add = |cid: &str, h: (u64, u16, u8)| {
+        mk(
+            h,
+            OpBody::ChallengeAdd {
+                mem: "m".into(),
+                cid: cid.into(),
+                challenge: json!({"evidence": cid}),
+            },
+        )
+    };
+    let c1 = add("c1", (T0, 0, 1));
+    let c2 = add("c2", (T0 + 2, 0, 2));
+    let clear = mk(
+        (T0 + 1, 0, 1),
+        OpBody::ChallengeClear {
+            mem: "m".into(),
+            cids: vec!["c1".into()],
+        },
+    );
+    let s = fold_of([&clear, &c2, &c1]);
+    let present: Vec<&str> = s.memories["m"]
+        .present_challenges()
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
+    assert_eq!(present, ["c2"]);
+}
+
+#[test]
+fn a_list_field_is_replaced_whole() {
+    let set = |h: (u64, u16, u8), tags: Value| {
+        mk(
+            h,
+            OpBody::Set {
+                mem: "m".into(),
+                field: "tags".into(),
+                val: tags,
+            },
+        )
+    };
+    let a = set((T0, 0, 1), json!(["x", "y"]));
+    let b = set((T0 + 1, 0, 2), json!(["z"]));
+    for ops in [[&a, &b], [&b, &a]] {
+        assert_eq!(fold_of(ops).memories["m"].values()["tags"], json!(["z"]));
+    }
+}
+
+#[test]
+fn an_equal_hlc_tie_is_broken_by_value_on_every_replica() {
+    let h = (T0, 3, 1);
+    let a = mk(
+        h,
+        OpBody::Set {
+            mem: "m".into(),
+            field: "summary".into(),
+            val: json!("aaa"),
+        },
+    );
+    let b = mk(
+        h,
+        OpBody::Set {
+            mem: "m".into(),
+            field: "summary".into(),
+            val: json!("bbb"),
+        },
+    );
+    assert_eq!(fold_of([&a, &b]), fold_of([&b, &a]));
+    assert_eq!(
+        fold_of([&a, &b]).memories["m"].values()["summary"],
+        json!("bbb")
+    );
+}
+
+#[test]
+fn unknown_ops_are_carried_through_a_snapshot() {
+    let line = r#"{"v":1,"id":"0193b2a0-0000-7000-8000-000000000001","hlc":"5:0000:0000000000000001","dev":"0000000000000001","store":"p:0123456789abcdef","op":"ledger","line":{"session_id":"s"}}"#;
+    let op: Op = serde_json::from_str(line).unwrap();
+    let s = fold_of([&op]);
+    let back: StoreState = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+    assert_eq!(back, s);
+    assert_eq!(
+        serde_json::to_value(&back.carried[&op.id]).unwrap(),
+        serde_json::from_str::<Value>(line).unwrap()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+fn open(dir: &Path, d: u8, opts: OplogOptions) -> OpLog {
+    OpLog::open(dir, store(), dev(d), opts).unwrap()
+}
+
+fn small() -> OplogOptions {
+    OplogOptions {
+        segment_bytes: 1024,
+        keep_ops_days: 30,
+        keep_unacked_local: false,
+    }
+}
+
+fn set_op(mem: &str, field: &str, val: Value) -> OpBody {
+    OpBody::Set {
+        mem: mem.into(),
+        field: field.into(),
+        val,
+    }
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .map(|r| {
+            r.map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+#[cfg(unix)]
+#[test]
+fn the_log_directory_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, small());
+    let mode = std::fs::metadata(log.dir()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+#[test]
+fn appends_read_back_and_rotate_into_compressed_segments() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, small());
+    let mut written = Vec::new();
+    for i in 0..60u64 {
+        written.extend(
+            log.append_local_at(T0 + i, vec![set_op("m", "summary", json!(format!("v{i}")))])
+                .unwrap(),
+        );
+    }
+    let mdir = log.dir().join("memory");
+    let files = names(&mdir);
+    let closed = files.iter().filter(|n| n.ends_with(".jsonl.zst")).count();
+    let open_plain = files.iter().filter(|n| n.ends_with(".jsonl")).count();
+    assert!(closed >= 2, "{files:?}");
+    assert!(open_plain <= 1, "{files:?}");
+    let read = log.read_family(Family::Memory).unwrap();
+    assert_eq!(read.malformed, 0);
+    assert_eq!(read.ops, written);
+    assert_eq!(log.fold().unwrap(), fold_of(&written));
+    // HLCs are strictly increasing, and the clock resumes after a reopen.
+    assert!(written.windows(2).all(|w| w[0].hlc < w[1].hlc));
+    let again = open(log.dir(), 1, small());
+    let next = again
+        .append_local_at(T0, vec![set_op("m", "summary", json!("x"))])
+        .unwrap();
+    assert!(next[0].hlc > written.last().unwrap().hlc);
+}
+
+#[test]
+fn a_bad_body_writes_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, small());
+    let err = log.append_local_at(
+        T0,
+        vec![
+            set_op("m", "summary", json!("ok")),
+            set_op("m", "links", json!([])),
+        ],
+    );
+    assert!(err.is_err());
+    assert!(log.read_family(Family::Memory).unwrap().ops.is_empty());
+}
+
+#[test]
+fn a_torn_last_line_is_skipped_and_the_next_append_starts_a_new_line() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, OplogOptions::default());
+    let first = log
+        .append_local_at(T0, vec![set_op("m", "summary", json!("a"))])
+        .unwrap();
+    let plain = names(&log.dir().join("memory")).pop().unwrap();
+    let path = log.dir().join("memory").join(plain);
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    f.write_all(br#"{"v":1,"id":"01"#).unwrap();
+    drop(f);
+    let second = log
+        .append_local_at(T0 + 1, vec![set_op("m", "summary", json!("b"))])
+        .unwrap();
+    let read = log.read_family(Family::Memory).unwrap();
+    assert_eq!(read.malformed, 1);
+    assert_eq!(read.ops, [first, second].concat());
+}
+
+#[test]
+fn ops_for_another_store_are_refused() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, small());
+    let foreign = Op::new(
+        Hlc::new(T0, 0, dev(2)),
+        StoreKey::global(),
+        set_op("m", "summary", json!("x")),
+    );
+    assert!(log.append_received(&[foreign]).is_err());
+    assert!(log.read_family(Family::Memory).unwrap().ops.is_empty());
+}
+
+#[test]
+fn received_ops_move_the_clock_forward() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, small());
+    let far = Op::new(
+        Hlc::new(T0 + 10 * DAY, 9, dev(2)),
+        store(),
+        set_op("m", "summary", json!("x")),
+    );
+    log.append_received(std::slice::from_ref(&far)).unwrap();
+    let mine = log
+        .append_local_at(T0, vec![set_op("m", "summary", json!("y"))])
+        .unwrap();
+    assert!(mine[0].hlc > far.hlc);
+    assert_eq!(
+        log.fold().unwrap().memories["m"].values()["summary"],
+        json!("y")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_segment_is_refused_not_read_as_empty() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, small());
+    let mdir = log.dir().join("memory");
+    std::fs::create_dir_all(&mdir).unwrap();
+    let target = tmp.path().join("elsewhere");
+    std::fs::write(&target, "").unwrap();
+    std::os::unix::fs::symlink(
+        &target,
+        mdir.join(format!("{}.jsonl", Hlc::new(T0, 0, dev(1)).file_key())),
+    )
+    .unwrap();
+    assert!(log.fold().is_err());
+    assert!(log
+        .append_local_at(T0, vec![set_op("m", "summary", json!("x"))])
+        .is_err());
+}
+
+#[test]
+fn compaction_folds_old_segments_and_keeps_the_fold() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, small());
+    let mut all = Vec::new();
+    for day in 0..80u64 {
+        all.extend(
+            log.append_local_at(
+                T0 + day * DAY,
+                vec![
+                    set_op(
+                        MEMS[(day % 5) as usize],
+                        "summary",
+                        json!(format!("d{day}")),
+                    ),
+                    OpBody::Create {
+                        mem: format!("n{day}"),
+                        fields: Map::new(),
+                    },
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    let before = log.fold().unwrap();
+    assert_eq!(before, fold_of(&all));
+    let report = log.compact_at(T0 + 80 * DAY).unwrap();
+    assert!(report.folded_segments > 0, "{report:?}");
+    assert_eq!(report.snapshot_generation, Some(1));
+    assert_eq!(log.fold().unwrap(), before);
+    // Every remaining segment holds ops newer than the window.
+    let kept = log.read_family(Family::Memory).unwrap().ops;
+    assert!(kept.len() < all.len());
+    assert!(kept.iter().any(|op| op.hlc.physical_ms >= T0 + 50 * DAY));
+    // A second compaction later folds the rest into generation 2 and
+    // removes generation 1.
+    let report = log.compact_at(T0 + 200 * DAY).unwrap();
+    assert_eq!(report.snapshot_generation, Some(2));
+    assert_eq!(names(&log.dir().join("snapshot")).len(), 1);
+    assert!(log.read_family(Family::Memory).unwrap().ops.is_empty());
+    assert_eq!(log.fold().unwrap(), before);
+    // Nothing old left: compaction is a no-op.
+    assert_eq!(
+        log.compact_at(T0 + 200 * DAY).unwrap(),
+        CompactReport::default()
+    );
+}
+
+#[test]
+fn telemetry_is_dropped_after_the_window_without_folding() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, small());
+    let usage = |day: u64| -> Op {
+        serde_json::from_value(json!({
+            "v": 1, "id": uuid::Uuid::now_v7(), "hlc": Hlc::new(T0 + day * DAY, 0, dev(2)),
+            "store": store(), "op": "usage", "events": [{"kind": "fetched"}]
+        }))
+        .unwrap()
+    };
+    let ops: Vec<Op> = (0..40).map(usage).collect();
+    log.append_received(&ops).unwrap();
+    assert!(names(&log.dir().join("memory")).is_empty());
+    assert_eq!(log.read_family(Family::Telemetry).unwrap().ops.len(), 40);
+    assert!(log.fold().unwrap().carried.is_empty());
+    let report = log.compact_at(T0 + 100 * DAY).unwrap();
+    assert!(report.dropped_telemetry_segments > 0);
+    assert!(log.read_family(Family::Telemetry).unwrap().ops.is_empty());
+    assert_eq!(report.snapshot_generation, None);
+}
+
+#[test]
+fn compaction_on_a_device_keeps_its_unacknowledged_ops() {
+    let tmp = TempDir::new().unwrap();
+    let opts = OplogOptions {
+        keep_unacked_local: true,
+        ..small()
+    };
+    let log = open(&tmp.path().join("oplog"), 1, opts);
+    let mut mine = Vec::new();
+    for day in 0..20u64 {
+        mine.extend(
+            log.append_local_at(T0 + day, vec![set_op("m", "summary", json!(day))])
+                .unwrap(),
+        );
+    }
+    log.mark_acked(mine[9].hlc).unwrap();
+    let report = log.compact_at(T0 + 100 * DAY).unwrap();
+    assert_eq!(report.carried_unacked, 10);
+    assert_eq!(log.unacked_local().unwrap(), mine[10..]);
+}
+
+#[test]
+fn device_ids_persist_and_a_bad_file_is_an_error() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("sync").join("device_id");
+    let a = load_or_create_device_id(&path).unwrap();
+    assert_eq!(load_or_create_device_id(&path).unwrap(), a);
+    std::fs::write(&path, "not hex\n").unwrap();
+    assert!(load_or_create_device_id(&path).is_err());
+}
+
+#[test]
+fn rebootstrap_keeps_unsent_edits_and_never_drops_a_memory() {
+    let tmp = TempDir::new().unwrap();
+    let server = open(&tmp.path().join("server"), 9, small());
+    let device = open(
+        &tmp.path().join("device"),
+        1,
+        OplogOptions {
+            keep_unacked_local: true,
+            ..small()
+        },
+    );
+    let create = |mem: &str| OpBody::Create {
+        mem: mem.into(),
+        fields: json!({"summary": mem}).as_object().unwrap().clone(),
+    };
+    // Acked work, then unsent work, on the device.
+    let acked = device.append_local_at(T0, vec![create("shared")]).unwrap();
+    server.append_received(&acked).unwrap();
+    device.mark_acked(acked[0].hlc).unwrap();
+    let unsent = device
+        .append_local_at(
+            T0 + 1,
+            vec![
+                create("local"),
+                set_op("shared", "summary", json!("edited")),
+            ],
+        )
+        .unwrap();
+    // A memory the device has but nobody can explain (a lost op): it must
+    // survive as new ops, not vanish.
+    let orphan = Op::new(Hlc::new(T0 + 2, 0, dev(3)), store(), create("orphan"));
+    device.append_received(&[orphan]).unwrap();
+    // The server moved on and compacted.
+    server
+        .append_local_at(T0 + 5, vec![create("remote")])
+        .unwrap();
+    server.compact_at(T0 + 100 * DAY).unwrap();
+
+    let outcome = device
+        .rebootstrap_at(T0 + 100 * DAY, server.snapshot().unwrap(), 42)
+        .unwrap();
+    assert_eq!(outcome.recreated, ["orphan"]);
+    let live: Vec<&String> = outcome.state.live().map(|(k, _)| k).collect();
+    assert_eq!(live, ["local", "orphan", "remote", "shared"]);
+    assert_eq!(
+        outcome.state.memories["shared"].values()["summary"],
+        json!("edited")
+    );
+    assert_eq!(device.fold().unwrap(), outcome.state);
+    assert_eq!(device.cursors().unwrap().pulled_seq, Some(42));
+    // Everything to push: the unsent ops plus the recreation.
+    let pending = device.unacked_local().unwrap();
+    assert!(unsent.iter().all(|op| pending.contains(op)));
+    assert_eq!(pending.len(), unsent.len() + 1);
+    // After pushing, the server agrees.
+    server.append_received(&pending).unwrap();
+    assert_eq!(server.fold().unwrap(), device.fold().unwrap());
+}
+
+// ---------------------------------------------------------------------------
+// Convergence: devices, a server, rotation, compaction and re-bootstrap
+// ---------------------------------------------------------------------------
+
+struct SimServer {
+    log: OpLog,
+    /// Sequence n is `seq[n - 1]`.
+    seq: Vec<Op>,
+    ids: HashSet<OpId>,
+}
+
+impl SimServer {
+    fn head(&self) -> u64 {
+        self.seq.len() as u64
+    }
+
+    fn push(&mut self, ops: &[Op]) {
+        let new: Vec<Op> = ops
+            .iter()
+            .filter(|op| self.ids.insert(op.id))
+            .cloned()
+            .collect();
+        self.log.append_received(&new).unwrap();
+        self.seq.extend(new);
+    }
+
+    /// Ops after `after`, or `None` (410 `snapshot_required`) when one of
+    /// them is no longer kept.
+    fn ops_after(&self, after: u64) -> Option<Vec<Op>> {
+        let kept: HashSet<OpId> = self
+            .log
+            .read_family(Family::Memory)
+            .unwrap()
+            .ops
+            .iter()
+            .map(|op| op.id)
+            .collect();
+        let tail = &self.seq[after as usize..];
+        tail.iter()
+            .all(|op| kept.contains(&op.id))
+            .then(|| tail.to_vec())
+    }
+}
+
+struct SimDevice {
+    log: OpLog,
+    skew: i64,
+    rebootstraps: usize,
+}
+
+fn push(d: &SimDevice, server: &mut SimServer) {
+    let ops = d.log.unacked_local().unwrap();
+    if let Some(last) = ops.iter().map(|op| op.hlc).max() {
+        server.push(&ops);
+        d.log.mark_acked(last).unwrap();
+    }
+}
+
+fn pull(d: &mut SimDevice, server: &SimServer, now: u64) {
+    let after = d.log.cursors().unwrap().pulled_seq.unwrap_or(0);
+    match server.ops_after(after) {
+        Some(ops) => {
+            let theirs: Vec<Op> = ops
+                .into_iter()
+                .filter(|op| op.device() != d.log.device())
+                .collect();
+            d.log.append_received(&theirs).unwrap();
+            d.log.set_pulled_seq(server.head()).unwrap();
+        }
+        None => {
+            let outcome = d
+                .log
+                .rebootstrap_at(now, server.log.snapshot().unwrap(), server.head())
+                .unwrap();
+            assert!(
+                outcome.recreated.is_empty(),
+                "a correct history never needs a recreation: {:?}",
+                outcome.recreated
+            );
+            d.rebootstraps += 1;
+        }
+    }
+}
+
+fn local_write(g: &mut Gen, d: &SimDevice, now: u64) {
+    let view = d.log.fold().unwrap();
+    let observed_tags = |mem: &str, set: &str, elem: &str| -> Vec<OpId> {
+        view.memories
+            .get(mem)
+            .and_then(|m| m.sets.get(set))
+            .and_then(|s| s.get(elem))
+            .map(|e| e.adds.iter().copied().collect())
+            .unwrap_or_default()
+    };
+    let observed_cids = |mem: &str| -> Vec<String> {
+        view.memories
+            .get(mem)
+            .map(|m| {
+                m.present_challenges()
+                    .into_iter()
+                    .map(|(c, _)| c.to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let n = 1 + g.below(3);
+    let bodies: Vec<OpBody> = (0..n)
+        .map(|_| body(g, &observed_tags, &observed_cids))
+        .collect();
+    let wall = (now as i64 + d.skew) as u64;
+    d.log.append_local_at(wall, bodies).unwrap();
+}
+
+#[test]
+fn every_device_converges_to_the_server_state() {
+    let mut total_rebootstraps = 0;
+    let mut total_compactions = 0;
+    for case in 0..24u64 {
+        let mut g = Gen(7_000 + case);
+        let tmp = TempDir::new().unwrap();
+        let opts = OplogOptions {
+            segment_bytes: 2048,
+            keep_ops_days: 30,
+            keep_unacked_local: false,
+        };
+        let mut server = SimServer {
+            log: open(&tmp.path().join("server"), 0xee, opts.clone()),
+            seq: Vec::new(),
+            ids: HashSet::new(),
+        };
+        let mut devices: Vec<SimDevice> = (1..=3u8)
+            .map(|i| SimDevice {
+                log: open(
+                    &tmp.path().join(format!("dev{i}")),
+                    i,
+                    OplogOptions {
+                        keep_unacked_local: true,
+                        ..opts.clone()
+                    },
+                ),
+                // Up to an hour either way.
+                skew: g.below(7_200_000) as i64 - 3_600_000,
+                rebootstraps: 0,
+            })
+            .collect();
+        let mut now = T0;
+        for _ in 0..60 {
+            now += match g.below(10) {
+                0 => g.below(40) * DAY, // a long gap: segments age out
+                1..=3 => g.below(DAY),
+                _ => g.below(60_000),
+            };
+            let i = g.below(devices.len() as u64) as usize;
+            match g.below(100) {
+                0..=44 => local_write(&mut g, &devices[i], now),
+                45..=64 => push(&devices[i], &mut server),
+                65..=84 => pull(&mut devices[i], &server, now),
+                85..=92 => {
+                    if server
+                        .log
+                        .compact_at(now)
+                        .unwrap()
+                        .snapshot_generation
+                        .is_some()
+                    {
+                        total_compactions += 1;
+                    }
+                }
+                _ => {
+                    devices[i].log.compact_at(now).unwrap();
+                }
+            }
+        }
+        // Settle: everyone pushes and pulls until nothing is unsent.
+        for _ in 0..4 {
+            for d in &devices {
+                push(d, &mut server);
+            }
+            for d in devices.iter_mut() {
+                pull(d, &server, now);
+            }
+        }
+        for d in &devices {
+            assert!(d.log.unacked_local().unwrap().is_empty(), "case {case}");
+        }
+        let expected = server.log.fold().unwrap();
+        for (i, d) in devices.iter().enumerate() {
+            assert_eq!(
+                d.log.fold().unwrap(),
+                expected,
+                "case {case}: device {} differs from the server",
+                i + 1
+            );
+            total_rebootstraps += d.rebootstraps;
+        }
+        // And the server's own state survives one more compaction.
+        server.log.compact_at(now + 365 * DAY).unwrap();
+        assert_eq!(server.log.fold().unwrap(), expected, "case {case}");
+    }
+    // The generated histories must actually exercise the hard paths.
+    assert!(total_rebootstraps > 0, "no case needed a re-bootstrap");
+    assert!(total_compactions > 0, "no case compacted the server");
+}
+
+// ---------------------------------------------------------------------------
+// Review fixes
+// ---------------------------------------------------------------------------
+
+fn device_opts() -> OplogOptions {
+    OplogOptions {
+        keep_unacked_local: true,
+        ..small()
+    }
+}
+
+#[test]
+fn unknown_keys_and_foreign_lines_survive_compaction() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, small());
+    let mut op = Op::new(
+        Hlc::new(T0, 0, dev(2)),
+        store(),
+        set_op("m", "summary", json!("x")),
+    );
+    op.extra.insert("future".into(), json!({"keep": true}));
+    log.append_received(std::slice::from_ref(&op)).unwrap();
+    // A line in a header format this binary cannot read.
+    let foreign = r#"{"v":3,"id":"x","hlc":"new-format","store":"p:0123456789abcdef"}"#;
+    let plain = names(&log.dir().join("memory")).pop().unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(log.dir().join("memory").join(plain))
+        .unwrap();
+    writeln!(f, "{foreign}").unwrap();
+    drop(f);
+    let before = log.fold().unwrap();
+    assert!(before.raw.contains(foreign));
+    assert_eq!(before.carried[&op.id], op);
+    log.compact_at(T0 + 100 * DAY).unwrap();
+    assert!(log.read_family(Family::Memory).unwrap().ops.is_empty());
+    assert_eq!(log.fold().unwrap(), before);
+}
+
+#[test]
+fn different_ops_sharing_an_id_fold_the_same_in_any_file_order() {
+    let a = Op::new(Hlc::new(T0, 0, dev(2)), store(), set_op("m", "f", json!(1)));
+    let mut b = a.clone();
+    b.body = set_op("m", "f", json!(2));
+    b.hlc = Hlc::new(T0 + 1, 0, dev(3));
+    let fold = |first: &Op, second: &Op| {
+        let tmp = TempDir::new().unwrap();
+        let log = open(&tmp.path().join("oplog"), 1, small());
+        log.append_received(std::slice::from_ref(first)).unwrap();
+        log.append_received(std::slice::from_ref(second)).unwrap();
+        assert_eq!(log.read_family(Family::Memory).unwrap().ops.len(), 2);
+        log.fold().unwrap()
+    };
+    assert_eq!(fold(&a, &b), fold(&b, &a));
+}
+
+#[test]
+fn echoes_of_own_ops_change_nothing_and_restored_ones_come_back() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, device_opts());
+    let mine = log
+        .append_local_at(T0, vec![set_op("m", "f", json!(1))])
+        .unwrap();
+    log.mark_acked(mine[0].hlc).unwrap();
+    let before = log.fold().unwrap();
+    log.append_received(&mine).unwrap();
+    assert_eq!(log.read_family(Family::Memory).unwrap().ops, mine);
+    assert_eq!(log.fold().unwrap(), before);
+    assert!(log.unacked_local().unwrap().is_empty());
+    // A log restored from before this op gets it back from the server.
+    let restored = open(&tmp.path().join("restored"), 1, device_opts());
+    restored.append_received(&mine).unwrap();
+    assert_eq!(restored.fold().unwrap(), before);
+}
+
+#[test]
+fn a_far_future_op_is_refused_and_local_writes_keep_working() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, small());
+    let far = Op::new(
+        Hlc::new(engram_types::sync::MAX_PHYSICAL_MS, u16::MAX, dev(2)),
+        store(),
+        set_op("m", "f", json!(1)),
+    );
+    assert!(log.append_received(&[far]).is_err());
+    let ok = Op::new(
+        Hlc::new(MAX_RECEIVED_PHYSICAL_MS, u16::MAX, dev(2)),
+        store(),
+        set_op("m", "f", json!(2)),
+    );
+    log.append_received(&[ok]).unwrap();
+    let mine = log
+        .append_local_at(T0, vec![set_op("m", "f", json!(3))])
+        .unwrap();
+    assert_eq!(log.fold().unwrap().memories["m"].values()["f"], json!(3));
+    assert_eq!(log.unacked_local().unwrap(), mine);
+}
+
+#[test]
+fn carried_ops_are_split_and_not_refolded_while_unsent() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, device_opts());
+    let mut mine = Vec::new();
+    for i in 0..80u64 {
+        mine.extend(
+            log.append_local_at(T0 + i, vec![set_op("m", "summary", json!("x".repeat(40)))])
+                .unwrap(),
+        );
+    }
+    let first = log.compact_at(T0 + 100 * DAY).unwrap();
+    assert_eq!(first.carried_unacked, 80);
+    let carry_files = names(&log.dir().join("memory"))
+        .into_iter()
+        .filter(|n| is_carry(Path::new(n)))
+        .count();
+    assert!(carry_files > 1, "carry must be split by segment_bytes");
+    assert_eq!(log.unacked_local().unwrap(), mine);
+    // Nothing changed: the next pass leaves everything alone.
+    assert_eq!(
+        log.compact_at(T0 + 101 * DAY).unwrap(),
+        CompactReport::default()
+    );
+    // Once some are acknowledged, the carry shrinks.
+    log.mark_acked(mine[49].hlc).unwrap();
+    let later = log.compact_at(T0 + 102 * DAY).unwrap();
+    assert_eq!(later.carried_unacked, 30);
+    assert_eq!(log.unacked_local().unwrap(), mine[50..]);
+}
+
+#[test]
+fn rebootstrap_refuses_a_newer_snapshot_and_a_log_that_drops_unsent_ops() {
+    let tmp = TempDir::new().unwrap();
+    let server = open(&tmp.path().join("server"), 9, small());
+    let mut snap = server.snapshot().unwrap();
+    let plain = open(&tmp.path().join("plain"), 1, small());
+    assert!(plain.rebootstrap_at(T0, snap.clone(), 1).is_err());
+    let device = open(&tmp.path().join("device"), 1, device_opts());
+    snap.v = SNAPSHOT_FORMAT_VERSION + 1;
+    assert!(device.rebootstrap_at(T0, snap.clone(), 1).is_err());
+    snap.v = SNAPSHOT_FORMAT_VERSION;
+    assert!(device.rebootstrap_at(T0, snap, 1).is_ok());
+}
+
+#[test]
+fn readers_hold_a_shared_lock_against_rotation_and_compaction() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, small());
+    let mut written = Vec::new();
+    for i in 0..20u64 {
+        written.extend(
+            log.append_local_at(T0 + i, vec![set_op("m", "summary", json!(i))])
+                .unwrap(),
+        );
+    }
+    let expected = log.fold().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = {
+        let log = log.clone();
+        let stop = stop.clone();
+        let expected_live = expected.memories.contains_key("m");
+        std::thread::spawn(move || {
+            let mut reads = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let state = log.fold().unwrap();
+                assert_eq!(state.memories.contains_key("m"), expected_live);
+                reads += 1;
+            }
+            reads
+        })
+    };
+    for i in 20..120u64 {
+        log.append_local_at(T0 + i * DAY, vec![set_op("m", "summary", json!(i))])
+            .unwrap();
+        if i % 10 == 0 {
+            log.compact_at(T0 + i * DAY).unwrap();
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(reader.join().unwrap() > 0);
+}
+
+#[test]
+fn the_deepest_accepted_value_still_folds_into_a_readable_snapshot() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, small());
+    let depth = engram_types::sync::MAX_VALUE_DEPTH;
+    let deep: Value = serde_json::from_str(&("[".repeat(depth) + &"]".repeat(depth))).unwrap();
+    let mut link_attrs = Map::new();
+    link_attrs.insert("note".into(), deep.clone());
+    log.append_local_at(
+        T0,
+        vec![
+            set_op("m", "summary", deep.clone()),
+            OpBody::LinkPut {
+                mem: "m".into(),
+                key: LinkKey {
+                    to: "t".into(),
+                    kind: "supports".into(),
+                    store: None,
+                },
+                attrs: link_attrs,
+            },
+        ],
+    )
+    .unwrap();
+    let before = log.fold().unwrap();
+    log.compact_at(T0 + 100 * DAY).unwrap();
+    assert_eq!(log.fold().unwrap(), before);
+}

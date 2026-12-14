@@ -5,18 +5,23 @@ expression: "f.run_bare(& [\"serve\", \"--help\"])"
 $ engramdb serve --help
 exit: 0
 --- stdout ---
-Start the MCP server
+Start the MCP server (stdio, or a network server with --listen)
+
+Without `--listen`, serves one agent session over stdio. With `--listen`, runs a network MCP server at `/mcp` on every address given. A bare `--listen` reads the addresses from `ENGRAMDB_SERVER_LISTEN`, then `[server] listen` in the global config.
 
 Usage: engramdb serve [OPTIONS]
 
 Options:
       --transport <TRANSPORT>
-          Transport type (stdio or sse)
-          
-          [default: stdio]
+          Transport: `stdio` (the default). `sse` is deprecated; use `--listen`
 
       --port <PORT>
-          Port for SSE transport
+          Port for the deprecated `--transport sse` (default 3100)
+
+      --listen [<ADDR[,ADDR...]>]
+          Run a network server on these addresses (comma-separated or repeated)
+          
+          Each address is an IP with a port (`127.0.0.1:7443`, `[::1]:7443`, `0.0.0.0:7443`), an IP alone (the port is `[server] default_port`, 7443), or a name with or without a port (`tailscale0`, `tailscale0:7443`, `localhost:7443`): a network interface binds all its addresses, any other name is looked up as a host name. Names are resolved once, at start. The server has no authentication of its own.
 
       --default-port <PORT>
           Port for a listen address that names no port [config: server.default_port; env: ENGRAMDB_SERVER_DEFAULT_PORT; default: 7443]

@@ -170,7 +170,7 @@ re-exported from it).
 │   ├── outputs.rs       # result payloads, trusted_payload / defang_json
 │   ├── startup.rs       # deferred startup: StartupStatus, StartupNotice, run_startup
 │   ├── targets.rs       # `project` → directory / store, and the security gates
-│   └── transport.rs     # run_stdio, DiscoverProbeFilter, finish_session, run_sse
+│   └── transport.rs     # run_stdio, DiscoverProbeFilter, finish_session, run_http
 ├── server_tests.rs      # the server's test module (same `server::tests` path, own file)
 └── error.rs             # MCP-specific error mapping
 ```

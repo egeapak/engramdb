@@ -1,0 +1,13 @@
+---
+source: crates/engram-cli/tests/cli/snapshot/env.rs
+expression: "f.run(&[\"serve\", \"--listen\", \"127.0.0.1:7443\", \"--transport\", \"stdio\"])"
+---
+$ engramdb --no-maintenance --dir [PROJECT] serve --listen 127.0.0.1:7443 --transport stdio
+exit: 2
+--- stdout ---
+--- stderr ---
+error: the argument '--listen [<ADDR[,ADDR...]>]' cannot be used with '--transport <TRANSPORT>'
+
+Usage: engramdb serve --listen [<ADDR[,ADDR...]>]
+
+For more information, try '--help'.

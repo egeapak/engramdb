@@ -37,7 +37,7 @@ use inputs::*;
 use outputs::*;
 use startup::{embedding_notice_text, StartupNotice, StartupStatus};
 use targets::reject_store_target;
-pub use transport::{run_sse, run_stdio};
+pub use transport::{run_http, run_stdio, HttpOptions};
 // The shutdown sequence, the deferred-startup wrapper and the probe filter,
 // for `server_tests.rs`.
 #[cfg(test)]
@@ -226,7 +226,7 @@ pub struct EngramDbServer {
     /// Process-wide runtime stats collector. Cloned (Arc) into every tool
     /// handler via `StatsScope` and into every retrieval engine via
     /// `with_stats`. For SSE servers this Arc is shared across all per-
-    /// connection instances; see `run_sse`.
+    /// connection instances; see `run_http`.
     stats: Arc<engramdb::telemetry::StatsCollector>,
     /// Stable session identifier used as a telemetry attribute. Sourced
     /// from `CLAUDE_SESSION_ID` (or `MCP_SESSION_ID`) env var if set,
