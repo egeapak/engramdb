@@ -1360,6 +1360,8 @@ set edit:completion:arg-completer[engramdb] = {|@words|
             cand status 'Per store: pending local ops, the pull cursor, last push and pull'
             cand attach-project 'Replicate a project with no checkout here into the data dir''s `hosted/<id>`'
             cand verify 'Sync, then compare each store with the server''s copy'
+            cand backup 'Copy every store on this machine into a new directory: memories, op logs, ledgers, transcript copies, usage and conversation tables, the registry and the config'
+            cand restore 'Restore a backup into this machine''s empty data and config directories, then rebuild every index'
             cand help 'Print this message or the help of the given subcommand(s)'
         }
         &'engramdb;sync;status'= {
@@ -1449,10 +1451,72 @@ set edit:completion:arg-completer[engramdb] = {|@words|
             cand -h 'Print help (see more with ''--help'')'
             cand --help 'Print help (see more with ''--help'')'
         }
+        &'engramdb;sync;backup'= {
+            cand --out 'The directory to write (must not exist, or be empty)'
+            cand --url 'The server to sync with [config: remote.url; env: ENGRAMDB_REMOTE_URL]'
+            cand --headers-file 'File of extra request headers, mode 0600 [config: remote.headers_file; env: ENGRAMDB_REMOTE_HEADERS_FILE]'
+            cand --request-timeout-secs 'Seconds before a request to the server times out [config: remote.request_timeout_secs; default: 30]'
+            cand --pull-interval-secs 'Seconds between the daemon''s pulls [config: remote.pull_interval_secs; default: 60]'
+            cand --push-debounce-ms 'Milliseconds the daemon waits for more writes before a push [config: remote.push_debounce_ms; default: 1000]'
+            cand --keep-for-sync 'Keep the daemon running for sync while no session is connected [config: remote.keep_daemon_for_sync; default: false]'
+            cand --keep-ops-days 'Days of ops kept before they fold into the snapshot [config: sync.keep_ops_days; default: 30]'
+            cand --segment-bytes 'Size in bytes at which an op-log segment is closed and compressed [config: sync.segment_bytes; default: 4 MiB]'
+            cand --device-label 'This device''s name [config: sync.device_label; default: the host name]'
+            cand --sync-kinds 'The only kinds to replicate, comma-separated: shared, personal, global, groups, transcripts, usage, hook_stats, ledger, summaries [config: sync.<kind>; default: all]'
+            cand --transcripts-fetch 'How transcript copies are fetched: lazy or eager [config: sync.transcripts_fetch; default: lazy]'
+            cand --format 'Output format'
+            cand --dir 'Working directory (default: current directory)'
+            cand --embedding-backend 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)'
+            cand --sync 'Turn sync on [config: sync.enabled; default: on when remote.url is set]'
+            cand --no-sync 'Turn sync off'
+            cand --json 'Output as JSON'
+            cand -q 'Suppress non-essential output'
+            cand --quiet 'Suppress non-essential output'
+            cand -v 'Verbose output'
+            cand --verbose 'Verbose output'
+            cand --no-color 'No colored output'
+            cand --in-process 'Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1'
+            cand --spawn-daemon 'Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)'
+            cand --no-maintenance 'Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1'
+            cand -h 'Print help (see more with ''--help'')'
+            cand --help 'Print help (see more with ''--help'')'
+        }
+        &'engramdb;sync;restore'= {
+            cand --from 'The directory `sync backup` wrote'
+            cand --url 'The server to sync with [config: remote.url; env: ENGRAMDB_REMOTE_URL]'
+            cand --headers-file 'File of extra request headers, mode 0600 [config: remote.headers_file; env: ENGRAMDB_REMOTE_HEADERS_FILE]'
+            cand --request-timeout-secs 'Seconds before a request to the server times out [config: remote.request_timeout_secs; default: 30]'
+            cand --pull-interval-secs 'Seconds between the daemon''s pulls [config: remote.pull_interval_secs; default: 60]'
+            cand --push-debounce-ms 'Milliseconds the daemon waits for more writes before a push [config: remote.push_debounce_ms; default: 1000]'
+            cand --keep-for-sync 'Keep the daemon running for sync while no session is connected [config: remote.keep_daemon_for_sync; default: false]'
+            cand --keep-ops-days 'Days of ops kept before they fold into the snapshot [config: sync.keep_ops_days; default: 30]'
+            cand --segment-bytes 'Size in bytes at which an op-log segment is closed and compressed [config: sync.segment_bytes; default: 4 MiB]'
+            cand --device-label 'This device''s name [config: sync.device_label; default: the host name]'
+            cand --sync-kinds 'The only kinds to replicate, comma-separated: shared, personal, global, groups, transcripts, usage, hook_stats, ledger, summaries [config: sync.<kind>; default: all]'
+            cand --transcripts-fetch 'How transcript copies are fetched: lazy or eager [config: sync.transcripts_fetch; default: lazy]'
+            cand --format 'Output format'
+            cand --dir 'Working directory (default: current directory)'
+            cand --embedding-backend 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)'
+            cand --sync 'Turn sync on [config: sync.enabled; default: on when remote.url is set]'
+            cand --no-sync 'Turn sync off'
+            cand --json 'Output as JSON'
+            cand -q 'Suppress non-essential output'
+            cand --quiet 'Suppress non-essential output'
+            cand -v 'Verbose output'
+            cand --verbose 'Verbose output'
+            cand --no-color 'No colored output'
+            cand --in-process 'Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1'
+            cand --spawn-daemon 'Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)'
+            cand --no-maintenance 'Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1'
+            cand -h 'Print help (see more with ''--help'')'
+            cand --help 'Print help (see more with ''--help'')'
+        }
         &'engramdb;sync;help'= {
             cand status 'Per store: pending local ops, the pull cursor, last push and pull'
             cand attach-project 'Replicate a project with no checkout here into the data dir''s `hosted/<id>`'
             cand verify 'Sync, then compare each store with the server''s copy'
+            cand backup 'Copy every store on this machine into a new directory: memories, op logs, ledgers, transcript copies, usage and conversation tables, the registry and the config'
+            cand restore 'Restore a backup into this machine''s empty data and config directories, then rebuild every index'
             cand help 'Print this message or the help of the given subcommand(s)'
         }
         &'engramdb;sync;help;status'= {
@@ -1460,6 +1524,10 @@ set edit:completion:arg-completer[engramdb] = {|@words|
         &'engramdb;sync;help;attach-project'= {
         }
         &'engramdb;sync;help;verify'= {
+        }
+        &'engramdb;sync;help;backup'= {
+        }
+        &'engramdb;sync;help;restore'= {
         }
         &'engramdb;sync;help;help'= {
         }
@@ -2157,12 +2225,18 @@ set edit:completion:arg-completer[engramdb] = {|@words|
             cand status 'Per store: pending local ops, the pull cursor, last push and pull'
             cand attach-project 'Replicate a project with no checkout here into the data dir''s `hosted/<id>`'
             cand verify 'Sync, then compare each store with the server''s copy'
+            cand backup 'Copy every store on this machine into a new directory: memories, op logs, ledgers, transcript copies, usage and conversation tables, the registry and the config'
+            cand restore 'Restore a backup into this machine''s empty data and config directories, then rebuild every index'
         }
         &'engramdb;help;sync;status'= {
         }
         &'engramdb;help;sync;attach-project'= {
         }
         &'engramdb;help;sync;verify'= {
+        }
+        &'engramdb;help;sync;backup'= {
+        }
+        &'engramdb;help;sync;restore'= {
         }
         &'engramdb;help;challenge'= {
         }

@@ -112,6 +112,50 @@ pub async fn run_sync(command: Option<SyncCommand>, formatter: &OutputFormatter)
             }
             Ok(())
         }
+        Some(SyncCommand::Backup { out }) => {
+            let report = engramdb::sync::backup::backup(registry()?.as_ref(), &out).await?;
+            if formatter.is_json() {
+                outln!(formatter, "{}", serde_json::to_string(&report)?);
+            } else {
+                for s in &report.skipped {
+                    formatter.print_warning(&format!("not copied: {s}"));
+                }
+                formatter.print_success(&format!(
+                    "Backed up {} store(s), {} table(s) and {} checkout(s): {} file(s), {} bytes, to {}",
+                    report.stores,
+                    report.tables,
+                    report.checkouts,
+                    report.files,
+                    report.bytes,
+                    report.out.display()
+                ));
+            }
+            Ok(())
+        }
+        Some(SyncCommand::Restore { from }) => {
+            let cache = engramdb::ops::ProviderCache::new();
+            let report =
+                engramdb::sync::backup::restore(registry()?.as_ref(), &from, Some(&cache)).await?;
+            engramdb::retrieval::drain_ingests(EMBED_WAIT).await;
+            if formatter.is_json() {
+                outln!(formatter, "{}", serde_json::to_string(&report)?);
+            } else {
+                for w in &report.warnings {
+                    formatter.print_warning(w);
+                }
+                for c in &report.checkouts_skipped {
+                    formatter.print_warning(&format!("checkout not restored: {c}"));
+                }
+                let memories: usize = report.reindexed.iter().map(|(_, n)| n).sum();
+                formatter.print_success(&format!(
+                    "Restored {} file(s) and {} table(s); reindexed {} store(s) with {memories} memories",
+                    report.files,
+                    report.tables,
+                    report.reindexed.len()
+                ));
+            }
+            Ok(())
+        }
         Some(SyncCommand::Verify) => {
             let sync = device().await?;
             let (cycle, stores) = sync.verify(None).await?;

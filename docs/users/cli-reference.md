@@ -848,6 +848,8 @@ engramdb sync
 engramdb sync status
 engramdb sync attach-project <id>
 engramdb sync verify
+engramdb sync backup --out <dir>
+engramdb sync restore --from <dir>
 ```
 
 A device replicates its memories with a server that runs
@@ -861,6 +863,8 @@ A device replicates its memories with a server that runs
 | `sync status` | Per store: local changes not sent yet, the last server sequence pulled, and when this device last pushed and pulled. Reads the local op logs only; no network. |
 | `sync attach-project <id>` | Replicates a project that has no checkout on this machine. The project's memories go to `hosted/<id>` in the data directory, and `engramdb --dir <data dir>/hosted/<id> …` opens them. Fails when the server does not hold the project. |
 | `sync verify` | Syncs, then compares each store with the server's copy, memory by memory. Exits 1 when a store differs; the output names the memories. A store whose server copy changed during the check is reported as "not compared": run it again. |
+| `sync backup --out <dir>` | Copies every store on this machine into a new directory: memory files, op logs, harvest ledgers, transcript copies, uploaded blobs, the usage, hook and conversation tables, the registry, the global config and each checkout's `.engramdb/`. Each store is copied under its write lock, so it can run while the server runs. The search index and a server's numbered feed are left out. Fails when the directory is not empty. |
+| `sync restore --from <dir>` | Restores a backup into an empty data and config directory (it refuses a machine that already has stores or a registry, and never replaces a file; a `config.toml` that exists is kept). A checkout whose `.engramdb/` exists is left alone. Then rebuilds every store's index, which embeds every memory again. A restored server starts a new feed, so every device takes a full copy from it on its next sync; a change the server received after the backup is lost on the devices too. |
 
 The stores a device replicates are the global store, every group in its
 registry, and every registered project whose store is on this machine. A
