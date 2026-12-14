@@ -1,0 +1,40 @@
+[package]
+name = "engram-server"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+description = "EngramDB network server (`engramdb serve --listen`): HTTP router, MCP endpoint, health and maintenance"
+repository = "https://github.com/egeapak/engramdb"
+
+[lib]
+name = "engram_server"
+path = "src/lib.rs"
+
+[features]
+# Forward the model/backend feature flags, like engram-mcp does.
+default = ["ollama", "burn"]
+ollama = ["engramdb/ollama", "engram-mcp/ollama"]
+burn = ["engramdb/burn", "engram-mcp/burn"]
+
+[dependencies]
+engramdb = { path = "../..", default-features = false }
+engram-mcp = { path = "../engram-mcp", default-features = false }
+rmcp = { version = "3.8", features = ["server", "transport-streamable-http-server"] }
+axum.workspace = true
+serde_json.workspace = true
+# `signal`: stops on Ctrl-C / SIGTERM and drains first.
+tokio = { workspace = true, features = ["signal", "time"] }
+tracing.workspace = true
+anyhow.workspace = true
+# The MCP service's cancellation token (already in the tree through rmcp).
+tokio-util = { version = "0.7", default-features = false }
+
+[dev-dependencies]
+engramdb = { path = "../..", default-features = false, features = ["test-support"] }
+engram-test-support = { path = "../engram-test-support" }
+ctor.workspace = true
+# A real MCP client over HTTP, under both lifecycles. Dev-only: the shipped
+# binary carries no MCP client.
+rmcp = { version = "3.8", features = ["client", "transport-streamable-http-client-reqwest"] }
+tempfile.workspace = true
+reqwest.workspace = true

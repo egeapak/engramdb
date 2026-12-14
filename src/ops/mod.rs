@@ -83,7 +83,7 @@ pub use links::{
 };
 pub use list::{list_memories, parse_sort_field, ListParams, SortField};
 pub use maintenance::{
-    auto_compact, auto_maintain, auto_maintain_with_engine, maintain_hook_events,
+    auto_compact, auto_maintain, auto_maintain_with_engine, maintain_hook_events, maintain_store,
     maintenance_status, maintenance_would_run, MaintenanceReport, MaintenanceStatus,
 };
 pub use parsing::{

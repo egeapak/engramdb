@@ -414,131 +414,138 @@ pub async fn auto_maintain_with_engine(
         Err(e) => tracing::warn!("engramdb auto-maintenance: project cleanup failed: {e}"),
     }
 
-    // 2) Quick health check of the main project's store (skip if not yet init'd).
+    // 2..5) The store's own housekeeping (skip if not yet init'd).
     if paths::project_dir(dir).exists() {
         match MemoryStore::open(dir).await {
-            Ok(store) => {
-                // Before the health check, so it reports the repaired store.
-                report.rebuilt_rows = rebuild_empty_index(&store).await;
-                match doctor(&store).await {
-                    Ok(result) => {
-                        if !result.healthy {
-                            // Every finding that can flip `healthy` is named
-                            // here. Listing only two of them printed
-                            // "0 stale, 0 orphaned" for a store that failed on
-                            // a third — a warning that told the user nothing.
-                            tracing::warn!(
-                                "engramdb auto-maintenance: store at {} is unhealthy ({} stale index entr(ies), {} orphaned file(s), {} changed since indexing, {} unreadable) — run `engramdb reindex` to repair",
-                                dir.display(),
-                                result.stale_entries.len(),
-                                result.orphaned_files.len(),
-                                result.drifted_entries.as_ref().map_or(0, |d| d.len()),
-                                result.undetermined.len()
-                            );
-                        }
-                        report.doctor = Some(result);
-                    }
-                    Err(e) => {
-                        tracing::warn!("engramdb auto-maintenance: store health check failed: {e}")
-                    }
-                }
-
-                // Hook stats: move the JSONL written by in-process hooks into
-                // `hook_events` — the backup for users without a daemon,
-                // which otherwise drains it.
-                maintain_hook_events(&store).await;
-                // Usage events, the same backup role for the same users.
-                super::usage::maintain_memory_events(&store).await;
-
-                // 3) Compact fragments and prune old dataset versions. Every
-                // mutation commits a new immutable LanceDB version, so a
-                // create/update-heavy workload that never runs `gc`/`reindex`
-                // (the only other optimize() callers) grows disk monotonically.
-                // This pass is already throttled and best-effort, which is
-                // exactly the contract optimize() wants.
-                match store.optimize().await {
-                    Ok(stats) => {
-                        if stats.old_versions_removed > 0 || stats.fragments_removed > 0 {
-                            tracing::info!(
-                                "engramdb auto-maintenance: compacted {} fragment(s), pruned {} old version(s)",
-                                stats.fragments_removed,
-                                stats.old_versions_removed
-                            );
-                        }
-                        report.optimize = Some(stats);
-                    }
-                    Err(e) => {
-                        tracing::warn!("engramdb auto-maintenance: index optimize failed: {e}")
-                    }
-                }
-            }
+            Ok(store) => maintain_store(&store, registry, engine, &mut report).await,
             Err(e) => tracing::warn!(
                 "engramdb auto-maintenance: could not open store at {}: {e}",
                 dir.display()
             ),
         }
-
-        // 4) Lifecycle jobs (§11.5: all lifecycle work rides the throttled
-        // maintenance pass). Promotion needs only telemetry + store;
-        // consolidation additionally needs providers and runs only when the
-        // caller supplied an engine.
-        if let Ok(store) = MemoryStore::open(dir).await {
-            let full_config = crate::storage::config::load_config_or_default(
-                &dir.join(".engramdb").join("config.toml"),
-            )
-            .await;
-            match crate::ops::task::promote_reconfirmed_memories(&store, &full_config).await {
-                Ok(promo) => {
-                    for (id, summary, sessions) in &promo.suggestions {
-                        tracing::info!(
-                            "engramdb auto-maintenance: memory {id} ('{summary}') was retrieved                              in {sessions} later sessions — promote to project-wide?                              (set [epistemic] auto_promote = true to automate)"
-                        );
-                    }
-                    if !promo.promoted.is_empty() {
-                        tracing::info!(
-                            "engramdb auto-maintenance: auto-promoted {} memor(ies) to                              project-wide",
-                            promo.promoted.len()
-                        );
-                    }
-                    report.promotion = Some(promo);
-                }
-                Err(e) => tracing::warn!("engramdb auto-maintenance: promotion pass failed: {e}"),
-            }
-
-            if let Some(engine) = engine {
-                let apply = full_config.epistemic.auto_consolidate;
-                match crate::ops::compress::consolidation_pass(&store, engine, &full_config, apply)
-                    .await
-                {
-                    Ok(cons) => {
-                        for cluster in &cons.clusters {
-                            tracing::info!(
-                                "engramdb auto-maintenance: {} similar observations could                                  consolidate into a fact: {:?}",
-                                cluster.source_ids.len(),
-                                cluster.summaries
-                            );
-                        }
-                        report.consolidation = Some(cons);
-                    }
-                    Err(e) => {
-                        tracing::warn!("engramdb auto-maintenance: consolidation failed: {e}")
-                    }
-                }
-
-                // 5) Make past conversations searchable. Driven from here
-                // rather than from `harvest mark` because the timeout arm is
-                // the load-bearing one: a session nobody reviewed has no
-                // command to hang off, and if search only found what had been
-                // read it would only find what you no longer need. Sessions a
-                // human *did* settle are due immediately, so "at harvest" and
-                // "on timeout" are the same pass with two triggers.
-                report.conversation_index =
-                    index_conversations(dir, registry, &full_config, engine).await;
-            }
-        }
     }
 
     report
+}
+
+/// The per-store half of the maintenance pass (steps 2 to 5 of
+/// [`auto_maintain_with_engine`]): repair an emptied index, health check,
+/// drain hook and usage events, compact, promotion, and with an engine
+/// consolidation and conversation indexing. No throttle of its own: the
+/// caller decides when a store is due (the CLI's machine-wide marker, or the
+/// network server's per-store schedule). Best-effort: every failure is
+/// logged and swallowed. Conversation indexing runs for project stores only;
+/// the global and group stores hold no transcripts.
+pub async fn maintain_store(
+    store: &MemoryStore,
+    registry: &dyn RegistryBackend,
+    engine: Option<&crate::retrieval::engine::RetrievalEngine>,
+    report: &mut MaintenanceReport,
+) {
+    let dir = store.project_dir.as_path();
+    // Before the health check, so it reports the repaired store.
+    report.rebuilt_rows = rebuild_empty_index(store).await;
+    match doctor(store).await {
+        Ok(result) => {
+            if !result.healthy {
+                // Every finding that can flip `healthy` is named here.
+                // Listing only two of them printed "0 stale, 0 orphaned" for
+                // a store that failed on a third: a warning that told the
+                // user nothing.
+                tracing::warn!(
+                    "engramdb auto-maintenance: store at {} is unhealthy ({} stale index entr(ies), {} orphaned file(s), {} changed since indexing, {} unreadable) — run `engramdb reindex` to repair",
+                    dir.display(),
+                    result.stale_entries.len(),
+                    result.orphaned_files.len(),
+                    result.drifted_entries.as_ref().map_or(0, |d| d.len()),
+                    result.undetermined.len()
+                );
+            }
+            report.doctor = Some(result);
+        }
+        Err(e) => tracing::warn!("engramdb auto-maintenance: store health check failed: {e}"),
+    }
+
+    // Hook stats: move the JSONL written by in-process hooks into
+    // `hook_events`: the backup for users without a daemon, which otherwise
+    // drains it.
+    maintain_hook_events(store).await;
+    // Usage events, the same backup role for the same users.
+    super::usage::maintain_memory_events(store).await;
+
+    // 3) Compact fragments and prune old dataset versions. Every mutation
+    // commits a new immutable LanceDB version, so a create/update-heavy
+    // workload that never runs `gc`/`reindex` (the only other optimize()
+    // callers) grows disk monotonically. This pass is already throttled and
+    // best-effort, which is exactly the contract optimize() wants.
+    match store.optimize().await {
+        Ok(stats) => {
+            if stats.old_versions_removed > 0 || stats.fragments_removed > 0 {
+                tracing::info!(
+                    "engramdb auto-maintenance: compacted {} fragment(s), pruned {} old version(s)",
+                    stats.fragments_removed,
+                    stats.old_versions_removed
+                );
+            }
+            report.optimize = Some(stats);
+        }
+        Err(e) => tracing::warn!("engramdb auto-maintenance: index optimize failed: {e}"),
+    }
+
+    // 4) Lifecycle jobs (§11.5: all lifecycle work rides the throttled
+    // maintenance pass). Promotion needs only telemetry + store;
+    // consolidation additionally needs providers and runs only when the
+    // caller supplied an engine.
+    let full_config = crate::storage::config::load_config_or_default(
+        &paths::project_dir(dir).join("config.toml"),
+    )
+    .await;
+    match crate::ops::task::promote_reconfirmed_memories(store, &full_config).await {
+        Ok(promo) => {
+            for (id, summary, sessions) in &promo.suggestions {
+                tracing::info!(
+                    "engramdb auto-maintenance: memory {id} ('{summary}') was retrieved in {sessions} later sessions — promote to project-wide? (set [epistemic] auto_promote = true to automate)"
+                );
+            }
+            if !promo.promoted.is_empty() {
+                tracing::info!(
+                    "engramdb auto-maintenance: auto-promoted {} memor(ies) to project-wide",
+                    promo.promoted.len()
+                );
+            }
+            report.promotion = Some(promo);
+        }
+        Err(e) => tracing::warn!("engramdb auto-maintenance: promotion pass failed: {e}"),
+    }
+
+    if let Some(engine) = engine {
+        let apply = full_config.epistemic.auto_consolidate;
+        match crate::ops::compress::consolidation_pass(store, engine, &full_config, apply).await {
+            Ok(cons) => {
+                for cluster in &cons.clusters {
+                    tracing::info!(
+                        "engramdb auto-maintenance: {} similar observations could consolidate into a fact: {:?}",
+                        cluster.source_ids.len(),
+                        cluster.summaries
+                    );
+                }
+                report.consolidation = Some(cons);
+            }
+            Err(e) => tracing::warn!("engramdb auto-maintenance: consolidation failed: {e}"),
+        }
+
+        // 5) Make past conversations searchable. Driven from here rather
+        // than from `harvest mark` because the timeout arm is the
+        // load-bearing one: a session nobody reviewed has no command to hang
+        // off, and if search only found what had been read it would only
+        // find what you no longer need. Sessions a human *did* settle are due
+        // immediately, so "at harvest" and "on timeout" are the same pass
+        // with two triggers.
+        if !store.is_global() && !paths::is_group_id(&store.project_id) {
+            report.conversation_index =
+                index_conversations(dir, registry, &full_config, engine).await;
+        }
+    }
 }
 
 /// The conversation-index pass, split out to keep [`auto_maintain_with_engine`]

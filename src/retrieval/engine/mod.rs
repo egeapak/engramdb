@@ -787,6 +787,7 @@ impl RetrievalEngine {
         let guard = super::ingest_tracker::track();
         Some(tokio::spawn(async move {
             let _guard = guard;
+            let _turn = super::ingest_tracker::ingest_turn().await;
             let query = match embed_memory_with(
                 provider.as_ref(),
                 &store,

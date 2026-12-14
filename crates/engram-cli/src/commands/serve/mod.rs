@@ -20,6 +20,9 @@ const USED_SERVER_FLAGS: &[&str] = &[
     "--allowed-host",
     "--allowed-origin",
     "--max-body-bytes",
+    "--mcp-session-keep-alive-secs",
+    "--max-concurrent-ingests",
+    "--fan-in-max-stores",
     "--allow-cross-project-writes",
     "--allow-all-projects-harvest",
     "--allow-custom-model-repos",
@@ -78,7 +81,9 @@ pub async fn run_serve(
             server_args.given().join(", ")
         )
     };
-    let (config, entries) = match mode {
+    // `None` for the deprecated alias, which keeps today's one-project
+    // HTTP server; the network server otherwise.
+    let (global, entries) = match mode {
         ServeMode::Stdio => {
             refuse_server_flags("a stdio session")?;
             server::run_stdio(dir, embedding_backend).await?;
@@ -86,17 +91,15 @@ pub async fn run_serve(
         }
         ServeMode::LegacySse(port) => {
             // The alias keeps what it did before: the local security
-            // profile, no network-server flags, loopback only.
+            // profile, no network-server flags, loopback only, `--dir` as
+            // its project.
             refuse_server_flags("`--transport sse`")?;
             let port = port.unwrap_or(SSE_DEFAULT_PORT);
             formatter.print_warning(&format!(
                 "`serve --transport sse` is deprecated and will be removed in the next \
                  release. Use `serve --listen 127.0.0.1:{port}` instead."
             ));
-            (
-                engramdb::types::ServerConfig::default(),
-                vec![format!("127.0.0.1:{port}")],
-            )
+            (None, vec![format!("127.0.0.1:{port}")])
         }
         ServeMode::Listen(flag) => {
             // First thing in network mode: the server security profile and
@@ -116,10 +119,14 @@ pub async fn run_serve(
                 ));
             }
             let entries = listen::choose_entries(flag, config.server.listen.clone())?;
-            (config.server, entries)
+            (Some(config), entries)
         }
     };
-    let resolved = listen::resolve_entries(&entries, config.default_port)?;
+    let server_config = global
+        .as_ref()
+        .map(|g| g.server.clone())
+        .unwrap_or_default();
+    let resolved = listen::resolve_entries(&entries, server_config.default_port)?;
 
     // Bind every address before any startup work, so a wrong address fails
     // at once and names itself.
@@ -137,21 +144,30 @@ pub async fn run_serve(
         listen::Interfaces::new()
     };
     let mut extra_hosts = resolved.host_names.clone();
-    extra_hosts.extend(config.allowed_hosts.iter().cloned());
-    let options = server::HttpOptions {
-        allowed_hosts: listen::allowed_hosts_for(&bound, &interfaces, &extra_hosts),
-        allowed_origins: config.allowed_origins.clone(),
-        max_body_bytes: usize::try_from(config.max_body_bytes).unwrap_or(usize::MAX),
-    };
+    extra_hosts.extend(server_config.allowed_hosts.iter().cloned());
+    let allowed_hosts = listen::allowed_hosts_for(&bound, &interfaces, &extra_hosts);
 
     // Printed once the startup work has succeeded, right before the
     // listeners accept: a startup failure never follows a "listening" line.
     let line = listen::startup_line(&bound);
-    server::run_http(dir, listeners, options, embedding_backend, || {
+    let on_ready = || {
         tracing::info!("{line}");
         formatter.print_message(&line);
-    })
-    .await
+    };
+    match global {
+        Some(global) => {
+            let options = engram_server::ServerOptions::from_config(&global, allowed_hosts);
+            engram_server::run(listeners, options, on_ready).await
+        }
+        None => {
+            let options = server::HttpOptions {
+                allowed_hosts,
+                allowed_origins: server_config.allowed_origins.clone(),
+                max_body_bytes: usize::try_from(server_config.max_body_bytes).unwrap_or(usize::MAX),
+            };
+            server::run_http(dir, listeners, options, embedding_backend, on_ready).await
+        }
+    }
 }
 
 /// Bind one listen address. An IPv6 socket is IPv6-only, so `[::]` and
