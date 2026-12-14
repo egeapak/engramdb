@@ -564,3 +564,64 @@ fn convert_ops(sync: &StoreSync, m: &Memory) -> Vec<OpBody> {
     sync.with_fold(|c| diff_ops(c.state().memories.get(&m.id), m))
         .unwrap()
 }
+
+/// The fold is read back from disk as JSON; a float that does not survive
+/// that round trip exactly would never equal the file's value, and every
+/// new process would send the same `set` again.
+#[test]
+fn a_fold_read_from_disk_equals_the_written_memory_with_any_float() {
+    let tmp = TempDir::new().unwrap();
+    let log = log_in(tmp.path(), "p:abc");
+    let first = StoreSync::unshared(
+        OpLog::open(
+            log.dir(),
+            log.store().clone(),
+            log.device(),
+            OplogOptions::default(),
+        )
+        .unwrap(),
+    );
+    let mut m = memory("f");
+    m.criticality = 0.9883853299755387;
+    let mut l = Link::new("t", LinkKind::RelatedTo, LinkOrigin::Similarity);
+    l.status = LinkStatus::Proposed;
+    l.confidence = 0.9883853299755387;
+    m.links = vec![l];
+    first.record_writes(std::slice::from_ref(&m)).unwrap();
+    // A new process: its fold comes from the files only.
+    let second = StoreSync::unshared(log);
+    assert_eq!(convert_ops(&second, &m), vec![]);
+}
+
+/// A challenge the fold cleared but the file still lists (the fold ahead of
+/// the file) is not re-added: the fold would ignore it on every write.
+#[test]
+fn a_cleared_challenge_still_in_the_file_sends_nothing() {
+    let mut m = memory("m1");
+    m.challenges = vec![Challenge::new("e1")];
+    let mut bodies = diff_ops(None, &m).unwrap();
+    bodies.push(OpBody::ChallengeClear {
+        mem: "m1".into(),
+        cids: vec![challenge_id(&m.challenges[0])],
+    });
+    let st = fold_of(bodies);
+    assert_eq!(diff_ops(st.memories.get("m1"), &m).unwrap(), vec![]);
+}
+
+/// A batch that lists one id twice writes the last copy, so the fold takes
+/// only the last copy too.
+#[test]
+fn a_batch_with_one_id_twice_records_only_the_last_copy() {
+    let tmp = TempDir::new().unwrap();
+    let sync = StoreSync::unshared(log_in(tmp.path(), "p:abc"));
+    let mut a = memory("a");
+    a.supersedes = vec!["old".into()];
+    let mut b = a.clone();
+    b.supersedes.clear();
+    sync.record_writes(&[a, b.clone()]).unwrap();
+    let st = sync.log().fold().unwrap();
+    assert_eq!(
+        normalized(memory_from_state("a", st.memories.get("a").unwrap()).unwrap()),
+        normalized(b)
+    );
+}

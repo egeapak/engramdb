@@ -14,10 +14,19 @@
 //! an unchanged memory produces no op. Read-only opens (the dashboard) never
 //! attach a log.
 //!
-//! A failed append fails the write before the file changes. A crash after
-//! the append and before the file write leaves the fold ahead of the file;
-//! the next write of that memory diffs against the fold, so nothing is
-//! appended twice.
+//! A failed append fails the write before the file changes. The fold can
+//! get ahead of the file (declared): by a crash after the append and before
+//! the file write, by a batch write (`update_batch_with`,
+//! `delete_batch_if`) whose ops are appended for the whole batch before one
+//! of its file writes fails, and later by ops received from other devices.
+//! The next write of that memory diffs its file's content against the
+//! fold, so the file's values win again where they differ. The
+//! external-change scan (server plan §6.6) reconciles files with the fold.
+//! Files written outside these paths (`ops::repair`'s personal-file copy)
+//! produce no ops until that scan sees them.
+//!
+//! The registry below keeps one fold per store for the life of the process,
+//! and the first open's log options win until restart (declared).
 //!
 //! The fold is kept per log and per process ([`FoldCache`] in a process-wide
 //! map), so a long-running process (MCP, the daemon) reads only the ops
@@ -90,7 +99,18 @@ impl StoreSync {
     pub fn record_writes(&self, posts: &[Memory]) -> Result<Vec<Op>> {
         self.with_fold(|cache| {
             let mut bodies: Vec<OpBody> = Vec::new();
-            for post in posts {
+            // A batch may list one id twice (`create_batch`: the later
+            // write wins). Only the last copy is the file, so only it is
+            // diffed.
+            let last: HashMap<&str, usize> = posts
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.id.as_str(), i))
+                .collect();
+            for (i, post) in posts.iter().enumerate() {
+                if last.get(post.id.as_str()) != Some(&i) {
+                    continue;
+                }
                 if let Some(at) = cache.state().deleted.get(&post.id) {
                     // Deletes are final (§6.8): the fold ignores every later
                     // op for this id, so the file stays local.

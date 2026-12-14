@@ -284,9 +284,11 @@ pub fn diff_ops(state: Option<&MemoryState>, post: &Memory) -> Result<Vec<OpBody
     let mut post_cids = BTreeSet::new();
     for c in &post.challenges {
         let cid = challenge_id(c);
-        let present = state
-            .and_then(|s| s.challenges.get(&cid))
-            .is_some_and(|c| c.present());
+        let fold = state.and_then(|s| s.challenges.get(&cid));
+        // A cleared id stays cleared in the fold, so re-adding it would be
+        // an op that changes nothing, sent on every write while the file
+        // still lists it (the fold ahead of the file).
+        let present = fold.is_some_and(|c| c.present() || c.cleared);
         if !present && post_cids.insert(cid.clone()) {
             out.push(OpBody::ChallengeAdd {
                 mem: mem.clone(),
