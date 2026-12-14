@@ -33,11 +33,12 @@
 //! added since its last write. A one-shot CLI process folds the log once.
 
 use crate::error::Result;
-use crate::oplog::{convert, FoldCache, OpLog, OplogOptions};
+use crate::oplog::{convert, FoldCache, OpLog, OplogOptions, StoreState};
 use crate::paths;
 use engram_types::sync::{Op, OpBody, StoreKey};
 use engram_types::Memory;
-use std::collections::HashMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -94,9 +95,18 @@ impl StoreSync {
         f(&mut cache)
     }
 
-    /// Append the ops that make the fold equal `posts`. Caller holds the
-    /// store's write lock.
-    pub fn record_writes(&self, posts: &[Memory]) -> Result<Vec<Op>> {
+    /// Append the ops that make the fold equal `posts`, and return the
+    /// memories to write: each one as the fold now materializes it
+    /// ([`convert::materialize`]), so the file this replica writes is the
+    /// file every other replica writes from the same ops. A memory the fold
+    /// holds as deleted is returned as given. Caller holds the store's
+    /// write lock.
+    ///
+    /// A post that changes its memory's visibility can change the files of
+    /// the memories linked with it (suppression and mirrors): those are in
+    /// [`Recorded::neighbours`], for the caller to write too. Only then is
+    /// the store scanned for them, so an ordinary write pays nothing.
+    pub fn record_writes(&self, posts: &[Memory]) -> Result<Recorded> {
         self.with_fold(|cache| {
             let mut bodies: Vec<OpBody> = Vec::new();
             // A batch may list one id twice (`create_batch`: the later
@@ -107,6 +117,7 @@ impl StoreSync {
                 .enumerate()
                 .map(|(i, p)| (p.id.as_str(), i))
                 .collect();
+            let mut moved: BTreeSet<String> = BTreeSet::new();
             for (i, post) in posts.iter().enumerate() {
                 if last.get(post.id.as_str()) != Some(&i) {
                     continue;
@@ -121,25 +132,79 @@ impl StoreSync {
                     );
                     continue;
                 }
-                bodies.extend(convert::diff_ops(
-                    cache.state().memories.get(&post.id),
-                    post,
-                )?);
+                if let Some(v) = visibility_of(cache.state(), &post.id) {
+                    if serde_json::to_value(post.visibility).ok().as_ref() != Some(&v) {
+                        moved.insert(post.id.clone());
+                    }
+                }
+                bodies.extend(convert::write_ops(cache.state(), post)?);
             }
-            self.append(cache, bodies)
+            let neighbours = if moved.is_empty() {
+                self.append(cache, bodies)?;
+                Vec::new()
+            } else {
+                let written: BTreeSet<&str> = posts.iter().map(|p| p.id.as_str()).collect();
+                changed_files(cache, moved, |cache| self.append(cache, bodies).map(|_| ()))?
+                    .into_iter()
+                    .filter(|a| !written.contains(a.id.as_str()))
+                    .collect()
+            };
+            Ok(Recorded {
+                posts: posts
+                    .iter()
+                    .map(|post| canonical(cache.state(), post))
+                    .collect(),
+                neighbours,
+            })
+        })
+    }
+
+    /// Fold ops received from another replica into the log and return what
+    /// changed on disk: for every memory whose materialized file differs
+    /// from before, its new content, or that it is gone. Caller holds the
+    /// store's write lock.
+    pub fn apply_received(&self, ops: &[Op]) -> Result<Vec<Applied>> {
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_fold(|cache| {
+            let touched: BTreeSet<String> = ops
+                .iter()
+                .filter_map(|o| o.body.mem().map(str::to_string))
+                .collect();
+            changed_files(cache, touched, |cache| {
+                // A duplicate of an op already in the log is appended again
+                // and folds to nothing (the fold is idempotent); reads drop
+                // it.
+                self.log.append_received(ops)?;
+                cache.apply_all(ops);
+                Ok(())
+            })
         })
     }
 
     /// Append a `delete` for each id the fold does not already hold as
-    /// deleted. Caller holds the store's write lock.
-    pub fn record_deletes(&self, ids: &[String]) -> Result<Vec<Op>> {
+    /// deleted, and return the other memories whose files the deletes
+    /// change (a mirror of a deleted owner, a shared memory's reference to
+    /// a deleted one), for the caller to write. Caller holds the store's
+    /// write lock.
+    pub fn record_deletes(&self, ids: &[String]) -> Result<Vec<Applied>> {
         self.with_fold(|cache| {
-            let bodies = ids
+            let bodies: Vec<OpBody> = ids
                 .iter()
                 .filter(|id| !cache.state().deleted.contains_key(*id))
                 .map(|id| OpBody::Delete { mem: id.clone() })
                 .collect();
-            self.append(cache, bodies)
+            if bodies.is_empty() {
+                return Ok(Vec::new());
+            }
+            let touched: BTreeSet<String> = ids.iter().cloned().collect();
+            Ok(changed_files(cache, touched.clone(), |cache| {
+                self.append(cache, bodies).map(|_| ())
+            })?
+            .into_iter()
+            .filter(|a| !touched.contains(&a.id))
+            .collect())
         })
     }
 
@@ -150,6 +215,172 @@ impl StoreSync {
         let ops = self.log.append_local(bodies)?;
         cache.apply_all(&ops);
         Ok(ops)
+    }
+}
+
+/// What [`StoreSync::record_writes`] returns.
+#[derive(Debug)]
+pub struct Recorded {
+    /// The posts as the fold materializes them, in the order given.
+    pub posts: Vec<Memory>,
+    /// Other memories whose files the write changed.
+    pub neighbours: Vec<Applied>,
+}
+
+/// Run `mutate` on the fold and return every memory whose materialized
+/// file it changed, among `touched` and the memories linked with them.
+///
+/// A memory whose visibility changed can change the file of every memory
+/// it is linked with (suppression and mirrors), so those are compared too;
+/// that needs a scan of the store, done only for the memories linked
+/// before the change and, when a visibility changed, after it.
+fn changed_files(
+    cache: &mut FoldCache,
+    mut touched: BTreeSet<String>,
+    mutate: impl FnOnce(&mut FoldCache) -> Result<()>,
+) -> Result<Vec<Applied>> {
+    // Neighbours before the change (a link the change removes is no longer
+    // visible after it).
+    let mut neighbours = neighbours_of(cache.state(), &touched);
+    let mut views: BTreeMap<String, View> = touched
+        .union(&neighbours)
+        .map(|id| (id.clone(), view(cache.state(), id)))
+        .collect();
+    mutate(cache)?;
+    // Neighbours after the change too: the target of a link the change
+    // added (a mirror appears there), and every memory linked with one
+    // whose visibility changed. A neighbour found only now has no "before"
+    // view and is always rewritten: an unchanged file gets the same bytes,
+    // where a missed one would keep a stale link.
+    neighbours.extend(neighbours_of(cache.state(), &touched));
+    touched.extend(neighbours);
+    let mut out = Vec::new();
+    for id in touched {
+        let before = views.remove(&id).unwrap_or(View::Absent);
+        let after = view(cache.state(), &id);
+        if before == after {
+            continue;
+        }
+        match after {
+            View::Live(m) => out.push(Applied {
+                id,
+                memory: Some(*m),
+            }),
+            View::Deleted => out.push(Applied { id, memory: None }),
+            // No create yet, or a field that does not parse: the file stays
+            // as it is.
+            View::Absent => {}
+        }
+    }
+    Ok(out)
+}
+
+/// One memory whose file an apply changed.
+#[derive(Debug)]
+pub struct Applied {
+    pub id: String,
+    /// The memory to write, or `None`: the memory is deleted.
+    pub memory: Option<Memory>,
+}
+
+/// A memory as the fold materializes it, compared by its JSON form (a
+/// `Memory` has no `PartialEq`).
+#[derive(Debug)]
+enum View {
+    /// Not in the fold, or not readable as a memory.
+    Absent,
+    Deleted,
+    Live(Box<Memory>),
+}
+
+impl PartialEq for View {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (View::Absent, View::Absent) | (View::Deleted, View::Deleted) => true,
+            (View::Live(a), View::Live(b)) => {
+                serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+            }
+            _ => false,
+        }
+    }
+}
+
+fn view(state: &StoreState, id: &str) -> View {
+    if state.deleted.contains_key(id) {
+        return View::Deleted;
+    }
+    match convert::materialize(state, id) {
+        Ok(m) => View::Live(Box::new(m)),
+        Err(_) => View::Absent,
+    }
+}
+
+fn visibility_of(state: &StoreState, id: &str) -> Option<Value> {
+    state
+        .memories
+        .get(id)
+        .and_then(|m| m.fields.get("visibility"))
+        .map(|l| l.val.clone())
+}
+
+/// Memories whose materialized file can depend on one of `ids`: those
+/// that name one of them (links, `supersedes`, `superseded_by`), and those
+/// one of them names.
+fn neighbours_of(state: &StoreState, ids: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (mid, st) in state.live() {
+        let names = |t: &str| ids.contains(t);
+        let mut hit = false;
+        for (key, _) in st.present_links() {
+            if key.store.is_none() {
+                if names(&key.to) {
+                    hit = true;
+                }
+                if ids.contains(mid) {
+                    out.insert(key.to.clone());
+                }
+            }
+        }
+        for s in st.set_elems("supersedes") {
+            if names(s) {
+                hit = true;
+            }
+            if ids.contains(mid) {
+                out.insert(s.to_string());
+            }
+        }
+        if let Some(Value::String(s)) = st.fields.get("superseded_by").map(|l| &l.val) {
+            if names(s) {
+                hit = true;
+            }
+            if ids.contains(mid) {
+                out.insert(s.clone());
+            }
+        }
+        if hit {
+            out.insert(mid.clone());
+        }
+    }
+    for id in ids {
+        out.remove(id);
+    }
+    out
+}
+
+/// The memory to write for `post` after its ops were appended.
+fn canonical(state: &StoreState, post: &Memory) -> Memory {
+    if state.deleted.contains_key(&post.id) {
+        return post.clone();
+    }
+    match convert::materialize(state, &post.id) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(
+                "memory {}: the op log does not materialize it ({e}); writing it as given",
+                post.id
+            );
+            post.clone()
+        }
     }
 }
 

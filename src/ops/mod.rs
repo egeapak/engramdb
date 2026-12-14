@@ -31,6 +31,7 @@ pub mod repair;
 pub mod resolve;
 pub mod review;
 pub mod stats;
+pub mod sync_apply;
 pub mod task;
 pub mod update;
 pub mod usage;

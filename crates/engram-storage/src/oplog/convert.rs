@@ -314,6 +314,23 @@ pub fn diff_ops(state: Option<&MemoryState>, post: &Memory) -> Result<Vec<OpBody
     Ok(out)
 }
 
+/// A link's JSON form from its key and attributes.
+fn link_value(key: &LinkKey, attrs: Map<String, Value>) -> Value {
+    let mut m = without_nulls(attrs);
+    m.insert("to".into(), Value::String(key.to.clone()));
+    m.insert("kind".into(), Value::String(key.kind.clone()));
+    if let Some(s) = &key.store {
+        m.insert("store".into(), Value::String(s.clone()));
+    }
+    Value::Object(m)
+}
+
+/// A link from its key and attributes, `None` when it does not parse as
+/// this binary's [`Link`].
+fn link_from(key: &LinkKey, attrs: Map<String, Value>) -> Option<Link> {
+    serde_json::from_value(link_value(key, attrs)).ok()
+}
+
 /// The memory a folded state materializes to. `Err` when the state does
 /// not hold a readable memory (no `create` yet, or a field that does not
 /// parse as this binary's type).
@@ -329,15 +346,7 @@ pub fn memory_from_state(id: &str, st: &MemoryState) -> Result<Memory> {
     let links: Vec<Value> = st
         .present_links()
         .into_iter()
-        .map(|(key, attrs)| {
-            let mut m = without_nulls(attrs);
-            m.insert("to".into(), Value::String(key.to.clone()));
-            m.insert("kind".into(), Value::String(key.kind.clone()));
-            if let Some(s) = &key.store {
-                m.insert("store".into(), Value::String(s.clone()));
-            }
-            Value::Object(m)
-        })
+        .map(|(key, attrs)| link_value(key, attrs))
         .collect();
     obj.insert("links".into(), Value::Array(links));
     for set in [SET_SUPERSEDES, SET_SOURCE_SESSIONS] {
@@ -363,4 +372,259 @@ pub fn memory_from_state(id: &str, st: &MemoryState) -> Result<Memory> {
     obj.insert("challenges".into(), serde_json::to_value(challenges)?);
     serde_json::from_value(Value::Object(obj))
         .map_err(|e| StorageError::InvalidFormat(format!("memory {id} from the op log: {e}")))
+}
+
+/// Is `id` a personal memory in `state`? An id the state does not know is
+/// not (its visibility is unknown, and a link to it was checked when it was
+/// written).
+fn is_personal(state: &super::StoreState, id: &str) -> bool {
+    state
+        .memories
+        .get(id)
+        .and_then(|m| m.fields.get("visibility"))
+        .is_some_and(|v| visibility_is(&v.val, engram_types::Visibility::Personal))
+}
+
+/// Does a folded `visibility` value name `want`? Read through serde, so
+/// every spelling the file format accepts counts.
+fn visibility_is(v: &Value, want: engram_types::Visibility) -> bool {
+    serde_json::from_value::<engram_types::Visibility>(v.clone()).is_ok_and(|v| v == want)
+}
+
+/// The memory a store's fold materializes to as a file, privacy applied:
+/// a shared (committed) file never names a personal memory of the same
+/// store (§6.8).
+///
+/// - In a shared memory, a same-store link to a personal memory, a
+///   `supersedes` element naming one and a `superseded_by` naming one are
+///   left out of the file and stay in the fold ("suppressed"), so they come
+///   back if the target turns shared again.
+/// - A suppressed **symmetric** link is written on the personal side
+///   instead (a "mirror", today's placement rule): the personal memory's
+///   file lists it pointing back at the shared memory.
+///
+/// The outcome depends only on the fold, so every replica writes the same
+/// file. [`write_ops`] is the inverse for a local write.
+pub fn materialize(state: &super::StoreState, id: &str) -> Result<Memory> {
+    let st = state
+        .memories
+        .get(id)
+        .ok_or_else(|| StorageError::NotFound(id.to_string()))?;
+    let mut m = memory_from_state(id, st)?;
+    match m.visibility {
+        engram_types::Visibility::Shared => {
+            m.links
+                .retain(|l| l.store.is_some() || !is_hidden(state, &l.to));
+            m.supersedes.retain(|s| !is_hidden(state, s));
+            if m.superseded_by
+                .as_deref()
+                .is_some_and(|s| is_hidden(state, s))
+            {
+                m.superseded_by = None;
+            }
+        }
+        engram_types::Visibility::Personal => {
+            let own: BTreeSet<LinkKey> = m.links.iter().map(link_key).collect();
+            let mut added = false;
+            for (back, attrs) in mirrors_of(state, id) {
+                if own.contains(&back) {
+                    continue;
+                }
+                if let Some(l) = link_from(&back, attrs) {
+                    m.links.push(l);
+                    added = true;
+                }
+            }
+            if added {
+                m.links.sort_by_key(link_key);
+            }
+        }
+    }
+    Ok(m)
+}
+
+/// Whether a shared file leaves out a same-store reference to `id`: a
+/// personal memory, or a deleted one (its visibility is gone with it, so
+/// it may have been personal; naming it would leak its id into a
+/// committed file). The fold keeps the reference either way.
+fn is_hidden(state: &super::StoreState, id: &str) -> bool {
+    is_personal(state, id) || state.deleted.contains_key(id)
+}
+
+/// The mirrors [`materialize`] writes into personal memory `id`'s file:
+/// for each live shared memory whose same-store symmetric link points at
+/// `id`, the link back (keyed from `id`'s side) and the owner's attributes.
+///
+/// Cost: a scan of every link in the store, paid only for a memory the
+/// fold holds as personal.
+fn mirrors_of(state: &super::StoreState, id: &str) -> BTreeMap<LinkKey, Map<String, Value>> {
+    let mut out = BTreeMap::new();
+    for (oid, ost) in state.live() {
+        if oid == id || !is_shared(ost) {
+            continue;
+        }
+        for (key, attrs) in ost.present_links() {
+            if key.store.is_some() || key.to != id || !is_symmetric(&key.kind) {
+                continue;
+            }
+            let back = LinkKey {
+                to: oid.clone(),
+                kind: key.kind.clone(),
+                store: None,
+            };
+            out.insert(back, without_nulls(attrs));
+        }
+    }
+    out
+}
+
+fn is_shared(st: &MemoryState) -> bool {
+    st.fields
+        .get("visibility")
+        .is_some_and(|v| visibility_is(&v.val, engram_types::Visibility::Shared))
+}
+
+fn is_symmetric(kind: &str) -> bool {
+    engram_types::LinkKind::parse_lenient(kind).is_symmetric()
+}
+
+/// The ops for a local write of `post`, the inverse of [`materialize`]:
+///
+/// - In a shared memory, what the fold holds suppressed is not in the
+///   file, so its absence is not a removal: it is added back before the
+///   diff.
+/// - In a personal memory, a mirror belongs to the shared memory that owns
+///   the link: it is taken out before the diff, and a change to it (a
+///   review on the personal side) becomes a `link_put` on the owner.
+///
+/// Then [`diff_ops`] against the fold.
+pub fn write_ops(state: &super::StoreState, post: &Memory) -> Result<Vec<OpBody>> {
+    let fold = state.memories.get(&post.id).filter(|s| s.exists());
+    let Some(st) = fold else {
+        return diff_ops(None, post);
+    };
+    let mut post = post.clone();
+    let mut extra = Vec::new();
+    // What the file was materialized as decides what it left out or added:
+    // the fold's visibility, not the one this write sets (a write that
+    // turns a personal memory shared still carries its mirrors).
+    let was_shared = is_shared(st);
+    if was_shared {
+        let have: BTreeSet<LinkKey> = post.links.iter().map(link_key).collect();
+        for (key, attrs) in st.present_links() {
+            if key.store.is_none() && is_hidden(state, &key.to) && !have.contains(key) {
+                if let Some(l) = link_from(key, attrs) {
+                    post.links.push(l);
+                }
+            }
+        }
+        for s in st.set_elems(SET_SUPERSEDES) {
+            if is_hidden(state, s) && !post.supersedes.iter().any(|p| p == s) {
+                post.supersedes.push(s.to_string());
+            }
+        }
+        if post.superseded_by.is_none() {
+            if let Some(Value::String(s)) = st.fields.get("superseded_by").map(|l| &l.val) {
+                if is_hidden(state, s) {
+                    post.superseded_by = Some(s.clone());
+                }
+            }
+        }
+    } else if is_personal(state, &post.id) {
+        let own: BTreeSet<&LinkKey> = st
+            .links
+            .iter()
+            .filter(|(_, l)| l.present())
+            .map(|(k, _)| k)
+            .collect();
+        let mirrors = mirrors_of(state, &post.id);
+        let mut seen: BTreeSet<LinkKey> = BTreeSet::new();
+        let mut kept = Vec::with_capacity(post.links.len());
+        for l in std::mem::take(&mut post.links) {
+            let key = link_key(&l);
+            if own.contains(&key) {
+                kept.push(l);
+                continue;
+            }
+            if let Some(old) = mirrors.get(&key) {
+                // A mirror: a change to it is a change to the owner's link.
+                seen.insert(key.clone());
+                let new = link_attrs(&l);
+                if &new != old {
+                    let mut attrs = new.clone();
+                    for k in old.keys() {
+                        if !new.contains_key(k) {
+                            attrs.insert(k.clone(), Value::Null);
+                        }
+                    }
+                    extra.push(OpBody::LinkPut {
+                        mem: key.to.clone(),
+                        key: back_key(&post.id, &key),
+                        attrs,
+                    });
+                }
+                continue;
+            }
+            if key.store.is_none() && is_symmetric(&key.kind) && state.deleted.contains_key(&key.to)
+            {
+                // A stale mirror of a deleted owner: not this memory's link.
+                continue;
+            }
+            kept.push(l);
+        }
+        // A mirror the file no longer lists was unlinked from this side.
+        for key in mirrors.keys().filter(|k| !seen.contains(*k)) {
+            extra.push(OpBody::LinkDel {
+                mem: key.to.clone(),
+                key: back_key(&post.id, key),
+            });
+        }
+        post.links = kept;
+    }
+    let mut out = diff_ops(Some(st), &post)?;
+    out.extend(extra);
+    Ok(out)
+}
+
+/// The owner's key for a mirror `key` listed in memory `id`'s file.
+fn back_key(id: &str, key: &LinkKey) -> LinkKey {
+    LinkKey {
+        to: id.to_string(),
+        kind: key.kind.clone(),
+        store: None,
+    }
+}
+
+/// Links, `supersedes` elements and `superseded_by` values the fold holds
+/// for shared memories but [`materialize`] leaves out of their files, as
+/// `(memory, target)` pairs. For `doctor`.
+pub fn suppressed(state: &super::StoreState) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (id, st) in state.live() {
+        let shared = st
+            .fields
+            .get("visibility")
+            .is_some_and(|v| visibility_is(&v.val, engram_types::Visibility::Shared));
+        if !shared {
+            continue;
+        }
+        let mut targets: BTreeSet<String> = BTreeSet::new();
+        for (key, _) in st.present_links() {
+            if key.store.is_none() && is_hidden(state, &key.to) {
+                targets.insert(key.to.clone());
+            }
+        }
+        for s in st.set_elems(SET_SUPERSEDES) {
+            if is_hidden(state, s) {
+                targets.insert(s.to_string());
+            }
+        }
+        if let Some(Value::String(s)) = st.fields.get("superseded_by").map(|l| &l.val) {
+            if is_hidden(state, s) {
+                targets.insert(s.clone());
+            }
+        }
+        out.extend(targets.into_iter().map(|t| (id.clone(), t)));
+    }
+    out
 }
