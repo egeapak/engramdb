@@ -127,6 +127,34 @@ pub fn global_data_dir() -> Result<PathBuf> {
         .map(|p| p.join("engramdb"))
 }
 
+/// Returns the directory that holds hosted projects:
+/// `<global_data_dir>/hosted/`.
+///
+/// A hosted project is a project with no checkout on this machine (always so
+/// on a server); its store is `hosted_dir()/<id>/.engramdb/`, and
+/// [`crate::project_id::compute_project_id`] returns `<id>` for that
+/// directory. Nothing creates this directory yet; whatever does must create
+/// it owner-only (`ensure_private_dir`), like `projects/`, because a hosted
+/// project's shared memories live under it.
+pub fn hosted_dir() -> Result<PathBuf> {
+    Ok(global_data_dir()?.join(crate::project_id::HOSTED_DIR_NAME))
+}
+
+/// Returns the directory of the hosted project `project_id`:
+/// `<global_data_dir>/hosted/<project_id>/`.
+///
+/// Refuses an id that is not canonical (sixteen lowercase hex digits), so a
+/// caller cannot build a path outside `hosted/` from an id it was sent, and
+/// the directory it names is one the hosted-id rule recognizes.
+pub fn hosted_project_dir(project_id: &str) -> Result<PathBuf> {
+    if !crate::project_id::is_canonical_project_id(project_id) {
+        return Err(StorageError::Validation(format!(
+            "not a project id (16 lowercase hex digits): {project_id:?}"
+        )));
+    }
+    Ok(hosted_dir()?.join(project_id))
+}
+
 /// Returns the model cache directory.
 ///
 /// Resolution order:

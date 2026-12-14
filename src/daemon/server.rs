@@ -93,6 +93,64 @@ fn fix_mmap_threshold() {
     }
 }
 
+/// Set the allocator up for a process that loads and unloads models.
+///
+/// Fixes glibc's mmap threshold ([`fix_mmap_threshold`]), so a model's
+/// large blocks keep going to `mmap` after the first unload and
+/// [`release_free_memory`] can return them. Call it once, before the first
+/// model loads; calling it again is harmless. A no-op off Linux glibc.
+/// [`spawn_model_sweeper`] calls it, so a process that runs the sweeper
+/// needs no separate call.
+pub fn tune_allocator() {
+    fix_mmap_threshold();
+}
+
+/// Spawn the model sweeper for `cache` on the current Tokio runtime.
+///
+/// Every tick (a quarter of `window`, between 250 ms and 30 s) the sweeper
+/// unloads every model nobody used or leased for `window`
+/// ([`ProviderCache::evict_idle`]), shrinks shared pools whose largest
+/// request is older than `window`, and, when
+/// [`ProviderCache::take_released`] reports an unload or a replaced pool,
+/// returns the freed heap to the OS (glibc `malloc_trim(0)`, on a blocking
+/// thread). It first calls [`tune_allocator`].
+///
+/// The task returns once `shutdown` changes (or its sender drops). The
+/// daemon runs one for its shared cache with `window =
+/// DaemonOptions::bundle_idle_timeout`; any other long-lived process that
+/// hosts its own models (`serve --listen`) runs one the same way, so its
+/// models are unloaded and its memory returned exactly as the daemon's are.
+pub fn spawn_model_sweeper(
+    cache: ProviderCache,
+    window: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tune_allocator();
+    let tick = (window / 4)
+        .min(Duration::from_secs(30))
+        .max(Duration::from_millis(250));
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(tick) => {}
+                _ = shutdown.changed() => return,
+            }
+            let evicted = cache.evict_idle(window).await;
+            if evicted > 0 {
+                tracing::info!("engramdb unloaded {evicted} model(s) unused for {window:?}");
+            }
+            // Unloads, and pools replaced by a grow or shrink (those run in
+            // the background, so they show up on a later tick). A model's
+            // memory is freed when the last `Arc` drops; an in-flight request
+            // may still hold one, so a trim can miss it — the next release
+            // trims again.
+            if cache.take_released() > 0 {
+                tokio::task::spawn_blocking(release_free_memory);
+            }
+        }
+    })
+}
+
 /// Shared per-process daemon state.
 struct Ctx {
     /// Hook handlers injected by `engramdb daemon run`; `None` in a daemon
@@ -207,7 +265,9 @@ pub(crate) async fn run_daemon_with_cache(
         idle_timeout,
         bundle_idle_timeout,
     } = options;
-    fix_mmap_threshold();
+    // Before any model loads: see `tune_allocator`. The sweeper spawned
+    // below sets it too; setting it first keeps the bind path unchanged.
+    tune_allocator();
     let listener: super::transport::Listener = match super::transport::bind_or_yield(&socket).await
     {
         Ok(Some(l)) => l,
@@ -277,35 +337,7 @@ pub(crate) async fn run_daemon_with_cache(
     // Model sweeper: unload models nobody used or leased for
     // `bundle_idle_timeout`, shrink shared pools whose largest request went
     // away, then give the freed memory back to the OS.
-    {
-        let ctx = Arc::clone(&ctx);
-        let mut shutdown = shutdown_rx.clone();
-        let tick = (bundle_idle_timeout / 4)
-            .min(Duration::from_secs(30))
-            .max(Duration::from_millis(250));
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep(tick) => {}
-                    _ = shutdown.changed() => return,
-                }
-                let evicted = ctx.cache.evict_idle(bundle_idle_timeout).await;
-                if evicted > 0 {
-                    tracing::info!(
-                        "engramdb daemon unloaded {evicted} model(s) unused for {bundle_idle_timeout:?}"
-                    );
-                }
-                // Unloads, and pools replaced by a grow or shrink (those run
-                // in the background, so they show up on a later tick). The
-                // ONNX sessions are freed when the last `Arc` drops; an
-                // in-flight request may still hold one, so a trim can miss
-                // it — the next release trims again.
-                if ctx.cache.take_released() > 0 {
-                    tokio::task::spawn_blocking(release_free_memory);
-                }
-            }
-        });
-    }
+    spawn_model_sweeper(ctx.cache.clone(), bundle_idle_timeout, shutdown_rx.clone());
 
     // Idle watchdog: persist a final snapshot, then signal shutdown (which
     // makes `run_daemon` return, and the daemon binary exit — leaving the
