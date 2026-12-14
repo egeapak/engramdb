@@ -104,10 +104,12 @@ impl MemoryStore {
             }
         }
 
+        let sync = Self::open_sync(&project_id).await?;
         let store = Self {
             project_dir: dir.to_path_buf(),
             project_id,
             lance_index,
+            sync,
         };
         // Release the init lock before migrating: the schema migration runs a
         // reindex, which re-acquires the per-project write lock (a second
@@ -355,14 +357,41 @@ impl MemoryStore {
         let lance_index = LanceIndex::new(lance_path, config.embeddings.dimensions)
             .await
             .map_err(StorageError::index(what))?;
+        let sync = Self::open_sync(&project_id).await?;
         let store = Self {
             project_dir,
             project_id,
             lance_index,
+            sync,
         };
         drop(lock);
         store.migrate_schema_if_needed().await?;
         Ok(store)
+    }
+
+    /// The op log of a writable open, when the global settings turn sync on
+    /// for this store ([`sync::open_for`]). Blocking file IO, run on the
+    /// blocking pool.
+    async fn open_sync(project_id: &str) -> Result<Option<std::sync::Arc<sync::StoreSync>>> {
+        let global = crate::config::load_global_config_or_default().await;
+        if sync::sync_options(project_id, &global).is_none() {
+            return Ok(None);
+        }
+        let id = project_id.to_string();
+        tokio::task::spawn_blocking(move || sync::open_for(&id, &global))
+            .await
+            .map_err(|e| StorageError::Validation(format!("opening the op log: {e}")))?
+    }
+
+    /// Attach an op log to this store, whatever the settings say (tests, and
+    /// processes that manage their own logs).
+    pub fn attach_sync(&mut self, sync: std::sync::Arc<sync::StoreSync>) {
+        self.sync = Some(sync);
+    }
+
+    /// The attached op log, if any.
+    pub fn sync(&self) -> Option<&std::sync::Arc<sync::StoreSync>> {
+        self.sync.as_ref()
     }
 
     /// Open an existing project store for reading only, with no side effects.
@@ -444,6 +473,7 @@ impl MemoryStore {
             project_dir,
             project_id,
             lance_index,
+            sync: None,
         })
     }
 
