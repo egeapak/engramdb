@@ -33,12 +33,14 @@
 //! added since its last write. A one-shot CLI process folds the log once.
 
 use crate::error::Result;
-use crate::oplog::{convert, FoldCache, OpLog, OplogOptions};
+use crate::oplog::{convert, FoldCache, OpLog, OplogOptions, StoreState};
 use crate::paths;
+use crate::state_file;
 use engram_types::sync::{Op, OpBody, StoreKey};
 use engram_types::Memory;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// One store's op log and its cached fold.
@@ -94,9 +96,18 @@ impl StoreSync {
         f(&mut cache)
     }
 
-    /// Append the ops that make the fold equal `posts`. Caller holds the
-    /// store's write lock.
-    pub fn record_writes(&self, posts: &[Memory]) -> Result<Vec<Op>> {
+    /// Append the ops that make the fold equal `posts`, and return the
+    /// memories to write: each one as the fold now materializes it
+    /// ([`convert::materialize`]), so the file this replica writes is the
+    /// file every other replica writes from the same ops. A memory the fold
+    /// holds as deleted is returned as given. Caller holds the store's
+    /// write lock.
+    ///
+    /// A post that changes its memory's visibility can change the files of
+    /// the memories linked with it (suppression and mirrors): those are in
+    /// [`Recorded::neighbours`], for the caller to write too. Only then is
+    /// the store scanned for them, so an ordinary write pays nothing.
+    pub fn record_writes(&self, posts: &[Memory]) -> Result<Recorded> {
         self.with_fold(|cache| {
             let mut bodies: Vec<OpBody> = Vec::new();
             // A batch may list one id twice (`create_batch`: the later
@@ -107,6 +118,8 @@ impl StoreSync {
                 .enumerate()
                 .map(|(i, p)| (p.id.as_str(), i))
                 .collect();
+            let mut moved: BTreeSet<String> = BTreeSet::new();
+            let mut baselined: BTreeSet<String> = BTreeSet::new();
             for (i, post) in posts.iter().enumerate() {
                 if last.get(post.id.as_str()) != Some(&i) {
                     continue;
@@ -121,25 +134,209 @@ impl StoreSync {
                     );
                     continue;
                 }
-                bodies.extend(convert::diff_ops(
-                    cache.state().memories.get(&post.id),
-                    post,
-                )?);
+                // A git-baselined memory (§6.7): the file is the branch's
+                // version, so only what this write changed from it is sent.
+                let target = match self.baseline(&post.id)? {
+                    Some(Baseline::File(base)) => {
+                        baselined.insert(post.id.clone());
+                        match convert::materialize(cache.state(), &post.id) {
+                            Ok(onto) => convert::rebase_edit(Some(&base), post, &onto)?,
+                            // A memory only the branch has (the fold never
+                            // saw it): nothing is sent while the file is
+                            // the branch's. Once the user changes it, it is
+                            // theirs and is sent whole.
+                            Err(_) if same_memory(&base, post) => continue,
+                            Err(_) => post.clone(),
+                        }
+                    }
+                    Some(Baseline::Absent) => {
+                        self.clear_baseline(&post.id)?;
+                        post.clone()
+                    }
+                    None => post.clone(),
+                };
+                if let Some(v) = visibility_of(cache.state(), &post.id) {
+                    if serde_json::to_value(target.visibility).ok().as_ref() != Some(&v) {
+                        moved.insert(post.id.clone());
+                    }
+                }
+                bodies.extend(convert::write_ops(cache.state(), &target)?);
             }
-            self.append(cache, bodies)
+            let neighbours = if moved.is_empty() {
+                self.append(cache, bodies)?;
+                Vec::new()
+            } else {
+                let written: BTreeSet<&str> = posts.iter().map(|p| p.id.as_str()).collect();
+                changed_files(cache, moved, |cache| self.append(cache, bodies).map(|_| ()))?
+                    .into_iter()
+                    .filter(|a| !written.contains(a.id.as_str()))
+                    .collect()
+            };
+            // A baselined memory's file stays the branch's version plus
+            // this write, and becomes the new baseline.
+            for post in posts {
+                if baselined.contains(&post.id) {
+                    let written = convert::strip_hidden(cache.state(), post.clone());
+                    self.set_baseline(&post.id, &Baseline::File(Box::new(written)))?;
+                }
+            }
+            Ok(Recorded {
+                posts: posts
+                    .iter()
+                    .map(|post| {
+                        if baselined.contains(&post.id) {
+                            // The branch's file plus this write, without a
+                            // name the shared file may not carry.
+                            convert::strip_hidden(cache.state(), post.clone())
+                        } else {
+                            canonical(cache.state(), post)
+                        }
+                    })
+                    .collect(),
+                neighbours,
+            })
+        })
+    }
+
+    /// Fold ops received from another replica into the log and return what
+    /// changed on disk: for every memory whose materialized file differs
+    /// from before, its new content, or that it is gone. Caller holds the
+    /// store's write lock.
+    pub fn apply_received(&self, ops: &[Op]) -> Result<Vec<Applied>> {
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_fold(|cache| {
+            let touched: BTreeSet<String> = ops
+                .iter()
+                .filter_map(|o| o.body.mem().map(str::to_string))
+                .collect();
+            changed_files(cache, touched, |cache| {
+                // A duplicate of an op already in the log is appended again
+                // and folds to nothing (the fold is idempotent); reads drop
+                // it.
+                self.log.append_received(ops)?;
+                cache.apply_all(ops);
+                Ok(())
+            })
         })
     }
 
     /// Append a `delete` for each id the fold does not already hold as
-    /// deleted. Caller holds the store's write lock.
-    pub fn record_deletes(&self, ids: &[String]) -> Result<Vec<Op>> {
+    /// deleted, and return the other memories whose files the deletes
+    /// change (a mirror of a deleted owner, a shared memory's reference to
+    /// a deleted one), for the caller to write. Caller holds the store's
+    /// write lock.
+    pub fn record_deletes(&self, ids: &[String]) -> Result<Vec<Applied>> {
         self.with_fold(|cache| {
-            let bodies = ids
+            let bodies: Vec<OpBody> = ids
                 .iter()
                 .filter(|id| !cache.state().deleted.contains_key(*id))
                 .map(|id| OpBody::Delete { mem: id.clone() })
                 .collect();
-            self.append(cache, bodies)
+            if bodies.is_empty() {
+                return Ok(Vec::new());
+            }
+            for id in ids {
+                self.clear_baseline(id)?;
+            }
+            let touched: BTreeSet<String> = ids.iter().cloned().collect();
+            Ok(changed_files(cache, touched.clone(), |cache| {
+                self.append(cache, bodies).map(|_| ())
+            })?
+            .into_iter()
+            .filter(|a| !touched.contains(&a.id))
+            .collect())
+        })
+    }
+
+    fn baseline_path(&self, id: &str, ext: &str) -> Option<PathBuf> {
+        let ok = !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        ok.then(|| {
+            self.log
+                .dir()
+                .join("git_baseline")
+                .join(format!("{id}.{ext}"))
+        })
+    }
+
+    /// The git baseline of a memory (§6.7), if the scan recorded one.
+    pub fn baseline(&self, id: &str) -> Result<Option<Baseline>> {
+        let (Some(file), Some(absent)) = (
+            self.baseline_path(id, "json"),
+            self.baseline_path(id, "absent"),
+        ) else {
+            return Ok(None);
+        };
+        if let Some(text) = state_file::read_state_file(&file)? {
+            return Ok(Some(Baseline::File(Box::new(serde_json::from_str(&text)?))));
+        }
+        if state_file::read_state_bytes(&absent)?.is_some() {
+            return Ok(Some(Baseline::Absent));
+        }
+        Ok(None)
+    }
+
+    /// Record a memory's git baseline.
+    pub fn set_baseline(&self, id: &str, baseline: &Baseline) -> Result<()> {
+        let (Some(file), Some(absent)) = (
+            self.baseline_path(id, "json"),
+            self.baseline_path(id, "absent"),
+        ) else {
+            tracing::warn!("memory id {id:?} cannot name a baseline file; its change replicates");
+            return Ok(());
+        };
+        if let Some(dir) = file.parent() {
+            paths::ensure_private_dir(dir)?;
+        }
+        match baseline {
+            Baseline::File(m) => {
+                state_file::write_state_file(&file, &serde_json::to_string(m)?)?;
+                remove_if_present(&absent)
+            }
+            Baseline::Absent => {
+                state_file::write_state_file(&absent, "")?;
+                remove_if_present(&file)
+            }
+        }
+    }
+
+    /// Forget a memory's git baseline: its file follows the fold again.
+    pub fn clear_baseline(&self, id: &str) -> Result<()> {
+        for ext in ["json", "absent"] {
+            if let Some(p) = self.baseline_path(id, ext) {
+                remove_if_present(&p)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the HEAD reflog ended at the last scan (its length and last
+    /// line; see `git_rule::reflog_check`).
+    pub fn reflog_position(&self) -> Result<Option<String>> {
+        state_file::read_state_file(&self.log.dir().join("git_reflog"))
+    }
+
+    /// Record where the HEAD reflog ends, for the next scan.
+    pub fn set_reflog_position(&self, position: &str) -> Result<()> {
+        state_file::write_state_file(&self.log.dir().join("git_reflog"), position)
+    }
+
+    /// Which memories the fold holds live (with whether each is shared) and
+    /// which as deleted.
+    pub fn fold_summary(&self) -> Result<FoldSummary> {
+        self.with_fold(|cache| {
+            let state = cache.state();
+            Ok(FoldSummary {
+                live: state
+                    .live()
+                    .map(|(id, st)| (id.clone(), convert::is_shared(st)))
+                    .collect(),
+                deleted: state.deleted.keys().cloned().collect(),
+            })
         })
     }
 
@@ -150,6 +347,218 @@ impl StoreSync {
         let ops = self.log.append_local(bodies)?;
         cache.apply_all(&ops);
         Ok(ops)
+    }
+}
+
+/// Two memories with the same JSON form.
+fn same_memory(a: &Memory, b: &Memory) -> bool {
+    serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+}
+
+/// A memory's git baseline (§6.7): the version git put on disk, which the
+/// scan skipped. Local edits are diffed against it and remote changes are
+/// patched into the file by field, so neither side's branch content leaks
+/// into the other.
+#[derive(Debug, Clone)]
+pub enum Baseline {
+    /// The file as git left it.
+    File(Box<Memory>),
+    /// Git removed the file (a checkout to a branch without it): no
+    /// tombstone was sent.
+    Absent,
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// [`StoreSync::fold_summary`].
+#[derive(Debug, Default)]
+pub struct FoldSummary {
+    /// Live memories, with whether each is shared.
+    pub live: HashMap<String, bool>,
+    pub deleted: std::collections::HashSet<String>,
+}
+
+/// What [`StoreSync::record_writes`] returns.
+#[derive(Debug)]
+pub struct Recorded {
+    /// The posts as the fold materializes them, in the order given.
+    pub posts: Vec<Memory>,
+    /// Other memories whose files the write changed.
+    pub neighbours: Vec<Applied>,
+}
+
+/// Run `mutate` on the fold and return every memory whose materialized
+/// file it changed, among `touched` and the memories linked with them.
+///
+/// A memory whose visibility changed can change the file of every memory
+/// it is linked with (suppression and mirrors), so those are compared too;
+/// that needs a scan of the store, done only for the memories linked
+/// before the change and, when a visibility changed, after it.
+fn changed_files(
+    cache: &mut FoldCache,
+    mut touched: BTreeSet<String>,
+    mutate: impl FnOnce(&mut FoldCache) -> Result<()>,
+) -> Result<Vec<Applied>> {
+    // Neighbours before the change (a link the change removes is no longer
+    // visible after it).
+    let mut neighbours = neighbours_of(cache.state(), &touched);
+    let mut views: BTreeMap<String, View> = touched
+        .union(&neighbours)
+        .map(|id| (id.clone(), view(cache.state(), id)))
+        .collect();
+    mutate(cache)?;
+    // Neighbours after the change too: the target of a link the change
+    // added (a mirror appears there), and every memory linked with one
+    // whose visibility changed. A neighbour found only now has no "before"
+    // view and is always rewritten: an unchanged file gets the same bytes,
+    // where a missed one would keep a stale link.
+    neighbours.extend(neighbours_of(cache.state(), &touched));
+    touched.extend(neighbours);
+    let mut out = Vec::new();
+    for id in touched {
+        let before = views.remove(&id).unwrap_or(View::Absent);
+        let after = view(cache.state(), &id);
+        if before == after {
+            continue;
+        }
+        let before = match before {
+            View::Live(m) => Some(*m),
+            _ => None,
+        };
+        match after {
+            View::Live(m) => out.push(Applied {
+                id,
+                before,
+                memory: Some(*m),
+            }),
+            View::Deleted => out.push(Applied {
+                id,
+                before,
+                memory: None,
+            }),
+            // No create yet, or a field that does not parse: the file stays
+            // as it is.
+            View::Absent => {}
+        }
+    }
+    Ok(out)
+}
+
+/// One memory whose file an apply changed.
+#[derive(Debug)]
+pub struct Applied {
+    pub id: String,
+    /// The memory as the fold materialized it before the change, when it
+    /// was live: what a git-baselined file is patched from.
+    pub before: Option<Memory>,
+    /// The memory to write, or `None`: the memory is deleted.
+    pub memory: Option<Memory>,
+}
+
+/// A memory as the fold materializes it, compared by its JSON form (a
+/// `Memory` has no `PartialEq`).
+#[derive(Debug)]
+enum View {
+    /// Not in the fold, or not readable as a memory.
+    Absent,
+    Deleted,
+    Live(Box<Memory>),
+}
+
+impl PartialEq for View {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (View::Absent, View::Absent) | (View::Deleted, View::Deleted) => true,
+            (View::Live(a), View::Live(b)) => {
+                serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+            }
+            _ => false,
+        }
+    }
+}
+
+fn view(state: &StoreState, id: &str) -> View {
+    if state.deleted.contains_key(id) {
+        return View::Deleted;
+    }
+    match convert::materialize(state, id) {
+        Ok(m) => View::Live(Box::new(m)),
+        Err(_) => View::Absent,
+    }
+}
+
+fn visibility_of(state: &StoreState, id: &str) -> Option<Value> {
+    state
+        .memories
+        .get(id)
+        .and_then(|m| m.fields.get("visibility"))
+        .map(|l| l.val.clone())
+}
+
+/// Memories whose materialized file can depend on one of `ids`: those
+/// that name one of them (links, `supersedes`, `superseded_by`), and those
+/// one of them names.
+fn neighbours_of(state: &StoreState, ids: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (mid, st) in state.live() {
+        let names = |t: &str| ids.contains(t);
+        let mut hit = false;
+        for (key, _) in st.present_links() {
+            if key.store.is_none() {
+                if names(&key.to) {
+                    hit = true;
+                }
+                if ids.contains(mid) {
+                    out.insert(key.to.clone());
+                }
+            }
+        }
+        for s in st.set_elems("supersedes") {
+            if names(s) {
+                hit = true;
+            }
+            if ids.contains(mid) {
+                out.insert(s.to_string());
+            }
+        }
+        if let Some(Value::String(s)) = st.fields.get("superseded_by").map(|l| &l.val) {
+            if names(s) {
+                hit = true;
+            }
+            if ids.contains(mid) {
+                out.insert(s.clone());
+            }
+        }
+        if hit {
+            out.insert(mid.clone());
+        }
+    }
+    for id in ids {
+        out.remove(id);
+    }
+    out
+}
+
+/// The memory to write for `post` after its ops were appended.
+fn canonical(state: &StoreState, post: &Memory) -> Memory {
+    if state.deleted.contains_key(&post.id) {
+        return post.clone();
+    }
+    match convert::materialize(state, &post.id) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(
+                "memory {}: the op log does not materialize it ({e}); writing it as given",
+                post.id
+            );
+            post.clone()
+        }
     }
 }
 

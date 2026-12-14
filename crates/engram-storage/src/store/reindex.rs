@@ -213,6 +213,14 @@ impl MemoryStore {
         force_schema_reset: bool,
         incremental: bool,
     ) -> Result<ReindexCounts> {
+        // With sync on, external edits become ops first (§6.6): the rebuild
+        // below makes every row match its file, after which the scan could
+        // no longer tell an edited file from one EngramDB wrote.
+        if self.sync.is_some() {
+            if let Err(e) = self.scan_external().await {
+                tracing::warn!("external-change scan before reindex failed: {e}");
+            }
+        }
         let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
         self.reindex_locked(force_schema_reset, incremental).await
     }

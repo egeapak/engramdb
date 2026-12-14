@@ -1,0 +1,353 @@
+//! The external-change scan (server plan §6.6, Phase 1.3).
+//!
+//! A memory file changed outside EngramDB (an editor, a `git checkout`, a
+//! restore) has no op yet. The scan finds those changes and turns them into
+//! ops, under the store's write lock:
+//!
+//! 1. Every memory file is read, hashed and parsed (the `reindex` walk).
+//! 2. A file is a **candidate change** when its hash differs from the one its
+//!    index row records (every EngramDB write stamps the row from the bytes
+//!    it wrote), or when the fold does not know its id yet (the store's
+//!    memories from before sync was on). A live memory of the fold with no
+//!    file is a **candidate delete**. An unparseable file (a merge conflict)
+//!    is reported and produces nothing, and its id is never a delete.
+//! 3. A candidate in the committed shared directory of a git checkout goes
+//!    through the git rule ([`super::git_rule`]): when git made it, it is
+//!    **skipped**: no ops, the file becomes the memory's git baseline
+//!    ([`Baseline`]), and the index follows the file.
+//! 4. Every other candidate is diffed against the fold (a fresh HLC: the
+//!    edit is newer than anything this device has seen), appended, and the
+//!    index row refreshed. A file the fold would write differently (a hand
+//!    edit that names a personal memory from a shared file) is rewritten as
+//!    the fold materializes it.
+//!
+//! Memories the fold holds as deleted are never revived: a restored file
+//! stays local (deletes are final, §6.8).
+//!
+//! Declared limits:
+//!
+//! - Every file is read, hashed and parsed on every scan (as `reindex`
+//!   does); there is no stat cache yet. Measured cost is the `reindex`
+//!   parse, about 20 ms per 1,000 memories serially.
+//! - The fold can be ahead of a file after a crash between the op append and
+//!   the file write; the scan sees an unchanged row and file and does not
+//!   repair that (Phase 3 `replay_unmaterialized`).
+//! - "HEAD moved" is per store and per scan window: a user edit committed in
+//!   the same window as a checkout, and clean afterwards, is skipped with
+//!   the checkout's changes (the rule as the plan states it).
+
+use super::git_rule::{self, GitProbe};
+use super::sync::{Applied, Baseline};
+use super::*;
+
+/// What a scan found and did.
+#[derive(Debug, Default)]
+pub struct ScanReport {
+    /// Memories whose change became ops.
+    pub replicated: Vec<String>,
+    /// Memories whose change git made: no ops, a git baseline recorded.
+    pub git_skipped: Vec<String>,
+    /// Memories whose file was removed and a `delete` sent.
+    pub deleted: Vec<String>,
+    /// Files that did not parse: nothing was produced for them.
+    pub unparseable: Vec<UnparseableMemoryFile>,
+    /// Memories whose index row changed, as their file now reads, for the
+    /// caller to embed.
+    pub changed: Vec<Memory>,
+}
+
+impl ScanReport {
+    pub fn is_empty(&self) -> bool {
+        self.replicated.is_empty()
+            && self.git_skipped.is_empty()
+            && self.deleted.is_empty()
+            && self.unparseable.is_empty()
+    }
+}
+
+/// One file the scan read.
+struct Found {
+    memory: Memory,
+    digest: crate::digest::FileDigest,
+    shared: bool,
+}
+
+impl MemoryStore {
+    /// Run the external-change scan with the system `git`. Does nothing
+    /// when sync is off for this store.
+    pub async fn scan_external(&self) -> Result<ScanReport> {
+        self.scan_external_with(&GitProbe::default()).await
+    }
+
+    /// [`Self::scan_external`] with a chosen git binary and timeout.
+    pub async fn scan_external_with(&self, git: &GitProbe) -> Result<ScanReport> {
+        let Some(sync) = self.sync.clone() else {
+            return Ok(ScanReport::default());
+        };
+        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let mut report = ScanReport::default();
+
+        // 1. Read every file.
+        let shared_dir = paths::memories_dir(&self.project_dir);
+        let personal_dir = paths::personal_memories_dir(&self.project_id)?;
+        let mut found: HashMap<String, Found> = HashMap::new();
+        for (dir, shared) in [(&shared_dir, true), (&personal_dir, false)] {
+            if !dir.exists() {
+                continue;
+            }
+            let scanned = self.scan_dir(dir).await?;
+            report.unparseable.extend(scanned.unparseable);
+            for (id, memory, digest) in scanned.owned {
+                let keep = match found.get(&id) {
+                    None => true,
+                    // An id in both directories: the one `get` reads.
+                    Some(other) => {
+                        let (s, p) = if shared {
+                            (memory.updated_at, other.memory.updated_at)
+                        } else {
+                            (other.memory.updated_at, memory.updated_at)
+                        };
+                        let winner_shared =
+                            matches!(cross_dir_rule(Some(s), Some(p)), CrossDirWinner::Shared);
+                        winner_shared == shared
+                    }
+                };
+                if keep {
+                    found.insert(
+                        id,
+                        Found {
+                            memory,
+                            digest,
+                            shared,
+                        },
+                    );
+                }
+            }
+        }
+        let unparseable_ids: HashSet<String> = report
+            .unparseable
+            .iter()
+            .filter_map(|u| u.id.clone())
+            .collect();
+
+        // 2. Candidates.
+        let rows: HashMap<String, Option<String>> = self
+            .lance_index
+            .list_digests()
+            .await
+            .map_err(StorageError::index("list_digests"))?
+            .into_iter()
+            .map(|r| (r.memory_id, r.content_sha256))
+            .collect();
+        let fold = {
+            let sync = sync.clone();
+            tokio::task::spawn_blocking(move || sync.fold_summary())
+                .await
+                .map_err(|e| StorageError::Validation(format!("op log fold: {e}")))??
+        };
+        let mut changed: Vec<String> = Vec::new();
+        for (id, f) in &found {
+            if fold.deleted.contains(id) {
+                continue;
+            }
+            let row_matches =
+                rows.get(id).cloned().flatten().as_deref() == Some(f.digest.sha256.as_str());
+            let candidate = if fold.live.contains_key(id) {
+                !row_matches
+            } else {
+                // Unknown to the fold: a memory from before sync was on,
+                // unless git brought it and the scan already recorded it
+                // as a baseline (then it is a candidate only once edited).
+                !(row_matches && matches!(sync.baseline(id)?, Some(Baseline::File(_))))
+            };
+            if candidate {
+                changed.push(id.clone());
+            }
+        }
+        changed.sort();
+        let mut removed: Vec<String> = Vec::new();
+        for id in fold.live.keys() {
+            if found.contains_key(id) || unparseable_ids.contains(id) {
+                continue;
+            }
+            if matches!(sync.baseline(id)?, Some(Baseline::Absent)) {
+                continue; // git removed it earlier; still no tombstone
+            }
+            removed.push(id.clone());
+        }
+        removed.sort();
+
+        // 3. The git rule, for committed shared files of a project store.
+        let in_git =
+            self.project_id != paths::GLOBAL_PROJECT_ID && !paths::is_group_id(&self.project_id);
+        let git_dir = if in_git {
+            git_rule::git_dir_for(&self.project_dir)
+        } else {
+            None
+        };
+        let mut skip: HashSet<String> = HashSet::new();
+        if let Some(git_dir) = &git_dir {
+            let since = sync.reflog_position()?;
+            let check = git_rule::reflog_check(git_dir, since.as_deref());
+            let shared_changes: Vec<&String> = changed
+                .iter()
+                .filter(|id| found.get(*id).is_some_and(|f| f.shared))
+                .collect();
+            let shared_removals: Vec<&String> = removed
+                .iter()
+                .filter(|id| fold.live.get(*id).copied().unwrap_or(false))
+                .collect();
+            let any = !shared_changes.is_empty() || !shared_removals.is_empty();
+            if check.moved == Some(true) && any {
+                match git_rule::unclean_memory_ids(git, &self.project_dir).await {
+                    Some(unclean) => {
+                        for id in shared_changes {
+                            if !unclean.contains(id) {
+                                skip.insert(id.clone());
+                            }
+                        }
+                        // A removal is git's only when git tracked the
+                        // file before the move: a checkout never removes
+                        // a file git does not track, so a file deleted by
+                        // hand that was never committed is a real delete.
+                        let tracked = match (&check.prev_head, shared_removals.is_empty()) {
+                            (Some(rev), false) => {
+                                git_rule::memory_ids_at(git, &self.project_dir, rev).await
+                            }
+                            _ => None,
+                        };
+                        if let Some(tracked) = tracked {
+                            for id in shared_removals {
+                                if tracked.contains(id) && !unclean.contains(id) {
+                                    skip.insert(id.clone());
+                                }
+                            }
+                        }
+                    }
+                    None => tracing::debug!(
+                        "git status failed in {}; changes replicate",
+                        self.project_dir.display()
+                    ),
+                }
+            } else if check.moved.is_none() && any {
+                tracing::debug!(
+                    "the HEAD reflog under {} cannot be read from the last scan's \
+                     position; changes replicate",
+                    git_dir.display()
+                );
+            }
+            if let Some(position) = &check.position {
+                sync.set_reflog_position(position)?;
+            }
+        }
+
+        // 4a. Skipped changes: a baseline, and the index follows the file.
+        let mut rows_to_write: Vec<(Memory, crate::digest::FileDigest)> = Vec::new();
+        for id in changed.iter().filter(|id| skip.contains(*id)) {
+            let f = &found[id];
+            sync.set_baseline(id, &Baseline::File(Box::new(f.memory.clone())))?;
+            rows_to_write.push((f.memory.clone(), f.digest.clone()));
+            report.git_skipped.push(id.clone());
+        }
+        let mut gone_rows: Vec<String> = Vec::new();
+        for id in removed.iter().filter(|id| skip.contains(*id)) {
+            sync.set_baseline(id, &Baseline::Absent)?;
+            gone_rows.push(id.clone());
+            report.git_skipped.push(id.clone());
+        }
+
+        // 4b. Replicated changes.
+        let posts: Vec<Memory> = changed
+            .iter()
+            .filter(|id| !skip.contains(*id))
+            .map(|id| found[id].memory.clone())
+            .collect();
+        let mut applied: Vec<Applied> = Vec::new();
+        if !posts.is_empty() {
+            let recorded = {
+                let sync = sync.clone();
+                let posts = posts.clone();
+                tokio::task::spawn_blocking(move || sync.record_writes(&posts))
+                    .await
+                    .map_err(|e| StorageError::Validation(format!("op log append: {e}")))??
+            };
+            for (post, canonical) in posts.iter().zip(recorded.posts) {
+                let f = &found[&post.id];
+                if serde_json::to_value(&canonical).ok() == serde_json::to_value(post).ok() {
+                    rows_to_write.push((post.clone(), f.digest.clone()));
+                } else {
+                    applied.push(Applied {
+                        id: post.id.clone(),
+                        before: None,
+                        memory: Some(canonical),
+                    });
+                }
+                report.replicated.push(post.id.clone());
+            }
+            applied.extend(recorded.neighbours);
+        }
+        let deletes: Vec<String> = removed
+            .iter()
+            .filter(|id| !skip.contains(*id))
+            .cloned()
+            .collect();
+        if !deletes.is_empty() {
+            let neighbours = {
+                let sync = sync.clone();
+                let deletes = deletes.clone();
+                tokio::task::spawn_blocking(move || sync.record_deletes(&deletes))
+                    .await
+                    .map_err(|e| StorageError::Validation(format!("op log append: {e}")))??
+            };
+            for id in &deletes {
+                sync.clear_baseline(id)?;
+            }
+            applied.extend(neighbours);
+            gone_rows.extend(deletes.iter().cloned());
+            report.deleted = deletes;
+        }
+
+        // 5. Files and index.
+        if !rows_to_write.is_empty() {
+            let ids: Vec<&str> = rows_to_write.iter().map(|(m, _)| m.id.as_str()).collect();
+            let with_chunks = self
+                .lance_index
+                .memory_ids_with_chunks(&ids)
+                .await
+                .map_err(StorageError::index("memory_ids_with_chunks"))?;
+            let entries: Vec<IndexEntry> = rows_to_write
+                .iter()
+                .map(|(m, d)| {
+                    let mut e = IndexEntry::for_file(m, d);
+                    e.has_embedding = with_chunks.contains(&m.id);
+                    e
+                })
+                .collect();
+            self.lance_index
+                .upsert_batch(&entries)
+                .await
+                .map_err(StorageError::index("upsert_batch"))?;
+            let memories: Vec<Memory> = rows_to_write.into_iter().map(|(m, _)| m).collect();
+            self.sync_edges_locked(&memories).await?;
+            report.changed.extend(memories);
+        }
+        if !gone_rows.is_empty() {
+            self.lance_index
+                .delete_batch(&gone_rows)
+                .await
+                .map_err(StorageError::index("delete_batch"))?;
+            self.lance_index
+                .delete_chunks_batch(&gone_rows)
+                .await
+                .map_err(StorageError::index("delete_chunks_batch"))?;
+            self.delete_edges_locked(&gone_rows).await?;
+        }
+        if !applied.is_empty() {
+            let outcome = self.write_applied_locked(applied).await?;
+            report.changed.extend(outcome.written);
+        } else if !report.is_empty() {
+            self.update_manifest_stats().await?;
+        }
+        Ok(report)
+    }
+}

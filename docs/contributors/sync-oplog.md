@@ -60,10 +60,163 @@ Code: `crates/engram-storage/src/store/sync.rs` (`StoreSync`),
   the log once; the MCP server and the daemon read only the tail.
 - **Declared.** A crash after the append and before the file write leaves the
   fold ahead of the file. The next write of that memory diffs against the
-  fold, so nothing is appended twice; Phase 1.2 materializes such ops at
-  open. `[sync] shared`/`personal` and `[sync.projects."<id>"] shared =
+  fold, so nothing is appended twice. A batch write whose ops are appended
+  before one of its file writes fails does the same. The external-change
+  scan (Phase 1.3) reconciles files with the fold. `[sync] shared`/`personal` and `[sync.projects."<id>"] shared =
   "git-only"` decide what is pushed (Phase 3); the log holds every memory of
   the store.
+
+## Materializing and applying (Phase 1.2)
+
+A file is written from the fold, not from the caller's value: every write
+path writes `convert::materialize(fold, id)` after its ops are appended
+(`StoreSync::record_writes` returns those memories). So two replicas that
+hold the same ops write byte-equal files, whatever order the ops came in.
+
+- **Privacy on materialize** (§6.8). A shared (committed) file never names
+  a personal memory of the same store. A same-store link to a personal
+  memory, a `supersedes` element naming one and a `superseded_by` naming one
+  are left out of the shared file and stay in the fold ("suppressed",
+  listed by `convert::suppressed`). A **deleted** memory is treated the same
+  way: its visibility is gone with it, so it may have been personal. So with
+  sync on, a shared file drops a dangling same-store reference when its
+  target is deleted (reads hid it already). A suppressed **symmetric** link is
+  written on the personal side instead, pointing back (a "mirror"). When the
+  target turns shared again, the link is back in the shared file.
+- **The inverse on a local write** (`convert::write_ops`). What a file left
+  out is not a removal: a write of a memory the fold holds as shared adds
+  its suppressed items back before the diff, and a write of one it holds as
+  personal takes its mirrors out. A change to a mirror (a review on the
+  personal side) becomes a `link_put` on the shared memory that owns the
+  link, and a mirror the file no longer lists (an unlink from the personal
+  side) a `link_del` on it. The fold's visibility decides, not the write's, so a write that
+  turns a memory shared drops its mirrors rather than copying them.
+- **Neighbours.** A change to one memory can change the files of the
+  memories linked with it (a new mirror, a visibility change, a delete).
+  `apply_received` (always), `record_writes` (only when a post changes
+  visibility) and `record_deletes` compare the materialized file of every
+  memory linked with a changed one, before and after, and the store writes
+  the ones that changed. Each of those scans every link in the store; an
+  ordinary local write pays nothing (a write of a memory the fold holds as
+  personal scans the links for its mirrors).
+- **Apply** (`MemoryStore::apply_remote`, `store/apply.rs`). Under the write
+  lock: append the received ops, fold them, write each changed file, remove
+  each deleted one, then one batched index upsert, the edges and the
+  manifest stats. It produces no ops. `ops::sync_apply::apply_remote` then
+  spawns the embeds of the written memories (`RetrievalEngine::
+  spawn_embed_applied`): a memory whose stored embed digest still matches
+  costs no model call, and nothing runs after the embed (no proposals, no
+  NLI challenges, no usage events: those ran once, on the replica of the
+  original write). The embeds are tracked like ingests, so MCP's shutdown
+  drain waits for them.
+- **Declared.** A received op already in the log is appended again (it folds
+  to nothing; reads drop it). Phase 3's cursors keep this rare. A suppressed
+  item is not in the shared file, so it cannot be removed from the shared
+  side: a symmetric link is removed from the personal side (its mirror), a
+  directed one or a `supersedes` once the target is shared again. With the
+  fold ahead of a personal file (a crash between the append and the file
+  write), a mirror the file does not list yet reads as unlinked on the next
+  write of that file; the external-change scan (Phase 1.3) closes that.
+- **Tests.** `store::apply_tests` runs two real stores with one store key and
+  two devices through every §6.8 case (concurrent field writes, a delete
+  against an update, a confirm against a proposal, an observed-remove set,
+  a challenge clear against a new challenge, privacy suppression and
+  mirrors, duplicates in any order) and asserts equal folds, byte-equal
+  files, an index that matches, and that applying produced no ops.
+
+## External changes and the git rule (Phase 1.3)
+
+A memory file changed outside EngramDB (an editor, `git checkout`, a
+restore) has no op. `MemoryStore::scan_external` (`store/scan.rs`) finds
+those changes and turns them into ops, under the write lock. `reindex`
+runs it first when sync is on, and `ops::sync_apply::scan_external` is the
+entry point the Phase 3 sync loop will call (it also embeds what changed).
+
+- **Detection.** Every file is read, hashed and parsed (the `reindex`
+  walk). A file is a candidate when its SHA-256 differs from its index
+  row's `content_sha256` (every EngramDB write stamps the row from the
+  bytes it wrote), or when the fold does not know its id (memories from
+  before sync was turned on: the first scan creates them). A live memory
+  of the fold with no file is a candidate delete.
+- **Unparseable files** (merge conflicts) are reported, produce no ops and
+  are never deletes.
+- **Deleted memories stay deleted.** A file for an id the fold holds as
+  deleted is ignored.
+- **Replicated changes** are diffed against the fold with a fresh HLC. The
+  index row follows the file. A file the fold would write differently (a
+  hand edit that names a personal memory from a shared file) is rewritten
+  as the fold materializes it.
+
+**The git rule** (`store/git_rule.rs`, plan §6.7) applies only to the
+committed shared directory of a project store in a git checkout. A
+candidate is **skipped** when both hold:
+
+1. git lists the file as clean: `git status --porcelain=v2 -z
+   --untracked-files=all --ignored=matching -- .engramdb/memories` does
+   not name it (2 s timeout, no stdin, `GIT_*` location variables
+   removed);
+2. HEAD moved since the last scan: the HEAD reflog (`<gitdir>/logs/HEAD`)
+   has a new entry that starts with `checkout:`, `pull`, `merge`,
+   `rebase`, `reset:`, `cherry-pick`, `revert:`, `am`, or `commit (merge)`.
+   Entries that are only `commit`, `commit (amend)` or `commit (initial)`
+   are the user's own edits. Where the reflog ended (its length and last
+   line) is kept in `oplog/git_reflog`; a reflog that no longer ends there
+   with that line (expired or rewritten) counts as unknown.
+
+A **removed** file is git's doing only when, in addition, the file was in
+the commit HEAD pointed at before the move (`git ls-tree` on the first new
+reflog entry's old id): a checkout never removes a file git did not track,
+so deleting a never-committed file by hand is a real delete.
+
+A memory the fold has never seen (a teammate's memory on a branch) that
+git brought is skipped like any other; on later scans it is not a
+candidate while its file is still its baseline, and once the user edits
+it, it is sent whole.
+
+When git cannot answer (no binary, a timeout, no reflog), the change
+replicates. On the first scan there is no recorded reflog position, so
+nothing counts as moved.
+
+**Git baselines** (`oplog/git_baseline/<id>.json`, or `<id>.absent` when
+git removed the file). A skipped change records the file as the memory's
+baseline, and the index follows the file. From then on:
+
+- a local write (a store write or a scanned edit) is rebased from the
+  baseline onto the fold's view (`convert::rebase_edit`) before it is
+  diffed, so only the fields the user changed become ops; the file keeps
+  the branch's content plus the edit, which becomes the new baseline;
+- an applied remote change is rebased from the fold's old view onto the
+  current file, so only the fields the change touched are patched in;
+- a file git removed sends no tombstone and stays absent on later scans;
+  a remote change writes it back and clears the baseline;
+- a remote delete deletes the file (deletes are final).
+
+Declared limits:
+
+- Every file is read and parsed on every scan; there is no stat cache yet
+  (about 20 ms per 1,000 memories for the parse).
+- The fold can be ahead of a file after a crash between the append and the
+  file write; the scan does not repair that (Phase 3
+  `replay_unmaterialized`).
+- "HEAD moved" covers the whole window since the last scan, so a user edit
+  committed in the same window as a checkout, and clean afterwards, is
+  skipped with it.
+- A memory id that is not a plain identifier cannot name a baseline file;
+  its change replicates, with a warning.
+- The scan reads files through the `reindex` walk, which renames a file
+  whose name hides its id and removes the losing copy of a duplicate id;
+  inside a git checkout those show as changes in `git status`.
+- A received change for a baselined memory whose file does not parse (a
+  merge conflict) is not written to that file; the rest of the batch is.
+  The fold is ahead of that file until its next change.
+- A baselined shared file is stripped of names of personal or deleted
+  memories (`convert::strip_hidden`) when EngramDB writes it, like a file
+  written from the fold.
+
+Tests: `store/scan_tests.rs` (a real git repository: checkout, pull,
+rebase and reset produce no ops; editor edits and quick commits do; git
+missing replicates; a merge conflict produces nothing; baselines in both
+directions) and `store/git_rule.rs` (reflog messages, status parsing).
 
 ## Clock
 

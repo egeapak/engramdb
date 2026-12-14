@@ -3,28 +3,41 @@
 use super::*;
 
 impl MemoryStore {
-    /// Append the ops for `posts` to the attached op log (no log: nothing).
+    /// Append the ops for `posts` to the attached op log and return the
+    /// memories to write, as the fold materializes them (so every replica
+    /// writes the same file). No log: `None`, write `posts` as given.
     /// Called under the write lock, before any file of the write changes.
-    async fn record_writes_locked(&self, posts: &[Memory]) -> Result<()> {
+    ///
+    /// When a post changes visibility, the files of the memories linked
+    /// with it change too (suppression and mirrors); those are written here,
+    /// after the ops are durable and before the posts' own files.
+    async fn record_writes_locked(&self, posts: &[Memory]) -> Result<Option<Vec<Memory>>> {
         let Some(sync) = self.sync.clone() else {
-            return Ok(());
+            return Ok(None);
         };
         let posts = posts.to_vec();
-        tokio::task::spawn_blocking(move || sync.record_writes(&posts))
+        let recorded = tokio::task::spawn_blocking(move || sync.record_writes(&posts))
             .await
             .map_err(|e| StorageError::Validation(format!("op log append: {e}")))??;
-        Ok(())
+        if !recorded.neighbours.is_empty() {
+            self.write_applied_locked(recorded.neighbours).await?;
+        }
+        Ok(Some(recorded.posts))
     }
 
-    /// Append a `delete` per id to the attached op log (no log: nothing).
+    /// Append a `delete` per id to the attached op log (no log: nothing),
+    /// and write the other memories whose files the deletes change.
     async fn record_deletes_locked(&self, ids: &[String]) -> Result<()> {
         let Some(sync) = self.sync.clone() else {
             return Ok(());
         };
         let ids = ids.to_vec();
-        tokio::task::spawn_blocking(move || sync.record_deletes(&ids))
+        let neighbours = tokio::task::spawn_blocking(move || sync.record_deletes(&ids))
             .await
             .map_err(|e| StorageError::Validation(format!("op log append: {e}")))??;
+        if !neighbours.is_empty() {
+            self.write_applied_locked(neighbours).await?;
+        }
         Ok(())
     }
 
@@ -64,6 +77,12 @@ impl MemoryStore {
     ) -> Result<String> {
         let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
 
+        let canonical = self
+            .record_writes_locked(std::slice::from_ref(memory))
+            .await?
+            .and_then(|v| v.into_iter().next());
+        let memory = canonical.as_ref().unwrap_or(memory);
+
         let memories_dir = self.get_memories_dir(&memory.visibility)?;
         async_fs::create_dir_all(&memories_dir).await?;
 
@@ -75,8 +94,6 @@ impl MemoryStore {
         // re-serialization, and no re-read. `atomic_write` writes `content`
         // verbatim, so this IS the on-disk identity.
         let digest = crate::digest::FileDigest::of(content.as_bytes());
-        self.record_writes_locked(std::slice::from_ref(memory))
-            .await?;
         atomic_write(&file_path, &content).await?;
 
         // Sweep up any pre-existing file(s) for this exact ID — in BOTH
@@ -211,7 +228,8 @@ impl MemoryStore {
         // batch would trivially "exist".
         let ids: Vec<&str> = memories.iter().map(|m| m.id.as_str()).collect();
         let preexisting = self.batch_exists(&ids).await?;
-        self.record_writes_locked(memories).await?;
+        let canonical = self.record_writes_locked(memories).await?;
+        let memories: &[Memory] = canonical.as_deref().unwrap_or(memories);
 
         // The index rows are built in a SECOND pass below (after one batched
         // chunk-presence probe), by which point each `content` string is long
@@ -312,7 +330,9 @@ impl MemoryStore {
         // Apply updates
         updates.apply_to(&mut memory);
 
-        self.write_updated_locked(id, &memory, old_visibility).await
+        self.write_updated_locked(id, &memory, old_visibility)
+            .await
+            .map(|_| ())
     }
 
     /// Atomically read-modify-write a memory.
@@ -342,10 +362,7 @@ impl MemoryStore {
         f(&mut memory).map_err(|e| StorageError::Validation(format!("{:#}", e)))?;
         memory.mark_updated();
 
-        self.write_updated_locked(id, &memory, old_visibility)
-            .await?;
-
-        Ok(memory)
+        self.write_updated_locked(id, &memory, old_visibility).await
     }
 
     /// [`Self::update_with`] for many memories under **one** lock, one batched
@@ -441,7 +458,11 @@ impl MemoryStore {
         }
         if self.sync.is_some() {
             let posts: Vec<Memory> = pending.iter().map(|p| p.3.clone()).collect();
-            self.record_writes_locked(&posts).await?;
+            if let Some(canonical) = self.record_writes_locked(&posts).await? {
+                for (p, c) in pending.iter_mut().zip(canonical) {
+                    p.3 = c;
+                }
+            }
         }
 
         for (given, canonical, old_visibility, memory) in pending {
@@ -529,13 +550,17 @@ impl MemoryStore {
         id: &str,
         memory: &Memory,
         old_visibility: Visibility,
-    ) -> Result<()> {
-        self.record_writes_locked(std::slice::from_ref(memory))
-            .await?;
+    ) -> Result<Memory> {
+        let memory = self
+            .record_writes_locked(std::slice::from_ref(memory))
+            .await?
+            .and_then(|v| v.into_iter().next())
+            .unwrap_or_else(|| memory.clone());
         let digest = self
-            .write_updated_file_locked(id, memory, old_visibility)
+            .write_updated_file_locked(id, &memory, old_visibility)
             .await?;
-        self.sync_index_row_locked(memory, &digest).await
+        self.sync_index_row_locked(&memory, &digest).await?;
+        Ok(memory)
     }
 
     /// The file half of [`Self::write_updated_locked`]: locate the old
@@ -548,7 +573,7 @@ impl MemoryStore {
     /// Returns the identity of the bytes it wrote, so the index half stamps the
     /// row from the same string rather than re-reading (or, worse,
     /// re-serializing) the file.
-    async fn write_updated_file_locked(
+    pub(super) async fn write_updated_file_locked(
         &self,
         id: &str,
         memory: &Memory,

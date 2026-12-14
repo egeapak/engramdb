@@ -34,12 +34,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tokio::fs as async_fs;
 
+pub mod apply;
 mod chunks;
 mod edges;
 mod fingerprint;
+pub mod git_rule;
 mod list;
 mod open;
 mod reindex;
+pub mod scan;
 mod staleness;
 pub mod sync;
 mod write;
@@ -211,7 +214,7 @@ impl MemoryStore {
     /// cross-directory duplicate's other copy on disk, and the next reindex
     /// brought the deleted memory back. `NotFound` only when neither
     /// directory had one; a real I/O error propagates as-is.
-    async fn delete_files_in_both_dirs(&self, id: &str) -> Result<()> {
+    pub(super) async fn delete_files_in_both_dirs(&self, id: &str) -> Result<()> {
         let shared = self
             .delete_file_from_dir(id, &paths::memories_dir(&self.project_dir))
             .await;
@@ -1185,6 +1188,10 @@ async fn collect_stems(dir: &Path, stems: &mut HashSet<String>) {
     }
 }
 
+#[cfg(test)]
+mod apply_tests;
+#[cfg(test)]
+mod scan_tests;
 #[cfg(test)]
 mod sync_tests;
 #[cfg(test)]

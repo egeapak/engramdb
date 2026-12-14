@@ -3,7 +3,7 @@
 
 use crate::ops::usage::Surface;
 use crate::ops::{self, EdgeRef, LinkParams};
-use crate::storage::oplog::convert::{challenge_id, link_key, memory_from_state};
+use crate::storage::oplog::convert::{challenge_id, link_key};
 use crate::storage::oplog::{OpLog, OplogOptions};
 use crate::storage::store::sync::StoreSync;
 use crate::storage::{InMemoryRegistry, MemoryStore};
@@ -79,7 +79,7 @@ impl Synced {
                 serde_json::to_value(m).unwrap()
             };
             let file = self.store.get(&id).await.unwrap();
-            let folded = memory_from_state(&id, &fold.memories[&id]).unwrap();
+            let folded = crate::storage::oplog::convert::materialize(&fold, &id).unwrap();
             assert_eq!(norm(folded), norm(file), "memory {id}");
         }
     }
@@ -349,4 +349,108 @@ async fn a_store_with_sync_off_has_no_log() {
     )
     .unwrap();
     assert!(!dir.exists(), "no op log is created while sync is off");
+}
+
+// ---------------------------------------------------------------------------
+// The apply path (Phase 1.2)
+// ---------------------------------------------------------------------------
+
+/// Counts embedded texts; vectors are a function of the text.
+struct CountingEmbedder {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl crate::embeddings::EmbeddingProvider for CountingEmbedder {
+    async fn embed(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+        Ok(self.embed_batch(&[text]).await?.remove(0))
+    }
+    async fn embed_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.calls
+            .fetch_add(texts.len(), std::sync::atomic::Ordering::SeqCst);
+        Ok(texts
+            .iter()
+            .map(|t| {
+                let mut v = vec![0.0f32; 384];
+                v[t.len() % 384] = 1.0;
+                v
+            })
+            .collect())
+    }
+    fn dimensions(&self) -> usize {
+        384
+    }
+    fn max_tokens(&self) -> usize {
+        256
+    }
+    fn model_id(&self) -> String {
+        "test/counting".into()
+    }
+}
+
+/// Applied memories are embedded, once per text: a change that leaves the
+/// embedding text alone costs no model call. Nothing else runs after the
+/// embed (no usage events).
+#[tokio::test]
+async fn applied_memories_are_embedded_once_per_text() {
+    let a = synced().await;
+    let b = {
+        let tmp = TempDir::new().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut store = MemoryStore::init(&project, &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        let log = OpLog::open(
+            &tmp.path().join("oplog"),
+            "p:test".parse::<StoreKey>().unwrap(),
+            DeviceId::random(),
+            OplogOptions::default(),
+        )
+        .unwrap();
+        store.attach_sync(StoreSync::unshared(log));
+        (tmp, store)
+    };
+    let embedder = Arc::new(CountingEmbedder {
+        calls: Default::default(),
+    });
+    let engine = crate::retrieval::RetrievalEngine::new(b.1.clone(), Default::default())
+        .with_embedding_provider(embedder.clone());
+
+    let mut m = crate::types::Memory::new(
+        MemoryType::Decision,
+        "applied summary",
+        "applied content",
+        Provenance::human(),
+    );
+    m.id = "m1".into();
+    a.store.create(&m).await.unwrap();
+    let (out, embeds) = ops::sync_apply::apply_remote(&engine, &a.ops())
+        .await
+        .unwrap();
+    assert_eq!(out.written.len(), 1);
+    embeds.unwrap().await.unwrap();
+    let first = embedder.calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(first > 0);
+    assert!(b.1.has_chunks_for("m1").await.unwrap());
+
+    a.store
+        .update_with("m1", |m| {
+            m.criticality = 0.9;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // Everything again: the duplicates fold to nothing.
+    let (out, embeds) = ops::sync_apply::apply_remote(&engine, &a.ops())
+        .await
+        .unwrap();
+    assert_eq!(out.written.len(), 1);
+    embeds.unwrap().await.unwrap();
+    assert_eq!(
+        embedder.calls.load(std::sync::atomic::Ordering::SeqCst),
+        first,
+        "an unchanged text is not embedded again"
+    );
+    assert_eq!(b.1.get("m1").await.unwrap().criticality, 0.9);
 }

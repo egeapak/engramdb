@@ -839,6 +839,60 @@ impl RetrievalEngine {
         }))
     }
 
+    /// Spawn the embeds for memories the sync apply path wrote, and nothing
+    /// else: no NLI contradiction search, no proposals, no usage events
+    /// (server plan §6.8: those ran once, on the replica of the original
+    /// write). A memory whose embedding text did not change (its stored
+    /// embed digest still matches) is skipped without a model call. `None`
+    /// when no embedding provider is configured or there is nothing to do.
+    pub fn spawn_embed_applied(
+        &self,
+        memories: Vec<Memory>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if memories.is_empty() {
+            return None;
+        }
+        let provider = Arc::clone(self.embedding_provider.as_ref()?);
+        let chunk_tokens =
+            effective_chunk_tokens(self.config.embeddings.max_tokens, provider.max_tokens());
+        let store = self.store.clone();
+        let metadata_vector = self.config.embeddings.metadata_vector;
+        let telemetry = self.ingest_telemetry();
+        let guard = super::ingest_tracker::track();
+        Some(tokio::spawn(async move {
+            let _guard = guard;
+            // One read of every stored digest for the batch. A failed read
+            // embeds everything (correct, only slower).
+            let stored = store.embed_digests().await.unwrap_or_default();
+            for memory in memories {
+                let chunks = embedding_texts(&memory, chunk_tokens, metadata_vector);
+                let digest =
+                    embed_digest(&chunks, provider.as_ref(), metadata_vector, chunk_tokens);
+                if !chunks.is_empty()
+                    && stored.get(&memory.id).and_then(|d| d.as_deref()) == Some(digest.as_str())
+                {
+                    continue;
+                }
+                if let Err(e) = embed_memory_with(
+                    provider.as_ref(),
+                    &store,
+                    &memory,
+                    chunk_tokens,
+                    metadata_vector,
+                    telemetry.as_ref(),
+                )
+                .await
+                {
+                    tracing::warn!(
+                        memory_id = %memory.id,
+                        "Background embed after a sync apply failed: {}",
+                        e
+                    );
+                }
+            }
+        }))
+    }
+
     /// What an ingest found next to `memory` — its NLI contradictions (when
     /// `[nli]` is on) and its embedding neighbours above
     /// `[links].related_threshold` (when the similarity proposer is on) — from

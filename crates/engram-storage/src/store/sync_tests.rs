@@ -346,7 +346,7 @@ impl Synced {
         assert_eq!(live, files.iter().collect::<Vec<_>>());
         for id in files {
             let on_disk = self.store.get(&id).await.unwrap();
-            let folded = memory_from_state(&id, &fold.memories[&id]).unwrap();
+            let folded = crate::oplog::convert::materialize(&fold, &id).unwrap();
             assert_eq!(normalized(folded), normalized(on_disk), "memory {id}");
         }
     }
