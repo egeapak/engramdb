@@ -1,0 +1,341 @@
+use super::*;
+use crate::storage::telemetry::memory_events::Surface;
+use crate::storage::FileRegistry;
+use crate::types::{Memory, MemoryType, Provenance};
+use tempfile::TempDir;
+
+fn memory(id: &str, summary: &str) -> Memory {
+    let mut m = Memory::new(
+        MemoryType::Decision,
+        summary,
+        format!("{summary}: the content"),
+        Provenance::human(),
+    );
+    m.id = id.into();
+    m
+}
+
+/// Every file under `dir`, relative, with its bytes.
+fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else {
+                out.insert(
+                    p.strip_prefix(root).unwrap().to_path_buf(),
+                    std::fs::read(&p).unwrap(),
+                );
+            }
+        }
+    }
+    let mut out = Default::default();
+    walk(dir, dir, &mut out);
+    out
+}
+
+fn empty_dir(dir: &Path) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            std::fs::remove_dir_all(&p).unwrap();
+        } else {
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_backup_restores_into_an_empty_machine() {
+    let registry = FileRegistry::new(paths::registry_path().unwrap());
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let store = MemoryStore::init(&project, &registry).await.unwrap();
+    store.create(&memory("m1", "first decision")).await.unwrap();
+    store
+        .create(&memory("m2", "second decision"))
+        .await
+        .unwrap();
+    let global = MemoryStore::open_global().await.unwrap();
+    global.create(&memory("g1", "a global rule")).await.unwrap();
+
+    // Usage: some events drained into the table, one still in the log.
+    crate::ops::usage::record_fetched(&store, "m1", Surface::Cli, Some("s1")).await;
+    crate::ops::usage::record_fetched(&store, "m1", Surface::Cli, Some("s2")).await;
+    crate::ops::usage::maintain_memory_events(&store).await;
+    crate::ops::usage::record_fetched(&store, "m2", Surface::Cli, Some("s3")).await;
+    let usage =
+        crate::storage::telemetry::usage::load_current_usage(&store.project_dir, &store.project_id)
+            .await
+            .unwrap();
+    assert!(!usage.by_memory.is_empty());
+
+    // A transcript copy.
+    let transcripts = paths::transcript_archive_dir(&store.project_id).unwrap();
+    std::fs::create_dir_all(&transcripts).unwrap();
+    std::fs::write(
+        transcripts.join("s1.jsonl.zst"),
+        b"\x28\xb5\x2f\xfd copy bytes",
+    )
+    .unwrap();
+
+    let data = paths::global_data_dir().unwrap();
+    let config = paths::global_config_dir().unwrap();
+    let checkout_before = files(&paths::project_dir(&project));
+    let personal_before = files(&data.join("projects").join(&store.project_id));
+    let global_before = files(&data.join("global").join(".engramdb"));
+    let registry_before = std::fs::read(paths::registry_path().unwrap()).unwrap();
+
+    let out = tmp.path().join("backup");
+    let report = backup(&registry, &out).await.unwrap();
+    assert_eq!(report.checkouts, 1);
+    assert!(report.stores >= 2, "{report:?}");
+    assert!(out.join("manifest.json").is_file());
+    // The derived tables stay out.
+    for derived in backup_tables::DERIVED_TABLES {
+        assert!(!out
+            .join("tables")
+            .join(&store.project_id)
+            .join(format!("{derived}.arrow"))
+            .exists());
+    }
+    assert!(out
+        .join("tables")
+        .join(&store.project_id)
+        .join("memory_events.arrow")
+        .is_file());
+    // A second backup into the same directory is refused.
+    assert!(backup(&registry, &out).await.is_err());
+
+    // Lose the machine.
+    drop(store);
+    drop(global);
+    empty_dir(&data);
+    empty_dir(&config);
+    std::fs::remove_dir_all(paths::project_dir(&project)).unwrap();
+
+    let restored = restore(&registry, &out, None).await.unwrap();
+    assert_eq!(restored.checkouts_restored, vec![project.clone()]);
+    assert!(restored.checkouts_skipped.is_empty(), "{restored:?}");
+    let mut reindexed = restored.reindexed.clone();
+    reindexed.sort();
+    let mut want = vec![
+        (paths::GLOBAL_PROJECT_ID.to_string(), 1),
+        (
+            registry.load().await.unwrap().projects[0]
+                .project_id
+                .clone(),
+            2,
+        ),
+    ];
+    want.sort();
+    assert_eq!(reindexed, want, "{restored:?}");
+
+    // Every file is back, byte for byte.
+    assert_eq!(files(&paths::project_dir(&project)), checkout_before);
+    let store = MemoryStore::open(&project).await.unwrap();
+    let personal_after = files(&data.join("projects").join(&store.project_id));
+    for (path, bytes) in &personal_before {
+        if path.starts_with("lancedb")
+            || path.starts_with("oplog/feed")
+            || path.extension().is_some_and(|e| e == "lock")
+        {
+            continue;
+        }
+        assert_eq!(personal_after.get(path), Some(bytes), "{}", path.display());
+    }
+    assert_eq!(files(&data.join("global").join(".engramdb")).len(), {
+        global_before.len()
+    });
+    assert_eq!(
+        std::fs::read(paths::registry_path().unwrap()).unwrap(),
+        registry_before
+    );
+
+    // The index is rebuilt and the usage counts are the same.
+    let mut ids = store.list_ids().await.unwrap();
+    ids.sort();
+    assert_eq!(ids, vec!["m1", "m2"]);
+    assert_eq!(store.get("m1").await.unwrap().summary, "first decision");
+    let global = MemoryStore::open_global().await.unwrap();
+    assert_eq!(global.list_ids().await.unwrap(), vec!["g1"]);
+    let usage_after =
+        crate::storage::telemetry::usage::load_current_usage(&store.project_dir, &store.project_id)
+            .await
+            .unwrap();
+    assert_eq!(usage_after.by_memory, usage.by_memory);
+
+    // A second restore is refused: the machine holds stores now.
+    assert!(restore(&registry, &out, None).await.is_err());
+}
+
+#[test]
+fn the_store_walk_leaves_out_the_index_and_the_feed() {
+    assert!(skip_in_store(Path::new("lancedb")));
+    assert!(skip_in_store(Path::new("oplog/feed")));
+    assert!(!skip_in_store(Path::new("oplog")));
+    assert!(!skip_in_store(Path::new("oplog/memory.jsonl")));
+    assert!(!skip_in_store(Path::new("transcripts/lancedb")));
+    assert!(!skip_in_store(Path::new("personal")));
+    assert!(skip_in_store(Path::new("write.lock")));
+    assert!(skip_in_store(Path::new("lancedb_x/memory_usage.lock")));
+}
+
+/// A project with two memories in a checkout under `tmp`, registered in
+/// `registry`.
+async fn a_project(tmp: &Path, registry: &dyn RegistryBackend) -> (PathBuf, MemoryStore) {
+    let project = tmp.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let store = MemoryStore::init(&project, registry).await.unwrap();
+    store.create(&memory("m1", "first decision")).await.unwrap();
+    store
+        .create(&memory("m2", "second decision"))
+        .await
+        .unwrap();
+    (project, store)
+}
+
+/// macOS and Windows put the config and the data in one folder: the backup
+/// copies the data once and the config files once, and restores.
+#[tokio::test]
+async fn a_shared_config_and_data_directory_is_copied_once() {
+    let data = paths::global_data_dir().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let dirs = Dirs {
+        data: data.clone(),
+        config: data.clone(),
+        registry_file: data.join("registry.json"),
+    };
+    let registry = FileRegistry::new(dirs.registry_file.clone());
+    let tmp = TempDir::new().unwrap();
+    let (project, store) = a_project(tmp.path(), &registry).await;
+    std::fs::write(data.join("config.toml"), "[daemon]\nenabled = false\n").unwrap();
+
+    let out = tmp.path().join("backup");
+    backup_with(&registry, &out, &dirs).await.unwrap();
+    assert!(out.join("config/config.toml").is_file());
+    assert!(out.join("config/registry.json").is_file());
+    assert!(!out.join("config/projects").exists());
+    assert!(!out.join("data/config.toml").exists());
+    assert!(!out.join("data/registry.json").exists());
+    assert!(!out.join("data/registry.json.lock").exists());
+
+    drop(store);
+    empty_dir(&data);
+    let restored = restore_with(&registry, &out, None, &dirs).await.unwrap();
+    assert_eq!(restored.checkouts_skipped.len(), 1, "{restored:?}");
+    let store = MemoryStore::open(&project).await.unwrap();
+    let mut ids = store.list_ids().await.unwrap();
+    ids.sort();
+    assert_eq!(ids, vec!["m1", "m2"]);
+    assert_eq!(
+        std::fs::read_to_string(data.join("config.toml")).unwrap(),
+        "[daemon]\nenabled = false\n"
+    );
+}
+
+/// A file of the backup that is already on the machine refuses the restore
+/// before anything is written, and a checkout that is not on the machine
+/// gets no directory made for it.
+#[tokio::test]
+async fn a_restore_checks_every_destination_first() {
+    let dirs = Dirs::current().unwrap();
+    let registry = FileRegistry::new(dirs.registry_file.clone());
+    let tmp = TempDir::new().unwrap();
+    let (project, store) = a_project(tmp.path(), &registry).await;
+    std::fs::create_dir_all(dirs.data.join("sync")).unwrap();
+    std::fs::write(dirs.data.join("sync/device_id"), "device-a").unwrap();
+    let out = tmp.path().join("backup");
+    backup_with(&registry, &out, &dirs).await.unwrap();
+
+    drop(store);
+    empty_dir(&dirs.data);
+    empty_dir(&dirs.config);
+    std::fs::remove_dir_all(&project).unwrap();
+    // Another device id is already here.
+    std::fs::create_dir_all(dirs.data.join("sync")).unwrap();
+    std::fs::write(dirs.data.join("sync/device_id"), "device-b").unwrap();
+    let err = restore_with(&registry, &out, None, &dirs)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("device_id"), "{err}");
+    assert!(!dirs.data.join("projects").exists(), "nothing written");
+    assert!(!dirs.registry_file.exists(), "nothing written");
+
+    std::fs::remove_file(dirs.data.join("sync/device_id")).unwrap();
+    let restored = restore_with(&registry, &out, None, &dirs).await.unwrap();
+    assert!(restored.checkouts_restored.is_empty());
+    assert_eq!(restored.checkouts_skipped.len(), 1, "{restored:?}");
+    assert!(
+        !project.exists(),
+        "no directory made for a missing checkout"
+    );
+}
+
+/// A symbolic link or a FIFO in a checkout's `.engramdb/state/` is not
+/// followed or read.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_checkout_link_or_fifo_is_not_followed() {
+    let dirs = Dirs::current().unwrap();
+    let registry = FileRegistry::new(dirs.registry_file.clone());
+    let tmp = TempDir::new().unwrap();
+    let (project, _store) = a_project(tmp.path(), &registry).await;
+    let secret = tmp.path().join("secret.txt");
+    std::fs::write(&secret, "not for the backup").unwrap();
+    let state = paths::project_dir(&project).join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::os::unix::fs::symlink(&secret, state.join("harvest_ledger.jsonl")).unwrap();
+    let fifo = state.join("hook_stats.jsonl");
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+
+    let out = tmp.path().join("backup");
+    let report = backup_with(&registry, &out, &dirs).await.unwrap();
+    let copied = out.join("checkouts/0/state");
+    assert!(!copied.join("harvest_ledger.jsonl").exists());
+    assert!(!copied.join("hook_stats.jsonl").exists());
+    assert!(report.skipped.len() >= 2, "{report:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_backup_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dirs = Dirs::current().unwrap();
+    let registry = FileRegistry::new(dirs.registry_file.clone());
+    let tmp = TempDir::new().unwrap();
+    let (_project, store) = a_project(tmp.path(), &registry).await;
+    crate::ops::usage::record_fetched(&store, "m1", Surface::Cli, Some("s1")).await;
+    crate::ops::usage::maintain_memory_events(&store).await;
+    let out = tmp.path().join("backup");
+    backup_with(&registry, &out, &dirs).await.unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&out.join("manifest.json")), 0o600);
+    let tables = out.join("tables").join(&store.project_id);
+    assert_eq!(mode(&out.join("tables")), 0o700);
+    assert_eq!(mode(&tables), 0o700);
+    assert_eq!(mode(&tables.join("memory_events.arrow")), 0o600);
+}
+
+#[test]
+fn a_manifest_of_another_format_is_refused() {
+    let tmp = TempDir::new().unwrap();
+    let m = Manifest {
+        format: FORMAT + 1,
+        created_at: chrono::Utc::now(),
+        version: "9.9.9".into(),
+        stores: vec![],
+        checkouts: vec![],
+    };
+    std::fs::write(
+        tmp.path().join("manifest.json"),
+        serde_json::to_vec(&m).unwrap(),
+    )
+    .unwrap();
+    let err = read_manifest(tmp.path()).unwrap_err().to_string();
+    assert!(err.contains("format"), "{err}");
+}

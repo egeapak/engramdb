@@ -1,0 +1,851 @@
+//! `engramdb sync backup` and `sync restore` (server plan §10).
+//!
+//! A backup is a directory:
+//!
+//! - `manifest.json`: the format, when and by which version it was made, the
+//!   stores, their dumped tables and the checkouts (see [`Manifest`]).
+//! - `data/`: the data directory, without the derived LanceDB tables and
+//!   without the servers' feeds. It holds every personal memory, op log and
+//!   snapshot, harvest ledger of a hosted project, transcript copy, uploaded
+//!   blob and custom model manifest.
+//! - `tables/<store id>/<table>.arrow`: each store's LanceDB tables that
+//!   cannot be rebuilt from its files (usage events and their rollup, hook
+//!   calls, tool statistics, daemon metrics, the conversation index with its
+//!   curated summaries). See `engram_storage::backup_tables`.
+//! - `config/`: the global config directory (`config.toml`, `registry.json`).
+//! - `checkouts/<n>/`: the `.engramdb/` directory of each registered checkout
+//!   (shared memories, the project config, the harvest ledger).
+//!
+//! Each store is copied under its write lock, so no memory write and no
+//! applied op falls inside its copy. Appends that take no store lock can
+//! still be cut at the end of a copied file: a hook's statistics line, a
+//! ledger line, a telemetry record. Their readers skip a cut last line, so
+//! the declared loss is that line. A transcript copy or an uploaded blob
+//! installed during the backup takes no store lock either: it can be missed,
+//! or its temporary file copied half-written (the install renames it later,
+//! and a restored temporary file is never read). Stop the server for an
+//! exact copy.
+//!
+//! Left out on purpose:
+//!
+//! - The `memories`, `chunks` and `edges` tables. A restore rebuilds them
+//!   with `reindex`, which embeds every memory again.
+//! - A server's numbered feed (`oplog/feed/`). A restored server starts a new
+//!   feed with a new epoch; every device sees the new epoch, gets
+//!   `snapshot_required` and bootstraps again from the restored state.
+//! - The model cache. The models download again.
+//! - Symbolic links and FIFOs. The data directory holds none; one that is
+//!   found is named in the report and not followed. Files are opened with
+//!   `O_NOFOLLOW | O_NONBLOCK`, so one swapped in after the listing is not
+//!   followed either.
+//! - Lock files (`*.lock`). They are empty, the lock code creates them again,
+//!   and on Windows the store lock the backup holds blocks reading its file.
+//! - When the config directory is the data directory or inside it (the
+//!   default on macOS and Windows), everything but `config.toml` and
+//!   `registry.json` is copied once, as data.
+//!
+//! The backup holds the device id (`sync/device_id`). Restore it onto the
+//! machine it came from or a replacement, never onto a second device that
+//! syncs at the same time.
+//!
+//! A restore goes into an empty machine. Before it writes anything, it
+//! refuses a data directory that already holds a store, a registry file that
+//! exists, and any file of the backup's `data/` that exists. It never
+//! replaces a file. A restore that fails after that leaves a partial copy,
+//! which the next restore refuses; its error says to empty the data
+//! directory and delete the registry first.
+
+use crate::ops::{ProviderCache, ReindexOptions};
+use crate::storage::{backup_tables, paths, write_lock, MemoryStore, OpenMode, RegistryBackend};
+use anyhow::{bail, Context, Result};
+use engram_types::sync::StoreKey;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// The backup format this binary writes and reads.
+pub const FORMAT: u32 = 1;
+
+/// The top-level data directory entries that belong to stores and are
+/// copied per store, under the store's lock.
+const STORE_ROOTS: &[&str] = &["projects", "global", "groups", "hosted"];
+
+/// What a backup holds, written as `manifest.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Manifest {
+    pub format: u32,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    /// The `engramdb` version that wrote the backup.
+    pub version: String,
+    pub stores: Vec<StoreEntry>,
+    pub checkouts: Vec<CheckoutEntry>,
+}
+
+/// One store in a backup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StoreEntry {
+    /// The store's id: a project id, a group id or the global store's id.
+    pub id: String,
+    /// The LanceDB tables dumped under `tables/<id>/`.
+    pub tables: Vec<String>,
+}
+
+/// A registered checkout's `.engramdb/`, copied to `checkouts/<dir>/`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CheckoutEntry {
+    pub project_id: String,
+    /// The checkout's directory on the machine that made the backup.
+    pub path: PathBuf,
+    /// The directory name under `checkouts/`.
+    pub dir: String,
+}
+
+/// What a backup wrote.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BackupReport {
+    pub out: PathBuf,
+    pub stores: usize,
+    pub tables: usize,
+    pub checkouts: usize,
+    pub files: u64,
+    pub bytes: u64,
+    /// Paths that were not copied (a symbolic link, a checkout that went
+    /// away), each with the reason.
+    pub skipped: Vec<String>,
+}
+
+/// What a restore did.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RestoreReport {
+    pub files: u64,
+    pub bytes: u64,
+    pub tables: usize,
+    /// Checkouts whose `.engramdb/` was written back.
+    pub checkouts_restored: Vec<PathBuf>,
+    /// Checkouts left alone, each with the reason.
+    pub checkouts_skipped: Vec<String>,
+    /// Stores that were reindexed, with the memories indexed.
+    pub reindexed: Vec<(String, usize)>,
+    /// Problems that did not stop the restore.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Default)]
+struct CopyStats {
+    files: u64,
+    bytes: u64,
+    skipped: Vec<String>,
+    /// Keep a file that exists at the destination (and name it in
+    /// `skipped`) instead of failing.
+    keep_existing: bool,
+}
+
+/// The data, config and registry locations a backup reads and a restore
+/// writes. [`Dirs::current`] is this machine's; tests pass their own.
+#[derive(Debug, Clone)]
+pub struct Dirs {
+    pub data: PathBuf,
+    pub config: PathBuf,
+    pub registry_file: PathBuf,
+}
+
+impl Dirs {
+    pub fn current() -> Result<Self> {
+        Ok(Self {
+            data: paths::global_data_dir()?,
+            config: paths::global_config_dir()?,
+            registry_file: paths::registry_path()?,
+        })
+    }
+
+    /// The config directory is the data directory or inside it. On macOS
+    /// and Windows both default to the same folder.
+    fn config_in_data(&self) -> bool {
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        canon(&self.config).starts_with(canon(&self.data))
+    }
+
+    /// The data directory's top-level entry that holds the config directory
+    /// when it is a subdirectory of the data directory.
+    fn config_entry_in_data(&self) -> Option<std::ffi::OsString> {
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let rel = canon(&self.config)
+            .strip_prefix(canon(&self.data))
+            .ok()?
+            .to_path_buf();
+        rel.components().next().map(|c| c.as_os_str().to_owned())
+    }
+}
+
+/// The files of the config directory a backup keeps when that directory is
+/// shared with the data directory.
+const CONFIG_FILES: &[&str] = &["config.toml", "registry.json"];
+
+/// Write a backup of this machine's stores into `out`, which must not exist
+/// or be empty.
+pub async fn backup(registry: &dyn RegistryBackend, out: &Path) -> Result<BackupReport> {
+    backup_with(registry, out, &Dirs::current()?).await
+}
+
+/// [`backup`] with the given directories.
+pub async fn backup_with(
+    registry: &dyn RegistryBackend,
+    out: &Path,
+    dirs: &Dirs,
+) -> Result<BackupReport> {
+    prepare_out_dir(out)?;
+    let data = dirs.data.clone();
+    let reg = registry.load().await?;
+
+    let ids = store_ids(&data)?;
+    let mut stats = CopyStats::default();
+    let mut manifest = Manifest {
+        format: FORMAT,
+        created_at: chrono::Utc::now(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        stores: Vec::new(),
+        checkouts: Vec::new(),
+    };
+
+    // Checkouts by project id: the store lock covers their files too.
+    let mut checkouts: Vec<(String, PathBuf)> = reg
+        .projects
+        .iter()
+        .map(|e| (e.project_id.clone(), PathBuf::from(&e.project_path)))
+        .collect();
+    checkouts.sort();
+    checkouts.dedup();
+
+    let mut all_ids: BTreeSet<String> = ids.clone();
+    for (id, _) in &checkouts {
+        all_ids.insert(id.clone());
+    }
+
+    for id in &all_ids {
+        // Decided before the lock, which creates `projects/<id>/`.
+        let has_data = ids.contains(id);
+        let mut store_checkouts = Vec::new();
+        for (project_id, path) in checkouts.iter().filter(|(p, _)| p == id) {
+            let src = paths::project_dir(path);
+            match std::fs::symlink_metadata(&src) {
+                Ok(m) if m.is_dir() => {
+                    store_checkouts.push((project_id.clone(), path.clone(), src))
+                }
+                Ok(_) => stats.skipped.push(format!(
+                    "{}: .engramdb is not a directory; not followed",
+                    src.display()
+                )),
+                Err(_) => stats
+                    .skipped
+                    .push(format!("{}: no .engramdb/ there", path.display())),
+            }
+        }
+        if !has_data && store_checkouts.is_empty() {
+            continue;
+        }
+        // No memory write and no applied op while this store is copied.
+        let _lock = write_lock::acquire_write_lock(id)
+            .await
+            .with_context(|| format!("locking store {id}"))?;
+        let mut rels: Vec<PathBuf> = vec![PathBuf::from("projects").join(id)];
+        if id == paths::GLOBAL_PROJECT_ID {
+            rels.push(PathBuf::from("global"));
+        }
+        if paths::is_group_id(id) {
+            rels.push(PathBuf::from("groups").join(id));
+        }
+        rels.push(PathBuf::from("hosted").join(id));
+        let (data2, out2) = (data.clone(), out.to_path_buf());
+        let s = tokio::task::spawn_blocking(move || -> Result<CopyStats> {
+            let mut s = CopyStats::default();
+            for rel in rels {
+                let src = data2.join(&rel);
+                if std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
+                    copy_tree(&src, &out2.join("data").join(&rel), &skip_in_store, &mut s)?;
+                }
+            }
+            Ok(s)
+        })
+        .await??;
+        merge(&mut stats, s);
+
+        let tables_dir = out.join("tables").join(id);
+        create_private_dir(&out.join("tables"))?;
+        let tables = backup_tables::dump_tables(id, &tables_dir).await?;
+        for (project_id, path, src) in store_checkouts {
+            let dir = manifest.checkouts.len().to_string();
+            let dst = out.join("checkouts").join(&dir);
+            let s = tokio::task::spawn_blocking(move || -> Result<CopyStats> {
+                let mut s = CopyStats::default();
+                copy_tree(&src, &dst, &is_lock_file, &mut s)?;
+                Ok(s)
+            })
+            .await??;
+            merge(&mut stats, s);
+            manifest.checkouts.push(CheckoutEntry {
+                project_id,
+                path,
+                dir,
+            });
+        }
+        manifest.stores.push(StoreEntry {
+            id: id.clone(),
+            tables,
+        });
+    }
+
+    // Everything else in the data directory (uploaded blobs, the device id,
+    // the custom model manifest), then the config directory.
+    let (dirs2, out2) = (dirs.clone(), out.to_path_buf());
+    let s = tokio::task::spawn_blocking(move || -> Result<CopyStats> {
+        let mut s = CopyStats::default();
+        let shared = dirs2.config_in_data();
+        let config_entry = dirs2.config_entry_in_data();
+        if dirs2.data.is_dir() {
+            let mut entries: Vec<_> =
+                std::fs::read_dir(&dirs2.data)?.collect::<std::io::Result<_>>()?;
+            entries.sort_by_key(|e| e.file_name());
+            for e in entries {
+                let name = e.file_name();
+                if STORE_ROOTS.iter().any(|r| name == *r) || is_lock_file(Path::new(&name)) {
+                    continue;
+                }
+                // The config directory's files go to `config/`, once.
+                if shared
+                    && (CONFIG_FILES.iter().any(|f| name == *f)
+                        || config_entry.as_ref() == Some(&name))
+                {
+                    continue;
+                }
+                copy_entry(
+                    &e.path(),
+                    &out2.join("data").join(&name),
+                    &is_lock_file,
+                    &mut s,
+                )?;
+            }
+        }
+        if shared {
+            for f in CONFIG_FILES {
+                let src = dirs2.config.join(f);
+                if src.is_file() {
+                    copy_entry(&src, &out2.join("config").join(f), &is_lock_file, &mut s)?;
+                }
+            }
+        } else if dirs2.config.is_dir() {
+            copy_tree(&dirs2.config, &out2.join("config"), &is_lock_file, &mut s)?;
+        }
+        Ok(s)
+    })
+    .await??;
+    merge(&mut stats, s);
+
+    let json = serde_json::to_vec_pretty(&manifest)?;
+    write_new(&out.join("manifest.json"), &json)?;
+    Ok(BackupReport {
+        out: out.to_path_buf(),
+        stores: manifest.stores.len(),
+        tables: manifest.stores.iter().map(|s| s.tables.len()).sum(),
+        checkouts: manifest.checkouts.len(),
+        files: stats.files,
+        bytes: stats.bytes,
+        skipped: stats.skipped,
+    })
+}
+
+/// Read a backup's manifest.
+pub fn read_manifest(from: &Path) -> Result<Manifest> {
+    let path = from.join("manifest.json");
+    let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let m: Manifest =
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+    if m.format != FORMAT {
+        bail!(
+            "{} is backup format {}; this engramdb reads format {FORMAT}",
+            path.display(),
+            m.format
+        );
+    }
+    Ok(m)
+}
+
+/// What to do after a refused or failed restore.
+const RESTORE_AGAIN: &str = "if a restore stopped partway, delete the contents of the data \
+directory and the registry file, then run the restore again";
+
+/// Restore the backup in `from` into this machine's (empty) data and config
+/// directories, then rebuild every store's index. With `cache`, the rebuild
+/// embeds every memory with each store's configured model; without it, it
+/// rebuilds the rows only (tests, and a machine with no model).
+///
+/// Every destination is checked before anything is written, so a refused
+/// restore writes nothing. A restore that fails after that (a crash, a full
+/// disk, a table that does not load) leaves a partial state, which the next
+/// restore refuses; the error says how to start again.
+pub async fn restore(
+    registry: &dyn RegistryBackend,
+    from: &Path,
+    cache: Option<&ProviderCache>,
+) -> Result<RestoreReport> {
+    restore_with(registry, from, cache, &Dirs::current()?).await
+}
+
+/// [`restore`] with the given directories.
+pub async fn restore_with(
+    registry: &dyn RegistryBackend,
+    from: &Path,
+    cache: Option<&ProviderCache>,
+    dirs: &Dirs,
+) -> Result<RestoreReport> {
+    let manifest = read_manifest(from)?;
+    let data = dirs.data.clone();
+    for root in STORE_ROOTS {
+        if non_empty_dir(&data.join(root)) {
+            bail!(
+                "{} already holds stores; restore into an empty data directory ({RESTORE_AGAIN})",
+                data.display()
+            );
+        }
+    }
+    if dirs.registry_file.exists() {
+        bail!(
+            "{} exists; restore into an empty config directory ({RESTORE_AGAIN})",
+            dirs.registry_file.display()
+        );
+    }
+    let mut taken = Vec::new();
+    if from.join("data").is_dir() {
+        existing_destinations(&from.join("data"), &data, &mut taken)?;
+    }
+    if !taken.is_empty() {
+        let shown: Vec<String> = taken
+            .iter()
+            .take(10)
+            .map(|p| p.display().to_string())
+            .collect();
+        bail!(
+            "{} file(s) of the backup already exist on this machine: {}{}; nothing was \
+             written ({RESTORE_AGAIN})",
+            taken.len(),
+            shown.join(", "),
+            if taken.len() > shown.len() {
+                ", …"
+            } else {
+                ""
+            }
+        );
+    }
+
+    let mut report = RestoreReport::default();
+    let (from2, data2, config2) = (from.to_path_buf(), data.clone(), dirs.config.clone());
+    let s = tokio::task::spawn_blocking(move || -> Result<CopyStats> {
+        let mut s = CopyStats::default();
+        if from2.join("data").is_dir() {
+            create_private_dir(&data2)?;
+            copy_tree(&from2.join("data"), &data2, &|_| false, &mut s)?;
+        }
+        if from2.join("config").is_dir() {
+            // A config.toml written for this machine wins over the backup's.
+            create_private_dir(&config2)?;
+            s.keep_existing = true;
+            copy_tree(&from2.join("config"), &config2, &|_| false, &mut s)?;
+        }
+        Ok(s)
+    })
+    .await?
+    .with_context(|| format!("copying the backup ({RESTORE_AGAIN})"))?;
+    report.files = s.files;
+    report.bytes = s.bytes;
+    report.warnings.extend(s.skipped);
+
+    for c in &manifest.checkouts {
+        // Only into a checkout that is here: a missing one (not cloned yet,
+        // another home directory) gets no directory made for it.
+        if !std::fs::symlink_metadata(&c.path).is_ok_and(|m| m.is_dir()) {
+            report.checkouts_skipped.push(format!(
+                "{}: no checkout there; clone it, then copy {} to {}",
+                c.path.display(),
+                from.join("checkouts").join(&c.dir).display(),
+                paths::project_dir(&c.path).display()
+            ));
+            continue;
+        }
+        let dst = paths::project_dir(&c.path);
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            report.checkouts_skipped.push(format!(
+                "{}: .engramdb exists there; left as it is",
+                c.path.display()
+            ));
+            continue;
+        }
+        let src = from.join("checkouts").join(&c.dir);
+        let r = tokio::task::spawn_blocking(move || -> Result<CopyStats> {
+            let mut s = CopyStats::default();
+            copy_tree(&src, &dst, &|_| false, &mut s)?;
+            Ok(s)
+        })
+        .await?;
+        match r {
+            Ok(s) => {
+                report.files += s.files;
+                report.bytes += s.bytes;
+                report.checkouts_restored.push(c.path.clone());
+            }
+            Err(e) => report
+                .checkouts_skipped
+                .push(format!("{}: {e:#}", c.path.display())),
+        }
+    }
+
+    for s in &manifest.stores {
+        let dump = from.join("tables").join(&s.id);
+        report.tables += backup_tables::load_tables(&s.id, &dump)
+            .await
+            .with_context(|| format!("restoring the tables of store {} ({RESTORE_AGAIN})", s.id))?
+            .len();
+    }
+
+    // Rebuild every index from the restored files.
+    for s in &manifest.stores {
+        let key = if s.id == paths::GLOBAL_PROJECT_ID {
+            StoreKey::global()
+        } else if paths::is_group_id(&s.id) {
+            match StoreKey::group(&s.id) {
+                Ok(k) => k,
+                Err(e) => {
+                    report.warnings.push(format!("store {}: {e}", s.id));
+                    continue;
+                }
+            }
+        } else {
+            match StoreKey::project(&s.id) {
+                Ok(k) => k,
+                Err(e) => {
+                    report.warnings.push(format!("store {}: {e}", s.id));
+                    continue;
+                }
+            }
+        };
+        let Some(target) = super::stores::target_for(&key, registry).await? else {
+            report.warnings.push(format!(
+                "store {}: no checkout or hosted copy on this machine, not reindexed",
+                s.id
+            ));
+            continue;
+        };
+        let store = match MemoryStore::open_target(&target, OpenMode::ReadWrite).await {
+            Ok(store) => store,
+            Err(e) => {
+                report
+                    .warnings
+                    .push(format!("store {}: opening failed: {e}", s.id));
+                continue;
+            }
+        };
+        let engine = match cache {
+            Some(cache) => Some(super::stores::engine_for(store.clone(), cache).await),
+            None => None,
+        };
+        let options = ReindexOptions {
+            force: true,
+            ..ReindexOptions::default()
+        };
+        match crate::ops::reindex(&store, engine.as_ref(), options).await {
+            Ok(r) => {
+                for w in r.warnings.iter().chain(r.errors.iter()) {
+                    report.warnings.push(format!("store {}: {w}", s.id));
+                }
+                report.reindexed.push((s.id.clone(), r.indexed));
+            }
+            Err(e) => report
+                .warnings
+                .push(format!("store {}: reindex failed: {e}", s.id)),
+        }
+    }
+    Ok(report)
+}
+
+/// The store ids with a directory in the data directory.
+fn store_ids(data: &Path) -> Result<BTreeSet<String>> {
+    let mut ids = BTreeSet::new();
+    if data.join("global").is_dir() {
+        ids.insert(paths::GLOBAL_PROJECT_ID.to_string());
+    }
+    for root in ["projects", "groups", "hosted"] {
+        let Ok(entries) = std::fs::read_dir(data.join(root)) else {
+            continue;
+        };
+        for e in entries {
+            let e = e?;
+            if !e.file_type()?.is_dir() {
+                continue;
+            }
+            if let Some(name) = e.file_name().to_str() {
+                if paths::is_canonical_store_id(name) || name == paths::GLOBAL_PROJECT_ID {
+                    ids.insert(name.to_string());
+                }
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Inside a store's directory: the LanceDB directory (its tables are dumped
+/// apart), a server's numbered feed, and lock files (empty; the backup holds
+/// the store's own `write.lock`, which Windows does not let another handle
+/// read, and the lock code creates them again).
+fn skip_in_store(rel: &Path) -> bool {
+    if is_lock_file(rel) {
+        return true;
+    }
+    let mut parts = rel.components().map(|c| c.as_os_str());
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(a), None, None) => a == "lancedb",
+        (Some(a), Some(b), None) => a == "oplog" && b == "feed",
+        _ => false,
+    }
+}
+
+/// Every file under `src` whose place under `dst` is already taken.
+fn existing_destinations(src: &Path, dst: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for e in std::fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
+        let e = e?;
+        let target = dst.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            match std::fs::symlink_metadata(&target) {
+                Ok(m) if m.is_dir() => existing_destinations(&e.path(), &target, out)?,
+                Ok(_) => out.push(target),
+                Err(_) => {}
+            }
+        } else if std::fs::symlink_metadata(&target).is_ok() {
+            out.push(target);
+        }
+    }
+    Ok(())
+}
+
+fn is_lock_file(rel: &Path) -> bool {
+    rel.extension().is_some_and(|e| e == "lock")
+}
+
+fn merge(into: &mut CopyStats, s: CopyStats) {
+    into.files += s.files;
+    into.bytes += s.bytes;
+    into.skipped.extend(s.skipped);
+}
+
+fn non_empty_dir(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|mut d| d.next().is_some())
+        .unwrap_or(false)
+}
+
+fn prepare_out_dir(out: &Path) -> Result<()> {
+    if out.exists() {
+        if !out.is_dir() {
+            bail!("{} is not a directory", out.display());
+        }
+        if non_empty_dir(out) {
+            bail!(
+                "{} is not empty; back up into a new directory",
+                out.display()
+            );
+        }
+    }
+    create_private_dir(out)?;
+    // The backup holds personal memories and conversations.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Create a missing directory (and its missing parents) 0700. An existing
+/// directory keeps its mode.
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    if dir.is_dir() {
+        return Ok(());
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))
+}
+
+/// Copy `src` into `dst`, which may exist (files in it are never replaced).
+/// `skip` sees each path relative to `src`.
+fn copy_tree(
+    src: &Path,
+    dst: &Path,
+    skip: &dyn Fn(&Path) -> bool,
+    stats: &mut CopyStats,
+) -> Result<()> {
+    walk(src, Path::new(""), dst, skip, stats)
+}
+
+fn copy_entry(
+    src: &Path,
+    dst: &Path,
+    skip: &dyn Fn(&Path) -> bool,
+    stats: &mut CopyStats,
+) -> Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.is_dir() {
+        copy_tree(src, dst, skip, stats)
+    } else if meta.is_file() {
+        if let Some(parent) = dst.parent() {
+            create_private_dir(parent)?;
+        }
+        copy_file(src, dst, stats)
+    } else {
+        stats.skipped.push(format!(
+            "{}: not a regular file or directory",
+            src.display()
+        ));
+        Ok(())
+    }
+}
+
+fn walk(
+    root: &Path,
+    rel: &Path,
+    dst_root: &Path,
+    skip: &dyn Fn(&Path) -> bool,
+    stats: &mut CopyStats,
+) -> Result<()> {
+    let dir = root.join(rel);
+    create_private_dir(&dst_root.join(rel))?;
+    let mut entries: Vec<_> = std::fs::read_dir(&dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .collect::<std::io::Result<_>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let child = rel.join(e.file_name());
+        if skip(&child) {
+            continue;
+        }
+        let ty = e.file_type()?;
+        if ty.is_dir() {
+            walk(root, &child, dst_root, skip, stats)?;
+        } else if ty.is_file() {
+            copy_file(&root.join(&child), &dst_root.join(&child), stats)?;
+        } else {
+            stats.skipped.push(format!(
+                "{}: not a regular file or directory",
+                root.join(&child).display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Copy one file, refusing to replace one, keeping its permission bits.
+fn copy_file(src: &Path, dst: &Path, stats: &mut CopyStats) -> Result<()> {
+    let mut input = match open_no_follow(src) {
+        Ok(f) => f,
+        // Removed between the listing and the open (a rotated log).
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if is_symlink_refusal(&e) => {
+            stats
+                .skipped
+                .push(format!("{}: a symbolic link; not followed", src.display()));
+            return Ok(());
+        }
+        Err(e) => return Err(e).with_context(|| format!("opening {}", src.display())),
+    };
+    let meta = input.metadata()?;
+    // Swapped for something else between the listing and the open.
+    if !meta.is_file() {
+        stats.skipped.push(format!(
+            "{}: not a regular file or directory",
+            src.display()
+        ));
+        return Ok(());
+    }
+    let perms = meta.permissions();
+    let mut output = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && stats.keep_existing => {
+            stats
+                .skipped
+                .push(format!("{}: exists; kept as it is", dst.display()));
+            return Ok(());
+        }
+        Err(e) => return Err(e).with_context(|| format!("creating {}", dst.display())),
+    };
+    let n = std::io::copy(&mut input, &mut output)
+        .with_context(|| format!("copying {}", src.display()))?;
+    output.sync_all()?;
+    std::fs::set_permissions(dst, perms)?;
+    stats.files += 1;
+    stats.bytes += n;
+    Ok(())
+}
+
+/// Open a file for reading without following a symbolic link at its last
+/// component and without blocking on a FIFO, the way `state_file` opens the
+/// files under `.engramdb/state/`.
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(std::io::Error::other("a symbolic link"));
+    }
+    std::fs::File::open(path)
+}
+
+fn is_symlink_refusal(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        e.kind() == std::io::ErrorKind::Other
+    }
+}
+
+/// Create a new file, owner-only on Unix.
+fn create_new_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut f = create_new_private(path).with_context(|| format!("creating {}", path.display()))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

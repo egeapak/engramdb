@@ -730,6 +730,12 @@ async fn rollup_lock(store_id: &str) -> Result<WriteLockGuard> {
     Ok(acquire_lock_file(data.join(ROLLUP_LOCK_FILE)).await?)
 }
 
+/// The rollup lock, for a backup that reads `memory_events` and
+/// `memory_usage` as one consistent pair (`crate::backup_tables`).
+pub(crate) async fn rollup_lock_for_backup(store_id: &str) -> Result<WriteLockGuard> {
+    rollup_lock(store_id).await
+}
+
 #[cfg(test)]
 pub(crate) mod test_pause {
     //! A pause point inside a refresh, after it read the rollup rows and

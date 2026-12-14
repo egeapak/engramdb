@@ -551,6 +551,12 @@ _engramdb() {
             engramdb__subcmd__help__subcmd__sync,attach-project)
                 cmd="engramdb__subcmd__help__subcmd__sync__subcmd__attach__subcmd__project"
                 ;;
+            engramdb__subcmd__help__subcmd__sync,backup)
+                cmd="engramdb__subcmd__help__subcmd__sync__subcmd__backup"
+                ;;
+            engramdb__subcmd__help__subcmd__sync,restore)
+                cmd="engramdb__subcmd__help__subcmd__sync__subcmd__restore"
+                ;;
             engramdb__subcmd__help__subcmd__sync,status)
                 cmd="engramdb__subcmd__help__subcmd__sync__subcmd__status"
                 ;;
@@ -692,8 +698,14 @@ _engramdb() {
             engramdb__subcmd__sync,attach-project)
                 cmd="engramdb__subcmd__sync__subcmd__attach__subcmd__project"
                 ;;
+            engramdb__subcmd__sync,backup)
+                cmd="engramdb__subcmd__sync__subcmd__backup"
+                ;;
             engramdb__subcmd__sync,help)
                 cmd="engramdb__subcmd__sync__subcmd__help"
+                ;;
+            engramdb__subcmd__sync,restore)
+                cmd="engramdb__subcmd__sync__subcmd__restore"
                 ;;
             engramdb__subcmd__sync,status)
                 cmd="engramdb__subcmd__sync__subcmd__status"
@@ -704,8 +716,14 @@ _engramdb() {
             engramdb__subcmd__sync__subcmd__help,attach-project)
                 cmd="engramdb__subcmd__sync__subcmd__help__subcmd__attach__subcmd__project"
                 ;;
+            engramdb__subcmd__sync__subcmd__help,backup)
+                cmd="engramdb__subcmd__sync__subcmd__help__subcmd__backup"
+                ;;
             engramdb__subcmd__sync__subcmd__help,help)
                 cmd="engramdb__subcmd__sync__subcmd__help__subcmd__help"
+                ;;
+            engramdb__subcmd__sync__subcmd__help,restore)
+                cmd="engramdb__subcmd__sync__subcmd__help__subcmd__restore"
                 ;;
             engramdb__subcmd__sync__subcmd__help,status)
                 cmd="engramdb__subcmd__sync__subcmd__help__subcmd__status"
@@ -3596,7 +3614,7 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__help__subcmd__sync)
-            opts="status attach-project verify"
+            opts="status attach-project verify backup restore"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3610,6 +3628,34 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__help__subcmd__sync__subcmd__attach__subcmd__project)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__help__subcmd__sync__subcmd__backup)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__help__subcmd__sync__subcmd__restore)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -5204,7 +5250,7 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__sync)
-            opts="-q -v -h --url --headers-file --request-timeout-secs --pull-interval-secs --push-debounce-ms --keep-for-sync --sync --no-sync --keep-ops-days --segment-bytes --device-label --sync-kinds --transcripts-fetch --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help status attach-project verify help"
+            opts="-q -v -h --url --headers-file --request-timeout-secs --pull-interval-secs --push-debounce-ms --keep-for-sync --sync --no-sync --keep-ops-days --segment-bytes --device-label --sync-kinds --transcripts-fetch --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help status attach-project verify backup restore help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -5343,8 +5389,82 @@ _engramdb() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        engramdb__subcmd__sync__subcmd__backup)
+            opts="-q -v -h --out --url --headers-file --request-timeout-secs --pull-interval-secs --push-debounce-ms --keep-for-sync --sync --no-sync --keep-ops-days --segment-bytes --device-label --sync-kinds --transcripts-fetch --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --out)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --url)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --headers-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --request-timeout-secs)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --pull-interval-secs)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --push-debounce-ms)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --keep-for-sync)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --keep-ops-days)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --segment-bytes)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --device-label)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --sync-kinds)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --transcripts-fetch)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "pretty json plain" -- "${cur}"))
+                    return 0
+                    ;;
+                --dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --embedding-backend)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         engramdb__subcmd__sync__subcmd__help)
-            opts="status attach-project verify help"
+            opts="status attach-project verify backup restore help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -5371,7 +5491,35 @@ _engramdb() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        engramdb__subcmd__sync__subcmd__help__subcmd__backup)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         engramdb__subcmd__sync__subcmd__help__subcmd__help)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__sync__subcmd__help__subcmd__restore)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -5406,6 +5554,80 @@ _engramdb() {
                 return 0
             fi
             case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__sync__subcmd__restore)
+            opts="-q -v -h --from --url --headers-file --request-timeout-secs --pull-interval-secs --push-debounce-ms --keep-for-sync --sync --no-sync --keep-ops-days --segment-bytes --device-label --sync-kinds --transcripts-fetch --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --from)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --url)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --headers-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --request-timeout-secs)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --pull-interval-secs)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --push-debounce-ms)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --keep-for-sync)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --keep-ops-days)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --segment-bytes)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --device-label)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --sync-kinds)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --transcripts-fetch)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "pretty json plain" -- "${cur}"))
+                    return 0
+                    ;;
+                --dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --embedding-backend)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;

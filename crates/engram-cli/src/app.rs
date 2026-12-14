@@ -579,6 +579,21 @@ pub enum SyncCommand {
     },
     /// Sync, then compare each store with the server's copy
     Verify,
+    /// Copy every store on this machine into a new directory: memories, op
+    /// logs, ledgers, transcript copies, usage and conversation tables, the
+    /// registry and the config
+    Backup {
+        /// The directory to write (must not exist, or be empty)
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
+    /// Restore a backup into this machine's empty data and config
+    /// directories, then rebuild every index
+    Restore {
+        /// The directory `sync backup` wrote
+        #[arg(long)]
+        from: std::path::PathBuf,
+    },
 }
 
 /// Output format for CLI commands.

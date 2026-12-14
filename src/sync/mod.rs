@@ -4,6 +4,7 @@
 //! `engram_types::sync_wire`; the server's routes live in `engram-server`.
 
 pub mod agent;
+pub mod backup;
 pub mod blobs;
 pub mod client;
 pub mod device;

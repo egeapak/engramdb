@@ -22,6 +22,7 @@ engram-types = { path = "../engram-types" }
 lancedb.workspace = true
 arrow-array.workspace = true
 arrow-buffer = "58"
+arrow-ipc = "58"
 arrow-schema.workspace = true
 
 serde.workspace = true
