@@ -480,6 +480,19 @@ pub enum OpBody {
     ChallengeClear { mem: String, cids: Vec<String> },
     /// A permanent tombstone.
     Delete { mem: String },
+    /// One patch of a non-memory record (§7): a harvest ledger entry, a
+    /// conversation summary, a transcript copy, a registry fact. `ns` is
+    /// the op name (one of [`RECORD_KINDS`]), `key` the record (a session
+    /// id, a registry key). Each field is last writer wins by `at`, the
+    /// record's own clock reading (a ledger line's `hlc`), not the op's;
+    /// `remove` clears every field at or before `at`.
+    Record {
+        ns: String,
+        key: String,
+        at: Hlc,
+        fields: Map<String, Value>,
+        remove: bool,
+    },
     /// A kind (or format version) this binary does not know: every key but
     /// the header, kept verbatim, including `op` itself when present.
     Unknown { fields: Map<String, Value> },
@@ -505,6 +518,10 @@ impl Family {
     }
 }
 
+/// Op kinds of [`OpBody::Record`]: replicated records that are not
+/// memories, folded per key and field (§7).
+pub const RECORD_KINDS: [&str; 4] = ["ledger", "summary", "transcript", "registry"];
+
 /// Op kinds that go to the telemetry family. They are not defined yet in
 /// this version (they arrive as [`OpBody::Unknown`]); routing them by name
 /// now keeps them out of the memory fold once they are produced.
@@ -524,6 +541,7 @@ impl OpBody {
             OpBody::ChallengeAdd { .. } => "challenge_add",
             OpBody::ChallengeClear { .. } => "challenge_clear",
             OpBody::Delete { .. } => "delete",
+            OpBody::Record { ns, .. } => ns,
             OpBody::Unknown { fields } => fields.get("op").and_then(Value::as_str).unwrap_or(""),
         }
     }
@@ -541,7 +559,7 @@ impl OpBody {
             | OpBody::ChallengeAdd { mem, .. }
             | OpBody::ChallengeClear { mem, .. }
             | OpBody::Delete { mem } => Some(mem),
-            OpBody::Unknown { .. } => None,
+            OpBody::Record { .. } | OpBody::Unknown { .. } => None,
         }
     }
 
@@ -599,6 +617,15 @@ impl OpBody {
                 cids.iter().try_for_each(|c| id("challenge id", c))
             }
             OpBody::Delete { .. } => Ok(()),
+            OpBody::Record {
+                ns, key, fields, ..
+            } => {
+                if !RECORD_KINDS.contains(&ns.as_str()) {
+                    return Err(format!("unknown record kind {ns:?}"));
+                }
+                id("record key", key)?;
+                fields.keys().try_for_each(|f| id("record field", f))
+            }
             OpBody::Unknown { .. } => Err("a local op must have a known kind".to_string()),
         }
     }
@@ -689,6 +716,20 @@ impl Serialize for Op {
                     m.serialize_entry("challenge", challenge)?;
                 }
                 OpBody::ChallengeClear { cids, .. } => m.serialize_entry("cids", cids)?,
+                OpBody::Record {
+                    key,
+                    at,
+                    fields,
+                    remove,
+                    ..
+                } => {
+                    m.serialize_entry("key", key)?;
+                    m.serialize_entry("at", at)?;
+                    m.serialize_entry("fields", fields)?;
+                    if *remove {
+                        m.serialize_entry("remove", &true)?;
+                    }
+                }
                 OpBody::Delete { .. } | OpBody::Unknown { .. } => {}
             }
             for (k, v) in &self.extra {
@@ -793,6 +834,26 @@ fn try_parse_body(mut map: Map<String, Value>) -> Option<(OpBody, Map<String, Va
         }
     }
     let kind = string(map.remove("op")?)?;
+    if RECORD_KINDS.contains(&kind.as_str()) {
+        let key = string(map.remove("key")?)?;
+        let at: Hlc = serde_json::from_value(map.remove("at")?).ok()?;
+        let fields = object(map.remove("fields")?)?;
+        let remove = match map.remove("remove") {
+            None => false,
+            Some(Value::Bool(b)) => b,
+            Some(_) => return None,
+        };
+        return Some((
+            OpBody::Record {
+                ns: kind,
+                key,
+                at,
+                fields,
+                remove,
+            },
+            map,
+        ));
+    }
     let mem = string(map.remove("mem")?)?;
     let mut take = |k: &str| map.remove(k);
     let body = match kind.as_str() {
@@ -1035,6 +1096,23 @@ mod tests {
                 cids: vec!["c1".into()],
             },
             OpBody::Delete { mem: "m1".into() },
+            OpBody::Record {
+                ns: "ledger".into(),
+                key: "session-1".into(),
+                at: Hlc::new(1_765_370_000_000, 2, dev(3)),
+                fields: json!({"decision": "skipped", "note": null})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                remove: false,
+            },
+            OpBody::Record {
+                ns: "summary".into(),
+                key: "session-1".into(),
+                at: Hlc::new(1_765_370_000_000, 0, dev(3)),
+                fields: Map::new(),
+                remove: true,
+            },
         ];
         for body in bodies {
             body.validate().unwrap();

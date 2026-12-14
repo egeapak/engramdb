@@ -20,7 +20,28 @@
 use super::sync::Baseline;
 use super::*;
 use crate::oplog::convert::rebase_edit;
-use engram_types::sync::Op;
+use engram_types::sync::{Op, OpBody};
+
+/// The `ledger` record patches among `bodies`.
+fn ledger_patches<'a>(
+    bodies: impl IntoIterator<Item = &'a OpBody>,
+) -> Vec<crate::harvest_state::LedgerPatch> {
+    bodies
+        .into_iter()
+        .filter_map(|b| match b {
+            OpBody::Record {
+                ns,
+                key,
+                at,
+                fields,
+                remove,
+            } if ns == crate::harvest_state::LEDGER_RECORD => {
+                Some((key.clone(), *at, fields.clone(), *remove))
+            }
+            _ => None,
+        })
+        .collect()
+}
 
 /// What an apply changed.
 #[derive(Debug, Default)]
@@ -42,10 +63,42 @@ impl MemoryStore {
         };
         let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
         let ops = ops.to_vec();
+        // This device's own entries are already in its ledger.
+        let me = sync.log().device();
+        let patches = ledger_patches(ops.iter().filter(|op| op.device() != me).map(|op| &op.body));
         let applied = tokio::task::spawn_blocking(move || sync.apply_received(&ops))
             .await
             .map_err(|e| StorageError::Validation(format!("op log apply: {e}")))??;
-        self.write_applied_locked(applied).await
+        let outcome = self.write_applied_locked(applied).await?;
+        self.write_ledger_patches(patches).await;
+        Ok(outcome)
+    }
+
+    /// Append received ledger patches to this project's harvest ledger
+    /// (§7.2). Only a project store has a ledger. Best-effort: a failure is
+    /// warned, and the op log still holds the patches (a re-bootstrap
+    /// writes them again).
+    async fn write_ledger_patches(&self, patches: Vec<crate::harvest_state::LedgerPatch>) {
+        if patches.is_empty()
+            || self.project_id == paths::GLOBAL_PROJECT_ID
+            || paths::is_group_id(&self.project_id)
+            || !crate::config::load_global_config_or_default()
+                .await
+                .sync
+                .ledger
+        {
+            return;
+        }
+        let dir = self.project_dir.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            crate::harvest_state::append_replicated(&dir, &patches)
+        })
+        .await;
+        match res {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!("harvest ledger: received entries not written ({e})"),
+            Err(e) => tracing::warn!("harvest ledger: received entries not written ({e})"),
+        }
     }
 
     /// Re-bootstrap this store from the server's snapshot (§6.11 of the
@@ -70,6 +123,37 @@ impl MemoryStore {
                 .await
                 .map_err(|e| StorageError::Validation(format!("op log re-bootstrap: {e}")))??;
         let outcome = self.write_applied_locked(applied).await?;
+        // The ledger follows the new fold: every entry it holds is written
+        // again (the ledger's own fold makes that idempotent).
+        if let Some(sync) = self.sync.clone() {
+            let ledger = sync.with_fold(|c| {
+                Ok(c.state()
+                    .records
+                    .get(crate::harvest_state::LEDGER_RECORD)
+                    .cloned()
+                    .unwrap_or_default())
+            })?;
+            let mut patches = Vec::new();
+            for (session, r) in ledger {
+                if let Some(at) = r.removed {
+                    patches.push((session.clone(), at, serde_json::Map::new(), true));
+                }
+                // One line per clock reading, with every field it set: the
+                // ledger's fold couples fields within a line (`memory_ids`
+                // sets the count unless the same line gives one).
+                let mut by_at: std::collections::BTreeMap<
+                    engram_types::sync::Hlc,
+                    serde_json::Map<String, serde_json::Value>,
+                > = std::collections::BTreeMap::new();
+                for (name, f) in r.fields {
+                    by_at.entry(f.at).or_default().insert(name, f.val);
+                }
+                for (at, fields) in by_at {
+                    patches.push((session.clone(), at, fields, false));
+                }
+            }
+            self.write_ledger_patches(patches).await;
+        }
         Ok((outcome, unacked))
     }
 
