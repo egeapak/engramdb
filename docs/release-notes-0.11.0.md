@@ -109,6 +109,10 @@ Harvest reviews replicate too: a session marked on one device (decision,
 memories, note) shows the same review on every device. Each device keeps its own
 transcript copies and index state.
 
+Usage counts and hook statistics replicate as well: `stats` on one device counts
+the reads and hook calls of every device. A device that joins later gets the
+last `[sync] keep_ops_days` (30) days of them.
+
 `serve --transport sse [--port <N>]` still works for this release, as an alias
 of `--listen 127.0.0.1:<N>`, and prints a deprecation warning. The alias keeps
 its old behaviour: the local security profile, loopback only, and no

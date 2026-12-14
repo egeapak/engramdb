@@ -35,6 +35,7 @@ pub mod hook_events;
 pub mod hooks;
 pub(crate) mod jsonl_log;
 pub mod memory_events;
+pub mod replicate;
 pub mod usage;
 // `persistence` is `pub` (not `pub(crate)`) because the top-level `engramdb`
 // crate's `ops` / `mcp` / `cli` layers drive flush/hydrate directly across the

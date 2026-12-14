@@ -368,7 +368,10 @@ impl MemoryState {
                     self.challenges.entry(c.clone()).or_default().clear();
                 }
             }
-            OpBody::Delete { .. } | OpBody::Record { .. } | OpBody::Unknown { .. } => {}
+            OpBody::Delete { .. }
+            | OpBody::Record { .. }
+            | OpBody::Events { .. }
+            | OpBody::Unknown { .. } => {}
         }
     }
 

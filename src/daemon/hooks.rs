@@ -49,9 +49,10 @@ use crate::telemetry::hook_events::{
     append_hook_events, optimize_hook_events, prune_hook_events, HookEvent, HookPath,
 };
 use crate::telemetry::memory_events::{
-    ingest_memory_events, optimize_memory_events, prune_memory_events, reconcile_rollup,
+    ingest_memory_events, optimize_memory_events, prune_memory_events, reconcile_rollup, EventRow,
     MemoryEvent,
 };
+use crate::telemetry::replicate;
 
 /// How often buffered hook events are written to `hook_events`.
 pub const HOOK_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
@@ -212,6 +213,7 @@ impl HookTelemetry {
             ok,
             path: HookPath::Daemon,
             session_id: project.session_id.clone(),
+            device: None,
         };
         if let Ok(mut r) = self.retention.lock() {
             r.insert(project.project_id.clone(), project.retention_days);
@@ -426,7 +428,10 @@ pub(crate) async fn write_usage_batch(store_id: &str, events: &[MemoryEvent]) {
             "memory_events: failed to write {} event(s) for store {store_id}: {e}",
             events.len()
         );
+        return;
     }
+    let rows: Vec<EventRow> = events.iter().map(EventRow::from).collect();
+    replicate::send_usage(store_id, &rows).await;
 }
 
 pub(crate) async fn write_batch(project_id: &str, events: &[HookEvent]) {
@@ -435,7 +440,9 @@ pub(crate) async fn write_batch(project_id: &str, events: &[HookEvent]) {
             "hook_events: failed to write {} event(s) for project {project_id}: {e}",
             events.len()
         );
+        return;
     }
+    replicate::send_hook_events(project_id, events).await;
 }
 
 /// Spawn the periodic flush. Exits when `shutdown` fires; the shutdown paths

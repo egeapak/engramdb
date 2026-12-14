@@ -92,6 +92,7 @@ impl HookCallRecord {
             ok: self.ok,
             path: self.path,
             session_id: self.session_id,
+            device: None,
         }
     }
 }
@@ -321,6 +322,7 @@ async fn drain_to_table_with_grace(
                 .map(HookCallRecord::into_event)
                 .collect();
             append_hook_events(project_id, &events, true).await?;
+            super::replicate::send_hook_events(project_id, &events).await;
             Ok(report)
         })
         .await?;
@@ -685,6 +687,7 @@ mod tests {
             ok: true,
             path: HookPath::Daemon,
             session_id: None,
+            device: None,
         };
         append_hook_events(&pid, &[daemon_row], false)
             .await

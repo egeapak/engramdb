@@ -509,6 +509,61 @@ ledger step of `MemoryStore::{apply_remote, rebootstrap_remote}`
     that arrived from another device. The fold makes this harmless; it costs
     ops.
 
+## Telemetry: usage events and hook stats (Phase 3.4)
+
+Code: `OpBody::Events` (`engram-types/src/sync.rs`),
+`engram-storage/src/telemetry/replicate.rs`, the telemetry step of
+`MemoryStore::apply_remote`. Tests: `replicate::tests`,
+`hook_events::tests::a_received_row_adds_the_device_column_once_and_old_rows_stay`,
+the usage and hook step of the two-device e2e test.
+
+- **The op.** `{"op": "usage" | "hook_stats", "events": [row, …]}`, each row
+  a JSON object with a unique `id`: a usage row is a `memory_events` row
+  (`EventRow`); a hook row is `id`, `ts`, `hook`, `ms`, `ok`, `path`,
+  `session_id`. At most `ROWS_PER_OP` (100) rows per op, because a pull page
+  is bounded by op count, not bytes. A row whose id would not validate as an
+  op field is not sent (counted in a warning), so one bad line cannot refuse
+  the whole append. The kinds go to the
+  telemetry family by name, so the fold never sees them, and compaction
+  deletes their segments after `keep_ops_days` without folding.
+- **Production.** After a local insert into `memory_events` or
+  `hook_events` succeeds (the JSONL drains, the daemon's buffered flush),
+  the inserted rows are appended as ops when sync is on for the store and
+  `[sync] usage` / `hook_stats` is set. Best-effort: a refused append is
+  warned and the rows stay local. A drain that re-inserts rows after a crash
+  sends them again; that is harmless (below). Events reach the log at drain
+  time, not when they happen, so the hook path is unchanged; a device without
+  a daemon sends them after its next maintenance pass or `gc`.
+- **Apply.** `apply_remote` takes the rows of ops other devices made and,
+  after it released the store's write lock (the usage rollup has its own
+  lock), inserts them with `merge_insert` on `id`, then refreshes the rollup
+  rows they touch. A usage row's `store_id` is set to the receiving store. A
+  hook row gets the sending device (the op's) in `device`. A row that does
+  not parse is skipped and counted in a warning. `[sync] usage` /
+  `hook_stats` off on the receiver, or the receiving store's `[stats]
+  enabled` off, skips the step.
+- **The `device` column** of `hook_events` is nullable; `NULL` is this
+  device. A table gets the column only when its first received row is
+  written (`add_columns`, all nulls, metadata only), so a machine without
+  sync keeps the schema older binaries write. A batch without the column
+  still writes to a table that has it (Lance fills a missing nullable column
+  with nulls), so older binaries and a write racing the column's addition
+  keep working. `stats` counts every device's calls together.
+- **Declared gaps.**
+  - A device that joins after `keep_ops_days` gets only that window of
+    events; the snapshot does not carry per-memory usage base counts (§6.11
+    of the plan) yet.
+  - A received usage event older than the receiving store's rollup
+    watermark is stored but not counted, like any late event.
+  - Rows a receiver skips (stats or the kind off) or fails to insert (a
+    LanceDB error) are not inserted later: the pull has moved past their
+    ops, and nothing reads the telemetry family back into the tables.
+  - A crash between the daemon's insert and its send loses those rows from
+    replication (the JSONL drain re-drains its claimed files instead).
+  - Rows that arrived from another device are never sent again; a row
+    inserted locally and then lost from the log before a push (telemetry
+    segments past the window) stays on this device.
+
 ## Clock
 
 An `Hlc` is `(physical_ms, counter, device)`, ordered as a tuple. Its text

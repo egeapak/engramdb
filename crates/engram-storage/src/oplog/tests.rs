@@ -174,6 +174,14 @@ fn op_set(g: &mut Gen, n: usize) -> Vec<Op> {
                 remove: g.chance(20),
             }
         } else if g.chance(4) {
+            // Telemetry rows: never folded, so they change no state.
+            let mut row = Map::new();
+            row.insert("id".into(), json!(format!("e{}", g.below(4))));
+            OpBody::Events {
+                ns: g.pick(&["usage", "hook_stats"]).to_string(),
+                events: vec![row],
+            }
+        } else if g.chance(4) {
             // A kind from a newer binary.
             let mut fields = Map::new();
             fields.insert("op".into(), json!("ledger"));
