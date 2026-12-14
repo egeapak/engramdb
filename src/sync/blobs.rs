@@ -87,7 +87,8 @@ fn project_of(key: &StoreKey) -> Option<String> {
     key.as_str().strip_prefix("p:").map(str::to_string)
 }
 
-/// Upload the blobs of this device's transcript records in `batch`.
+/// Upload the blobs of the transcript records in `batch` that this device
+/// holds a copy of (its own, and another device's that it merges back).
 pub async fn upload_for(
     client: &RemoteClient,
     key: &StoreKey,
@@ -105,12 +106,15 @@ pub async fn upload_for(
                 && matches!(&op.body, OpBody::Record { ns, key, .. }
                     if ns == TRANSCRIPT_RECORD && *key == session)
         });
-        if !own {
-            continue;
-        }
+        // A record another device wrote is in a push only when it is merged
+        // back to a server restored from an older backup: its copy goes too
+        // when this device has it, and its absence here is normal.
         let (pid, s, rr) = (project_id.clone(), session.clone(), r.clone());
         let bytes = tokio::task::spawn_blocking(move || local_copy(&pid, &s, &rr)).await?;
         let Some(bytes) = bytes else {
+            if !own {
+                continue;
+            }
             tracing::warn!(
                 "sync: the copy of session {session} is no longer here; its record goes without it"
             );

@@ -341,6 +341,12 @@ pub struct Cursors {
     /// When this device last pulled this store successfully (ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_pull_ms: Option<u64>,
+    /// Ops to push although their HLC is at or before `acked_local` (or
+    /// they are another device's): what a re-bootstrap merges back into a
+    /// server restored from an older backup ([`OpLog::rebootstrap_at`]).
+    /// Each id leaves the set once the server acknowledged it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub pending_push: std::collections::BTreeSet<OpId>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -380,8 +386,9 @@ pub struct RebootstrapOutcome {
     pub previous: StoreState,
     /// The fold now: the server snapshot plus `unacked`.
     pub state: StoreState,
-    /// Ops to push: the unacknowledged local ops that were kept, then the
-    /// ops that recreate memories neither side knew.
+    /// Ops to push: the unacknowledged local ops that were kept, the ops
+    /// that recreate memories neither side knew and the merged-back ops,
+    /// sorted by HLC.
     pub unacked: Vec<Op>,
     /// Ids of the memories recreated.
     pub recreated: Vec<String>,
@@ -841,8 +848,18 @@ impl OpLog {
     /// time rather than skipped. Returns the new mark.
     pub fn ack_pushed(&self, pushed: &std::collections::HashSet<OpId>) -> Result<Option<Hlc>> {
         let _g = self.lock()?;
-        let unacked = self.unacked_local_inner()?;
         let mut c = self.cursors_inner()?;
+        let pending_before = c.pending_push.len();
+        c.pending_push.retain(|id| !pushed.contains(id));
+        let pending_changed = c.pending_push.len() != pending_before;
+        // The mark moves over this device's own ops after it only; a
+        // merged-back op sits at an older HLC and must not pull it back.
+        let acked = c.acked_local;
+        let unacked: Vec<Op> = self
+            .unacked_local_inner()?
+            .into_iter()
+            .filter(|op| op.device() == self.device && Some(op.hlc) > acked)
+            .collect();
         let mut mark = c.acked_local;
         let mut i = 0;
         while i < unacked.len() {
@@ -857,7 +874,7 @@ impl OpLog {
             mark = Some(hlc);
             i = j;
         }
-        if mark != c.acked_local {
+        if mark != c.acked_local || pending_changed {
             c.acked_local = mark;
             self.write_cursors_locked(&c)?;
         }
@@ -911,15 +928,22 @@ impl OpLog {
 
     /// This device's ops the server has not acknowledged, both families, in
     /// HLC order.
+    /// Whether `op` still has to be pushed: a local op after the
+    /// acknowledged mark, or one a re-bootstrap queued to merge back.
+    fn is_unsent(&self, op: &Op, c: &Cursors) -> bool {
+        (op.device() == self.device && Some(op.hlc) > c.acked_local)
+            || c.pending_push.contains(&op.id)
+    }
+
     fn unacked_local_inner(&self) -> Result<Vec<Op>> {
-        let acked = self.cursors_inner()?.acked_local;
+        let c = self.cursors_inner()?;
         let mut out = Vec::new();
         for family in Family::ALL {
             out.extend(
                 self.read_family_inner(family)?
                     .ops
                     .into_iter()
-                    .filter(|op| op.device() == self.device && Some(op.hlc) > acked),
+                    .filter(|op| self.is_unsent(op, &c)),
             );
         }
         out.sort_by_key(|op| (op.hlc, op.id));
@@ -959,8 +983,8 @@ impl OpLog {
         if old.is_empty() {
             return Ok(report);
         }
-        let acked = self.cursors_inner()?.acked_local;
-        let unacked_here = |op: &Op| op.device() == self.device && Some(op.hlc) > acked;
+        let cursors = self.cursors_inner()?;
+        let unacked_here = |op: &Op| self.is_unsent(op, &cursors);
         // Carry segments hold ops that are already in the snapshot. Folding
         // them again changes nothing, so while every one of their ops is
         // still unsent, skip the rewrite instead of writing an identical
@@ -1087,12 +1111,17 @@ impl OpLog {
     ///
     /// A memory that exists here, is absent from the new state and is not
     /// deleted there cannot come from a correct history; if one is found it
-    /// is recreated with fresh ops (part of `unacked`), never dropped.
+    /// is recreated with fresh ops (part of `unacked`), never dropped. Then
+    /// everything else of the previous fold the snapshot lacks is merged
+    /// back ([`StoreState::merge_back_ops`]). Neither happens when the
+    /// snapshot asks to be followed ([`follows`]): its state is taken as it
+    /// is, and only this device's unsent ops are kept.
     ///
-    /// Steps, each safe to crash after: the new snapshot is renamed into
-    /// place (a later generation, so it wins), the kept ops are written as a
-    /// new segment, the old memory segments and snapshots are deleted, and
-    /// the pull cursor moves. Telemetry segments are not touched.
+    /// Steps, each safe to crash after: the pending ids are written, the
+    /// kept ops are written as a new segment, the new snapshot is renamed
+    /// into place (a later generation, so it wins), the old memory segments
+    /// and snapshots are deleted, and the pull cursor moves. Telemetry
+    /// segments are not touched.
     pub fn rebootstrap_at(
         &self,
         wall_ms: u64,
@@ -1126,10 +1155,21 @@ impl OpLog {
         // Lines this binary cannot read are kept, not deleted with the log.
         server.state.raw.extend(previous.raw.iter().cloned());
 
-        let acked = self.cursors_inner()?.acked_local;
+        // A server that asks to be followed (restored to a point in time)
+        // lacks memories on purpose: nothing is recreated or merged back,
+        // and ops merged back for an earlier re-bootstrap are not sent
+        // either (only this device's own unsent edits are).
+        let follow = follows(&server);
+        let cursors = self.cursors_inner()?;
         let mut unacked: Vec<Op> = memory_ops
             .into_iter()
-            .filter(|op| op.device() == self.device && Some(op.hlc) > acked)
+            .filter(|op| {
+                if follow {
+                    op.device() == self.device && Some(op.hlc) > cursors.acked_local
+                } else {
+                    self.is_unsent(op, &cursors)
+                }
+            })
             .collect();
         unacked.sort_by_key(|op| (op.hlc, op.id));
 
@@ -1140,11 +1180,36 @@ impl OpLog {
         for h in [server.state.max_hlc(), server.cut].into_iter().flatten() {
             clock.observe(&h);
         }
+        // What the server lost: a server restored from an older backup
+        // lacks changes this device pushed and saw acknowledged. They go
+        // back at their own HLCs, so a later write on the server still
+        // wins; a server that asks devices to follow it (a restore to a
+        // point in time) gets none.
+        let mut merged_back = Vec::new();
+        if !follow && !previous.carried.is_empty() {
+            tracing::warn!(
+                "sync: {} op(s) this binary cannot read are not merged back to the server",
+                previous.carried.len()
+            );
+        }
+        if !follow {
+            let ops = state.merge_back_ops(&previous, |hlc, body| {
+                Op::new(hlc, self.store.clone(), body)
+            });
+            if !ops.is_empty() {
+                tracing::info!(
+                    "sync: {} change(s) the server's snapshot lacks are pushed back",
+                    ops.len()
+                );
+            }
+            state.apply_all(&ops);
+            merged_back = ops;
+        }
         let mut recreated = Vec::new();
         for (id, m) in previous.live() {
             let known = state.memories.get(id).is_some_and(MemoryState::exists)
                 || state.deleted.contains_key(id);
-            if known {
+            if known || follow {
                 continue;
             }
             tracing::warn!(
@@ -1168,12 +1233,36 @@ impl OpLog {
         }
         self.save_clock_locked(&clock)?;
 
+        let merged_ids: std::collections::BTreeSet<OpId> =
+            merged_back.iter().map(|op| op.id).collect();
+        unacked.extend(merged_back);
+        unacked.sort_by_key(|op| (op.hlc, op.id));
+
+        // The merged-back ops carry HLCs at or below the acknowledged mark,
+        // so they are marked pending before they are written: a crash
+        // between the two leaves an id with no op (dropped by the next
+        // re-bootstrap), never an op nothing would push. Pending ids whose
+        // op is no longer kept are dropped here.
+        let pending: std::collections::BTreeSet<OpId> = unacked
+            .iter()
+            .map(|op| op.id)
+            .filter(|id| cursors.pending_push.contains(id) || merged_ids.contains(id))
+            .collect();
+        if pending != cursors.pending_push {
+            let mut c = self.cursors_inner()?;
+            c.pending_push = pending;
+            self.write_cursors_locked(&c)?;
+        }
+        // The kept ops are written before the server's snapshot: until it
+        // is in place the device's own snapshot still holds `previous`, so
+        // a crash here re-reads it (the carry folds in idempotently) rather
+        // than losing what merge-back restates.
         let mdir = self.family_dir(Family::Memory);
         let old = list_family(&mdir)?;
-        self.write_snapshot_locked(generation, &server)?;
         if !unacked.is_empty() {
             write_carry(&mdir, &unacked, self.opts.segment_bytes)?;
         }
+        self.write_snapshot_locked(generation, &server)?;
         for path in old.open.iter().chain(old.closed.iter().map(|c| &c.path)) {
             remove_file(path)?;
         }
@@ -1190,6 +1279,19 @@ impl OpLog {
             recreated,
         })
     }
+}
+
+/// The snapshot key with which a server tells re-bootstrapping devices to
+/// take its state as it is, without merging back what it lacks (a restore to
+/// a point in time).
+pub const SNAPSHOT_FOLLOW_KEY: &str = "follow";
+
+/// Whether the server asks its devices to follow it.
+pub fn follows(snap: &Snapshot) -> bool {
+    snap.extra
+        .get(SNAPSHOT_FOLLOW_KEY)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// A snapshot in a newer format may hold state this binary would drop on

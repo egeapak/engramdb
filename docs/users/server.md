@@ -256,8 +256,11 @@ devices with one id can make clashing op ids. The restored
 server starts a new numbered feed. On their next sync, every device sees the
 new feed and takes a full copy from the server. A change a device had not
 sent yet is pushed again. A change the server received after the backup is
-lost, on the server and, after their next sync, on the devices too: the
-devices follow the restored server.
+not lost while a device still holds it: each device pushes back what the
+restored server lacks (memories, edits, deletes, links, ledger and summary
+records), at the time it was first made. When the server and a device both
+changed the same field, the newer change wins. A change only the server had
+is lost.
 
 ## The dashboard behind the proxy
 
