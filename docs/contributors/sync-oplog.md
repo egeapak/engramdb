@@ -1024,6 +1024,12 @@ and the fold is idempotent, so the extra copy never changes the state.
   snapshot again. The server, and a device with no remote, leave it off.
 - A snapshot that does not parse back, or is over `MAX_SNAPSHOT_BYTES`, is
   never written. A snapshot with a newer `v` is refused when read.
+- **Who compacts.** The server: its maintenance full pass
+  (`SyncHub::compact`, the log and the feed together). A device: the
+  device cycle, after a store's cycle succeeded, at most once an hour per
+  store per process (`sync::device::compact_when_due`, under the store's
+  sync lock). A device that never runs a cycle (sync on, no remote) does
+  not compact; its log grows until it does.
 
 ## Re-bootstrap (`OpLog::rebootstrap_at`)
 
@@ -1110,9 +1116,7 @@ difference, pushes `unacked` and pulls the tail.
 
 ## Performance
 
-Nothing calls the log on a hot path yet. One local write will cost one
-`hlc` replace (temp, fsync, rename) and one append with `fsync`, under a lock
-the write already holds. `unacked_local` and `fold` read every kept segment;
-the sync loop (Phase 3) should keep the push position instead of rescanning.
-Phase 5 measures append, fold, compaction and snapshot sizes and sets their
-budgets.
+Measured in Phase 5; the numbers, the harnesses and the declared limits
+are in [sync-performance.md](./sync-performance.md). A local write with
+sync on costs the diff, one append with `fsync` and one in-place clock
+write with `sync_data`, under the write lock it already holds.

@@ -575,3 +575,68 @@ async fn an_alias_is_merged_once_and_served_from_its_target() {
     let (_, heads): (_, Heads) = get_json(&f, "/sync/v1/heads").await;
     assert_eq!(heads.heads[&b], head);
 }
+
+/// The plan's idle-pull budget (server plan §14, Phase 5): a device with
+/// nothing new sends one `hello` per interval, and the server spends ≤ 1 ms
+/// of CPU on the heads it answers with. Measured on the hub (no HTTP) over
+/// 20 stores, as process CPU time (every thread, the blocking pool
+/// included) per call. Ignored (a timing budget); run it in an optimized
+/// build:
+/// `cargo nextest run --cargo-profile eval -p engram-server --run-ignored
+/// only -E 'test(idle_heads_cost)' --no-capture`.
+#[tokio::test]
+#[ignore = "a timing budget; run by hand for Phase 5 numbers"]
+async fn idle_heads_cost() {
+    let _models = no_models();
+    engramdb::storage::config::set_security_profile(
+        engramdb::types::config::SecurityProfile::Server,
+    );
+    let registry: Arc<dyn RegistryBackend> = Arc::new(InMemoryRegistry::new());
+    let state = Arc::new(engram_mcp::server::NetworkState::new(registry, 16));
+    let hub = crate::sync::SyncHub::new(state, ProviderCache::new(), &Default::default()).unwrap();
+    const STORES: usize = 20;
+    for s in 0..STORES {
+        let store = StoreKey::project(&format!("00000000000001{s:02x}")).unwrap();
+        let mut ops = Vec::new();
+        for n in 0..5 {
+            ops.extend(create_ops(&store, &format!("Memory {n} of store {s}")).1);
+        }
+        hub.push(
+            &store,
+            engramdb::types::sync_wire::PushBatch {
+                ops,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    // Warm: every feed open (the stores pushed to, plus the global store).
+    assert_eq!(hub.heads().await.unwrap().heads.len(), STORES + 1);
+    const CALLS: u32 = 2_000;
+    let (cpu0, t0) = (process_cpu_secs(), std::time::Instant::now());
+    for _ in 0..CALLS {
+        hub.heads().await.unwrap();
+    }
+    let cpu_ms = (process_cpu_secs() - cpu0) * 1e3 / f64::from(CALLS);
+    let wall_ms = t0.elapsed().as_secs_f64() * 1e3 / f64::from(CALLS);
+    println!(
+        "idle heads over {STORES} stores: {cpu_ms:.3} ms CPU, {wall_ms:.3} ms wall per call (budget 1 ms CPU)"
+    );
+    assert!(cpu_ms <= 1.0, "heads over budget");
+}
+
+/// This process's user + system CPU time, in seconds (Linux; 0 elsewhere).
+fn process_cpu_secs() -> f64 {
+    // Fields 14 and 15 of /proc/self/stat, in clock ticks (100 per second on
+    // Linux). The command name in field 2 can hold spaces: split after it.
+    std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|s| {
+            let rest = s.rsplit_once(')')?.1;
+            let f: Vec<&str> = rest.split_whitespace().collect();
+            let ticks = f.get(11)?.parse::<f64>().ok()? + f.get(12)?.parse::<f64>().ok()?;
+            Some(ticks / 100.0)
+        })
+        .unwrap_or(0.0)
+}

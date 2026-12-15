@@ -95,7 +95,7 @@ pub use parsing::{
 pub use provider_cache::{provider_cache_key, ProviderCache};
 pub use query::{
     audience_allows, merge_scored_memories, query_memories, query_memories_with_extra_stores,
-    query_memories_with_global, ExtraStoresResult,
+    query_memories_with_extra_stores_reranked_once, query_memories_with_global, ExtraStoresResult,
 };
 pub use reindex::{reindex, reindex_dry_run, ReindexOptions, ReindexPlan, ReindexResult};
 pub use resolve::{resolve_memory, ResolveAction, ResolveParams, ResolveResult};

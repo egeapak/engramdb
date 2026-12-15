@@ -239,6 +239,15 @@ impl MemoryStore {
             .map_err(StorageError::index("list_for_filtering_where"))
     }
 
+    /// Every filtering row from the process's row cache, or `None` when the
+    /// cache is off. See [`LanceIndex::list_for_filtering_cached`].
+    pub async fn list_for_filtering_cached(&self) -> Result<Option<Vec<IndexForFiltering>>> {
+        self.lance_index
+            .list_for_filtering_cached()
+            .await
+            .map_err(StorageError::index("list_for_filtering_cached"))
+    }
+
     /// The rows that watch at least one path (the PostToolUse hook's read).
     /// See [`LanceIndex::list_watched`].
     pub async fn list_watched(&self) -> Result<Vec<crate::lance_index::WatchedEntry>> {

@@ -5088,7 +5088,7 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__serve)
-            opts="-q -v -h --transport --port --listen --default-port --allowed-host --allowed-origin --max-body-bytes --max-sync-body-bytes --max-blob-bytes --mcp-session-keep-alive-secs --max-concurrent-ingests --fan-in-max-stores --keep-all-transcripts --local-daemon --allow-cross-project-writes --allow-all-projects-harvest --allow-custom-model-repos --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
+            opts="-q -v -h --transport --port --listen --default-port --allowed-host --allowed-origin --max-body-bytes --max-sync-body-bytes --max-blob-bytes --mcp-session-keep-alive-secs --max-concurrent-ingests --fan-in-max-stores --index-row-cache --heap-trim-interval-secs --keep-all-transcripts --local-daemon --allow-cross-project-writes --allow-all-projects-harvest --allow-custom-model-repos --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -5139,6 +5139,14 @@ _engramdb() {
                     return 0
                     ;;
                 --fan-in-max-stores)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --index-row-cache)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --heap-trim-interval-secs)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

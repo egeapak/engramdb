@@ -435,6 +435,16 @@ settings_section! {
         /// Most stores one all-projects query fans into.
         fan_in_max_stores: usize = 1000,
             env "ENGRAMDB_SERVER_FAN_IN_MAX_STORES", flag Some("serve --fan-in-max-stores");
+        /// Keep each store's parsed index rows in memory, keyed by the
+        /// memories table's version, so a query does not scan and parse them
+        /// again while the store is unchanged.
+        index_row_cache: bool = true,
+            env "ENGRAMDB_SERVER_INDEX_ROW_CACHE", flag Some("serve --index-row-cache");
+        /// Seconds between returns of freed heap memory to the OS (glibc
+        /// `malloc_trim`); 0 turns it off.
+        heap_trim_interval_secs: u64 = 10,
+            env "ENGRAMDB_SERVER_HEAP_TRIM_INTERVAL_SECS",
+            flag Some("serve --heap-trim-interval-secs");
         /// Keep every transcript copy, ignoring the archive size budget.
         keep_all_transcripts: bool = true,
             env "ENGRAMDB_SERVER_KEEP_ALL_TRANSCRIPTS", flag Some("serve --keep-all-transcripts");

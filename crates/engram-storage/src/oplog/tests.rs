@@ -220,9 +220,18 @@ fn shuffled<T: Clone>(g: &mut Gen, items: &[T]) -> Vec<T> {
 // The pure fold
 // ---------------------------------------------------------------------------
 
+/// Cases for a property test: `default`, or `ENGRAMDB_SYNC_PROP_CASES` for
+/// a long run (server plan §14, Phase 5: 100,000 cases).
+fn prop_cases(default: u64) -> u64 {
+    std::env::var("ENGRAMDB_SYNC_PROP_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
 #[test]
 fn any_order_with_duplicates_folds_equal() {
-    for case in 0..400u64 {
+    for case in 0..prop_cases(400) {
         let mut g = Gen(case);
         let n = 1 + g.below(60) as usize;
         let ops = op_set(&mut g, n);
@@ -240,7 +249,7 @@ fn any_order_with_duplicates_folds_equal() {
 
 #[test]
 fn compaction_at_any_cut_preserves_the_fold() {
-    for case in 0..400u64 {
+    for case in 0..prop_cases(400) {
         let mut g = Gen(1000 + case);
         let n = 1 + g.below(60) as usize;
         let ops = op_set(&mut g, n);
@@ -938,7 +947,8 @@ fn local_write(g: &mut Gen, d: &SimDevice, now: u64) {
 fn every_device_converges_to_the_server_state() {
     let mut total_rebootstraps = 0;
     let mut total_compactions = 0;
-    for case in 0..24u64 {
+    // Each case runs whole logs on disk: a long run scales it down.
+    for case in 0..prop_cases(24 * 400) / 400 {
         let mut g = Gen(7_000 + case);
         let tmp = TempDir::new().unwrap();
         let opts = OplogOptions {
@@ -1599,4 +1609,22 @@ fn a_rewind_keeps_the_state_at_the_cut_and_refuses_a_cut_the_snapshot_passed() {
     let before = Hlc::new(T0 - 1, 0, dev(1));
     assert!(device.rewind_to(before).is_err());
     assert_eq!(device.fold().unwrap(), state);
+}
+
+/// The clock file holds two copies of one reading: a write torn between
+/// the old and the new bytes, or a one-reading file, is no clock.
+#[test]
+fn a_torn_clock_line_reads_as_no_clock() {
+    let old = Hlc::new(1_765_000_000_999, 3, dev(1));
+    let new = Hlc::new(1_765_000_001_000, 0, dev(1));
+    let line = |h: Hlc| format!("{:<127}\n", format!("{h} {h}"));
+    let (old_line, new_line) = (line(old), line(new));
+    assert_eq!(super::parse_clock_line(&new_line), Some(new));
+    assert_eq!(super::parse_clock_line(&format!("{new}\n")), None);
+    for cut in 1..new_line.len() {
+        let torn = format!("{}{}", &new_line[..cut], &old_line[cut..]);
+        if let Some(h) = super::parse_clock_line(&torn) {
+            assert!(h == old || h == new, "cut {cut}: {h}");
+        }
+    }
 }

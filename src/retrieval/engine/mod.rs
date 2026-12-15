@@ -343,6 +343,13 @@ impl RetrievalEngine {
         self
     }
 
+    /// Detach the cross-encoder reranker, if any: this engine then ranks
+    /// without one. The all-stores fan-in takes it from every store's engine
+    /// and reranks once after the merge ([`Self::rerank_top_n`]).
+    pub fn take_reranker(&mut self) -> Option<Arc<dyn Reranker>> {
+        self.reranker.take()
+    }
+
     /// Attach a cached abstractive (T5) title generator.
     ///
     /// Wired only when `title.strategy = "t5"`. The create path uses this
@@ -358,6 +365,11 @@ impl RetrievalEngine {
     /// path falls back to building the configured strategy ad hoc.
     pub fn title_generator(&self) -> Option<&Arc<dyn crate::title::TitleGenerator>> {
         self.title_provider.as_ref()
+    }
+
+    /// The embedding provider, if one is attached.
+    pub fn embedding_provider(&self) -> Option<&Arc<dyn EmbeddingProvider>> {
+        self.embedding_provider.as_ref()
     }
 
     /// Check if embeddings are available.
@@ -857,37 +869,52 @@ impl RetrievalEngine {
             effective_chunk_tokens(self.config.embeddings.max_tokens, provider.max_tokens());
         let store = self.store.clone();
         let metadata_vector = self.config.embeddings.metadata_vector;
-        let telemetry = self.ingest_telemetry();
         let guard = super::ingest_tracker::track();
         Some(tokio::spawn(async move {
             let _guard = guard;
             // One read of every stored digest for the batch. A failed read
             // embeds everything (correct, only slower).
             let stored = store.embed_digests().await.unwrap_or_default();
-            for memory in memories {
-                let chunks = embedding_texts(&memory, chunk_tokens, metadata_vector);
-                let digest =
-                    embed_digest(&chunks, provider.as_ref(), metadata_vector, chunk_tokens);
-                if !chunks.is_empty()
-                    && stored.get(&memory.id).and_then(|d| d.as_deref()) == Some(digest.as_str())
-                {
-                    continue;
-                }
-                if let Err(e) = embed_memory_with(
+            // Only memories whose text changed are embedded.
+            let todo: Vec<(Memory, Vec<String>, String)> = memories
+                .into_iter()
+                .filter_map(|memory| {
+                    let chunks = embedding_texts(&memory, chunk_tokens, metadata_vector);
+                    let digest =
+                        embed_digest(&chunks, provider.as_ref(), metadata_vector, chunk_tokens);
+                    let unchanged = !chunks.is_empty()
+                        && stored.get(&memory.id).and_then(|d| d.as_deref())
+                            == Some(digest.as_str());
+                    (!unchanged).then_some((memory, chunks, digest))
+                })
+                .collect();
+            // Batched (one inference call and one chunk write per
+            // `APPLIED_EMBED_BATCH` memories), because an initial sync
+            // brings thousands at once: one memory at a time cost a write
+            // lock, a directory scan and two LanceDB commits each, 3 docs/s
+            // on 1,000 memories. The vectors are the same (each text is
+            // embedded on its own quantization ranges).
+            let stamp_first_embed = matches!(store.embedding_fingerprint().await, Ok(None))
+                && matches!(store.has_any_chunks().await, Ok(false));
+            let mut stamped = false;
+            for batch in todo.chunks(APPLIED_EMBED_BATCH) {
+                let written = embed_applied_batch(
                     provider.as_ref(),
                     &store,
-                    &memory,
+                    batch,
                     chunk_tokens,
                     metadata_vector,
-                    telemetry.as_ref(),
                 )
-                .await
-                {
-                    tracing::warn!(
-                        memory_id = %memory.id,
-                        "Background embed after a sync apply failed: {}",
-                        e
-                    );
+                .await;
+                if written > 0 && stamp_first_embed && !stamped {
+                    stamped = true;
+                    let fingerprint = first_embed_fingerprint(provider.as_ref(), metadata_vector);
+                    if let Err(e) = store
+                        .stamp_embedding_fingerprint_if_unset(fingerprint)
+                        .await
+                    {
+                        tracing::warn!("failed to stamp embedding fingerprint on first embed: {e}");
+                    }
                 }
             }
         }))
@@ -1142,6 +1169,57 @@ impl RetrievalEngine {
         Ok(())
     }
 
+    /// Rerank the top `rerank.top_n` of a merged, sorted answer with
+    /// `reranker`, blending as [`Self::apply_rerank`] does (this engine's
+    /// `[rerank]` settings), then re-sort. The all-stores fan-in calls it
+    /// once after the merge, in place of one rerank per store: the same
+    /// `top_n` window a single store reranks, over the union.
+    ///
+    /// `Ok(false)` when reranking is off, the weight is zero or there is
+    /// nothing to rank; on an error `memories` is unchanged.
+    pub async fn rerank_top_n(
+        &self,
+        reranker: &Arc<dyn Reranker>,
+        query_text: &str,
+        memories: &mut [ScoredMemory],
+    ) -> anyhow::Result<bool> {
+        if !self.config.rerank.enabled || memories.is_empty() {
+            return Ok(false);
+        }
+        let weight = self.config.rerank.weight.clamp(0.0, 1.0);
+        if weight < f64::EPSILON {
+            return Ok(false);
+        }
+        let top_n = self.config.rerank.top_n.min(memories.len());
+        let documents: Vec<String> = memories[..top_n]
+            .iter()
+            .map(|sm| rerank_document(&sm.memory))
+            .collect();
+        let t = std::time::Instant::now();
+        let results = reranker.rerank(query_text, &documents).await?;
+        self.record_stage("rerank", t.elapsed().as_secs_f64() * 1000.0);
+        for result in &results {
+            let idx = result.index;
+            if idx < top_n {
+                let raw_rerank = result.score as f64;
+                let norm_rerank = 1.0 / (1.0 + (-raw_rerank).exp());
+                let blended = (1.0 - weight) * memories[idx].score + weight * norm_rerank;
+                if !blended.is_finite() {
+                    continue;
+                }
+                memories[idx].score = blended;
+                memories[idx].score_breakdown.final_score = blended;
+                memories[idx].score_breakdown.rerank = Some(raw_rerank);
+            }
+        }
+        memories.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Ok(true)
+    }
+
     /// Cross-store rerank **equalization** (P2, multi-project memories).
     ///
     /// When a merged result set is assembled from stores embedded with
@@ -1332,10 +1410,19 @@ impl RetrievalEngine {
         } else {
             crate::storage::FilterProjection::NoStems
         };
-        let all_entries = self
-            .store
-            .list_for_filtering_where_projected(pushdown_predicate, projection)
-            .await?;
+        // On the network server the rows come from the process's row cache
+        // (`[server] index_row_cache`): every row, no pushdown. The Rust
+        // filters below are the authority either way, and `pushdown_applied`
+        // keeps its value, so `narrowed` (and with it the output) is the same
+        // as the scan's.
+        let all_entries = match self.store.list_for_filtering_cached().await? {
+            Some(rows) => rows,
+            None => {
+                self.store
+                    .list_for_filtering_where_projected(pushdown_predicate, projection)
+                    .await?
+            }
+        };
         let total_entry_count = all_entries.len();
 
         // Step 1.5: Relativize the query path against the project root.
@@ -2340,7 +2427,7 @@ fn keyword_scores(
         memory_map: &HashMap<String, Memory>,
     ) -> Option<(&'a str, std::borrow::Cow<'a, KeywordStems>)> {
         let stems = match &e.keyword_stems {
-            Some(s) => std::borrow::Cow::Borrowed(s),
+            Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
             None => {
                 let m = memory_map.get(&e.id)?;
                 std::borrow::Cow::Owned(KeywordStems::compute(&m.summary, &m.tags, &m.content))
@@ -2637,6 +2724,99 @@ fn rerank_document(memory: &Memory) -> String {
         doc.push_str(&format!(" tags: {tags}"));
     }
     doc
+}
+
+/// Memories per batch in [`RetrievalEngine::spawn_embed_applied`].
+const APPLIED_EMBED_BATCH: usize = 64;
+
+/// One batch of [`RetrievalEngine::spawn_embed_applied`]: embed every
+/// memory's chunk texts in calls of `EMBED_BATCH_CHUNK` texts and write the
+/// vectors in one guarded chunk write (the same guard as
+/// [`embed_memory_with`]: the memory must still embed to the same texts).
+/// A memory with no text has its chunks deleted. A failed inference falls
+/// back to [`embed_memory_with`] per memory, so one bad text costs only its
+/// own memory. Returns the number of memories whose vectors were written.
+async fn embed_applied_batch(
+    provider: &dyn EmbeddingProvider,
+    store: &MemoryStore,
+    batch: &[(Memory, Vec<String>, String)],
+    chunk_tokens: usize,
+    metadata_vector: bool,
+) -> usize {
+    let mut texts: Vec<&str> = Vec::new();
+    let mut spans = Vec::with_capacity(batch.len());
+    for (memory, chunks, _) in batch {
+        if chunks.is_empty() {
+            if let Err(e) = store.delete_chunks(&memory.id).await {
+                tracing::warn!(memory_id = %memory.id, "Background embed after a sync apply failed: {e}");
+            }
+            spans.push(None);
+            continue;
+        }
+        let start = texts.len();
+        texts.extend(chunks.iter().map(String::as_str));
+        spans.push(Some((start, texts.len())));
+    }
+    if texts.is_empty() {
+        return 0;
+    }
+    let mut vectors: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+    for part in texts.chunks(EMBED_BATCH_CHUNK) {
+        match provider.embed_batch(part).await {
+            Ok(v) if v.len() == part.len() => vectors.extend(v),
+            other => {
+                if let Err(e) = other {
+                    tracing::debug!("embed_batch failed after a sync apply: {e}; per memory");
+                }
+                let mut written = 0;
+                for (memory, chunks, _) in batch {
+                    if chunks.is_empty() {
+                        continue;
+                    }
+                    match embed_memory_with(
+                        provider,
+                        store,
+                        memory,
+                        chunk_tokens,
+                        metadata_vector,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(_) => written += 1,
+                        Err(e) => tracing::warn!(
+                            memory_id = %memory.id,
+                            "Background embed after a sync apply failed: {e}"
+                        ),
+                    }
+                }
+                return written;
+            }
+        }
+    }
+    let entries: Vec<crate::storage::lance_index::ChunkWrite> = batch
+        .iter()
+        .zip(&spans)
+        .filter_map(|((memory, _, digest), span)| {
+            let (start, end) = (*span)?;
+            Some((
+                memory.id.clone(),
+                vectors[start..end].to_vec(),
+                Some(digest.clone()),
+            ))
+        })
+        .collect();
+    let still_current = move |current: &Memory, digest: Option<&str>| {
+        let texts = embedding_texts(current, chunk_tokens, metadata_vector);
+        digest.is_some_and(|d| embed_digest(&texts, provider, metadata_vector, chunk_tokens) == d)
+    };
+    match store.upsert_chunks_batch_if(entries, still_current).await {
+        Ok(written) => written.len(),
+        Err(e) => {
+            tracing::warn!("Background embed after a sync apply failed: {e}");
+            0
+        }
+    }
 }
 
 async fn embed_memory_with(

@@ -155,6 +155,34 @@ pub fn spawn_model_sweeper(
     })
 }
 
+/// Spawn a task that returns the allocator's free heap to the OS every
+/// `interval` (glibc `malloc_trim(0)` on a blocking thread; a no-op
+/// elsewhere).
+///
+/// The network server's query path allocates and frees a great deal on many
+/// threads, each with its own glibc arena, and glibc keeps what was freed:
+/// measured on 20 stores × 1,000 memories, RSS after 600 queries and 300
+/// creates was about 1,070 MiB, and one trim brought it to about 770 MiB.
+/// The sweeper trims only after a model unload, so the server runs this too
+/// (`[server] heap_trim_interval_secs`, default 10 s). A trim took 14–80 ms
+/// on a blocking thread under that load, under 1% of the time at 10 s.
+pub fn spawn_heap_trimmer(
+    interval: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = shutdown.changed() => return,
+            }
+            let started = Instant::now();
+            let _ = tokio::task::spawn_blocking(release_free_memory).await;
+            tracing::debug!("engramdb heap trim took {:?}", started.elapsed());
+        }
+    })
+}
+
 /// Shared per-process daemon state.
 struct Ctx {
     /// Hook handlers injected by `engramdb daemon run`; `None` in a daemon

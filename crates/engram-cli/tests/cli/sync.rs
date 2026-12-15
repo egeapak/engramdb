@@ -804,3 +804,521 @@ fn the_daemon_pushes_on_a_hint_and_pulls_at_session_start() {
         "the daemon did not pull at session start"
     );
 }
+
+/// Whether a memory file for `id` is in the directory `memories`.
+fn has_memory_file(memories: &Path, id: &str) -> bool {
+    std::fs::read_dir(memories).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(id))
+    })
+}
+
+/// Whether a memory file for `id` is anywhere under `root`.
+fn has_memory_file_under(root: &Path, id: &str) -> bool {
+    fn walk(dir: &Path, id: &str, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.flatten().any(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, id, depth + 1)
+            } else {
+                p.extension().is_some_and(|x| x == "md")
+                    && e.file_name().to_string_lossy().contains(id)
+            }
+        })
+    }
+    walk(root, id, 0)
+}
+
+fn spawn_daemon(m: &Machine, pull_secs: u64) -> Daemon {
+    let mut cmd = m.cmd();
+    cmd.env_remove("ENGRAMDB_IN_PROCESS")
+        .env("ENGRAMDB_REMOTE_PULL_INTERVAL_SECS", pull_secs.to_string())
+        // No session heartbeats this daemon, and a run at a 60 s interval
+        // outlasts the 15 min idle timeout: keep it for the sync loop, as a
+        // connected session would.
+        .env("ENGRAMDB_REMOTE_KEEP_DAEMON_FOR_SYNC", "true")
+        .env("RUST_LOG", "info")
+        .args(["daemon", "run"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(m.home.path().join(format!("daemon-{pull_secs}.log")))
+                .unwrap(),
+        );
+    let d = Daemon(cmd.spawn().expect("spawn daemon run"));
+    let socket = m.runtime.path().join("d.sock");
+    assert!(eventually(30, || socket.exists()), "the daemon never bound");
+    d
+}
+
+fn percentile_secs(sorted: &[f64], p: f64) -> f64 {
+    let i = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    sorted[i.min(sorted.len() - 1)]
+}
+
+/// Sync latency (server plan §14, Phase 5), with real processes: a server
+/// and two devices with daemons at the default push debounce.
+///
+/// - push: a write on A, made in its own process (which hints A's daemon),
+///   until the server holds the memory file. Budget p95 ≤ 3 s.
+/// - visible on B: the same write until B's checkout holds the file, with
+///   no session start on B. Budget p50 ≤ interval/2 + 3 s, p95 ≤ interval
+///   + 5 s.
+/// - with a session start on B: from the hook until B holds the file.
+///   Budget p50 ≤ 3 s.
+///
+/// Ignored (it takes minutes):
+/// `cargo nextest run -p engram-cli --test cli --run-ignored only -E
+/// 'test(sync_latency)' --no-capture`. `SYNC_LATENCY_WRITES` (default 30)
+/// and `SYNC_LATENCY_INTERVAL_SECS` (default 5; the plan also asks for 60)
+/// set the run.
+#[test]
+#[ignore = "takes minutes; run by hand for Phase 5 numbers"]
+fn sync_latency() {
+    let writes: usize = std::env::var("SYNC_LATENCY_WRITES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    let interval: u64 = std::env::var("SYNC_LATENCY_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+    let server = start_server();
+    let a = Machine::new();
+    let b = Machine::new();
+    let repo_a = checkout(&a);
+    let repo_b = checkout(&b);
+    a.json(&repo_a, &["remote", "attach", &server.url]);
+    b.json(&repo_b, &["remote", "attach", &server.url]);
+    let _da = spawn_daemon(&a, 3600);
+    let _db = spawn_daemon(&b, 3600);
+    let server_data = server._machine.data.path().to_path_buf();
+    let memories_b = repo_b.join(".engramdb").join("memories");
+
+    let add_hinted = |summary: &str| -> String {
+        let out = a
+            .cmd()
+            .env_remove("ENGRAMDB_IN_PROCESS")
+            .arg("--dir")
+            .arg(&repo_a)
+            .args([
+                "--format",
+                "json",
+                "add",
+                "-t",
+                "decision",
+                "-s",
+                summary,
+                "-c",
+                &format!("{summary}."),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["message"]
+            .as_str()
+            .and_then(|m| m.strip_prefix("Created memory "))
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let wait_for = |f: &dyn Fn() -> bool, limit: Duration| -> Option<Duration> {
+        let t = Instant::now();
+        while t.elapsed() < limit {
+            if f() {
+                return Some(t.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    };
+
+    // With a session start on B: B's pull timer is far away.
+
+    let mut at_start = Vec::new();
+    for i in 0..writes.min(20) {
+        let id = add_hinted(&format!("Session start probe {i}"));
+        wait_for(
+            &|| has_memory_file_under(&server_data, &id),
+            Duration::from_secs(30),
+        )
+        .expect("the server never got the write");
+        // The server writes the file before it numbers the op in its feed
+        // (applied before numbered): give the numbering time, or the pull
+        // can come between the two and find nothing.
+        std::thread::sleep(Duration::from_secs(1));
+        let t = Instant::now();
+        let mut hook = b.cmd();
+        hook.env_remove("ENGRAMDB_IN_PROCESS")
+            .arg("--dir")
+            .arg(&repo_b)
+            .args(["hook", "session-start"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = hook.spawn().unwrap();
+        {
+            use std::io::Write;
+            let input = serde_json::json!({
+                "session_id": format!("latency-{i}"),
+                "cwd": repo_b,
+                "hook_event_name": "SessionStart",
+            });
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+        }
+        assert!(child.wait().unwrap().success());
+        if wait_for(
+            &|| has_memory_file(&memories_b, &id),
+            Duration::from_secs(30),
+        )
+        .is_none()
+        {
+            let log = std::fs::read_to_string(b.home.path().join("daemon-3600.log"))
+                .unwrap_or_default()
+                + &std::fs::read_to_string(b.runtime.path().join("daemon.log")).unwrap_or_default();
+            let tail: Vec<&str> = log.lines().rev().take(40).collect();
+            panic!(
+                "B did not pull at session start (probe {i}); daemon log, newest first:\n{}",
+                tail.join("\n")
+            );
+        }
+        at_start.push(t.elapsed().as_secs_f64());
+    }
+
+    drop(_db);
+    // The killed daemon leaves its socket file: remove it, so the wait in
+    // `spawn_daemon` sees the new daemon bind.
+    let _ = std::fs::remove_file(b.runtime.path().join("d.sock"));
+    let _db = spawn_daemon(&b, interval);
+    // Its first full cycle runs at start; let it finish before measuring.
+    std::thread::sleep(Duration::from_secs(3));
+    let (mut push, mut visible) = (Vec::new(), Vec::new());
+    let mut seed = 7u64;
+    for i in 0..writes {
+        // A random phase against B's pull timer.
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        std::thread::sleep(Duration::from_millis((seed >> 33) % (interval * 1000)));
+        let t = Instant::now();
+        let id = add_hinted(&format!("Latency probe {i}"));
+        let limit = Duration::from_secs(interval * 3 + 30);
+        wait_for(&|| has_memory_file_under(&server_data, &id), limit)
+            .expect("the server never got the write");
+        push.push(t.elapsed().as_secs_f64());
+        wait_for(&|| has_memory_file(&memories_b, &id), limit).expect("B never got the write");
+        visible.push(t.elapsed().as_secs_f64());
+    }
+
+    println!(
+        "push p50/p95 {:.2}/{:.2} s; visible on B p50/p95 {:.2}/{:.2} s",
+        {
+            let mut v = push.clone();
+            v.sort_by(f64::total_cmp);
+            percentile_secs(&v, 0.5)
+        },
+        {
+            let mut v = push.clone();
+            v.sort_by(f64::total_cmp);
+            percentile_secs(&v, 0.95)
+        },
+        {
+            let mut v = visible.clone();
+            v.sort_by(f64::total_cmp);
+            percentile_secs(&v, 0.5)
+        },
+        {
+            let mut v = visible.clone();
+            v.sort_by(f64::total_cmp);
+            percentile_secs(&v, 0.95)
+        },
+    );
+
+    for v in [&mut push, &mut visible, &mut at_start] {
+        v.sort_by(f64::total_cmp);
+    }
+    let i = interval as f64;
+    let rows = [
+        ("push p50", percentile_secs(&push, 0.5), f64::INFINITY),
+        ("push p95", percentile_secs(&push, 0.95), 3.0),
+        (
+            "visible on B p50",
+            percentile_secs(&visible, 0.5),
+            i / 2.0 + 3.0,
+        ),
+        ("visible on B p95", percentile_secs(&visible, 0.95), i + 5.0),
+        (
+            "with session start p50",
+            percentile_secs(&at_start, 0.5),
+            3.0,
+        ),
+        (
+            "with session start p95",
+            percentile_secs(&at_start, 0.95),
+            f64::INFINITY,
+        ),
+    ];
+    println!("sync latency: {writes} writes, pull interval {interval} s");
+    let mut failed = Vec::new();
+    for (name, v, bound) in rows {
+        let ok = v <= bound;
+        println!(
+            "{name:<24} {v:>7.2} s   bound {}   {}",
+            if bound.is_finite() {
+                format!("≤ {bound:.1} s")
+            } else {
+                "-".into()
+            },
+            if bound.is_finite() {
+                if ok {
+                    "ok"
+                } else {
+                    "FAIL"
+                }
+            } else {
+                ""
+            }
+        );
+        if !ok {
+            failed.push(name);
+        }
+    }
+    assert!(failed.is_empty(), "over budget: {failed:?}");
+}
+
+/// The plan's hook budget with sync on (server plan §14, Phase 5): a
+/// SessionStart hook that finds no daemon starts one detached, and that
+/// costs ≤ 3 ms over the same hook with sync off. Both runs find no daemon
+/// and run the hook in their own process; the spawned daemon is stopped
+/// between runs, outside the timing.
+///
+/// Ignored (a timing budget, and slow in a debug build): run it in an
+/// optimized build:
+/// `cargo nextest run --cargo-profile eval -p engram-cli --test cli
+/// --run-ignored only -E 'test(session_start_spawn_cost)' --no-capture`.
+#[test]
+#[ignore = "a timing budget; run by hand for Phase 5 numbers"]
+fn session_start_spawn_cost() {
+    const RUNS: usize = 25;
+    let server = start_server();
+    let m = Machine::new();
+    let repo = checkout(&m);
+    m.json(&repo, &["remote", "attach", &server.url]);
+    let socket = m.runtime.path().join("d.sock");
+    // A daemon answers on the socket; a stopped one may leave the file.
+    let listening = || std::os::unix::net::UnixStream::connect(&socket).is_ok();
+    let hook = |sync_on: bool, i: usize| -> f64 {
+        let mut cmd = m.cmd();
+        cmd.env_remove("ENGRAMDB_IN_PROCESS")
+            .arg("--dir")
+            .arg(&repo)
+            .args(["hook", "session-start"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if !sync_on {
+            // An empty value clears `[remote] url`: sync is off.
+            cmd.env("ENGRAMDB_REMOTE_URL", "");
+        }
+        let input = serde_json::json!({
+            "session_id": format!("spawn-{sync_on}-{i}"),
+            "cwd": repo,
+            "hook_event_name": "SessionStart",
+        });
+        let t = Instant::now();
+        let mut child = cmd.spawn().unwrap();
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+        }
+        assert!(child.wait().unwrap().success());
+        t.elapsed().as_secs_f64() * 1e3
+    };
+    let (mut off, mut on) = (Vec::new(), Vec::new());
+    // Warm the binary and the store once.
+    hook(false, usize::MAX);
+    for i in 0..RUNS {
+        off.push(hook(false, i));
+        assert!(!listening(), "a hook with sync off started a daemon");
+        on.push(hook(true, i));
+        assert!(eventually(30, listening), "the hook did not start a daemon");
+        let out = m.cmd().args(["daemon", "stop"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(eventually(30, || !listening()), "the daemon did not stop");
+    }
+    off.sort_by(f64::total_cmp);
+    on.sort_by(f64::total_cmp);
+    let (p_off, p_on) = (percentile_secs(&off, 0.5), percentile_secs(&on, 0.5));
+    println!(
+        "session start, p50: {p_off:.1} ms sync off, {p_on:.1} ms sync on with a spawn \
+         (+{:.1} ms, budget +3 ms)",
+        p_on - p_off
+    );
+    assert!(p_on - p_off <= 3.0, "the spawn costs more than 3 ms");
+}
+
+/// Every memory file of a checkout, by name, with its bytes.
+fn memory_files(repo: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(repo.join(".engramdb").join("memories"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".md"))
+                .map(|e| {
+                    (
+                        e.file_name().to_string_lossy().into_owned(),
+                        std::fs::read(e.path()).unwrap(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The convergence soak (server plan §14, Phase 5): four devices make
+/// random creates, edits (often of the same memory on two devices between
+/// syncs) and deletes, and sync at random, so a device is often
+/// disconnected for many writes; at the end every device syncs until
+/// nothing moves, and every checkout holds byte-equal memory files and
+/// `sync verify` finds every store equal to the server's.
+///
+/// Declared: compaction folds only ops older than `[sync] keep_ops_days`
+/// (at least a day), so a run on the wall clock compacts nothing; the fold
+/// across compactions at every cut is the property tests' job
+/// (`compaction_at_any_cut_preserves_the_fold`,
+/// `every_device_converges_to_the_server_state`).
+///
+/// Ignored (it runs for minutes): `SYNC_SOAK_SECS` (default 120; the plan
+/// asks for 3600) sets its length. `cargo xtask sync-soak [secs]` runs it.
+#[test]
+#[ignore = "a soak; run by hand (cargo xtask sync-soak)"]
+fn sync_soak() {
+    let secs: u64 = std::env::var("SYNC_SOAK_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120);
+    let server = start_server();
+    let devices: Vec<(Machine, PathBuf)> = (0..4)
+        .map(|_| {
+            let m = Machine::new();
+            let repo = checkout(&m);
+            m.json(&repo, &["remote", "attach", &server.url]);
+            (m, repo)
+        })
+        .collect();
+    let mut seed = 0x5eed_u64;
+    let mut next = |n: u64| -> u64 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let ids_on = |repo: &Path| -> Vec<String> {
+        memory_files(repo)
+            .keys()
+            .map(|name| {
+                engramdb::storage::memory_file::extract_id_from_stem(name.trim_end_matches(".md"))
+                    .to_string()
+            })
+            .collect()
+    };
+    let (mut creates, mut edits, mut deletes, mut syncs) = (0, 0, 0, 0);
+    let t = Instant::now();
+    let mut step = 0u64;
+    while t.elapsed() < Duration::from_secs(secs) {
+        step += 1;
+        let (m, repo) = &devices[next(4) as usize];
+        match next(100) {
+            0..=34 => {
+                add(m, repo, &format!("Soak memory {step}"));
+                creates += 1;
+            }
+            35..=64 => {
+                let ids = ids_on(repo);
+                if !ids.is_empty() {
+                    let id = &ids[next(ids.len() as u64) as usize];
+                    m.run(
+                        repo,
+                        &["update", id, "-s", &format!("Edited at step {step}")],
+                    );
+                    edits += 1;
+                }
+            }
+            65..=74 => {
+                let ids = ids_on(repo);
+                if !ids.is_empty() {
+                    let id = &ids[next(ids.len() as u64) as usize];
+                    m.run(repo, &["delete", id, "-f"]);
+                    deletes += 1;
+                }
+            }
+            _ => {
+                m.json(repo, &["sync"]);
+                syncs += 1;
+            }
+        }
+    }
+    // Settle: sync every device until two rounds in a row move nothing.
+    let mut quiet = 0;
+    let mut rounds = 0;
+    while quiet < 2 {
+        rounds += 1;
+        assert!(rounds <= 20, "the devices never settled");
+        let mut moved = 0;
+        for (m, repo) in &devices {
+            let r = m.json(repo, &["sync"]);
+            moved += store_totals(&r, "pushed") + store_totals(&r, "pulled");
+        }
+        quiet = if moved == 0 { quiet + 1 } else { 0 };
+    }
+    let first = memory_files(&devices[0].1);
+    for (i, (m, repo)) in devices.iter().enumerate() {
+        let files = memory_files(repo);
+        assert_eq!(
+            files.keys().collect::<Vec<_>>(),
+            first.keys().collect::<Vec<_>>(),
+            "device {i} holds other memory files"
+        );
+        for (name, bytes) in &files {
+            assert!(
+                first[name] == *bytes,
+                "device {i}: {name} differs from device 0's\n{}\n---\n{}",
+                String::from_utf8_lossy(bytes),
+                String::from_utf8_lossy(&first[name])
+            );
+        }
+        let v = m.json(repo, &["sync", "verify"]);
+        assert!(
+            v["stores"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["same"] == serde_json::json!(true)),
+            "device {i}: {v}"
+        );
+    }
+    println!(
+        "sync soak: {secs} s, 4 devices, {creates} creates, {edits} edits, {deletes} deletes, \
+         {syncs} syncs; settled in {rounds} rounds; {} memories, byte-equal on every device",
+        first.len()
+    );
+}

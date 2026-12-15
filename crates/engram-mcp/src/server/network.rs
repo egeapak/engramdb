@@ -139,7 +139,16 @@ pub struct NetworkState {
     id_map: tokio::sync::Mutex<IdMap>,
     /// Held by the one rebuild of `id_map` in flight.
     id_map_build: tokio::sync::Mutex<()>,
+    /// Read-only store handles of the all-stores query, kept for
+    /// [`READ_STORE_TTL`] so back-to-back queries reuse their LanceDB
+    /// connections. Every LanceDB call still reopens its table (latest
+    /// version) and memory files are read from disk, so a cached handle
+    /// sees every write.
+    read_stores: std::sync::Mutex<HashMap<StoreKey, (MemoryStore, Instant)>>,
 }
+
+/// How long the all-stores query keeps a read-only store handle.
+const READ_STORE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl std::fmt::Debug for NetworkState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -253,7 +262,25 @@ impl NetworkState {
             fan_in_max_stores: fan_in_max_stores.max(1),
             id_map: tokio::sync::Mutex::new(IdMap::default()),
             id_map_build: tokio::sync::Mutex::new(()),
+            read_stores: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// `key` opened read-only, from [`Self::read_stores`] when fresh.
+    async fn read_store(&self, key: &StoreKey) -> engramdb::storage::Result<MemoryStore> {
+        {
+            let mut cache = self.read_stores.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|_, (_, at)| at.elapsed() < READ_STORE_TTL);
+            if let Some((store, _)) = cache.get(key) {
+                return Ok(store.clone());
+            }
+        }
+        let store = key.open(OpenMode::ReadOnly).await?;
+        self.read_stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), (store.clone(), Instant::now()));
+        Ok(store)
     }
 
     pub fn registry(&self) -> &Arc<dyn RegistryBackend> {
@@ -757,7 +784,22 @@ impl EngramDbServer {
             .ok_or_else(|| internal("an all-stores query needs the network server"))?;
         let (stores, skipped) = net.stores().await?;
         let once = EmbedOnce::default();
-        let engine = self.fan_in_engine(&StoreKey::Global, &once).await?;
+        let mut engine = self.fan_in_engine(&StoreKey::Global, &once).await?;
+        // Start the query's one embedding now, so it runs while the stores
+        // open and read their indexes instead of after (every store's vector
+        // search waits for it). The same `EmbedOnce` serves it to them.
+        let prefetch = match (query.query.as_deref(), engine.embedding_provider()) {
+            (Some(q), Some(p)) if !q.trim().is_empty() => {
+                let (p, q) = (Arc::clone(p), q.to_string());
+                Some(tokio::spawn(async move {
+                    let _ = p.embed(&q).await;
+                }))
+            }
+            _ => None,
+        };
+        // Stopped when the query ends, on every path.
+        let _prefetch =
+            ops::query::AbortOnDrop(prefetch.iter().map(|h| h.abort_handle()).collect());
         let extras: Vec<StoreKey> = stores
             .into_iter()
             .filter(|k| *k != StoreKey::Global)
@@ -767,6 +809,19 @@ impl EngramDbServer {
         spec_of_store.insert(store_id(&StoreKey::Global), StoreKey::Global.spec());
 
         let equalize = equalization_needed(engine.config(), &extras).await;
+        // One rerank of the merged answer, not one per store: every extra
+        // store's reranker is taken off below, and the global engine's (the
+        // models are shared, so it is the same one) reranks the union once.
+        // Equalization reranks the whole union itself, with the global
+        // engine's reranker, on top of each store's own rerank (as before
+        // the rerank-once change), so with it every store keeps its reranker:
+        // taking only the extras' would blend the global hits twice and the
+        // others once.
+        let reranker = if equalize {
+            None
+        } else {
+            engine.take_reranker()
+        };
         let viewer: HashSet<String> = HashSet::from([ops::query::ALL_VIEWERS.to_string()]);
         // In registry order (`buffered` keeps it), so ties and duplicates
         // fold the same way on every call. Built here, not in the closure:
@@ -786,7 +841,12 @@ impl EngramDbServer {
         let mut engines: Vec<(String, RetrievalEngine)> = Vec::with_capacity(built.len());
         for (label, result) in built {
             match result {
-                Ok(e) => engines.push((label, e)),
+                Ok(mut e) => {
+                    if !equalize {
+                        e.take_reranker();
+                    }
+                    engines.push((label, e));
+                }
                 Err(e) => {
                     tracing::warn!(store = %label, "fan-in: store not opened: {e}");
                     unopened.push(label);
@@ -794,11 +854,12 @@ impl EngramDbServer {
             }
         }
         let searched = engines.len() + 1;
-        let outcome = ops::query_memories_with_extra_stores(
+        let outcome = ops::query_memories_with_extra_stores_reranked_once(
             &engine,
             query,
             &viewer,
             equalize,
+            reranker,
             || async move { engines },
         )
         .await
@@ -847,10 +908,11 @@ impl EngramDbServer {
         } else {
             OpenMode::ReadOnly
         };
-        let store = key
-            .open(mode)
-            .await
-            .map_err(|e| error_response(ErrorCode::StoreNotInitialized, &e.to_string()))?;
+        let store = match (mode, self.network.as_ref()) {
+            (OpenMode::ReadOnly, Some(net)) => net.read_store(key).await,
+            _ => key.open(mode).await,
+        }
+        .map_err(|e| error_response(ErrorCode::StoreNotInitialized, &e.to_string()))?;
         let config_path =
             engramdb::storage::paths::project_dir(&store.project_dir).join("config.toml");
         let config = load_config_or_default(&config_path).await;

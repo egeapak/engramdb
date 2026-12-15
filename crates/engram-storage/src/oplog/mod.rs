@@ -522,7 +522,7 @@ impl OpLog {
     /// falls back to the largest HLC in the log.
     fn load_clock_locked(&self) -> Result<HlcClock> {
         let path = self.dir.join("hlc");
-        let saved = state_file::read_state_file(&path)?.and_then(|t| t.trim().parse::<Hlc>().ok());
+        let saved = state_file::read_state_file(&path)?.and_then(|t| parse_clock_line(&t));
         let last = match saved {
             Some(h) => Some(h),
             None => self.max_hlc_in_log()?,
@@ -542,8 +542,19 @@ impl OpLog {
         Ok(max)
     }
 
+    /// Saved in place (one small write and a `sync_data`, no rename): it
+    /// runs on every append. The reading is written twice on the line, so a
+    /// torn write (old bytes after new ones) reads as two different
+    /// readings, which [`parse_clock_line`] treats as no clock, and
+    /// [`Self::load_clock_locked`] then takes the newest HLC in the log. A
+    /// tear inside one copy would otherwise parse as a valid reading behind
+    /// both the old and the new one.
     fn save_clock_locked(&self, clock: &HlcClock) -> Result<()> {
-        state_file::write_state_file(&self.dir.join("hlc"), &format!("{}\n", clock.last()))
+        // Padded to one width, so a shorter reading never leaves the tail
+        // of a longer one behind.
+        let last = clock.last();
+        let line = format!("{:<127}\n", format!("{last} {last}"));
+        state_file::overwrite_state_bytes_durable(&self.dir.join("hlc"), line.as_bytes())
     }
 
     /// The last HLC issued or observed (for `doctor` and tests).
@@ -1663,4 +1674,15 @@ fn remove_file(path: &Path) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// The clock file's reading: the two copies [`OpLog::save_clock_locked`]
+/// writes, which must agree. Anything else is no clock: a torn write, and
+/// a one-reading file from an older binary too. The clock then starts at
+/// the newest HLC in the log, the same rule as for a new log.
+pub(crate) fn parse_clock_line(text: &str) -> Option<Hlc> {
+    let mut parts = text.split_whitespace();
+    let first = parts.next()?.parse::<Hlc>().ok()?;
+    let second = parts.next()?.parse::<Hlc>().ok()?;
+    (parts.next().is_none() && first == second).then_some(first)
 }

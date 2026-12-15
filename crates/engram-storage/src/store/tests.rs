@@ -896,7 +896,7 @@ async fn schema_migration_to_0_5_0_backfills_keyword_stems() {
         .as_ref()
         .expect("migration must populate keyword_stems");
     assert_eq!(
-        *stored,
+        **stored,
         engram_types::KeywordStems::compute(&mem.summary, &mem.tags, &mem.content),
         "stored stems must be identical to freshly computed ones"
     );
@@ -1662,7 +1662,7 @@ async fn migration_from_0_4_0_backfills_keyword_stems() {
     let entries = store.lance_index.list_for_filtering().await.unwrap();
     let row = entries.iter().find(|e| e.id == "mig4r-stems").unwrap();
     assert_eq!(
-        row.keyword_stems.as_ref().expect("stems backfilled"),
+        row.keyword_stems.as_deref().expect("stems backfilled"),
         &engram_types::KeywordStems::compute(&mem.summary, &mem.tags, &mem.content)
     );
 }
@@ -5759,4 +5759,61 @@ async fn init_creates_a_missing_hosted_directory_under_its_hosted_id() {
     let store = MemoryStore::init(&dir, &reg).await.unwrap();
     assert_eq!(store.project_id, id);
     assert_eq!(MemoryStore::open(&dir).await.unwrap().project_id, id);
+}
+
+/// A batch's directory listing answers exactly what listing the directory
+/// again would, before and after the files it reports.
+#[tokio::test]
+async fn a_listing_finds_what_a_fresh_listing_finds() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("memories");
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+    let uuid_a = "0190f5c2-7d1a-7c3e-9a4b-1f2e3d4c5b6a";
+    let uuid_b = "0190f5c2-7d1a-7c3e-9a4b-1f2e3d4c5b6b";
+    for name in [
+        format!("title-one_{uuid_a}.md"),
+        format!("old-title_{uuid_a}.md"),
+        format!("other_{uuid_b}.md"),
+        format!("{uuid_b}.bak"),
+        "abc.md".to_string(),
+        "abcd.md".to_string(),
+        "notes.txt".to_string(),
+    ] {
+        tokio::fs::write(dir.join(name), "x").await.unwrap();
+    }
+    let queries = [uuid_a, uuid_b, "0190f5c2", "abc", "abcd", "ab", "zzz"];
+    async fn same(listings: &mut Listings, dir: &Path, id: &str) {
+        let fresh = find_memory_files(dir, id).await;
+        let listed = listings.find(dir, id).await;
+        match (fresh, listed) {
+            (Ok(mut a), Ok(mut b)) => {
+                a.sort();
+                b.sort();
+                assert_eq!(a, b, "{id}");
+            }
+            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{id}"),
+            (a, b) => panic!("{id}: {a:?} vs {b:?}"),
+        }
+    }
+    let mut listings = Listings::default();
+    for id in queries {
+        same(&mut listings, &dir, id).await;
+    }
+    // Report a removal and a write, then compare again.
+    let gone = dir.join(format!("old-title_{uuid_a}.md"));
+    tokio::fs::remove_file(&gone).await.unwrap();
+    listings.removed(&gone);
+    let new = dir.join("abcde.md");
+    tokio::fs::write(&new, "x").await.unwrap();
+    listings.wrote(&new);
+    listings.wrote(&new);
+    for id in queries.into_iter().chain(["abcde"]) {
+        same(&mut listings, &dir, id).await;
+    }
+    // A directory that does not exist lists as empty.
+    assert!(listings
+        .find(&tmp.path().join("absent"), uuid_a)
+        .await
+        .unwrap()
+        .is_empty());
 }

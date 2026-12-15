@@ -187,6 +187,7 @@ impl MemoryStore {
         let mut digests: HashMap<String, crate::digest::FileDigest> = HashMap::new();
         let shared_dir = self.get_memories_dir(&Visibility::Shared)?;
         let sync = self.sync.clone();
+        let mut listings = super::Listings::default();
         for a in applied {
             let baseline = match &sync {
                 Some(sync) => sync.baseline(&a.id)?,
@@ -239,12 +240,14 @@ impl MemoryStore {
                     // Whichever directory holds the file now is the "old"
                     // one, so a visibility change moves it without the
                     // "second copy" warning.
-                    let old = if find_memory_files(&shared_dir, &a.id).await?.is_empty() {
+                    let old = if listings.find(&shared_dir, &a.id).await?.is_empty() {
                         Visibility::Personal
                     } else {
                         Visibility::Shared
                     };
-                    let digest = self.write_updated_file_locked(&a.id, &memory, old).await?;
+                    let digest = self
+                        .write_updated_file_listed(&a.id, &memory, old, Some(&mut listings))
+                        .await?;
                     digests.insert(a.id.clone(), digest);
                     out.written.push(memory);
                 }
@@ -252,7 +255,7 @@ impl MemoryStore {
                     // A deletion of a memory with no file here (created and
                     // deleted before this store saw it, or removed by hand)
                     // still clears its index rows.
-                    match self.delete_files_in_both_dirs(&a.id).await {
+                    match self.delete_files_listed(&a.id, Some(&mut listings)).await {
                         Ok(()) | Err(StorageError::NotFound(_)) => {}
                         Err(e) => return Err(e),
                     }

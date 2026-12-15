@@ -34,6 +34,7 @@ use engram_types::GlobalConfig;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use super::client::{CallError, RemoteClient};
 
@@ -125,6 +126,43 @@ pub struct DeviceSync {
 /// Stores this process already scanned in full (process-wide: the daemon's
 /// loop builds a `DeviceSync` per cycle).
 static FULL_SCANNED: Mutex<Option<HashSet<StoreKey>>> = Mutex::new(None);
+
+/// When this process last compacted each store's log (process-wide, like
+/// [`FULL_SCANNED`]).
+static LAST_COMPACTED: Mutex<Option<std::collections::HashMap<StoreKey, Instant>>> =
+    Mutex::new(None);
+
+/// How often a device compacts a store's log. Compaction folds only
+/// segments older than `[sync] keep_ops_days`, so an hour is plenty; a pass
+/// with nothing old reads only the segment list.
+const COMPACT_EVERY: Duration = Duration::from_secs(3600);
+
+/// Compact the store's log once per [`COMPACT_EVERY`] in this process, after
+/// a cycle of the store succeeded (the caller holds the store's sync lock).
+/// The device's log keeps its unsent ops through compaction
+/// (`keep_unacked_local`). A failure is logged: the log only grows.
+async fn compact_when_due(key: &StoreKey, log: &OpLog) {
+    {
+        let mut last = LAST_COMPACTED.lock().unwrap_or_else(|e| e.into_inner());
+        let last = last.get_or_insert_with(Default::default);
+        if last.get(key).is_some_and(|t| t.elapsed() < COMPACT_EVERY) {
+            return;
+        }
+        last.insert(key.clone(), Instant::now());
+    }
+    let l = log.clone();
+    match tokio::task::spawn_blocking(move || l.compact()).await {
+        Ok(Ok(r)) if r.folded_ops > 0 || r.dropped_telemetry_segments > 0 => tracing::info!(
+            "sync: compacted {key}: {} ops folded, {} unsent carried, {} telemetry segments dropped",
+            r.folded_ops,
+            r.carried_unacked,
+            r.dropped_telemetry_segments
+        ),
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::warn!("sync: compacting {key} failed: {e}"),
+        Err(e) => tracing::warn!("sync: compacting {key} failed: {e}"),
+    }
+}
 
 /// Make the next scan of every store a full one (sync was turned back on
 /// in a long-lived process).
@@ -279,6 +317,7 @@ impl DeviceSync {
             // `head` was read before the push; after a push the server's head
             // moved by our own ops, so pull them back to keep the cursor current.
             log.update_cursors(|c| c.last_pull_ms = Some(now_ms()))?;
+            compact_when_due(key, &log).await;
             return Ok(());
         }
         loop {
@@ -333,6 +372,7 @@ impl DeviceSync {
                 break;
             }
         }
+        compact_when_due(key, &log).await;
         Ok(())
     }
 
