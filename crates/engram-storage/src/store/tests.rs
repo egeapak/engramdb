@@ -5768,20 +5768,20 @@ async fn a_listing_finds_what_a_fresh_listing_finds() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path().join("memories");
     tokio::fs::create_dir_all(&dir).await.unwrap();
-    let uuid_a = "0190f5c2-7d1a-7c3e-9a4b-1f2e3d4c5b6a";
-    let uuid_b = "0190f5c2-7d1a-7c3e-9a4b-1f2e3d4c5b6b";
+    let name_a = "0190f5c2-7d1a-7c3e-9a4b-1f2e3d4c5b6a";
+    let name_b = "0190f5c2-7d1a-7c3e-9a4b-1f2e3d4c5b6b";
     for name in [
-        format!("title-one_{uuid_a}.md"),
-        format!("old-title_{uuid_a}.md"),
-        format!("other_{uuid_b}.md"),
-        format!("{uuid_b}.bak"),
+        format!("title-one_{name_a}.md"),
+        format!("old-title_{name_a}.md"),
+        format!("other_{name_b}.md"),
+        format!("{name_b}.bak"),
         "abc.md".to_string(),
         "abcd.md".to_string(),
         "notes.txt".to_string(),
     ] {
         tokio::fs::write(dir.join(name), "x").await.unwrap();
     }
-    let queries = [uuid_a, uuid_b, "0190f5c2", "abc", "abcd", "ab", "zzz"];
+    let queries = [name_a, name_b, "0190f5c2", "abc", "abcd", "ab", "zzz"];
     async fn same(listings: &mut Listings, dir: &Path, id: &str) {
         let fresh = find_memory_files(dir, id).await;
         let listed = listings.find(dir, id).await;
@@ -5800,7 +5800,7 @@ async fn a_listing_finds_what_a_fresh_listing_finds() {
         same(&mut listings, &dir, id).await;
     }
     // Report a removal and a write, then compare again.
-    let gone = dir.join(format!("old-title_{uuid_a}.md"));
+    let gone = dir.join(format!("old-title_{name_a}.md"));
     tokio::fs::remove_file(&gone).await.unwrap();
     listings.removed(&gone);
     let new = dir.join("abcde.md");
@@ -5812,7 +5812,7 @@ async fn a_listing_finds_what_a_fresh_listing_finds() {
     }
     // A directory that does not exist lists as empty.
     assert!(listings
-        .find(&tmp.path().join("absent"), uuid_a)
+        .find(&tmp.path().join("absent"), name_a)
         .await
         .unwrap()
         .is_empty());
