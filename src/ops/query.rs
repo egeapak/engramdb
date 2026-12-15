@@ -462,6 +462,59 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Vec<(String, RetrievalEngine)>>,
 {
+    fan_in(
+        engine,
+        query,
+        viewer_ids,
+        equalize_cross_store_scores,
+        None,
+        extra_engines,
+    )
+    .await
+}
+
+/// [`query_memories_with_extra_stores`] for a query over many stores (the
+/// network server's all-stores query): no engine reranks its own store, and
+/// `reranker` reranks once, the top `rerank.top_n` of the merged answer
+/// (with `engine`'s `[rerank]` settings), before the cut to `max_results`.
+/// One cross-encoder pass instead of one per store; the stores' own
+/// `[rerank]` settings are not read. The callers take each engine's
+/// reranker off ([`RetrievalEngine::take_reranker`]) before calling.
+pub async fn query_memories_with_extra_stores_reranked_once<F, Fut>(
+    engine: &RetrievalEngine,
+    query: &RetrievalQuery,
+    viewer_ids: &HashSet<String>,
+    equalize_cross_store_scores: bool,
+    reranker: Option<std::sync::Arc<dyn crate::retrieval::reranker::Reranker>>,
+    extra_engines: F,
+) -> Result<ExtraStoresResult>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Vec<(String, RetrievalEngine)>>,
+{
+    fan_in(
+        engine,
+        query,
+        viewer_ids,
+        equalize_cross_store_scores,
+        reranker,
+        extra_engines,
+    )
+    .await
+}
+
+async fn fan_in<F, Fut>(
+    engine: &RetrievalEngine,
+    query: &RetrievalQuery,
+    viewer_ids: &HashSet<String>,
+    equalize_cross_store_scores: bool,
+    rerank_once: Option<std::sync::Arc<dyn crate::retrieval::reranker::Reranker>>,
+    extra_engines: F,
+) -> Result<ExtraStoresResult>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Vec<(String, RetrievalEngine)>>,
+{
     let mut query = query.clone();
     let skip = query.skip_load.take();
     let mut out = extra_stores_unskipped(
@@ -469,6 +522,7 @@ where
         &query,
         viewer_ids,
         equalize_cross_store_scores,
+        rerank_once,
         extra_engines,
     )
     .await?;
@@ -485,6 +539,7 @@ async fn extra_stores_unskipped<F, Fut>(
     query: &RetrievalQuery,
     viewer_ids: &HashSet<String>,
     equalize_cross_store_scores: bool,
+    rerank_once: Option<std::sync::Arc<dyn crate::retrieval::reranker::Reranker>>,
     extra_engines: F,
 ) -> Result<ExtraStoresResult>
 where
@@ -510,10 +565,16 @@ where
     // them; the final cut to `max` happens afterward. Bounded, never below
     // `max`. (The ideal fix is an index-level `audience` predicate pushed into
     // the store query — the LanceDB column exists — tracked as a follow-up.)
-    let extra_pool = max
-        .saturating_mul(FANIN_OVERFETCH_FACTOR)
-        .min(FANIN_OVERFETCH_CAP)
-        .max(max);
+    // A viewer who sees every audience (the network server's one user)
+    // loses nothing to the audience filter, so with no equalization the
+    // deeper pool would only load and score files the cut drops.
+    let extra_pool = if viewer_ids.contains(ALL_VIEWERS) && !equalize_cross_store_scores {
+        max
+    } else {
+        max.saturating_mul(FANIN_OVERFETCH_FACTOR)
+            .min(FANIN_OVERFETCH_CAP)
+            .max(max)
+    };
 
     // The primary (own project) store is never audience-filtered, so it only
     // needs the deeper pool when equalizing (to let the cross-encoder lift a
@@ -558,17 +619,44 @@ where
     // query immutably, so they poll together without contention.
     // Each store over-fetches past `max`, but only its first `max` hits can
     // survive the merge, so only they spend the expansion budget.
-    let extra_results = futures_util::future::join_all(
-        extras
-            .iter()
-            .map(|(_, e)| e.query_expanding_from(&extra_query, Some(max))),
-    )
-    .await;
+    // Each store on its own task, so the scoring and parsing of the stores
+    // run on every worker thread, not interleaved on this one. The engines
+    // come back with their results; a panicked task is an unreadable store.
+    let extra_query = std::sync::Arc::new(extra_query);
+    let handles: Vec<_> = extras
+        .into_iter()
+        .map(|(label, e)| {
+            let q = std::sync::Arc::clone(&extra_query);
+            let task = tokio::spawn(async move {
+                let r = e.query_expanding_from(&q, Some(max)).await;
+                (e, r)
+            });
+            (label, task)
+        })
+        .collect();
+    // Dropped with this future (a client that went away): the store
+    // queries stop with it instead of running on detached.
+    let _abort = AbortOnDrop(handles.iter().map(|(_, t)| t.abort_handle()).collect());
+    let mut extras = Vec::with_capacity(handles.len());
+    let mut extra_results = Vec::with_capacity(handles.len());
+    let mut panicked = Vec::new();
+    for (label, task) in handles {
+        match task.await {
+            Ok((e, r)) => {
+                extras.push((label, e));
+                extra_results.push(r);
+            }
+            Err(e) => {
+                tracing::warn!(store = %label, error = %e, "shared store query task failed");
+                panicked.push(label);
+            }
+        }
+    }
     // Fold in original order so dedup/tie-breaking is independent of completion
     // order. Audience-filter BEFORE truncation, then merge to `extra_pool` so
     // the deeper visible set survives into the (optional) rerank and the final
     // cut to `max`.
-    let mut unreadable = Vec::new();
+    let mut unreadable = panicked;
     let mut owners: std::collections::HashMap<String, crate::ops::usage::StoreRef> =
         std::collections::HashMap::new();
     for ((label, extra_engine), extra_result) in extras.iter().zip(extra_results) {
@@ -683,6 +771,26 @@ where
     // hits to `max` (and the neighbours were re-attached to the survivors);
     // otherwise trim back to the caller's `max` here.
     if !equalized {
+        if let (Some(reranker), Some(q)) = (
+            rerank_once.as_ref(),
+            query
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty()),
+        ) {
+            // Neighbours stay out of the pass, as in equalization, and
+            // are re-attached under their hits' new scores.
+            let (mut direct, expansions): (Vec<ScoredMemory>, Vec<ScoredMemory>) =
+                std::mem::take(&mut result.memories)
+                    .into_iter()
+                    .partition(|sm| sm.score_breakdown.via.is_none());
+            if let Err(e) = engine.rerank_top_n(reranker, q, &mut direct).await {
+                tracing::warn!(error = %e, "all-stores rerank failed; keeping the merged scores");
+            }
+            result.memories = direct;
+            reattach_expansions(&mut result.memories, expansions);
+        }
         truncate_keeping_expansions(&mut result.memories, max);
     }
     // Every store's engine added up to `expand_links` neighbours of its own;
@@ -703,6 +811,17 @@ where
         unreadable,
         owners,
     })
+}
+
+/// Aborts its tasks when dropped. Aborting a finished task does nothing.
+pub struct AbortOnDrop(pub Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1530,6 +1649,114 @@ mod tests {
             outcome.result.memories.len() <= 3,
             "final result must be truncated to max"
         );
+    }
+
+    /// The all-stores form reranks once, over the merged answer, with the
+    /// reranker it was handed: the stores' engines rerank nothing.
+    #[tokio::test]
+    async fn reranked_once_reranks_the_merged_answer_once() {
+        use crate::retrieval::engine::{RetrievalEngine, RetrievalMode, RetrievalQuery};
+        use crate::retrieval::reranker::{RerankScore, Reranker};
+        use crate::storage::{InMemoryRegistry, MemoryStore};
+        use crate::types::{EngramConfig, Memory, MemoryType, Provenance};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tempfile::TempDir;
+
+        struct CountingReranker(AtomicUsize);
+        #[async_trait::async_trait]
+        impl Reranker for CountingReranker {
+            async fn rerank(&self, _q: &str, docs: &[String]) -> anyhow::Result<Vec<RerankScore>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(docs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, d)| RerankScore {
+                        index,
+                        score: if d.contains("LIFTME") { 12.0 } else { -12.0 },
+                    })
+                    .collect())
+            }
+        }
+
+        let proj_dir = TempDir::new().unwrap();
+        let proj_store = MemoryStore::init(proj_dir.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        let mut own = Memory::new(
+            MemoryType::Convention,
+            "widget primary",
+            "widget content",
+            Provenance::human(),
+        );
+        own.criticality = 0.9;
+        proj_store.create(&own).await.unwrap();
+
+        let gid = crate::storage::paths::compute_group_id("rerank-once-test");
+        let group = MemoryStore::init_group(&gid).await.unwrap();
+        for i in 0..3 {
+            let mut m = Memory::new(
+                MemoryType::Convention,
+                format!("widget filler {i}"),
+                "widget content",
+                Provenance::human(),
+            );
+            m.criticality = 0.9;
+            group.create(&m).await.unwrap();
+        }
+        let mut marked = Memory::new(
+            MemoryType::Convention,
+            "widget LIFTME marked",
+            "widget content",
+            Provenance::human(),
+        );
+        marked.criticality = 0.05;
+        group.create(&marked).await.unwrap();
+        drop(group);
+
+        let mut config = EngramConfig::default();
+        config.retrieval.relevance_threshold = 0.0;
+        config.rerank.enabled = true;
+        config.rerank.weight = 1.0;
+        let reranker = Arc::new(CountingReranker(AtomicUsize::new(0)));
+        let proj_engine = RetrievalEngine::new(proj_store, config.clone());
+        let query = RetrievalQuery {
+            mode: RetrievalMode::Filter,
+            query: Some("widget".to_string()),
+            max_results: Some(5),
+            ..Default::default()
+        };
+        let viewer: HashSet<String> = [ALL_VIEWERS.to_string()].into_iter().collect();
+        let cfg = config.clone();
+        let gid_c = gid.clone();
+        let outcome = query_memories_with_extra_stores_reranked_once(
+            &proj_engine,
+            &query,
+            &viewer,
+            false,
+            Some(reranker.clone() as Arc<dyn Reranker>),
+            || async move {
+                vec![(
+                    gid_c.clone(),
+                    RetrievalEngine::new(MemoryStore::open_group(&gid_c).await.unwrap(), cfg),
+                )]
+            },
+        )
+        .await
+        .unwrap();
+
+        let summaries: Vec<String> = outcome
+            .result
+            .memories
+            .iter()
+            .map(|m| m.memory.summary.clone())
+            .collect();
+        assert_eq!(reranker.0.load(Ordering::SeqCst), 1, "{summaries:?}");
+        assert!(
+            summaries.first().is_some_and(|s| s.contains("LIFTME")),
+            "the merged rerank must lift the marked memory: {summaries:?}"
+        );
+        assert_eq!(summaries.len(), 5, "{summaries:?}");
     }
 
     // Regression (data-integrity review): an audience-VISIBLE memory ranked

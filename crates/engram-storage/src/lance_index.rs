@@ -224,7 +224,10 @@ pub struct IndexForFiltering {
     /// the column or the value failed to parse, in which case the caller
     /// recomputes from the loaded memory — correctness never depends on the
     /// cache being present.
-    pub keyword_stems: Option<KeywordStems>,
+    ///
+    /// Shared, so a row cloned out of [`crate::row_cache`] does not copy the
+    /// stems map.
+    pub keyword_stems: Option<Arc<KeywordStems>>,
 }
 
 /// One row of [`LanceIndex::list_watched`].
@@ -1365,6 +1368,68 @@ impl LanceIndex {
             entries.extend(batch_to_for_filtering(&batch)?);
         }
         Ok(entries)
+    }
+
+    /// The inode of the memories table's directory on a local path (unix),
+    /// `None` elsewhere or when it cannot be read: then the row cache is not
+    /// used.
+    fn table_dir_identity(&self) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let dir = std::path::Path::new(self.connection.uri())
+                .join(format!("{}.lance", self.table_name));
+            std::fs::metadata(dir).ok().map(|m| m.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    /// Every row, full projection, from [`crate::row_cache`] when it is on:
+    /// `None` when the cache is off.
+    ///
+    /// The rows are those of the table's current version: the version is
+    /// read first and the rows are scanned after it, so a cached entry never
+    /// holds rows older than its key. No predicate is pushed down, so the
+    /// caller applies its filters in Rust (the engine's Rust filters are
+    /// already the authority; a pushdown only narrows the scan).
+    pub async fn list_for_filtering_cached(&self) -> Result<Option<Vec<IndexForFiltering>>> {
+        if !crate::row_cache::enabled() {
+            return Ok(None);
+        }
+        let table = self.open_table().await?;
+        let version = table
+            .version()
+            .await
+            .context("Failed to read the LanceDB memories table version")?;
+        // The table directory's inode names the dataset: a store deleted and
+        // created again at the same path starts its versions at 1 again, so
+        // the version alone could match the deleted table's cached rows.
+        let Some(identity) = self.table_dir_identity() else {
+            return Ok(None);
+        };
+        let key = format!("{}#{}#{identity}", self.connection.uri(), self.table_name);
+        if let Some(rows) = crate::row_cache::get(&key, version) {
+            return Ok(Some(rows.as_ref().clone()));
+        }
+        let mut stream = table
+            .query()
+            .select(crate::lance_index::project_columns(
+                Self::filtering_columns(FilterProjection::Full),
+            ))
+            .execute()
+            .await
+            .context("Failed to query LanceDB table for filtering entries")?;
+        let mut entries = Vec::new();
+        while let Some(batch_result) = stream.next().await {
+            let batch = batch_result.context("Failed to read batch")?;
+            entries.extend(batch_to_for_filtering(&batch)?);
+        }
+        let rows = Arc::new(entries);
+        crate::row_cache::put(&key, version, Arc::clone(&rows));
+        Ok(Some(Arc::unwrap_or_clone(rows)))
     }
 
     /// Every row that watches at least one path: `(id, watch_paths,
@@ -3435,7 +3500,7 @@ fn batch_to_for_filtering(batch: &RecordBatch) -> Result<Vec<IndexForFiltering>>
                 if col.is_null(i) {
                     None
                 } else {
-                    serde_json::from_str(col.value(i)).ok()
+                    serde_json::from_str(col.value(i)).ok().map(Arc::new)
                 }
             }),
         });
@@ -3656,6 +3721,55 @@ mod tests {
             out
         };
         assert_eq!(without_stems(full), without_stems(lean));
+    }
+
+    /// The row cache returns what a fresh full scan returns, and a write
+    /// (a new table version) is seen by the next read.
+    #[tokio::test]
+    async fn the_row_cache_follows_the_table_version() {
+        let temp_dir = TempDir::new().unwrap();
+        let lance = LanceIndex::new(temp_dir.path(), 384).await.unwrap();
+        let debug = |rows: Vec<IndexForFiltering>| -> Vec<String> {
+            // `KeywordStems::content` is a hash map: its Debug order varies.
+            let mut out: Vec<String> = rows
+                .into_iter()
+                .map(|mut e| {
+                    let stems = e.keyword_stems.take().map(|s| {
+                        let content: std::collections::BTreeMap<_, _> = s.content.iter().collect();
+                        format!("{:?} {:?} {content:?} {}", s.summary, s.tags, s.content_len)
+                    });
+                    format!("{e:?} {stems:?}")
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        assert!(lance.list_for_filtering_cached().await.unwrap().is_none());
+        crate::row_cache::set_enabled(true);
+        for n in 0..3 {
+            lance
+                .upsert(&create_test_entry(&format!("c-{n}")))
+                .await
+                .unwrap();
+        }
+        let scan = || async {
+            lance
+                .list_for_filtering_where_projected(None, FilterProjection::Full)
+                .await
+                .unwrap()
+        };
+        let first = lance.list_for_filtering_cached().await.unwrap().unwrap();
+        let again = lance.list_for_filtering_cached().await.unwrap().unwrap();
+        assert_eq!(debug(first), debug(scan().await));
+        assert_eq!(debug(again), debug(scan().await));
+        lance.upsert(&create_test_entry("c-new")).await.unwrap();
+        let after = lance.list_for_filtering_cached().await.unwrap().unwrap();
+        assert_eq!(after.len(), 4);
+        assert_eq!(debug(after), debug(scan().await));
+        lance.delete("c-0").await.unwrap();
+        let deleted = lance.list_for_filtering_cached().await.unwrap().unwrap();
+        assert_eq!(debug(deleted), debug(scan().await));
+        crate::row_cache::set_enabled(false);
     }
 
     #[tokio::test]

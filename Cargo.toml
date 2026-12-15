@@ -146,6 +146,8 @@ rand = "0.10"
 # re-exported model/ops/scoring APIs.
 criterion.workspace = true
 toml.workspace = true
+# Reads the op log's compressed segments in benches/sync_budgets.rs.
+zstd = "0.14"
 
 
 [[bench]]
@@ -202,6 +204,13 @@ harness = false
 # cycles. Not Criterion; prints a table. `-- --check` exits 1 on a failed bound.
 [[bench]]
 name = "memory_footprint"
+harness = false
+
+# Sync budgets (server plan Phase 5): write overhead, op-log size and
+# compression, apply throughput, re-bootstrap. Not Criterion; prints a
+# table. `-- --check` exits 1 on a failed bound, `-- --large` adds 10,000.
+[[bench]]
+name = "sync_budgets"
 harness = false
 
 # Dev/test disk diet: full debug info across the ~400-crate dependency tree

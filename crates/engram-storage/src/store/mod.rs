@@ -30,7 +30,7 @@ use crate::staleness::StalenessFindings;
 use chrono::{DateTime, Utc};
 use engram_types::config::{IndexConfig, StalenessCheck};
 use engram_types::{Memory, MemoryType, MemoryUpdate, Visibility};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tokio::fs as async_fs;
 
@@ -215,11 +215,29 @@ impl MemoryStore {
     /// brought the deleted memory back. `NotFound` only when neither
     /// directory had one; a real I/O error propagates as-is.
     pub(super) async fn delete_files_in_both_dirs(&self, id: &str) -> Result<()> {
+        self.delete_files_listed(id, None).await
+    }
+
+    /// [`Self::delete_files_in_both_dirs`], through `listings` when the
+    /// caller writes a batch.
+    pub(super) async fn delete_files_listed(
+        &self,
+        id: &str,
+        mut listings: Option<&mut Listings>,
+    ) -> Result<()> {
         let shared = self
-            .delete_file_from_dir(id, &paths::memories_dir(&self.project_dir))
+            .delete_file_from_dir(
+                id,
+                &paths::memories_dir(&self.project_dir),
+                listings.as_deref_mut(),
+            )
             .await;
         let personal = self
-            .delete_file_from_dir(id, &paths::personal_memories_dir(&self.project_id)?)
+            .delete_file_from_dir(
+                id,
+                &paths::personal_memories_dir(&self.project_id)?,
+                listings,
+            )
             .await;
         match (shared, personal) {
             (Err(StorageError::NotFound(_)), Err(e @ StorageError::NotFound(_))) => Err(e),
@@ -231,8 +249,16 @@ impl MemoryStore {
         }
     }
 
-    async fn delete_file_from_dir(&self, id: &str, dir: &Path) -> Result<()> {
-        let matches = find_memory_files(dir, id).await?;
+    async fn delete_file_from_dir(
+        &self,
+        id: &str,
+        dir: &Path,
+        mut listings: Option<&mut Listings>,
+    ) -> Result<()> {
+        let matches = match listings.as_deref_mut() {
+            Some(l) => l.find(dir, id).await?,
+            None => find_memory_files(dir, id).await?,
+        };
 
         if matches.is_empty() {
             return Err(StorageError::NotFound(id.to_string()));
@@ -242,6 +268,9 @@ impl MemoryStore {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
+            }
+            if let Some(l) = listings.as_deref_mut() {
+                l.removed(path);
             }
         }
         Ok(())
@@ -740,6 +769,93 @@ pub async fn atomic_write(path: &Path, content: &str) -> Result<()> {
             "atomic_write task failed: {e}"
         )))
     })?
+}
+
+/// The memory files of directories listed once, for a batch that writes many
+/// memories under one lock (the sync apply). Each lookup answers what
+/// [`find_memory_files`] would, without listing the directory again: a
+/// batch of n memories listed each directory 3n times, which made applying
+/// a large pull quadratic in the store's size. The caller reports every
+/// file it writes or removes; nothing else may change the directories while
+/// it holds the listing (the write lock).
+#[derive(Default)]
+pub(super) struct Listings {
+    dirs: HashMap<PathBuf, BTreeMap<String, Vec<PathBuf>>>,
+}
+
+impl Listings {
+    async fn dir(&mut self, dir: &Path) -> Result<&mut BTreeMap<String, Vec<PathBuf>>> {
+        if !self.dirs.contains_key(dir) {
+            let mut by_id: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+            if dir.exists() {
+                let mut entries = async_fs::read_dir(dir).await?;
+                while let Some(entry) = entries.next_entry().await? {
+                    let path = entry.path();
+                    if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                        continue;
+                    }
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        let id = memory_file::extract_id_from_stem(stem).to_string();
+                        by_id.entry(id).or_default().push(path);
+                    }
+                }
+            }
+            self.dirs.insert(dir.to_path_buf(), by_id);
+        }
+        Ok(self.dirs.get_mut(dir).expect("inserted above"))
+    }
+
+    /// [`find_memory_files`] over the listing.
+    pub(super) async fn find(&mut self, dir: &Path, id: &str) -> Result<Vec<PathBuf>> {
+        let by_id = self.dir(dir).await?;
+        let found: Vec<(&String, &Vec<PathBuf>)> = by_id
+            .range::<str, _>((std::ops::Bound::Included(id), std::ops::Bound::Unbounded))
+            .take_while(|(k, _)| k.starts_with(id))
+            .filter(|(_, paths)| !paths.is_empty())
+            .collect();
+        if found.len() > 1 {
+            if let Some((_, paths)) = found.iter().find(|(k, _)| k.as_str() == id) {
+                return Ok((*paths).clone());
+            }
+            return Err(StorageError::AmbiguousId {
+                prefix: id.to_string(),
+                matches: found.len(),
+            });
+        }
+        Ok(found.into_iter().flat_map(|(_, p)| p.clone()).collect())
+    }
+
+    fn key_of(path: &Path) -> Option<(PathBuf, String)> {
+        let dir = path.parent()?.to_path_buf();
+        if path.extension().and_then(|s| s.to_str()) != Some("md") {
+            return None;
+        }
+        let stem = path.file_stem()?.to_str()?;
+        Some((dir, memory_file::extract_id_from_stem(stem).to_string()))
+    }
+
+    /// Record a file written at `path` (in a listed directory or not).
+    pub(super) fn wrote(&mut self, path: &Path) {
+        let Some((dir, id)) = Self::key_of(path) else {
+            return;
+        };
+        if let Some(by_id) = self.dirs.get_mut(&dir) {
+            let paths = by_id.entry(id).or_default();
+            if !paths.iter().any(|p| p == path) {
+                paths.push(path.to_path_buf());
+            }
+        }
+    }
+
+    /// Record a file removed from `path`.
+    pub(super) fn removed(&mut self, path: &Path) {
+        let Some((dir, id)) = Self::key_of(path) else {
+            return;
+        };
+        if let Some(paths) = self.dirs.get_mut(&dir).and_then(|m| m.get_mut(&id)) {
+            paths.retain(|p| p != path);
+        }
+    }
 }
 
 /// Locate every file in `dir` whose stem matches the given ID (or ID prefix).

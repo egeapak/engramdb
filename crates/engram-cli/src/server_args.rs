@@ -51,6 +51,14 @@ pub struct ServeServerArgs {
     #[arg(long, value_name = "N")]
     pub fan_in_max_stores: Option<usize>,
 
+    /// Keep each store's parsed index rows in memory between queries [config: server.index_row_cache; default: true]
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true", value_parser = parse_bool)]
+    pub index_row_cache: Option<bool>,
+
+    /// Seconds between returns of freed heap memory to the OS; 0 turns it off [config: server.heap_trim_interval_secs; default: 10]
+    #[arg(long, value_name = "SECS")]
+    pub heap_trim_interval_secs: Option<u64>,
+
     /// Keep every transcript copy, ignoring the archive size budget [config: server.keep_all_transcripts; default: true]
     #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true", value_parser = parse_bool)]
     pub keep_all_transcripts: Option<bool>,
@@ -105,6 +113,11 @@ impl ServeServerArgs {
             "--max-concurrent-ingests",
         );
         push(server.fan_in_max_stores.is_some(), "--fan-in-max-stores");
+        push(server.index_row_cache.is_some(), "--index-row-cache");
+        push(
+            server.heap_trim_interval_secs.is_some(),
+            "--heap-trim-interval-secs",
+        );
         push(
             server.keep_all_transcripts.is_some(),
             "--keep-all-transcripts",
@@ -141,6 +154,8 @@ impl ServeServerArgs {
                 mcp_session_keep_alive_secs: self.mcp_session_keep_alive_secs,
                 max_concurrent_ingests: self.max_concurrent_ingests,
                 fan_in_max_stores: self.fan_in_max_stores,
+                index_row_cache: self.index_row_cache,
+                heap_trim_interval_secs: self.heap_trim_interval_secs,
                 keep_all_transcripts: self.keep_all_transcripts,
                 local_daemon: self.local_daemon,
             },

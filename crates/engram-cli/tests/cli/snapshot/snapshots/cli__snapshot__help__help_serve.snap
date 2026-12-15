@@ -50,6 +50,12 @@ Options:
       --fan-in-max-stores <N>
           Most stores one all-projects query fans into [config: server.fan_in_max_stores; default: 1000]
 
+      --index-row-cache [<BOOL>]
+          Keep each store's parsed index rows in memory between queries [config: server.index_row_cache; default: true]
+
+      --heap-trim-interval-secs <SECS>
+          Seconds between returns of freed heap memory to the OS; 0 turns it off [config: server.heap_trim_interval_secs; default: 10]
+
       --keep-all-transcripts [<BOOL>]
           Keep every transcript copy, ignoring the archive size budget [config: server.keep_all_transcripts; default: true]
 

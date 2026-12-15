@@ -2,6 +2,7 @@
 //! - `cargo xtask engw <model.onnx> <config.json> <out.engw> [--trim-layers N] [--quantize-u8]`
 //! - `cargo xtask codegen <preset-or-engw> [--out <file.rs>] [--name <StructName>]`
 //! - `cargo xtask bench`
+//! - `cargo xtask sync-soak [secs]` (the sync convergence soak, default 3600 s)
 
 mod bench;
 mod codegen;
@@ -29,7 +30,8 @@ fn usage() {
   cargo xtask eval <model.engw> <tokenizer.json> [corpus.json] [--reranker <rerank.engw> <tok.json>] [--rerank-top-k 15]
   cargo xtask eval-nli <nli.engw> <tokenizer.json> <nli_eval.jsonl>
   cargo xtask eval-t5 <t5.engw> <tokenizer.json> [--max-new-tokens 16]
-  cargo xtask bench"
+  cargo xtask bench
+  cargo xtask sync-soak [secs]"
     );
 }
 
@@ -65,12 +67,49 @@ fn run() -> Result<()> {
             bench::run();
             Ok(())
         }
+        "sync-soak" => cmd_sync_soak(&args[1..]),
         other => {
             eprintln!("unknown subcommand '{other}'");
             usage();
             process::exit(2);
         }
     }
+}
+
+/// The sync convergence soak (server plan §14, Phase 5): a server and four
+/// devices as real processes, random writes and syncs for `secs` (default
+/// 3600), then byte-equal files and equal folds on every device. It is the
+/// ignored `sync::sync_soak` test of `engram-cli`, run in the `eval` profile.
+fn cmd_sync_soak(args: &[String]) -> Result<()> {
+    let secs = match args.first() {
+        Some(s) => s
+            .parse::<u64>()
+            .with_context(|| format!("seconds, not {s:?}"))?,
+        None => 3600,
+    };
+    let status = process::Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+        .args([
+            "nextest",
+            "run",
+            "--cargo-profile",
+            "eval",
+            "-p",
+            "engram-cli",
+            "--test",
+            "cli",
+            "--run-ignored",
+            "only",
+            "-E",
+            "test(=sync::sync_soak)",
+            "--no-capture",
+        ])
+        .env("SYNC_SOAK_SECS", secs.to_string())
+        .status()
+        .context("run cargo nextest")?;
+    if !status.success() {
+        bail!("the sync soak failed");
+    }
+    Ok(())
 }
 
 fn cmd_eval(args: &[String]) -> Result<()> {

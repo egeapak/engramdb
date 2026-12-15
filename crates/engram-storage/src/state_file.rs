@@ -150,6 +150,37 @@ pub(crate) fn append_state_bytes_durable(path: &Path, contents: &[u8]) -> Result
     Ok(file.metadata()?.len())
 }
 
+/// Overwrite a small state file in place and make it durable: one write at
+/// offset 0, then `sync_data`, with no temp file, rename or directory sync
+/// (those cost about a millisecond, on every op-log append).
+///
+/// For a value that fits one disk sector, written under the caller's lock,
+/// whose reader treats an unparseable file as absent: a power cut mid-write
+/// can then cost the value, never produce a wrong one that parses. The
+/// directory is synced only when the call created the file.
+pub(crate) fn overwrite_state_bytes_durable(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let existed = std::fs::symlink_metadata(path).is_ok();
+    let mut file = open_overwrite(path).map_err(|e| {
+        StorageError::Validation(format!(
+            "could not write {} ({e}); if that path is a symlink, remove it — \
+             state writes deliberately refuse to follow one",
+            path.display()
+        ))
+    })?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(contents)?;
+    file.set_len(contents.len() as u64)?;
+    file.sync_data()?;
+    if !existed {
+        sync_parent_dir(path);
+    }
+    Ok(())
+}
+
 /// Sync a directory after files in it were renamed or removed. Best-effort,
 /// like the sync after a replace.
 pub(crate) fn sync_dir(dir: &Path) {
@@ -439,6 +470,29 @@ fn open_append(path: &Path) -> std::io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
+        .create(true)
+        .open(path)?;
+    ensure_regular(file)
+}
+
+#[cfg(unix)]
+fn open_overwrite(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    ensure_regular(file)
+}
+
+#[cfg(not(unix))]
+fn open_overwrite(path: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
         .create(true)
         .open(path)?;
     ensure_regular(file)

@@ -264,7 +264,27 @@ fn render(out: &mut String, label: &str, r: &RetrievalResult) {
 
 #[tokio::test]
 async fn text_query_output_is_pinned() {
+    check_against_golden(false).await;
+}
+
+/// The same queries through the server's index-row cache
+/// (`engram_storage::row_cache`): cached rows and no pushdown give the
+/// same bytes as the pushdown path.
+#[tokio::test]
+async fn text_query_output_is_pinned_with_the_row_cache() {
+    crate::storage::row_cache::set_enabled(true);
+    check_against_golden(true).await;
+    crate::storage::row_cache::set_enabled(false);
+}
+
+async fn check_against_golden(row_cache: bool) {
     let (_tmp, store) = fixture().await;
+    assert_eq!(
+        store.list_for_filtering_cached().await.unwrap().is_some(),
+        row_cache,
+        "the row cache must be {} for this run",
+        if row_cache { "used" } else { "off" }
+    );
     let keyword = RetrievalEngine::new(store.clone(), EngramConfig::default());
     let semantic = RetrievalEngine::new(store.clone(), EngramConfig::default())
         .with_embedding_provider(Arc::new(HashEmbedding));
@@ -315,7 +335,7 @@ async fn text_query_output_is_pinned() {
     }
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(GOLDEN_PATH);
-    if std::env::var_os("ENGRAMDB_PIN_REGEN").is_some() {
+    if std::env::var_os("ENGRAMDB_PIN_REGEN").is_some() && !row_cache {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &out).unwrap();
         return;

@@ -40,6 +40,8 @@ fn options() -> ServerOptions {
         sync: Default::default(),
         session_keep_alive: Duration::from_secs(60),
         fan_in_max_stores: 1000,
+        index_row_cache: true,
+        heap_trim: None,
         max_concurrent_ingests: 2,
         model_idle: Duration::from_secs(60),
         maintenance: false,
@@ -627,4 +629,5 @@ async fn a_link_store_is_resolved_like_a_project() {
     );
 }
 
+mod server_budgets;
 mod sync_routes;

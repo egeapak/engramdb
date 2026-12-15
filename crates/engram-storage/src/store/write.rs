@@ -579,12 +579,25 @@ impl MemoryStore {
         memory: &Memory,
         old_visibility: Visibility,
     ) -> Result<crate::digest::FileDigest> {
+        self.write_updated_file_listed(id, memory, old_visibility, None)
+            .await
+    }
+
+    /// [`Self::write_updated_file_locked`], looking files up in `listings`
+    /// (and keeping it current) when the caller writes a batch.
+    pub(super) async fn write_updated_file_listed(
+        &self,
+        id: &str,
+        memory: &Memory,
+        old_visibility: Visibility,
+        mut listings: Option<&mut super::Listings>,
+    ) -> Result<crate::digest::FileDigest> {
         // Locate the existing file(s) for this memory before writing. `id`
         // may be a prefix; the filename may be about to change (title or
         // visibility update); and a stale duplicate from a previously
         // crashed update may also still be present.
         let old_dir = self.get_memories_dir(&old_visibility)?;
-        let old_paths = find_memory_files(&old_dir, id).await?;
+        let old_paths = find_listed(&mut listings, &old_dir, id).await?;
 
         let memories_dir = self.get_memories_dir(&memory.visibility)?;
         async_fs::create_dir_all(&memories_dir).await?;
@@ -604,12 +617,18 @@ impl MemoryStore {
         // update/delete/reindex cleans the stale one up. The old
         // delete-then-write order could lose the memory's file entirely.
         atomic_write(&file_path, &content).await?;
+        if let Some(l) = listings.as_deref_mut() {
+            l.wrote(&file_path);
+        }
         for old in &old_paths {
             if *old != file_path {
                 match async_fs::remove_file(old).await {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
+                }
+                if let Some(l) = listings.as_deref_mut() {
+                    l.removed(old);
                 }
             }
         }
@@ -626,9 +645,12 @@ impl MemoryStore {
             if dir == old_dir {
                 continue;
             }
-            for other in find_memory_files(&dir, &memory.id).await? {
+            for other in find_listed(&mut listings, &dir, &memory.id).await? {
                 if other == file_path {
                     continue;
+                }
+                if let Some(l) = listings.as_deref_mut() {
+                    l.removed(&other);
                 }
                 match async_fs::remove_file(&other).await {
                     Ok(()) => tracing::warn!(
@@ -825,5 +847,17 @@ impl MemoryStore {
         self.update_manifest_stats().await?;
 
         Ok(())
+    }
+}
+
+/// [`find_memory_files`], through `listings` when the caller has one.
+async fn find_listed(
+    listings: &mut Option<&mut super::Listings>,
+    dir: &std::path::Path,
+    id: &str,
+) -> Result<Vec<std::path::PathBuf>> {
+    match listings.as_deref_mut() {
+        Some(l) => l.find(dir, id).await,
+        None => find_memory_files(dir, id).await,
     }
 }

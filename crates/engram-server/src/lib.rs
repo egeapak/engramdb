@@ -63,6 +63,12 @@ pub struct ServerOptions {
     pub session_keep_alive: Duration,
     /// Most stores one all-projects query fans into.
     pub fan_in_max_stores: usize,
+    /// Keep each store's parsed index rows in memory (`[server]
+    /// index_row_cache`).
+    pub index_row_cache: bool,
+    /// Return freed heap to the OS this often (`[server]
+    /// heap_trim_interval_secs`); `None` turns it off.
+    pub heap_trim: Option<Duration>,
     /// Embedding ingests that may run at once.
     pub max_concurrent_ingests: usize,
     /// Unload a model nobody used for this long.
@@ -93,6 +99,9 @@ impl ServerOptions {
             sync: config.sync.clone(),
             session_keep_alive: Duration::from_secs(s.mcp_session_keep_alive_secs),
             fan_in_max_stores: s.fan_in_max_stores,
+            index_row_cache: s.index_row_cache,
+            heap_trim: (s.heap_trim_interval_secs > 0)
+                .then(|| Duration::from_secs(s.heap_trim_interval_secs)),
             max_concurrent_ingests: s.max_concurrent_ingests,
             model_idle: Duration::from_secs(config.daemon.idle_timeout_secs),
             maintenance: true,
@@ -398,6 +407,13 @@ impl Server {
             tracing::debug!("engramdb server: the ingest limit was already set");
         }
 
+        engramdb::storage::row_cache::set_enabled(options.index_row_cache);
+        if let Some(interval) = options.heap_trim {
+            background.push(engramdb::daemon::server::spawn_heap_trimmer(
+                interval,
+                stop_rx.clone(),
+            ));
+        }
         let state = Arc::new(NetworkState::new(registry, options.fan_in_max_stores));
         let hub = sync::SyncHub::new(state.clone(), provider_cache.clone(), &options.sync)?;
         let (ready_tx, ready_rx) =

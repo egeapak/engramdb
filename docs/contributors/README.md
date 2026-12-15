@@ -19,6 +19,7 @@ For developers hacking on EngramDB itself. To use EngramDB, go to [../users/](..
 13. [dashboard.md](./dashboard.md) — the dashboard crate: security model, read path, graph API, server-side layout, styles and surfaces, the one write path.
 14. [allocation-audit.md](./allocation-audit.md) — allocation, heap, RSS and CPU audit of the hot paths: the `alloc_profile` harness, every change kept or rejected with its numbers, struct sizes.
 15. [performance-conventions.md](./performance-conventions.md) — the performance rules for changing a hot path: what to do and not do, the ideas not to retry, how to measure, and a checklist.
+16. [sync-performance.md](./sync-performance.md) — the sync and network server budgets (server plan Phase 5): the harnesses, the results, the changes that reached them, and the limits still open.
 
 The CI gate (`cargo fmt --all`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo nextest run --workspace --all-features`) is enforced — see [`.claude/CLAUDE.md`](../../.claude/CLAUDE.md) for the canonical version.
 
@@ -27,5 +28,5 @@ The CI gate (`cargo fmt --all`, `cargo clippy --workspace --all-targets --all-fe
 - Edition 2021. No nightly.
 - Tokio + `async-trait`. `tracing` for logs, not `log`.
 - Errors: `thiserror` at module boundaries, `anyhow::Result` at the CLI top level.
-- Atomic file writes via `tempfile::NamedTempFile::persist`. Never overwrite in place.
+- Atomic file writes via `tempfile::NamedTempFile::persist`. Never overwrite in place. The one exception is the op log's HLC clock file, written in place on every append (see [sync-performance.md](./sync-performance.md)).
 - Comments sparse: document `why`, not `what`.

@@ -173,6 +173,8 @@ max_blob_bytes = 67108864      # 64 MiB, compressed transcript blob
 mcp_session_keep_alive_secs = 1800
 max_concurrent_ingests = 2
 fan_in_max_stores = 1000
+index_row_cache = true         # keep parsed index rows in memory between queries
+heap_trim_interval_secs = 10   # return freed heap to the OS this often; 0 = off
 keep_all_transcripts = true
 local_daemon = false           # also bind the daemon socket
 
@@ -381,6 +383,8 @@ Every key of the global sections, its environment variable and its flag. Precede
 | `server.mcp_session_keep_alive_secs` | `ENGRAMDB_SERVER_MCP_SESSION_KEEP_ALIVE_SECS` | `serve --mcp-session-keep-alive-secs` | `1800` |
 | `server.max_concurrent_ingests` | `ENGRAMDB_SERVER_MAX_CONCURRENT_INGESTS` | `serve --max-concurrent-ingests` | `2` |
 | `server.fan_in_max_stores` | `ENGRAMDB_SERVER_FAN_IN_MAX_STORES` | `serve --fan-in-max-stores` | `1000` |
+| `server.index_row_cache` | `ENGRAMDB_SERVER_INDEX_ROW_CACHE` | `serve --index-row-cache` | `true` |
+| `server.heap_trim_interval_secs` | `ENGRAMDB_SERVER_HEAP_TRIM_INTERVAL_SECS` | `serve --heap-trim-interval-secs` | `10` |
 | `server.keep_all_transcripts` | `ENGRAMDB_SERVER_KEEP_ALL_TRANSCRIPTS` | `serve --keep-all-transcripts` | `true` |
 | `server.local_daemon` | `ENGRAMDB_SERVER_LOCAL_DAEMON` | `serve --local-daemon` | `false` |
 | `remote.url` | `ENGRAMDB_REMOTE_URL` | `remote attach <url>`; `sync` / `daemon run --url` | unset |
