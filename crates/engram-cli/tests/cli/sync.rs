@@ -1110,6 +1110,7 @@ fn sync_latency() {
 /// optimized build:
 /// `cargo nextest run --cargo-profile eval -p engram-cli --test cli
 /// --run-ignored only -E 'test(session_start_spawn_cost)' --no-capture`.
+#[cfg(unix)]
 #[test]
 #[ignore = "a timing budget; run by hand for Phase 5 numbers"]
 fn session_start_spawn_cost() {
