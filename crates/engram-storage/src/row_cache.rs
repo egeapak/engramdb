@@ -89,3 +89,12 @@ pub(crate) fn put(table: &str, version: u64, rows: Arc<Vec<IndexForFiltering>>) 
         },
     );
 }
+
+/// Drop every entry unused for [`IDLE`]; returns how many.
+pub(crate) fn release_idle() -> usize {
+    let mut map = map().lock().unwrap_or_else(|e| e.into_inner());
+    let before = map.len();
+    let now = Instant::now();
+    map.retain(|_, e| now.duration_since(e.used) < IDLE);
+    before - map.len()
+}

@@ -66,6 +66,8 @@ pub struct ServerOptions {
     /// Keep each store's parsed index rows in memory (`[server]
     /// index_row_cache`).
     pub index_row_cache: bool,
+    /// Keep each store's chunk vectors in memory (`[server] vector_cache`).
+    pub vector_cache: bool,
     /// Return freed heap to the OS this often (`[server]
     /// heap_trim_interval_secs`); `None` turns it off.
     pub heap_trim: Option<Duration>,
@@ -100,6 +102,7 @@ impl ServerOptions {
             session_keep_alive: Duration::from_secs(s.mcp_session_keep_alive_secs),
             fan_in_max_stores: s.fan_in_max_stores,
             index_row_cache: s.index_row_cache,
+            vector_cache: s.vector_cache,
             heap_trim: (s.heap_trim_interval_secs > 0)
                 .then(|| Duration::from_secs(s.heap_trim_interval_secs)),
             max_concurrent_ingests: s.max_concurrent_ingests,
@@ -408,6 +411,7 @@ impl Server {
         }
 
         engramdb::storage::row_cache::set_enabled(options.index_row_cache);
+        engramdb::storage::vector_cache::set_enabled(options.vector_cache);
         if let Some(interval) = options.heap_trim {
             background.push(engramdb::daemon::server::spawn_heap_trimmer(
                 interval,

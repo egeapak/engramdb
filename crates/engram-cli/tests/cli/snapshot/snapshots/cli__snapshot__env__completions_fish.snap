@@ -1182,6 +1182,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l mcp-session-
 complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l max-concurrent-ingests -d 'Embedding ingests that may run at once [config: server.max_concurrent_ingests; default: 2]' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l fan-in-max-stores -d 'Most stores one all-projects query fans into [config: server.fan_in_max_stores; default: 1000]' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l index-row-cache -d 'Keep each store\'s parsed index rows in memory between queries [config: server.index_row_cache; default: true]' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l vector-cache -d 'Keep each store\'s chunk vectors in memory for the vector search [config: server.vector_cache; default: true]' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l heap-trim-interval-secs -d 'Seconds between returns of freed heap memory to the OS; 0 turns it off [config: server.heap_trim_interval_secs; default: 10]' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l keep-all-transcripts -d 'Keep every transcript copy, ignoring the archive size budget [config: server.keep_all_transcripts; default: true]' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand serve" -l local-daemon -d 'Also bind the daemon socket, so CLI runs and hooks on this host share the server\'s models [config: server.local_daemon; default: false]' -r

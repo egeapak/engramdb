@@ -1113,7 +1113,7 @@ pub(crate) struct FileStat {
 
 /// A directory's `.md` files, deduplicated by memory id.
 pub(crate) struct DirStats {
-    /// Winner per id, matching [`scan_dir_to_map`]'s newest-wins rule.
+    /// Winner per id, matching [`scan_dir_to_map_blocking`]'s newest-wins rule.
     pub by_id: HashMap<String, FileStat>,
     /// Every `.md` file, including duplicates that lost the id race — this is
     /// what the count tier has always compared against the row count.
@@ -1188,7 +1188,7 @@ pub struct ReindexCounts {
 /// the `getdents` batch where possible) and no file reads — this is the whole
 /// cost of the `size` tier.
 ///
-/// Duplicate ids resolve newest-wins, exactly as [`scan_dir_to_map`] does, so
+/// Duplicate ids resolve newest-wins, exactly as [`scan_dir_to_map_blocking`] does, so
 /// the file the staleness check compares is the same one the read path would
 /// serve. A file whose metadata cannot be read is skipped rather than counted
 /// with a length of zero, which would report as drift.
@@ -1237,23 +1237,40 @@ async fn scan_dir_to_stats(dir: &Path) -> DirStats {
     DirStats { by_id, file_count }
 }
 
-/// Scan a directory and build a `HashMap` mapping memory ID → path
-/// for the `.md` files whose id is in `wanted`.  Handles both old
-/// (`<uuid>.md`) and new (`<slug>_<uuid>.md`) filename formats.
-/// Returns an empty map if the directory does not exist.
+/// Scan directories and build, per directory, a `HashMap` mapping memory ID
+/// → path for the `.md` files whose id is in `wanted`. Handles both old
+/// (`<uuid>.md`) and new (`<slug>_<uuid>.md`) filename formats. A directory
+/// that does not exist gives an empty map.
+///
+/// The whole scan runs as one blocking task with `std::fs`. Through
+/// `tokio::fs` each directory cost one blocking-pool hop per 32 entries:
+/// on the network server's all-stores query (20 stores of 1,000 memories,
+/// two directories and two or three reads per store) that was thousands of
+/// thread hand-offs per query.
 ///
 /// An entry whose id is not wanted costs only the `OsString` that
 /// `DirEntry::file_name` returns: the id is compared as a slice of that
 /// name, and only a wanted one is turned into an owned id and path.
-async fn scan_dir_to_map(dir: &Path, wanted: &HashSet<&str>) -> HashMap<String, PathBuf> {
+async fn scan_dirs_to_maps<const N: usize>(
+    dirs: [PathBuf; N],
+    wanted: HashSet<String>,
+) -> [HashMap<String, PathBuf>; N] {
+    tokio::task::spawn_blocking(move || dirs.map(|dir| scan_dir_to_map_blocking(&dir, &wanted)))
+        .await
+        .unwrap_or_else(|_| std::array::from_fn(|_| HashMap::new()))
+}
+
+/// One directory of [`scan_dirs_to_maps`], on the calling thread.
+fn scan_dir_to_map_blocking(dir: &Path, wanted: &HashSet<String>) -> HashMap<String, PathBuf> {
     let mut map = HashMap::new();
     if !dir.exists() {
         return map;
     }
-    let Ok(mut entries) = async_fs::read_dir(dir).await else {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return map;
     };
-    while let Ok(Some(entry)) = entries.next_entry().await {
+    // The first failed entry ends the scan, as `tokio::fs::ReadDir` did.
+    for entry in entries.map_while(std::io::Result::ok) {
         let name = entry.file_name();
         let name = Path::new(&name);
         if name.extension().and_then(|s| s.to_str()) == Some("md") {
@@ -1268,8 +1285,8 @@ async fn scan_dir_to_map(dir: &Path, wanted: &HashSet<&str>) -> HashMap<String, 
                     // newest file (the rename path writes the new file last).
                     Some(existing) => {
                         if prefers_newer(
-                            (file_mtime(&path).await, &path),
-                            (file_mtime(existing).await, existing),
+                            (file_mtime_blocking(&path), &path),
+                            (file_mtime_blocking(existing), existing),
                         ) {
                             map.insert(id, path);
                         }
@@ -1282,6 +1299,14 @@ async fn scan_dir_to_map(dir: &Path, wanted: &HashSet<&str>) -> HashMap<String, 
         }
     }
     map
+}
+
+/// [`file_mtime`] on the calling thread.
+fn file_mtime_blocking(path: &Path) -> std::time::SystemTime {
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+        Err(_) => std::time::SystemTime::UNIX_EPOCH,
+    }
 }
 
 /// Collect memory IDs from `.md` filenames in a directory into a `HashSet`.

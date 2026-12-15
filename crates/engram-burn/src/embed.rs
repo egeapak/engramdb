@@ -22,7 +22,7 @@ pub enum Pooling {
 /// A loaded embedding model.
 pub struct Embedder {
     bert: Bert,
-    tokenizer: Tokenizer,
+    tokenizer: std::sync::Arc<Tokenizer>,
     pooling: Pooling,
 }
 
@@ -41,9 +41,21 @@ impl Embedder {
         let tokenizer = load_tokenizer(files, max_tokens)?;
         Ok(Self {
             bert,
-            tokenizer,
+            tokenizer: std::sync::Arc::new(tokenizer),
             pooling,
         })
+    }
+
+    /// Another embedder over the same weights and tokenizer, with its own
+    /// team of as many threads as this one's ([`Bert::share`]): an embedding
+    /// pool member without a second copy of the model. Its vectors are this
+    /// one's, bit for bit.
+    pub fn share(&self) -> Self {
+        Self {
+            bert: self.bert.share(self.bert.threads()),
+            tokenizer: std::sync::Arc::clone(&self.tokenizer),
+            pooling: self.pooling,
+        }
     }
 
     pub fn dimensions(&self) -> usize {

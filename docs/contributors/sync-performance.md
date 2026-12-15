@@ -23,11 +23,11 @@ the all-stores query varies by up to 20 %.
 | Snapshot size | ≤ 1 KB per live memory, ≤ 40 B per marker | 68 B, 1.6 B | `sync_budgets` `oplog_soak` |
 | Initial sync | 1k ≤ 30 s, 10k ≤ 5 min | 1k: 0.6 s; 10k: 8.9 s (apply only, no network) | `sync_budgets` `apply_<n>` |
 | Apply | ≥ 500 ops/s | 1,602 ops/s (1k), 1,117 ops/s (10k) | `sync_budgets` `apply_<n>` |
-| Initial embed | ~100 docs/s (estimate) | 47 docs/s (1,000 in 21.3 s, `bench` profile; 3 docs/s before the batching below) | `sync_budgets` `initial_embed_<n>` |
+| Initial embed | ~100 docs/s (estimate) | 213–215 docs/s (1,000 in 4.7 s, `bench` profile; 47 docs/s before the pool split, 3 docs/s before the batching below) | `sync_budgets` `initial_embed_<n>` |
 | Re-bootstrap of 10k | ≤ 2 min | 6.0 s (1k: 0.7 s) | `sync_budgets` `rebootstrap_<n>` |
-| Server RSS idle | ≤ 400 MiB | 54–130 MiB after start | `server_query_and_memory_budgets` |
-| Server RSS after load | ≤ 800 MiB | ~770–830 MiB (see "Open limits") | `server_query_and_memory_budgets` |
-| `/mcp` all-stores query, 20 × 1,000 | p50 ≤ 80 ms, p95 ≤ 200 ms | p50 161–191 ms, p95 177–217 ms (see "Open limits") | `server_query_and_memory_budgets` |
+| Server RSS idle | ≤ 400 MiB | 70–113 MiB after start; 501–591 MiB after 101 queries (the harness's `rss_ready`; ~430–460 MiB with `vector_cache = false`) | `server_query_and_memory_budgets` |
+| Server RSS after load | ≤ 800 MiB | 910–1,040 MiB after 1,000 queries and 500 creates (see "Open limits") | `server_query_and_memory_budgets` |
+| `/mcp` all-stores query, 20 × 1,000 | p50 ≤ 80 ms, p95 ≤ 200 ms | p50 60–69 ms, p95 67–76 ms (161–191 / 177–217 ms before the final pass) | `server_query_and_memory_budgets` |
 | Convergence soak | 4 devices, 1 h | PASS: 3,600 s, 3,060 creates, 2,545 edits, 901 deletes, 2,119 syncs; settled in 3 rounds; 2,167 memories byte-equal on every device, `sync verify` equal | `cargo xtask sync-soak` |
 | Property tests | no counterexample in 100,000 cases | the two fold properties: 100,000 cases each, no counterexample (17–21 s); convergence: 250 whole-system scenarios (it scales the count by 1/400, because each case runs whole logs on disk), no counterexample | `ENGRAMDB_SYNC_PROP_CASES=100000` |
 
@@ -52,7 +52,9 @@ the all-stores query varies by up to 20 %.
   child, 20 stores of 1,000 memories, all-stores queries, a load loop and
   RSS. It needs `ENGRAMDB_BIN` (its module docs show the command).
   `BUDGET_STORES`, `BUDGET_PER_STORE`, `BUDGET_CREATE_EVERY` (default 2;
-  0 = queries only) and `BUDGET_DIR` (reuse a filled data dir) set it.
+  0 = queries only), `BUDGET_DIR` (reuse a filled data dir) and
+  `BUDGET_HOLD_SECS` (keep the server up, querying, after the timed
+  queries, for a profiler) set it.
 - `crates/engram-storage/src/oplog/tests.rs`: the three properties
   (`any_order_with_duplicates_folds_equal`,
   `compaction_at_any_cut_preserves_the_fold`,
@@ -135,22 +137,79 @@ the all-stores query varies by up to 20 %.
 Rejected:
 
 - `MALLOC_ARENA_MAX=2`: CPU per query 612 → 833 ms.
-- A KNN in Rust over cached vectors: it would change float bits and so
-  the ranking output. Not done.
+- A KNN in Rust with its own distance code: it would change float bits
+  and so the ranking output. The vector cache below calls Lance's own
+  distance function instead.
+
+## Final pass (memory and performance, 2026-12-15)
+
+A review of every budget after Phase 5. Each change was measured alone
+against the build before it, in interleaved runs of
+`server_query_and_memory_budgets` (20 stores × 1,000 memories,
+`BUDGET_LOAD=0` for the query rows) and `sync_budgets`. Profiles: `perf`
+on the server child and `heaptrack` with a `line-tables-only` build.
+
+| Change | Before | After |
+|---|---|---|
+| Batch reads list both memory directories in one blocking task (`store::scan_dirs_to_maps`) | all-stores p50 111–118 ms, CPU 331–349 ms | 105–111 ms, 310–324 ms |
+| Read engines resolve no NLI and no T5 (`ops::read_model_config`); the sync push and readiness scan resolve the embedding model only (`ops::embed_model_config`) | RSS after 101 queries ~680 MiB; first query 2.5 s | ~480 MiB; 0.33 s |
+| Pool members share one copy of the weights (`share_weights`, `T5TitleGenerator::share`) | ~480 MiB | ~430–460 MiB |
+| A pool splits a batch of ≥ 8 texts per member across its members | initial embed 59–61 docs/s | 213–215 docs/s |
+| `[server] vector_cache`: exact vector search over cached vectors | all-stores p50 110–117 ms, p95 122–126 ms, CPU 334–344 ms | 67.5–68.7 ms, 74.6–76.0 ms, 199–201 ms |
+| Idle folds, row-cache and vector-cache entries are dropped after 10 minutes (`engram_storage::release_idle_caches`, from the heap trimmer) | a fold stays for the process's life | rebuilt from the log on next use |
+
+- **Why the server loaded NLI and T5.** `sync::stores::engine_for` (the
+  readiness external-change scan and every sync push) and every read
+  engine resolved the store's whole config, so the first query or push
+  loaded the NLI model and a T5 pool of two members (each with its own
+  42.7 MB tokenizer trie). A read never runs NLI or T5, and an apply only
+  embeds. A create still loads both, as it needs them.
+- **The vector cache** (`engram_storage::vector_cache`) keeps each chunks
+  table's vectors, `_rowid`s and memory ids, keyed like the row cache
+  (table URI, table directory inode, Lance version). A query computes the
+  distances with `lance_linalg`'s `DistanceType::L2.arrow_batch_func`,
+  the function Lance's flat search calls (`lance-index`
+  `vector::flat::compute_distance`; for dimensions above 16 each vector's
+  distance is computed on its own, so it does not depend on the batch),
+  applies the `restrict_to` filter before the top-k (Lance prefilters),
+  leaves out rows with no vector, and keeps the first `k` by
+  `(_distance, _rowid)`, Lance's sort. `cached_vector_search_matches_lance`
+  checks the chunks and the distance bits against Lance, with ties at the
+  cut. A table with a vector index is left to Lance. A table is rebuilt at
+  most every 30 s (`MIN_REBUILD`) and by one query at a time; a store
+  written more often, and every other query during a build, is searched
+  through Lance, because rebuilding on every version under steady writes
+  cost more than it saved. Both caches now key a table on its directory's
+  inode **and creation time**: on ext4 a re-created store can get the
+  freed inode back. Memory: about
+  1.5 KiB per chunk (+~85 MiB RSS on 20 × 1,000). `[server] vector_cache =
+  false` turns it off.
+- **Op-log folds.** The server keeps the fold of every store it writes to
+  (`store::sync::StoreSync`). heaptrack: ~190 MiB of heap for 20 × 1,000
+  memories, about 9 KiB per memory (`BTreeMap<String, Lww>` per memory,
+  `serde_json::Value` per field). They are now released after 10 minutes
+  without use; the next write folds the log again from disk.
+
+`memory_footprint -- --check` passes. `sync_budgets` after the pass:
+create / update sync step p50 0.36 / 0.35 ms, p95 0.52 / 0.50 ms; apply
+2,229 ops/s; re-bootstrap of 1,000 in 0.4 s.
 
 ## Open limits
 
-- **All-stores query p50 is ~160–190 ms, above the 80 ms budget.** p95 is
-  at about the 200 ms budget. Profile before the row cache (gdb samples
-  of the server child): Lance scan 38 %, reranker 21 %, the
-  `keyword_stems` JSON parse 14 %, DataFusion planning 11 %. The row
-  cache removed the scan and the parse from the steady state. What stays
-  is the reranker over the merged hits and one Lance vector search per
-  store (20 searches). A single store's query is 70–90 ms p50.
-- **RSS after one hour of load is ~800 MiB, at the budget.** It
-  depends on the moment of the sample. The loaded models (embedding
-  pool, reranker, NLI, T5) are most of it; they are unloaded after
-  `[daemon] idle_timeout_secs` with no use, and RSS then falls.
+- **RSS after load is 910–1,040 MiB, above the 800 MiB budget**, and the
+  sample varies by ±100 MiB between runs. What is resident after 1,000
+  queries and 500 creates (heaptrack peak, ~530 MiB of heap): the op-log
+  folds of every written store (~190 MiB), the models a create needs
+  (embedding pool, NLI, reranker, T5; ~200 MiB with the raw model files
+  read at load), the vector cache (~60 MiB) and the row cache (~20 MiB),
+  plus glibc fragmentation. The folds are released after 10 idle
+  minutes, the models after `[daemon] idle_timeout_secs`. A smaller fold
+  (interned field names, values kept as JSON text) would lower the peak;
+  it changes the replicated-state code, so it was not done in this pass.
+- **RSS after 101 queries is 501–591 MiB, above the 400 MiB the harness
+  asserts.** The plan's "idle" budget is met after start (70–113 MiB);
+  after queries the embedding pool, the reranker, the row cache and the
+  vector cache are loaded. `vector_cache = false` saves ~85 MiB.
 - **The soak does not compact on the wall clock.** Compaction folds only
   ops older than `[sync] keep_ops_days` (at least a day), so a one-hour
   soak compacts nothing. The property tests cover the fold across

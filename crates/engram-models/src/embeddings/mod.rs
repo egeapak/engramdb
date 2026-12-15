@@ -91,4 +91,21 @@ pub trait EmbeddingProvider: Send + Sync {
     /// detectable; distinct fp32 vs int8 ids are required so quantization
     /// changes are caught.
     fn model_id(&self) -> String;
+
+    /// Another provider over the same loaded model, with its own thread
+    /// team, for an embedding pool: a member that costs no second copy of
+    /// the weights. Its vectors are this provider's, bit for bit. `None`
+    /// (the default) when the provider cannot share; the pool then loads
+    /// the member on its own.
+    fn share_weights(&self) -> Option<std::sync::Arc<dyn EmbeddingProvider>> {
+        None
+    }
+
+    /// Whether a text's vector is the same, bit for bit, whatever batch it
+    /// is embedded in. A pool splits a batch across its members only then,
+    /// so the split cannot change a vector. `false` (the default) when the
+    /// provider promises nothing (Ollama).
+    fn batch_invariant(&self) -> bool {
+        false
+    }
 }

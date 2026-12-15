@@ -88,12 +88,17 @@ pub async fn open_or_create(
     Ok(MemoryStore::init(&dir, registry).await?)
 }
 
-/// An engine on `store` with its own config and this process's models, for
-/// the embeds an apply starts.
+/// An engine on `store` with its own config and this process's embedding
+/// model, for the embeds an apply starts. An apply embeds and does nothing
+/// else (no NLI, no titles, no ranking), so the engine gets no other model
+/// ([`crate::ops::embed_model_config`]): resolving the full config loaded
+/// NLI, the reranker and a T5 pool on the first push a server received.
 pub async fn engine_for(store: MemoryStore, cache: &ProviderCache) -> RetrievalEngine {
     let path = paths::project_dir(&store.project_dir).join("config.toml");
     let config = crate::storage::config::load_config_or_default(&path).await;
-    let providers = cache.get(&config, None).await;
+    let providers = cache
+        .get(&crate::ops::embed_model_config(&config), None)
+        .await;
     crate::ops::assemble_engine(store, config, providers)
 }
 

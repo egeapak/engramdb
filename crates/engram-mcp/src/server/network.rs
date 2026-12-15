@@ -891,7 +891,8 @@ impl EngramDbServer {
     }
 
     /// The engine for one store of an all-stores query: the store's own
-    /// config, the process's models, the query's shared embedding.
+    /// config, the process's read models (embedding and reranker, never NLI
+    /// or T5: [`ops::read_model_config`]), the query's shared embedding.
     /// Non-enforcing on a model mismatch, like the group fan-in: one
     /// store's state must not fail the whole query.
     async fn fan_in_engine(
@@ -920,7 +921,7 @@ impl EngramDbServer {
             &self.provider_cache,
             self.model_daemon(),
             self.embedding_backend,
-            &config,
+            &ops::read_model_config(&config),
         )
         .await;
         providers.embedding = providers.embedding.map(|p| once.wrap(p));

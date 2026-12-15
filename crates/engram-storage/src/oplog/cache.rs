@@ -51,6 +51,11 @@ impl FoldCache {
         self.state.apply_all(ops);
     }
 
+    /// Whether a refresh has filled the fold.
+    pub fn is_primed(&self) -> bool {
+        self.primed
+    }
+
     /// Forget everything: the next refresh folds from scratch.
     pub fn invalidate(&mut self) {
         *self = Self::default();

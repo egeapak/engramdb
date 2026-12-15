@@ -71,9 +71,9 @@ impl MemoryStore {
 
         // Only the requested ids are kept from the scans: a store's
         // directory holds every memory, a batch names a few of them.
-        let wanted: HashSet<&str> = ids.iter().map(AsRef::as_ref).collect();
-        let shared_map = scan_dir_to_map(&shared_dir, &wanted).await;
-        let personal_map = scan_dir_to_map(&personal_dir, &wanted).await;
+        let wanted: HashSet<String> = ids.iter().map(|id| id.as_ref().to_owned()).collect();
+        let [shared_map, personal_map] =
+            scan_dirs_to_maps([shared_dir, personal_dir], wanted).await;
 
         // Overlap the per-file reads (bounded) instead of awaiting each in
         // sequence — this backs the retrieval hot path, where serializing

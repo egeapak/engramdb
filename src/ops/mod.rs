@@ -741,6 +741,30 @@ pub struct EngineProviders {
     pub title: Option<Arc<dyn crate::title::TitleGenerator>>,
 }
 
+/// `config` with only the models a read uses switched on: the embedding
+/// model and the reranker. NLI and T5 titles serve writes only (contradiction
+/// checks, link proposals, titles), so a read that resolves its providers
+/// from the full config loads them for nothing: on the network server the
+/// first all-stores query loaded the NLI model and a T5 pool (each T5 member
+/// a ~66 MB model and a ~43 MB tokenizer), several hundred MiB of RSS that a
+/// read-only workload never used. Resolve a read's providers from this, and
+/// build its engine from the unchanged `config`.
+pub fn read_model_config(config: &EngramConfig) -> EngramConfig {
+    let mut c = config.clone();
+    c.nli.enabled = false;
+    c.title.strategy = crate::types::TitleStrategy::Keyword;
+    c
+}
+
+/// `config` with only the embedding model switched on: what an engine needs
+/// to embed memories a sync apply wrote ([`read_model_config`] without the
+/// reranker, which ranks query results only).
+pub fn embed_model_config(config: &EngramConfig) -> EngramConfig {
+    let mut c = read_model_config(config);
+    c.rerank.enabled = false;
+    c
+}
+
 /// Load the model-backed providers selected by `config`.
 ///
 /// This is the heavyweight step: it loads the local models for the
@@ -813,9 +837,18 @@ pub(crate) fn build_embedding_pool(
 ) -> Option<(Arc<dyn EmbeddingProvider>, usize)> {
     let intra_threads =
         embedding_session_intra_threads(pool_size, crate::types::config::available_cores());
-    let mut sessions = Vec::with_capacity(pool_size.max(1));
+    let mut sessions: Vec<Arc<dyn EmbeddingProvider>> = Vec::with_capacity(pool_size.max(1));
     for _ in 0..pool_size.max(1) {
-        match resolve_provider(provider_name, backend, intra_threads) {
+        // Members after the first share its weights when the provider can
+        // (`EmbeddingProvider::share_weights`): one copy of the model, one
+        // thread team per member.
+        let member = match sessions.first() {
+            Some(first) => first
+                .share_weights()
+                .or_else(|| resolve_provider(provider_name, backend, intra_threads)),
+            None => resolve_provider(provider_name, backend, intra_threads),
+        };
+        match member {
             Some(p) => sessions.push(p),
             None => break,
         }
@@ -917,11 +950,13 @@ pub(crate) fn build_t5_pool(
         let threads = (pool_size > 1).then(|| (cores / pool_size).max(1));
         let mut generators: Vec<Arc<dyn crate::title::TitleGenerator>> =
             Vec::with_capacity(pool_size);
-        for _ in 0..pool_size {
-            match crate::title::t5::T5TitleGenerator::try_with_threads(threads) {
-                Some(gen) => generators.push(Arc::new(gen)),
-                None => break,
+        // One model; every further member shares its weights and tokenizer
+        // with its own thread team (`T5TitleGenerator::share`).
+        if let Some(first) = crate::title::t5::T5TitleGenerator::try_with_threads(threads) {
+            for _ in 1..pool_size {
+                generators.push(Arc::new(first.share()));
             }
+            generators.insert(0, Arc::new(first));
         }
         let built = generators.len();
         let pool = crate::title::PooledTitleGenerator::build(generators);

@@ -340,6 +340,24 @@ async fn server_query_and_memory_budgets() {
     times.sort_by(f64::total_cmp);
     let (p50, p95) = (pct(&times, 0.5), pct(&times, 0.95));
     let rss_ready = server.rss_mib();
+    // `BUDGET_HOLD_SECS` keeps the server up after the timed queries, with
+    // all-stores queries in a loop, so a profiler or `/proc/<pid>/smaps` can
+    // look at it.
+    if let Some(hold) = std::env::var("BUDGET_HOLD_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        println!(
+            "holding server pid {} for {hold} s ({rss_ready:.0} MiB)",
+            server.child.id()
+        );
+        let t = Instant::now();
+        let mut i = 0;
+        while t.elapsed() < Duration::from_secs(hold) {
+            query(i).await;
+            i += 1;
+        }
+    }
 
     // Load: queries and creates across the stores. The plan's hour of load
     // is shortened to this loop (declared).

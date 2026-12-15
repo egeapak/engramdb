@@ -35,6 +35,7 @@ use crate::layers::{Linear, Table};
 use crate::onnx::OnnxGraph;
 use crate::steps::{attention_items, gemm, job, quantize, Job, Packing, QBufs};
 use crate::team::{Member, Shared, Team};
+use std::sync::Arc;
 
 /// The fields of T5's `config.json` the forward pass needs.
 #[derive(Debug, Clone, Deserialize)]
@@ -106,22 +107,25 @@ struct DecLayer {
 }
 
 /// A loaded T5 model.
+///
+/// The weights and the tokenizer are behind `Arc`s so that [`T5::share`] can
+/// give a pool member its own thread team over the same model.
 pub struct T5 {
     config: T5Config,
-    enc_embed: Table,
+    enc_embed: Arc<Table>,
     /// The decoder's embedding table, also its output layer.
-    shared: Table,
+    shared: Arc<Table>,
     /// `[buckets, heads]`.
-    enc_rel: Table,
-    dec_rel: Table,
-    enc: Vec<EncLayer>,
-    enc_final: Vec<f32>,
-    dec: Vec<DecLayer>,
-    dec_final: Vec<f32>,
+    enc_rel: Arc<Table>,
+    dec_rel: Arc<Table>,
+    enc: Arc<Vec<EncLayer>>,
+    enc_final: Arc<Vec<f32>>,
+    dec: Arc<Vec<DecLayer>>,
+    dec_final: Arc<Vec<f32>>,
     /// What the decoder's final norm output is multiplied by before the
     /// output layer (`d_model^-0.5` for tied embeddings).
     lm_scale: f32,
-    tokenizer: Tokenizer,
+    tokenizer: Arc<Tokenizer>,
     team: Team,
 }
 
@@ -175,16 +179,16 @@ impl T5 {
         }
         Ok(Self {
             config,
-            enc_embed,
-            shared,
-            enc_rel,
-            dec_rel,
-            enc,
-            enc_final,
-            dec,
-            dec_final,
+            enc_embed: Arc::new(enc_embed),
+            shared: Arc::new(shared),
+            enc_rel: Arc::new(enc_rel),
+            dec_rel: Arc::new(dec_rel),
+            enc: Arc::new(enc),
+            enc_final: Arc::new(enc_final),
+            dec: Arc::new(dec),
+            dec_final: Arc::new(dec_final),
             lm_scale,
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
             team: Team::new(Team::default_threads()),
         })
     }
@@ -192,6 +196,28 @@ impl T5 {
     /// Sets the number of threads one call uses.
     pub fn set_threads(&mut self, threads: usize) {
         self.team = Team::new(threads);
+    }
+
+    /// Another model over the same weights and tokenizer, with its own team
+    /// of as many threads as this one's: a title pool member without a
+    /// second copy of the model (~66 MB of weights and a ~43 MB tokenizer).
+    /// The weights are only read, so the two run at once, and their output
+    /// is the same.
+    pub fn share(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            enc_embed: Arc::clone(&self.enc_embed),
+            shared: Arc::clone(&self.shared),
+            enc_rel: Arc::clone(&self.enc_rel),
+            dec_rel: Arc::clone(&self.dec_rel),
+            enc: Arc::clone(&self.enc),
+            enc_final: Arc::clone(&self.enc_final),
+            dec: Arc::clone(&self.dec),
+            dec_final: Arc::clone(&self.dec_final),
+            lm_scale: self.lm_scale,
+            tokenizer: Arc::clone(&self.tokenizer),
+            team: Team::new(self.team.threads()),
+        }
     }
 
     pub fn tokenizer(&self) -> &Tokenizer {
@@ -319,7 +345,7 @@ impl T5 {
         let eps = c.layer_norm_epsilon as f32;
         let m = pack.rows();
         let (r0, r1) = t.share(m);
-        for l in &self.enc {
+        for l in self.enc.iter() {
             rms_rows(b, r0, r1, d, &l.attn_norm, eps, 1.0);
             t.sync();
             self.self_attention(t, b, pack, &l.attn, None);

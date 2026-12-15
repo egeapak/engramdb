@@ -1370,19 +1370,31 @@ impl LanceIndex {
         Ok(entries)
     }
 
-    /// The inode of the memories table's directory on a local path (unix),
-    /// `None` elsewhere or when it cannot be read: then the row cache is not
-    /// used.
-    fn table_dir_identity(&self) -> Option<u64> {
+    /// The identity of a table's directory on a local path (unix): its inode
+    /// and its creation time, `None` elsewhere or when it cannot be read
+    /// (then the caches are not used).
+    ///
+    /// A store deleted and created again at the same path starts its
+    /// versions at 1 again, and on ext4 the new directory often gets the
+    /// freed inode number; the creation time tells the two apart. Where the
+    /// filesystem has no creation time, the inode alone is used.
+    fn table_dir_identity(&self, table_name: &str) -> Option<String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let dir = std::path::Path::new(self.connection.uri())
-                .join(format!("{}.lance", self.table_name));
-            std::fs::metadata(dir).ok().map(|m| m.ino())
+            let dir =
+                std::path::Path::new(self.connection.uri()).join(format!("{table_name}.lance"));
+            let meta = std::fs::metadata(dir).ok()?;
+            let born = meta
+                .created()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            Some(format!("{}.{born}", meta.ino()))
         }
         #[cfg(not(unix))]
         {
+            let _ = table_name;
             None
         }
     }
@@ -1407,7 +1419,7 @@ impl LanceIndex {
         // The table directory's inode names the dataset: a store deleted and
         // created again at the same path starts its versions at 1 again, so
         // the version alone could match the deleted table's cached rows.
-        let Some(identity) = self.table_dir_identity() else {
+        let Some(identity) = self.table_dir_identity(&self.table_name) else {
             return Ok(None);
         };
         let key = format!("{}#{}#{identity}", self.connection.uri(), self.table_name);
@@ -2051,6 +2063,7 @@ impl LanceIndex {
         // are tuned to preserve recall — probe many partitions and re-rank the
         // shortlist with un-quantized vectors — so an index never silently
         // changes which memories the search returns.
+        let query_for_cache = query.clone();
         let mut vector_query = table
             .vector_search(query)?
             // Project only what the aggregation loop below reads. LanceDB's
@@ -2074,6 +2087,22 @@ impl LanceIndex {
             // that matches nothing, which is the documented behaviour.
             let id_list = ids.iter().map(lit).collect::<Vec<_>>();
             vector_query = vector_query.only_if_expr(is_in(col("memory_id"), id_list));
+        }
+        match self
+            .nearest_chunks_cached(&table, &query_for_cache, chunk_limit, restrict_to)
+            .await
+        {
+            Ok(Some(rows)) => {
+                let mut score_map: HashMap<String, f64> = HashMap::new();
+                for (memory_id, distance) in rows {
+                    fold_chunk_score(&mut score_map, memory_id, distance);
+                }
+                return Ok(rank_vector_matches(score_map, limit));
+            }
+            Ok(None) => {}
+            // The cache is an optimization: any failure in it falls back to
+            // Lance's own search, which is the authority.
+            Err(e) => tracing::debug!("vector search: cached path failed, using Lance: {e:#}"),
         }
         let mut stream = vector_query
             .execute()
@@ -2100,29 +2129,207 @@ impl LanceIndex {
                 .context("Failed to cast '_distance' column")?;
 
             for i in 0..batch.num_rows() {
-                let memory_id = ids.value(i).to_string();
-                let distance = distances.value(i) as f64;
-                let score = 1.0 / (1.0 + distance);
-                let entry = score_map.entry(memory_id).or_insert(0.0);
-                if score > *entry {
-                    *entry = score;
-                }
+                fold_chunk_score(&mut score_map, ids.value(i).to_string(), distances.value(i));
             }
         }
 
-        let mut matches: Vec<VectorMatch> = score_map
-            .into_iter()
-            .map(|(id, score)| VectorMatch { id, score })
-            .collect();
+        Ok(rank_vector_matches(score_map, limit))
+    }
 
-        matches.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+    /// The `k` chunks nearest to `query` (squared L2, Lance's default), as
+    /// `(memory_id, distance)`, from [`crate::vector_cache`]: `None` when the
+    /// cache is off, the table has a vector index, or the table's identity
+    /// cannot be read.
+    ///
+    /// The same rows, distances and order as Lance's flat search: the same
+    /// distance function (`DistanceType::arrow_batch_func`) over the same
+    /// vectors, the `restrict_to` filter applied before the top-`k` (Lance
+    /// prefilters), rows with no vector left out, and ties broken by
+    /// `_rowid`. Pinned by `cached_vector_search_matches_lance`.
+    async fn nearest_chunks_cached(
+        &self,
+        table: &Table,
+        query: &[f32],
+        k: usize,
+        restrict_to: Option<&[String]>,
+    ) -> Result<Option<Vec<(String, f32)>>> {
+        use crate::vector_cache::Cached;
+        if !crate::vector_cache::enabled() {
+            return Ok(None);
+        }
+        let version = table
+            .version()
+            .await
+            .context("Failed to read the LanceDB chunks table version")?;
+        let Some(identity) = self.table_dir_identity(&self.chunks_table_name) else {
+            return Ok(None);
+        };
+        let key = format!(
+            "{}#{}#{identity}",
+            self.connection.uri(),
+            self.chunks_table_name
+        );
+        let cached = match crate::vector_cache::get(&key, version) {
+            crate::vector_cache::Lookup::Hit(cached) => cached,
+            crate::vector_cache::Lookup::Skip => return Ok(None),
+            crate::vector_cache::Lookup::Build(claim) => {
+                let cached = Self::load_chunk_vectors(table).await?;
+                claim.finish(version, cached.clone());
+                cached
+            }
+        };
+        let Cached::Vectors(rows) = cached else {
+            return Ok(None);
+        };
+        if rows.memory.is_empty() {
+            // No chunk with a vector: Lance returns nothing either.
+            return Ok(Some(Vec::new()));
+        }
+        let query = query.to_vec();
+        let allowed: Option<std::collections::HashSet<String>> =
+            restrict_to.map(|ids| ids.iter().cloned().collect());
+        // CPU work, on the blocking pool like Lance's own distance step.
+        let nearest = tokio::task::spawn_blocking(move || -> Result<Vec<(String, f32)>> {
+            let key = Float32Array::from(query);
+            let distances =
+                lance_linalg::distance::DistanceType::L2.arrow_batch_func()(&key, &rows.vectors)
+                    .context("Failed to compute chunk distances")?;
+            let allowed: Option<Vec<bool>> =
+                allowed.map(|set| rows.ids.iter().map(|id| set.contains(id)).collect());
+            let mut candidates: Vec<(f32, u64, u32)> = (0..rows.memory.len())
+                .filter(|&i| {
+                    allowed.as_ref().is_none_or(|a| a[rows.memory[i] as usize])
+                        && distances.is_valid(i)
+                })
+                .map(|i| (distances.value(i), rows.row_ids[i], rows.memory[i]))
+                .collect();
+            // Lance's order: `_distance` ascending (Arrow's float order, which
+            // is `total_cmp`), then `_rowid` ascending.
+            let order =
+                |a: &(f32, u64, u32), b: &(f32, u64, u32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+            if candidates.len() > k {
+                candidates.select_nth_unstable_by(k, order);
+                candidates.truncate(k);
+            }
+            Ok(candidates
+                .into_iter()
+                .map(|(distance, _, memory)| (rows.ids[memory as usize].clone(), distance))
+                .collect())
+        })
+        .await
+        .context("Cached vector search task failed")??;
+        Ok(Some(nearest))
+    }
 
-        matches.truncate(limit);
-        Ok(matches)
+    /// Read a chunks table for [`crate::vector_cache`]: every row's memory
+    /// id, `_rowid` and vector, or [`crate::vector_cache::Cached::Indexed`]
+    /// when the table has a vector index (searched through Lance).
+    async fn load_chunk_vectors(table: &Table) -> Result<crate::vector_cache::Cached> {
+        use crate::vector_cache::{Cached, ChunkVectors};
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Float32Type;
+        let indexed = table
+            .list_indices()
+            .await
+            .context("Failed to list chunk-table indices")?
+            .iter()
+            .any(|idx| idx.columns.iter().any(|c| c == "vector"));
+        if indexed {
+            return Ok(Cached::Indexed);
+        }
+        let mut stream = table
+            .query()
+            .select(crate::lance_index::project_columns(vec![
+                "memory_id".into(),
+                "vector".into(),
+            ]))
+            .with_row_id()
+            .execute()
+            .await
+            .context("Failed to scan the chunks table")?;
+        // Sized up front: growing a vector of every float by doubling
+        // leaves the freed halves in the heap.
+        let expected = table.count_rows(None).await.unwrap_or(0);
+        let dimensions = table
+            .schema()
+            .await
+            .ok()
+            .and_then(
+                |schema| match schema.field_with_name("vector").ok()?.data_type() {
+                    DataType::FixedSizeList(_, n) => usize::try_from(*n).ok(),
+                    _ => None,
+                },
+            )
+            .unwrap_or(0);
+        let mut index: HashMap<String, u32> = HashMap::new();
+        let mut ids: Vec<String> = Vec::new();
+        let mut memory: Vec<u32> = Vec::with_capacity(expected);
+        let mut row_ids: Vec<u64> = Vec::with_capacity(expected);
+        let mut values: Vec<f32> = Vec::with_capacity(expected.saturating_mul(dimensions));
+        let mut width: Option<i32> = None;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.context("Failed to read a chunks batch")?;
+            let memory_ids = batch
+                .column_by_name("memory_id")
+                .and_then(|c| c.as_string_opt::<i32>())
+                .context("chunks: no 'memory_id' strings")?;
+            let rids = batch
+                .column_by_name("_rowid")
+                .and_then(|c| c.as_primitive_opt::<arrow_array::types::UInt64Type>())
+                .context("chunks: no '_rowid' column")?;
+            let vectors = batch
+                .column_by_name("vector")
+                .and_then(|c| c.as_fixed_size_list_opt())
+                .context("chunks: no fixed-size 'vector' column")?;
+            let dim = vectors.value_length();
+            if *width.get_or_insert(dim) != dim {
+                anyhow::bail!("chunks: vectors of two widths");
+            }
+            let floats = vectors
+                .values()
+                .as_primitive_opt::<Float32Type>()
+                .context("chunks: vectors are not f32")?;
+            let floats = floats.values();
+            let dim = dim as usize;
+            for i in 0..batch.num_rows() {
+                // Lance leaves a row with no vector (or no row id) out of
+                // the search.
+                if vectors.is_null(i) || rids.is_null(i) || memory_ids.is_null(i) {
+                    continue;
+                }
+                let id = memory_ids.value(i);
+                let slot = match index.get(id) {
+                    Some(&slot) => slot,
+                    None => {
+                        let slot = u32::try_from(ids.len()).context("chunks: too many memories")?;
+                        index.insert(id.to_owned(), slot);
+                        ids.push(id.to_owned());
+                        slot
+                    }
+                };
+                let start = vectors.value_offset(i) as usize;
+                values.extend_from_slice(&floats[start..start + dim]);
+                memory.push(slot);
+                row_ids.push(rids.value(i));
+            }
+        }
+        let width = width.unwrap_or(1);
+        values.shrink_to_fit();
+        let vectors = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            width,
+            Arc::new(Float32Array::from(values)),
+            None,
+        )
+        .context("chunks: failed to build the vector array")?;
+        memory.shrink_to_fit();
+        row_ids.shrink_to_fit();
+        Ok(Cached::Vectors(Arc::new(ChunkVectors {
+            memory,
+            ids,
+            row_ids,
+            vectors,
+        })))
     }
 
     /// Empty both the memories and the chunks table.
@@ -3596,6 +3803,31 @@ pub(crate) mod test_counters {
     pub(crate) static STATS_SCANS: AtomicUsize = AtomicUsize::new(0);
 }
 
+/// Fold one chunk's distance into its memory's best score (the max over its
+/// chunks), as [`LanceIndex::vector_search`] ranks memories.
+fn fold_chunk_score(score_map: &mut HashMap<String, f64>, memory_id: String, distance: f32) {
+    let score = 1.0 / (1.0 + distance as f64);
+    let entry = score_map.entry(memory_id).or_insert(0.0);
+    if score > *entry {
+        *entry = score;
+    }
+}
+
+/// The memories by score, best first, cut at `limit`.
+fn rank_vector_matches(score_map: HashMap<String, f64>, limit: usize) -> Vec<VectorMatch> {
+    let mut matches: Vec<VectorMatch> = score_map
+        .into_iter()
+        .map(|(id, score)| VectorMatch { id, score })
+        .collect();
+    matches.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    matches.truncate(limit);
+    matches
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4169,6 +4401,132 @@ mod tests {
             .unwrap();
         assert_eq!(matches.len(), 2);
         assert_eq!(matches[0].id, "mem-a");
+    }
+
+    /// The cached flat search (`[server] vector_cache`) returns exactly
+    /// the chunks Lance's flat search returns, with bit-equal distances: for
+    /// whole-store and restricted searches, at `k`s whose cut falls between
+    /// chunks with equal distances (one vector in many memories, so the
+    /// `_rowid` tie-break decides), across several fragments and after
+    /// deletions. (`vector_search` itself is not compared: memories with
+    /// equal scores come out of a `HashMap` in no fixed order.)
+    #[tokio::test]
+    async fn cached_vector_search_matches_lance() {
+        let temp_dir = TempDir::new().unwrap();
+        let lance = LanceIndex::new(temp_dir.path(), 384).await.unwrap();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let shared: Vec<f32> = (0..384).map(|_| next()).collect();
+        for m in 0..40 {
+            let chunks: Vec<Vec<f32>> = (0..1 + m % 4)
+                .map(|c| {
+                    if (m + c) % 5 == 0 {
+                        // The same vector in many memories: equal distances.
+                        shared.clone()
+                    } else {
+                        (0..384).map(|_| next()).collect()
+                    }
+                })
+                .collect();
+            let id = format!("m-{m:02}");
+            lance.upsert(&create_test_entry(&id)).await.unwrap();
+            lance.upsert_chunks(&id, chunks, None).await.unwrap();
+        }
+        for m in [3, 17, 28] {
+            lance.delete_chunks(&format!("m-{m:02}")).await.unwrap();
+        }
+        // Lance's own chunk-level answer, as `vector_search` asks for it.
+        async fn lance_chunks(
+            lance: &LanceIndex,
+            query: &[f32],
+            k: usize,
+            restrict_to: Option<&[String]>,
+        ) -> Vec<(String, u32)> {
+            let table = lance.open_chunks_table().await.unwrap();
+            let mut q = table
+                .vector_search(query.to_vec())
+                .unwrap()
+                .select(project_columns(vec![
+                    "memory_id".into(),
+                    "_distance".into(),
+                ]))
+                .limit(k);
+            if let Some(ids) = restrict_to {
+                q = q.only_if_expr(is_in(col("memory_id"), ids.iter().map(lit).collect()));
+            }
+            let mut out = Vec::new();
+            let mut stream = q.execute().await.unwrap();
+            while let Some(batch) = stream.next().await {
+                let batch = batch.unwrap();
+                let ids = batch["memory_id"]
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .clone();
+                let d = batch["_distance"]
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .unwrap()
+                    .clone();
+                for i in 0..batch.num_rows() {
+                    out.push((ids.value(i).to_string(), d.value(i).to_bits()));
+                }
+            }
+            out.sort();
+            out
+        }
+        let restrict: Vec<String> = (0..40)
+            .filter(|m| m % 3 != 0)
+            .map(|m| format!("m-{m:02}"))
+            .collect();
+        let mut queries = vec![shared.clone()];
+        queries.extend((0..3).map(|_| (0..384).map(|_| next()).collect::<Vec<f32>>()));
+        crate::vector_cache::set_enabled(true);
+        for query in &queries {
+            for k in [1, 2, 3, 5, 8, 13, 40, 500] {
+                for restrict_to in [None, Some(restrict.as_slice())] {
+                    let expected = lance_chunks(&lance, query, k, restrict_to).await;
+                    // Twice: the first call fills the cache, the second reads it.
+                    for _ in 0..2 {
+                        let table = lance.open_chunks_table().await.unwrap();
+                        let mut cached: Vec<(String, u32)> = lance
+                            .nearest_chunks_cached(&table, query, k, restrict_to)
+                            .await
+                            .unwrap()
+                            .expect("the cache is on and the table has no index")
+                            .into_iter()
+                            .map(|(id, d)| (id, d.to_bits()))
+                            .collect();
+                        cached.sort();
+                        assert_eq!(
+                            cached,
+                            expected,
+                            "k {k}, restricted {}",
+                            restrict_to.is_some()
+                        );
+                    }
+                }
+            }
+        }
+        // A write makes a new version: the cache must see it.
+        crate::vector_cache::set_enabled(true);
+        lance.delete_chunks("m-01").await.unwrap();
+        let after = lance.vector_search(shared.clone(), 50, None).await.unwrap();
+        assert!(after.iter().all(|m| m.id != "m-01"));
+        // Built moments ago: the new version is searched through Lance
+        // until `MIN_REBUILD` has passed.
+        let table = lance.open_chunks_table().await.unwrap();
+        assert!(lance
+            .nearest_chunks_cached(&table, &shared, 50, None)
+            .await
+            .unwrap()
+            .is_none());
+        crate::vector_cache::set_enabled(false);
     }
 
     /// `restrict_to` pushes the candidate set down into the LanceDB

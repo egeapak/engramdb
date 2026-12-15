@@ -22,6 +22,7 @@ use burn::tensor::{activation, module, Bool, Tensor, TensorData};
 #[cfg(feature = "fp32-reference")]
 use burn_flex::Flex;
 use serde::Deserialize;
+use std::sync::Arc;
 
 use crate::kernels::qgemm::Isa;
 #[cfg(feature = "fp32-reference")]
@@ -123,13 +124,16 @@ struct Layer {
 }
 
 /// A loaded BERT encoder.
+///
+/// The weights are behind `Arc`s so that [`Bert::share`] can give a pool
+/// member its own thread team over the same weights.
 pub struct Bert {
     config: BertConfig,
-    word: Table,
-    position: Table,
-    token_type: Table,
-    emb_norm: LayerNorm,
-    layers: Vec<Layer>,
+    word: Arc<Table>,
+    position: Arc<Table>,
+    token_type: Arc<Table>,
+    emb_norm: Arc<LayerNorm>,
+    layers: Arc<Vec<Layer>>,
     isa: Isa,
     /// The threads one forward pass runs on.
     team: Team,
@@ -194,14 +198,30 @@ impl Bert {
         let team = Team::new(Team::default_threads());
         Ok(Self {
             config,
-            word,
-            position,
-            token_type,
-            emb_norm,
-            layers,
+            word: Arc::new(word),
+            position: Arc::new(position),
+            token_type: Arc::new(token_type),
+            emb_norm: Arc::new(emb_norm),
+            layers: Arc::new(layers),
             isa,
             team,
         })
+    }
+
+    /// Another encoder over the same weights, with its own team of
+    /// `threads` threads: a pool member that costs no second copy of the
+    /// model. The weights are only read, so the two run at once.
+    pub fn share(&self, threads: usize) -> Self {
+        Self {
+            config: self.config.clone(),
+            word: Arc::clone(&self.word),
+            position: Arc::clone(&self.position),
+            token_type: Arc::clone(&self.token_type),
+            emb_norm: Arc::clone(&self.emb_norm),
+            layers: Arc::clone(&self.layers),
+            isa: self.isa,
+            team: Team::new(threads),
+        }
     }
 
     pub fn hidden_size(&self) -> usize {
@@ -317,7 +337,7 @@ impl Bert {
             .reshape([batch, 1, 1, seq])
             .expand([batch, heads, seq, seq]);
 
-        for layer in &self.layers {
+        for layer in self.layers.iter() {
             x = self.layer_forward(layer, x, batch, seq, pad_mask.clone(), eps)?;
         }
         to_vec(x)

@@ -2091,6 +2091,7 @@ _arguments "${_arguments_options[@]}" : \
 '--max-concurrent-ingests=[Embedding ingests that may run at once \[config\: server.max_concurrent_ingests; default\: 2\]]:N:_default' \
 '--fan-in-max-stores=[Most stores one all-projects query fans into \[config\: server.fan_in_max_stores; default\: 1000\]]:N:_default' \
 '--index-row-cache=[Keep each store'\''s parsed index rows in memory between queries \[config\: server.index_row_cache; default\: true\]]::BOOL:_default' \
+'--vector-cache=[Keep each store'\''s chunk vectors in memory for the vector search \[config\: server.vector_cache; default\: true\]]::BOOL:_default' \
 '--heap-trim-interval-secs=[Seconds between returns of freed heap memory to the OS; 0 turns it off \[config\: server.heap_trim_interval_secs; default\: 10\]]:SECS:_default' \
 '--keep-all-transcripts=[Keep every transcript copy, ignoring the archive size budget \[config\: server.keep_all_transcripts; default\: true\]]::BOOL:_default' \
 '--local-daemon=[Also bind the daemon socket, so CLI runs and hooks on this host share the server'\''s models \[config\: server.local_daemon; default\: false\]]::BOOL:_default' \
