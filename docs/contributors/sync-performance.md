@@ -176,9 +176,12 @@ on the server child and `heaptrack` with a `line-tables-only` build.
   `(_distance, _rowid)`, Lance's sort. `cached_vector_search_matches_lance`
   checks the chunks and the distance bits against Lance, with ties at the
   cut. A table with a vector index is left to Lance. A table is rebuilt at
-  most every 30 s (`MIN_REBUILD`); a store written more often is searched
-  through Lance until its writes pause, because rebuilding on every
-  version under steady writes cost more than it saved. Memory: about
+  most every 30 s (`MIN_REBUILD`) and by one query at a time; a store
+  written more often, and every other query during a build, is searched
+  through Lance, because rebuilding on every version under steady writes
+  cost more than it saved. Both caches now key a table on its directory's
+  inode **and creation time**: on ext4 a re-created store can get the
+  freed inode back. Memory: about
   1.5 KiB per chunk (+~85 MiB RSS on 20 × 1,000). `[server] vector_cache =
   false` turns it off.
 - **Op-log folds.** The server keeps the fold of every store it writes to

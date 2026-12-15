@@ -185,6 +185,11 @@ impl EmbeddingProvider for BurnProvider {
         self.spec.model_id()
     }
 
+    /// Each text is embedded on its own quantization ranges.
+    fn batch_invariant(&self) -> bool {
+        true
+    }
+
     fn share_weights(&self) -> Option<Arc<dyn EmbeddingProvider>> {
         Some(Arc::new(Self {
             model: Arc::new(self.model.share()),

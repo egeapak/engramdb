@@ -54,8 +54,12 @@ pub(crate) enum Cached {
 
 struct Entry {
     version: u64,
-    /// `None` once a newer version was seen and the rows were dropped.
+    /// `None` while a build is running, or once a newer version was seen
+    /// and the rows were dropped.
     value: Option<Cached>,
+    /// A build of this table is running: other queries go through Lance
+    /// instead of loading every vector again at the same time.
+    building: bool,
     used: Instant,
     built: Instant,
 }
@@ -70,8 +74,8 @@ pub const MIN_REBUILD: std::time::Duration = std::time::Duration::from_secs(30);
 pub(crate) enum Lookup {
     /// The entry of this version.
     Hit(Cached),
-    /// Build the entry and [`put`] it.
-    Build,
+    /// Build the entry and hand it to [`BuildClaim::finish`].
+    Build(BuildClaim),
     /// The table changed less than [`MIN_REBUILD`] after the last build:
     /// search through Lance.
     Skip,
@@ -99,41 +103,100 @@ pub fn enabled() -> bool {
 }
 
 /// The entry for `table` at exactly `version`, or what to do without one.
+/// [`Lookup::Build`] claims the build; dropping the claim unfinished (a
+/// failed load, a query that was dropped) gives it up.
 pub(crate) fn get(table: &str, version: u64) -> Lookup {
     let mut map = map().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(entry) = map.get_mut(table) else {
-        return Lookup::Build;
-    };
     let now = Instant::now();
+    let Some(entry) = map.get_mut(table) else {
+        map.insert(
+            table.to_owned(),
+            Entry {
+                version,
+                value: None,
+                building: true,
+                used: now,
+                built: now,
+            },
+        );
+        return Lookup::Build(BuildClaim::new(table));
+    };
     entry.used = now;
     if entry.version == version {
         if let Some(value) = &entry.value {
             return Lookup::Hit(value.clone());
         }
     }
-    // Another version: the rows held are of no use any more.
+    // A build is running, or this handle is older than the entry (a
+    // version only grows under one key): leave the entry alone.
+    if entry.building || version < entry.version {
+        return Lookup::Skip;
+    }
+    // A newer version: the rows held are of no use any more.
     entry.value = None;
+    entry.version = version;
     if now.duration_since(entry.built) < MIN_REBUILD {
-        Lookup::Skip
-    } else {
-        Lookup::Build
+        return Lookup::Skip;
+    }
+    entry.building = true;
+    Lookup::Build(BuildClaim::new(table))
+}
+
+/// The right to build one table's entry, from [`get`].
+pub(crate) struct BuildClaim {
+    table: String,
+    done: bool,
+}
+
+impl BuildClaim {
+    fn new(table: &str) -> Self {
+        Self {
+            table: table.to_owned(),
+            done: false,
+        }
+    }
+
+    /// Store the built entry.
+    pub(crate) fn finish(mut self, version: u64, value: Cached) {
+        self.done = true;
+        put(&self.table, version, value);
+    }
+}
+
+impl Drop for BuildClaim {
+    fn drop(&mut self) {
+        if !self.done {
+            abandon(&self.table);
+        }
+    }
+}
+
+/// Give up a build [`get`] handed out: the next query may try again after
+/// [`MIN_REBUILD`].
+fn abandon(table: &str) {
+    let mut map = map().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.get_mut(table) {
+        entry.building = false;
+        entry.built = Instant::now();
     }
 }
 
 /// Cache `value` for `table` at `version`, replacing the entry whatever its
-/// version (see [`crate::row_cache::put`] for why).
-pub(crate) fn put(table: &str, version: u64, value: Cached) {
+/// version (see [`crate::row_cache::put`] for why), and end the build.
+fn put(table: &str, version: u64, value: Cached) {
+    let mut map = map().lock().unwrap_or_else(|e| e.into_inner());
     if !enabled() {
+        map.remove(table);
         return;
     }
-    let mut map = map().lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
-    map.retain(|_, e| now.duration_since(e.used) < crate::row_cache::IDLE);
+    map.retain(|_, e| e.building || now.duration_since(e.used) < crate::row_cache::IDLE);
     map.insert(
         table.to_owned(),
         Entry {
             version,
             value: Some(value),
+            building: false,
             used: now,
             built: now,
         },
@@ -145,6 +208,6 @@ pub(crate) fn release_idle() -> usize {
     let mut map = map().lock().unwrap_or_else(|e| e.into_inner());
     let before = map.len();
     let now = Instant::now();
-    map.retain(|_, e| now.duration_since(e.used) < crate::row_cache::IDLE);
+    map.retain(|_, e| e.building || now.duration_since(e.used) < crate::row_cache::IDLE);
     before - map.len()
 }

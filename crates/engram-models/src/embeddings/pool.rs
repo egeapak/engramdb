@@ -70,9 +70,14 @@ impl EmbeddingProvider for PooledEmbeddingProvider {
     /// (an initial sync, a reindex in the daemon) ran on a fraction of the
     /// machine. The vectors are the same: each text is embedded on its own
     /// quantization ranges, so a text's vector does not depend on the rest
-    /// of its batch.
+    /// of its batch. A pool whose members do not promise that
+    /// ([`EmbeddingProvider::batch_invariant`], e.g. Ollama) does not split.
     async fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        let parts = split_parts(texts.len(), self.members.len());
+        let parts = if self.batch_invariant() {
+            split_parts(texts.len(), self.members.len())
+        } else {
+            1
+        };
         if parts < 2 {
             return self.pick().embed_batch(texts).await;
         }
@@ -99,6 +104,10 @@ impl EmbeddingProvider for PooledEmbeddingProvider {
 
     fn model_id(&self) -> String {
         self.members[0].model_id()
+    }
+
+    fn batch_invariant(&self) -> bool {
+        self.members.iter().all(|m| m.batch_invariant())
     }
 }
 
@@ -206,6 +215,7 @@ mod tests {
     struct EchoProvider {
         id: usize,
         calls: Arc<AtomicU32>,
+        invariant: bool,
     }
 
     #[async_trait]
@@ -229,10 +239,13 @@ mod tests {
         fn model_id(&self) -> String {
             "mock/echo".to_string()
         }
+        fn batch_invariant(&self) -> bool {
+            self.invariant
+        }
     }
 
-    #[tokio::test]
-    async fn a_large_batch_is_split_across_every_member_in_order() {
+    /// Four echo members and their call counters.
+    fn echo_pool(invariant: bool) -> (Arc<dyn EmbeddingProvider>, Vec<Arc<AtomicU32>>) {
         let calls: Vec<Arc<AtomicU32>> = (0..4).map(|_| Arc::new(AtomicU32::new(0))).collect();
         let pool = PooledEmbeddingProvider::build(
             (0..4)
@@ -240,11 +253,35 @@ mod tests {
                     Arc::new(EchoProvider {
                         id,
                         calls: Arc::clone(&calls[id]),
+                        invariant,
                     }) as Arc<dyn EmbeddingProvider>
                 })
                 .collect(),
         )
         .unwrap();
+        (pool, calls)
+    }
+
+    /// Members that do not promise batch-invariant vectors (Ollama) get a
+    /// large batch whole, as before the split.
+    #[tokio::test]
+    async fn a_pool_of_batch_dependent_members_does_not_split() {
+        let (pool, calls) = echo_pool(false);
+        let texts: Vec<String> = (0..64).map(|i| i.to_string()).collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let out = pool.embed_batch(&refs).await.unwrap();
+        assert_eq!(out.len(), 64);
+        let used = calls
+            .iter()
+            .filter(|c| c.load(Ordering::Relaxed) > 0)
+            .count();
+        assert_eq!(used, 1);
+        assert!(!pool.batch_invariant());
+    }
+
+    #[tokio::test]
+    async fn a_large_batch_is_split_across_every_member_in_order() {
+        let (pool, calls) = echo_pool(true);
         let texts: Vec<String> = (0..37).map(|i| i.to_string()).collect();
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
         let out = pool.embed_batch(&refs).await.unwrap();
@@ -260,18 +297,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_short_batch_goes_to_one_member() {
-        let calls: Vec<Arc<AtomicU32>> = (0..4).map(|_| Arc::new(AtomicU32::new(0))).collect();
-        let pool = PooledEmbeddingProvider::build(
-            (0..4)
-                .map(|id| {
-                    Arc::new(EchoProvider {
-                        id,
-                        calls: Arc::clone(&calls[id]),
-                    }) as Arc<dyn EmbeddingProvider>
-                })
-                .collect(),
-        )
-        .unwrap();
+        let (pool, calls) = echo_pool(true);
         let texts: Vec<String> = (0..(2 * SPLIT_MIN_PER_MEMBER - 1))
             .map(|i| i.to_string())
             .collect();

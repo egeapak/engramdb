@@ -1370,16 +1370,27 @@ impl LanceIndex {
         Ok(entries)
     }
 
-    /// The inode of the memories table's directory on a local path (unix),
-    /// `None` elsewhere or when it cannot be read: then the row cache is not
-    /// used.
-    fn table_dir_identity(&self, table_name: &str) -> Option<u64> {
+    /// The identity of a table's directory on a local path (unix): its inode
+    /// and its creation time, `None` elsewhere or when it cannot be read
+    /// (then the caches are not used).
+    ///
+    /// A store deleted and created again at the same path starts its
+    /// versions at 1 again, and on ext4 the new directory often gets the
+    /// freed inode number; the creation time tells the two apart. Where the
+    /// filesystem has no creation time, the inode alone is used.
+    fn table_dir_identity(&self, table_name: &str) -> Option<String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let dir =
                 std::path::Path::new(self.connection.uri()).join(format!("{table_name}.lance"));
-            std::fs::metadata(dir).ok().map(|m| m.ino())
+            let meta = std::fs::metadata(dir).ok()?;
+            let born = meta
+                .created()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            Some(format!("{}.{born}", meta.ino()))
         }
         #[cfg(not(unix))]
         {
@@ -2161,15 +2172,19 @@ impl LanceIndex {
         let cached = match crate::vector_cache::get(&key, version) {
             crate::vector_cache::Lookup::Hit(cached) => cached,
             crate::vector_cache::Lookup::Skip => return Ok(None),
-            crate::vector_cache::Lookup::Build => {
+            crate::vector_cache::Lookup::Build(claim) => {
                 let cached = Self::load_chunk_vectors(table).await?;
-                crate::vector_cache::put(&key, version, cached.clone());
+                claim.finish(version, cached.clone());
                 cached
             }
         };
         let Cached::Vectors(rows) = cached else {
             return Ok(None);
         };
+        if rows.memory.is_empty() {
+            // No chunk with a vector: Lance returns nothing either.
+            return Ok(Some(Vec::new()));
+        }
         let query = query.to_vec();
         let allowed: Option<std::collections::HashSet<String>> =
             restrict_to.map(|ids| ids.iter().cloned().collect());
@@ -4388,9 +4403,6 @@ mod tests {
         assert_eq!(matches[0].id, "mem-a");
     }
 
-    /// `restrict_to` pushes the candidate set down into the LanceDB
-    /// predicate: only restricted ids come back, each with its real
-    /// similarity score, even when ids outside the set are closer to the
     /// The cached flat search (`[server] vector_cache`) returns exactly
     /// the chunks Lance's flat search returns, with bit-equal distances: for
     /// whole-store and restricted searches, at `k`s whose cut falls between
@@ -4517,6 +4529,9 @@ mod tests {
         crate::vector_cache::set_enabled(false);
     }
 
+    /// `restrict_to` pushes the candidate set down into the LanceDB
+    /// predicate: only restricted ids come back, each with its real
+    /// similarity score, even when ids outside the set are closer to the
     /// query (and would otherwise saturate the top-k window).
     #[tokio::test]
     async fn test_vector_search_restrict_to_subset() {

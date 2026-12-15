@@ -100,4 +100,12 @@ pub trait EmbeddingProvider: Send + Sync {
     fn share_weights(&self) -> Option<std::sync::Arc<dyn EmbeddingProvider>> {
         None
     }
+
+    /// Whether a text's vector is the same, bit for bit, whatever batch it
+    /// is embedded in. A pool splits a batch across its members only then,
+    /// so the split cannot change a vector. `false` (the default) when the
+    /// provider promises nothing (Ollama).
+    fn batch_invariant(&self) -> bool {
+        false
+    }
 }
