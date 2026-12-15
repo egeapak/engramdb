@@ -625,3 +625,29 @@ fn a_batch_with_one_id_twice_records_only_the_last_copy() {
         normalized(b)
     );
 }
+
+/// A fold released as idle is rebuilt from the log on the next write: the
+/// write after the release diffs against the same state (an unchanged
+/// memory appends nothing, a change appends its op) and the fold still
+/// matches the files.
+#[tokio::test]
+async fn a_released_fold_is_rebuilt_from_the_log() {
+    let s = synced().await;
+    let m = full_memory("a");
+    s.store.create(&m).await.unwrap();
+    let before = s.ops().len();
+    // Not idle for an hour: nothing is released.
+    assert_eq!(
+        crate::store::sync::release_idle_folds(std::time::Duration::from_secs(3600)),
+        0
+    );
+    assert!(crate::store::sync::release_idle_folds(std::time::Duration::ZERO) >= 1);
+    s.store.create(&m).await.unwrap();
+    assert_eq!(s.ops().len(), before, "an unchanged memory appends nothing");
+    let mut changed = s.store.get("a").await.unwrap();
+    changed.content.push_str(" more");
+    crate::store::sync::release_idle_folds(std::time::Duration::ZERO);
+    s.store.create(&changed).await.unwrap();
+    assert!(s.ops().len() > before);
+    s.assert_fold_matches_files().await;
+}

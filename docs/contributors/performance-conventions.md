@@ -424,6 +424,24 @@ for t in &texts {
 // splits into chunks of EMBED_BATCH_CHUNK = 64 and calls embed_batch.
 ```
 
+A pool (`PooledEmbeddingProvider`) splits a batch of at least 8 texts per
+member across its members and joins the parts in order. Each member runs
+on `cores / pool_size` threads, so one member alone used only part of the
+machine: initial embed on a 4-member pool went from ~60 to ~214 docs/s
+(sync-performance.md). The vectors do not change, because each text is
+embedded on its own quantization ranges.
+
+### 23a. Resolve only the models a path uses
+
+A read path (`query`, `harvest_search`, the MCP resources, the server's
+fan-in, the CLI `query`) resolves providers with `ops::read_model_config`
+(no NLI, no T5). The sync push and readiness scan use
+`ops::embed_model_config` (embedding only). Resolving the full config
+loaded the NLI model and a T5 pool on the server's first query: RSS after
+queries 680 → 480 MiB, first query 2.5 → 0.33 s. Pool members share one
+copy of the weights (`EmbeddingProvider::share_weights`,
+`T5TitleGenerator::share`): 480 → 430 MiB.
+
 ### 24. After touching the daemon's memory, run the footprint bench
 
 When you change `ProviderCache`, the daemon request path or any model

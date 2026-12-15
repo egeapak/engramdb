@@ -42,6 +42,8 @@ sha2.workspace = true
 
 tokio.workspace = true
 async-trait.workspace = true
+# `join_all` for a batch split across the members of an embedding pool.
+futures-util = { workspace = true, features = ["alloc"] }
 
 tracing.workspace = true
 anyhow.workspace = true

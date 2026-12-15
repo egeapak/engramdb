@@ -177,6 +177,12 @@ pub fn spawn_heap_trimmer(
                 _ = shutdown.changed() => return,
             }
             let started = Instant::now();
+            // Caches idle for 10 minutes go first, so the trim can return
+            // what they held.
+            let released = crate::storage::release_idle_caches();
+            if released > 0 {
+                tracing::debug!("engramdb released {released} idle caches");
+            }
             let _ = tokio::task::spawn_blocking(release_free_memory).await;
             tracing::debug!("engramdb heap trim took {:?}", started.elapsed());
         }

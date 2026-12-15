@@ -106,6 +106,15 @@ impl T5TitleGenerator {
         })
     }
 
+    /// Another generator over the same model, with its own thread team
+    /// ([`T5::share`]): a title pool member without a second copy of the
+    /// weights and the tokenizer.
+    pub fn share(&self) -> Self {
+        Self {
+            model: Arc::new(self.model.share()),
+        }
+    }
+
     /// [`Self::new`], `None` (with a warning) when the model cannot load.
     pub fn try_new() -> Option<Self> {
         Self::try_with_threads(None)
@@ -227,6 +236,21 @@ mod tests {
     }
 
     /// A title is a few words, and the same text always gives the same title.
+    /// A pool member made by `share` gives the same titles as the generator
+    /// it shares the model with.
+    #[tokio::test]
+    async fn a_shared_member_gives_the_same_titles() {
+        let Some(gen) = load() else { return };
+        let member = gen.share();
+        for text in [
+            "The daemon loads each model once and serves every session over a Unix socket.",
+            "Never compare paths textually: canonicalize them or compute the project id.",
+        ] {
+            let (a, b) = tokio::join!(gen.generate(text), member.generate(text));
+            assert_eq!(a.unwrap(), b.unwrap());
+        }
+    }
+
     #[tokio::test]
     async fn titles_are_short_and_deterministic() {
         let Some(gen) = load() else { return };

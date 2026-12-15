@@ -24,6 +24,9 @@ arrow-array.workspace = true
 arrow-buffer = "58"
 arrow-ipc = "58"
 arrow-schema.workspace = true
+# The distance kernel Lance's flat search uses (`row_cache`'s vector side calls
+# the same function, so its results are bit-identical). Same version as lancedb's.
+lance-linalg = "=14.0.2"
 
 serde.workspace = true
 serde_json.workspace = true

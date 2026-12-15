@@ -63,8 +63,30 @@ impl EmbeddingProvider for PooledEmbeddingProvider {
         self.pick().embed(text).await
     }
 
+    /// A batch of at least [`SPLIT_MIN_PER_MEMBER`] texts per member is
+    /// split into contiguous parts, one per member, embedded at once and
+    /// joined in order. One member has only `cores / pool_size` threads, so
+    /// a large batch on one member left the other cores idle: a bulk embed
+    /// (an initial sync, a reindex in the daemon) ran on a fraction of the
+    /// machine. The vectors are the same: each text is embedded on its own
+    /// quantization ranges, so a text's vector does not depend on the rest
+    /// of its batch.
     async fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        self.pick().embed_batch(texts).await
+        let parts = split_parts(texts.len(), self.members.len());
+        if parts < 2 {
+            return self.pick().embed_batch(texts).await;
+        }
+        let first = self.next.fetch_add(parts, Ordering::Relaxed);
+        let size = texts.len().div_ceil(parts);
+        let calls = texts.chunks(size).enumerate().map(|(i, part)| {
+            let member = &self.members[(first + i) % self.members.len()];
+            member.embed_batch(part)
+        });
+        let mut out = Vec::with_capacity(texts.len());
+        for part in futures_util::future::join_all(calls).await {
+            out.extend(part?);
+        }
+        Ok(out)
     }
 
     fn dimensions(&self) -> usize {
@@ -78,6 +100,19 @@ impl EmbeddingProvider for PooledEmbeddingProvider {
     fn model_id(&self) -> String {
         self.members[0].model_id()
     }
+}
+
+/// The fewest texts each member gets when a batch is split across the
+/// pool. Below it a batch goes to one member whole: a short batch (a query,
+/// one memory's chunks) gains nothing from the split, and would hold every
+/// member at once.
+pub const SPLIT_MIN_PER_MEMBER: usize = 8;
+
+/// How many members a batch of `texts` is split across: at most one part
+/// per member, each at least [`SPLIT_MIN_PER_MEMBER`] texts. 0 or 1 means
+/// no split.
+fn split_parts(texts: usize, members: usize) -> usize {
+    (texts / SPLIT_MIN_PER_MEMBER).min(members)
 }
 
 #[cfg(test)]
@@ -165,5 +200,97 @@ mod tests {
         assert_eq!(pool.dimensions(), 384);
         assert_eq!(pool.max_tokens(), 256);
         assert_eq!(pool.model_id(), "mock/model");
+    }
+
+    /// Echoes each text, parsed as a number, beside its member id.
+    struct EchoProvider {
+        id: usize,
+        calls: Arc<AtomicU32>,
+    }
+
+    #[async_trait]
+    impl EmbeddingProvider for EchoProvider {
+        async fn embed(&self, text: &str) -> Result<Vec<f32>> {
+            Ok(vec![text.parse().unwrap(), self.id as f32])
+        }
+        async fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(texts
+                .iter()
+                .map(|t| vec![t.parse().unwrap(), self.id as f32])
+                .collect())
+        }
+        fn dimensions(&self) -> usize {
+            2
+        }
+        fn max_tokens(&self) -> usize {
+            256
+        }
+        fn model_id(&self) -> String {
+            "mock/echo".to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_batch_is_split_across_every_member_in_order() {
+        let calls: Vec<Arc<AtomicU32>> = (0..4).map(|_| Arc::new(AtomicU32::new(0))).collect();
+        let pool = PooledEmbeddingProvider::build(
+            (0..4)
+                .map(|id| {
+                    Arc::new(EchoProvider {
+                        id,
+                        calls: Arc::clone(&calls[id]),
+                    }) as Arc<dyn EmbeddingProvider>
+                })
+                .collect(),
+        )
+        .unwrap();
+        let texts: Vec<String> = (0..37).map(|i| i.to_string()).collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let out = pool.embed_batch(&refs).await.unwrap();
+        // Every text once, in the caller's order.
+        let order: Vec<usize> = out.iter().map(|v| v[0] as usize).collect();
+        assert_eq!(order, (0..37).collect::<Vec<_>>());
+        // Four parts, one per member.
+        let mut members: Vec<usize> = out.iter().map(|v| v[1] as usize).collect();
+        members.dedup();
+        assert_eq!(members.len(), 4, "{members:?}");
+        assert!(calls.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+    }
+
+    #[tokio::test]
+    async fn a_short_batch_goes_to_one_member() {
+        let calls: Vec<Arc<AtomicU32>> = (0..4).map(|_| Arc::new(AtomicU32::new(0))).collect();
+        let pool = PooledEmbeddingProvider::build(
+            (0..4)
+                .map(|id| {
+                    Arc::new(EchoProvider {
+                        id,
+                        calls: Arc::clone(&calls[id]),
+                    }) as Arc<dyn EmbeddingProvider>
+                })
+                .collect(),
+        )
+        .unwrap();
+        let texts: Vec<String> = (0..(2 * SPLIT_MIN_PER_MEMBER - 1))
+            .map(|i| i.to_string())
+            .collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let out = pool.embed_batch(&refs).await.unwrap();
+        assert_eq!(out.len(), refs.len());
+        let used = calls
+            .iter()
+            .filter(|c| c.load(Ordering::Relaxed) > 0)
+            .count();
+        assert_eq!(used, 1);
+    }
+
+    #[test]
+    fn split_parts_needs_enough_texts_per_member() {
+        assert_eq!(split_parts(7, 4), 0);
+        assert_eq!(split_parts(15, 4), 1);
+        assert_eq!(split_parts(16, 4), 2);
+        assert_eq!(split_parts(64, 4), 4);
+        assert_eq!(split_parts(64, 2), 2);
     }
 }

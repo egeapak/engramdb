@@ -338,7 +338,7 @@ async fn open_engine(
     let store = MemoryStore::open(dir)
         .await
         .context("open the memory store for conversation indexing")?;
-    let engine = crate::engine::engine_for(store, ctx.backend, ctx.cell, ctx.policy).await;
+    let engine = crate::engine::read_engine_for(store, ctx.backend, ctx.cell, ctx.policy).await;
     // Only fires when no provider was constructed at all — a build with the
     // `ollama` feature off, or an explicit `--embedding-backend onnx` whose
     // model did not load. It is *not* the common failure: on a default build

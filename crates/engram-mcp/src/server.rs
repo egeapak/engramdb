@@ -599,6 +599,24 @@ impl EngramDbServer {
     /// still loads at most once per process. Only the cheap per-store wiring
     /// happens here.
     async fn build_engine_for(&self, project: Option<&str>) -> Result<RetrievalEngine, String> {
+        self.build_engine_with(project, ModelUse::All).await
+    }
+
+    /// [`Self::build_engine_for`] for a tool that only reads: the engine
+    /// gets the embedding model and the reranker, never NLI or T5
+    /// ([`ops::read_model_config`]).
+    async fn build_read_engine_for(
+        &self,
+        project: Option<&str>,
+    ) -> Result<RetrievalEngine, String> {
+        self.build_engine_with(project, ModelUse::Read).await
+    }
+
+    async fn build_engine_with(
+        &self,
+        project: Option<&str>,
+        models: ModelUse,
+    ) -> Result<RetrievalEngine, String> {
         let dir = self.resolve_dir(project).await?;
         let store = self.open_store_for(project).await?;
         let config_path = dir.join(".engramdb").join("config.toml");
@@ -609,7 +627,7 @@ impl EngramDbServer {
             &self.provider_cache,
             self.model_daemon(),
             self.embedding_backend,
-            &config,
+            &models.config(&config),
         )
         .await;
         // Strict mode: refuse embedding-dependent work on a model mismatch
@@ -698,7 +716,7 @@ impl EngramDbServer {
             &self.provider_cache,
             self.model_daemon(),
             self.embedding_backend,
-            &config,
+            &ops::read_model_config(&config),
         )
         .await;
         Ok(self.finish_engine(store, config, providers, group_id.to_string()))
@@ -1020,7 +1038,7 @@ impl EngramDbServer {
             }
         }
         if include_global {
-            if let Ok(e) = self.build_engine_for(Some("global")).await {
+            if let Ok(e) = self.build_read_engine_for(Some("global")).await {
                 engines.push(("global".to_string(), e));
             }
         }
@@ -1045,6 +1063,29 @@ impl EngramDbServer {
     /// Build a RetrievalEngine with optional embeddings support for the default project.
     async fn build_engine(&self) -> Result<RetrievalEngine, String> {
         self.build_engine_for(None).await
+    }
+}
+
+/// Which models an engine is built with.
+#[derive(Clone, Copy)]
+enum ModelUse {
+    /// Every model the project's config enables (writes: NLI contradiction
+    /// checks, link proposals, T5 titles).
+    All,
+    /// The embedding model and the reranker only ([`ops::read_model_config`]).
+    Read,
+}
+
+impl ModelUse {
+    /// The config to resolve providers from.
+    fn config<'a>(
+        self,
+        config: &'a engramdb::types::EngramConfig,
+    ) -> std::borrow::Cow<'a, engramdb::types::EngramConfig> {
+        match self {
+            Self::All => std::borrow::Cow::Borrowed(config),
+            Self::Read => std::borrow::Cow::Owned(ops::read_model_config(config)),
+        }
     }
 }
 
@@ -1235,7 +1276,7 @@ impl EngramDbServer {
         let engine = if all_stores {
             None
         } else {
-            Some(self.build_engine_for(input.project.as_deref()).await?)
+            Some(self.build_read_engine_for(input.project.as_deref()).await?)
         };
 
         let type_filter = ops::parse_type_filter(input.types.as_deref())
@@ -3133,7 +3174,7 @@ impl EngramDbServer {
         let scope = ops::harvest::session_scope(&dir, self.registry.as_ref())
             .await
             .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
-        let engine = self.build_engine_for(input.project.as_deref()).await?;
+        let engine = self.build_read_engine_for(input.project.as_deref()).await?;
         let index = ops::harvest_index::open_index(&scope, config.embeddings.dimensions)
             .await
             .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
@@ -3667,7 +3708,7 @@ impl ServerHandler for EngramDbServer {
                     ])))
                 } else if let Some(path) = uri.strip_prefix("memory://context/") {
                     let engine = self
-                        .build_engine()
+                        .build_read_engine_for(None)
                         .await
                         .map_err(|e| rmcp::ErrorData::internal_error(e, None))?;
 
@@ -3788,7 +3829,7 @@ impl EngramDbServer {
 
                 let mut memory_text = String::new();
 
-                if let Ok(engine) = self.build_engine().await {
+                if let Ok(engine) = self.build_read_engine_for(None).await {
                     let query = RetrievalQuery {
                         mode: RetrievalMode::Rank,
                         path,

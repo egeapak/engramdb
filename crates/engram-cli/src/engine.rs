@@ -36,6 +36,28 @@ pub async fn engine_for(
     engramdb::ops::assemble_engine(store, config, providers)
 }
 
+/// [`engine_for`] for a command that only reads (`query`, conversation
+/// indexing and search): the engine gets the embedding model and the
+/// reranker, never NLI or T5 ([`engramdb::ops::read_model_config`]). An
+/// in-process `query` otherwise loaded both for nothing on every run.
+pub async fn read_engine_for(
+    store: MemoryStore,
+    backend: Option<EmbeddingBackend>,
+    cell: &Arc<DaemonCell>,
+    policy: DaemonPolicy,
+) -> RetrievalEngine {
+    let config_path = store.project_dir.join(".engramdb").join("config.toml");
+    let config = engramdb::storage::config::load_config_or_default(&config_path).await;
+    let providers = engramdb::daemon::resolve_providers(
+        cell,
+        &engramdb::ops::read_model_config(&config),
+        backend,
+        policy,
+    )
+    .await;
+    engramdb::ops::assemble_engine(store, config, providers)
+}
+
 /// [`engine_for`] for commands that build engines for **several projects in one
 /// run** (`projects discover`, `projects repair`).
 ///

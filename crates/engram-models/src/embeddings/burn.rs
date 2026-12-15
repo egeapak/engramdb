@@ -184,6 +184,13 @@ impl EmbeddingProvider for BurnProvider {
     fn model_id(&self) -> String {
         self.spec.model_id()
     }
+
+    fn share_weights(&self) -> Option<Arc<dyn EmbeddingProvider>> {
+        Some(Arc::new(Self {
+            model: Arc::new(self.model.share()),
+            spec: self.spec,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -244,6 +251,24 @@ mod tests {
         for t in texts() {
             assert_eq!(one.embed(&t).await.unwrap(), three.embed(&t).await.unwrap());
         }
+    }
+
+    /// A pool member that shares the weights (`share_weights`) embeds every
+    /// text to the same bits as the provider it was made from, and runs on
+    /// its own thread team of the same size.
+    #[tokio::test]
+    async fn a_shared_member_embeds_the_same_vectors() {
+        let Some(p) = load(Some(2)) else { return };
+        let member = p
+            .share_weights()
+            .expect("the Burn provider shares its weights");
+        assert_eq!(member.model_id(), p.model_id());
+        assert_eq!(member.dimensions(), p.dimensions());
+        let texts = texts();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        // At once, as two pool members run.
+        let (a, b) = tokio::join!(p.embed_batch(&refs), member.embed_batch(&refs));
+        assert_eq!(a.unwrap(), b.unwrap());
     }
 
     #[tokio::test]

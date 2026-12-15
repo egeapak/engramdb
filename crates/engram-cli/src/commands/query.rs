@@ -1,7 +1,7 @@
 //! Unified memory query command.
 
 use super::staleness_config;
-use crate::engine::engine_for;
+use crate::engine::read_engine_for;
 use crate::output::OutputFormatter;
 use anyhow::Result;
 use engramdb::daemon::{DaemonCell, DaemonPolicy};
@@ -134,7 +134,7 @@ async fn compute_query_result(
     // `engine_for` — it seeds `viewer_ids` (audience precision) and looks up
     // this project's group subscriptions in the registry.
     let project_id = store.project_id.clone();
-    let engine = engine_for(store, embedding_backend, cell, policy).await;
+    let engine = read_engine_for(store, embedding_backend, cell, policy).await;
 
     let types = engramdb::ops::parse_type_filter(Some(&params.type_filter))?;
 
@@ -233,7 +233,7 @@ async fn compute_query_result(
                 if let Ok(group_store) = MemoryStore::open_group(gid).await {
                     engines.push((
                         gid.clone(),
-                        engine_for(group_store, embedding_backend, cell, policy).await,
+                        read_engine_for(group_store, embedding_backend, cell, policy).await,
                     ));
                 }
             }
@@ -242,7 +242,7 @@ async fn compute_query_result(
                 if let Ok(global_store) = MemoryStore::open_global().await {
                     engines.push((
                         "global".to_string(),
-                        engine_for(global_store, embedding_backend, cell, policy).await,
+                        read_engine_for(global_store, embedding_backend, cell, policy).await,
                     ));
                 }
             }

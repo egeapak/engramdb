@@ -39,9 +39,21 @@ pub mod test_support;
 pub mod transcript_archive;
 pub mod transcript_sync;
 pub mod transcripts;
+pub mod vector_cache;
 pub mod volume;
 pub mod worktree;
 pub mod write_lock;
+
+/// Drop the process-wide caches nobody used for [`row_cache::IDLE`]: the
+/// parsed index rows, the chunk vectors and the op-log folds. Returns how
+/// many entries were dropped. Every one of them is rebuilt from disk on its
+/// next use. A long-running process calls this on a timer (the network
+/// server's heap trimmer), so a store nobody touches stops holding memory.
+pub fn release_idle_caches() -> usize {
+    row_cache::release_idle()
+        + vector_cache::release_idle()
+        + store::sync::release_idle_folds(row_cache::IDLE)
+}
 
 pub use conversation_index::{ConversationHit, ConversationIndex, ConversationRow, MatchedOn};
 pub use digest::FileDigest;
