@@ -3733,17 +3733,9 @@ pub(crate) fn project_columns(names: Vec<String>) -> Select {
 // ---- String parsing helpers ----
 
 fn parse_memory_type(s: &str) -> Result<MemoryType> {
-    match s {
-        "decision" => Ok(MemoryType::Decision),
-        "convention" => Ok(MemoryType::Convention),
-        "hazard" => Ok(MemoryType::Hazard),
-        "context" => Ok(MemoryType::Context),
-        "intent" => Ok(MemoryType::Intent),
-        "relationship" => Ok(MemoryType::Relationship),
-        "debug" => Ok(MemoryType::Debug),
-        "preference" => Ok(MemoryType::Preference),
-        _ => anyhow::bail!("Unknown memory type: {}", s),
-    }
+    // Tolerant: a newer binary's type reads as `MemoryType::Other`, or every
+    // list and filter on a store holding one would fail.
+    MemoryType::from_stored(s).ok_or_else(|| anyhow::anyhow!("Unknown memory type: {}", s))
 }
 
 fn parse_status(s: &str) -> Result<Status> {

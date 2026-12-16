@@ -143,6 +143,12 @@ entry point the Phase 3 sync loop will call (it also embeds what changed).
   of the fold with no file is a candidate delete.
 - **Unparseable files** (merge conflicts) are reported, produce no ops and
   are never deletes.
+- **Memories this binary cannot read are never deletes.** A live memory
+  of the fold that does not materialize (a field or value a newer binary
+  wrote) has no file because this binary could not write one. The scan
+  keeps it, warns and lists it in `ScanReport::unmaterializable`. A memory
+  type this binary does not know is not such a case: it reads as
+  `MemoryType::Other` and round-trips verbatim.
 - **Deleted memories stay deleted.** A file for an id the fold holds as
   deleted is ignored.
 - **Replicated changes** are diffed against the fold with a fresh HLC. The
@@ -231,7 +237,7 @@ and `oplog::feed::tests`.
 
 | Route | Does |
 |---|---|
-| `POST /sync/v1/hello` | Records the device in `<data>/sync/devices.json`; answers the server's version, op format, device id and every store's head and epoch. |
+| `POST /sync/v1/hello` | Records the device in `<data>/sync/devices.json`; answers the server's version, op format, device id, features and every store's head and epoch. A device whose `features` lack one of `sync_wire::FEATURES` is refused with 409 `upgrade_required`, and a device refuses a server whose reply lacks one, so a binary that cannot read every memory type never syncs. |
 | `GET /sync/v1/heads` | Every store's head and epoch. |
 | `POST /sync/v1/stores/{store}/ops` | A push (at most 1,000 ops, body at most `server.max_sync_body_bytes`). |
 | `GET /sync/v1/stores/{store}/ops?after=&limit=` | The ops after a sequence (default 1,000, at most 5,000), or 410 `snapshot_required`. |

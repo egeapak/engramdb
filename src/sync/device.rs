@@ -210,9 +210,22 @@ impl DeviceSync {
                 label: self.global.sync.device_label.clone(),
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 stores: keys.clone(),
+                features: crate::types::sync_wire::own_features(),
                 extra: Default::default(),
             })
             .await?;
+        // A server without a required feature would turn this device's
+        // memories of a type it does not know into deletes for everyone.
+        let missing = crate::types::sync_wire::missing_features(&hello.features);
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "the server at {} runs engramdb {}, which lacks {}; upgrade the server \
+                 before syncing",
+                self.client.url(),
+                hello.server_version,
+                missing.join(", ")
+            );
+        }
         let mut report = CycleReport {
             server: self.client.url().to_string(),
             server_version: hello.server_version.clone(),

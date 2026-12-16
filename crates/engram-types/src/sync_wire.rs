@@ -35,6 +35,34 @@ pub const MAX_PULL_LIMIT: usize = 5000;
 /// the snapshot.
 pub const SNAPSHOT_REQUIRED: &str = "snapshot_required";
 
+/// A feature every peer must have: it reads a memory type it does not know
+/// as `MemoryType::Other` instead of failing, so its external-change scan
+/// never turns a newer binary's memory into a delete. A device and a server
+/// sync only when both name it in [`Hello::features`] /
+/// [`HelloReply::features`]; a peer built before it names nothing.
+pub const FEATURE_UNKNOWN_TYPES: &str = "unknown-memory-types";
+
+/// The features this binary has, which it requires of its peer too.
+pub const FEATURES: &[&str] = &[FEATURE_UNKNOWN_TYPES];
+
+/// The error code of a hello refused because one side lacks a required
+/// feature (HTTP 409): the older side must be upgraded.
+pub const UPGRADE_REQUIRED: &str = "upgrade_required";
+
+/// The [`FEATURES`] a peer that announced `features` lacks.
+pub fn missing_features(features: &[String]) -> Vec<&'static str> {
+    FEATURES
+        .iter()
+        .copied()
+        .filter(|f| !features.iter().any(|g| g == f))
+        .collect()
+}
+
+/// This binary's [`FEATURES`], as a peer announces them.
+pub fn own_features() -> Vec<String> {
+    FEATURES.iter().map(|f| f.to_string()).collect()
+}
+
 /// `POST /sync/v1/hello`: a device introduces itself.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Hello {
@@ -48,6 +76,9 @@ pub struct Hello {
     /// The stores the device replicates.
     #[serde(default)]
     pub stores: Vec<StoreKey>,
+    /// The device's features ([`FEATURES`]).
+    #[serde(default)]
+    pub features: Vec<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -68,6 +99,9 @@ pub struct HelloReply {
     /// Each store's feed epoch (see [`Heads::epochs`]).
     #[serde(default)]
     pub epochs: BTreeMap<StoreKey, String>,
+    /// The server's features ([`FEATURES`]).
+    #[serde(default)]
+    pub features: Vec<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -152,7 +186,7 @@ pub struct SnapshotReply<S = Value> {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SyncError {
     /// A stable code (`snapshot_required`, `bad_request`, `store_mismatch`,
-    /// `too_many_ops`, `internal`).
+    /// `too_many_ops`, `upgrade_required`, `internal`).
     pub error: String,
     /// Words for people.
     #[serde(default)]
@@ -172,6 +206,15 @@ pub fn store_path(store: &StoreKey) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_peer_without_features_lacks_every_required_one() {
+        assert_eq!(super::missing_features(&[]), super::FEATURES.to_vec());
+        assert!(super::missing_features(&super::own_features()).is_empty());
+        // A hello from before features existed parses, with none.
+        let old: super::Hello = serde_json::from_str(r#"{"device":null}"#).unwrap();
+        assert!(old.features.is_empty());
+    }
+
     use super::*;
     use serde_json::json;
 

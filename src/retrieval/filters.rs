@@ -108,6 +108,9 @@ fn memory_type_bit(t: MemoryType) -> u8 {
         MemoryType::Relationship => 1 << 5,
         MemoryType::Debug => 1 << 6,
         MemoryType::Preference => 1 << 7,
+        // Not in the mask: an unknown type matches only by name
+        // (see `apply_index_filters`).
+        MemoryType::Other(_) => 0,
     }
 }
 
@@ -121,7 +124,14 @@ pub fn apply_index_filters<T: Filterable>(entries: Vec<T>, filters: &SearchFilte
         .filter(|entry| {
             // Filter by type
             if let Some(mask) = type_mask {
-                if (mask & memory_type_bit(entry.type_())) == 0 {
+                let t = entry.type_();
+                let hit = match t {
+                    MemoryType::Other(_) => {
+                        filters.types.as_ref().is_some_and(|ts| ts.contains(&t))
+                    }
+                    _ => (mask & memory_type_bit(t)) != 0,
+                };
+                if !hit {
                     return false;
                 }
             }

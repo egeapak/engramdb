@@ -19,8 +19,12 @@ use uuid::Uuid;
 use super::{Challenge, Decay, Epistemic, Link, Provenance, Validity};
 
 /// Type of memory - categorizes the kind of knowledge stored
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "lowercase")]
+///
+/// A type this binary does not know (written by a newer one) parses into
+/// [`MemoryType::Other`] and is written back verbatim, so an older binary
+/// never loses or deletes a newer binary's memory. User input stays strict:
+/// `ops::parse_memory_type` accepts the known names only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemoryType {
     /// Architectural or design decision
     Decision,
@@ -38,10 +42,82 @@ pub enum MemoryType {
     Debug,
     /// User or agent preference
     Preference,
+    /// A type this binary does not know, kept verbatim (see [`UnknownType`]).
+    Other(UnknownType),
+}
+
+/// The name of a memory type this binary does not know.
+///
+/// It is interned (leaked once per distinct name, process-wide), so that
+/// [`MemoryType`] stays `Copy` and [`MemoryType::as_str`] keeps returning
+/// `&'static str`. Only names that look like a type are accepted
+/// ([`UnknownType::MAX_LEN`] characters of `a-z`, `0-9`, `_`, `-`, starting
+/// with a letter), and at most [`UnknownType::MAX_NAMES`] distinct names are
+/// interned per process: a store cannot make the process leak without
+/// bound. A name past that limit does not parse, as every unknown type did
+/// before this type existed (declared).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct UnknownType(&'static str);
+
+impl UnknownType {
+    /// The longest name accepted.
+    pub const MAX_LEN: usize = 32;
+    /// The most distinct names one process interns.
+    pub const MAX_NAMES: usize = 64;
+
+    /// Intern `name`, or `None` when it does not look like a type name, is
+    /// a known type, or the process already holds [`Self::MAX_NAMES`].
+    pub fn intern(name: &str) -> Option<Self> {
+        if !Self::is_valid_name(name) || MemoryType::known(name).is_some() {
+            return None;
+        }
+        static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+        let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = names.iter().find(|n| **n == name) {
+            return Some(Self(found));
+        }
+        if names.len() >= Self::MAX_NAMES {
+            return None;
+        }
+        let leaked: &'static str = Box::leak(name.to_string().into_boxed_str());
+        names.push(leaked);
+        Some(Self(leaked))
+    }
+
+    fn is_valid_name(name: &str) -> bool {
+        let mut chars = name.chars();
+        name.len() <= Self::MAX_LEN
+            && chars.next().is_some_and(|c| c.is_ascii_lowercase())
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    }
+
+    /// The name as stored.
+    pub fn as_str(&self) -> &'static str {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for UnknownType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
 }
 
 impl MemoryType {
-    /// The lowercase name (`{:?}` lowercased, and the serde spelling).
+    /// Every type this binary knows, in declaration order.
+    pub const KNOWN: [MemoryType; 8] = [
+        MemoryType::Decision,
+        MemoryType::Convention,
+        MemoryType::Hazard,
+        MemoryType::Context,
+        MemoryType::Intent,
+        MemoryType::Relationship,
+        MemoryType::Debug,
+        MemoryType::Preference,
+    ];
+
+    /// The lowercase name (`{:?}` lowercased, and the serde spelling). For
+    /// [`MemoryType::Other`], the stored name.
     pub fn as_str(&self) -> &'static str {
         match self {
             MemoryType::Decision => "decision",
@@ -52,7 +128,60 @@ impl MemoryType {
             MemoryType::Relationship => "relationship",
             MemoryType::Debug => "debug",
             MemoryType::Preference => "preference",
+            MemoryType::Other(name) => name.as_str(),
         }
+    }
+
+    /// A known type by its exact stored name; `None` for anything else.
+    /// This is the strict parse; user input goes through it (lowercased).
+    pub fn known(name: &str) -> Option<MemoryType> {
+        Self::KNOWN.into_iter().find(|t| t.as_str() == name)
+    }
+
+    /// A type as read back from storage (a memory file, an index row, the
+    /// op log): a known name, else [`MemoryType::Other`]. `None` only for a
+    /// name that cannot be a type, or past [`UnknownType::MAX_NAMES`].
+    pub fn from_stored(name: &str) -> Option<MemoryType> {
+        Self::known(name).or_else(|| UnknownType::intern(name).map(MemoryType::Other))
+    }
+
+    /// Whether this binary knows the type.
+    pub fn is_known(&self) -> bool {
+        !matches!(self, MemoryType::Other(_))
+    }
+}
+
+impl std::fmt::Display for UnknownType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl Serialize for MemoryType {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for MemoryType {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // A visitor, not `String`/`Cow`: the memory-file parse is a hot path
+        // and a known name must not allocate.
+        struct Name;
+        impl serde::de::Visitor<'_> for Name {
+            type Value = MemoryType;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a memory type name")
+            }
+            fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<MemoryType, E> {
+                MemoryType::from_stored(name).ok_or_else(|| {
+                    E::custom(format!(
+                        "unknown memory type `{name}` (not a type name, or too many unknown types)"
+                    ))
+                })
+            }
+        }
+        deserializer.deserialize_str(Name)
     }
 }
 
@@ -68,6 +197,8 @@ impl MemoryType {
             MemoryType::Hazard => Some(Decay::none_with_floor(0.5)),
             MemoryType::Intent => Some(Decay::exponential(Duration::days(14))),
             MemoryType::Debug => Some(Decay::exponential(Duration::days(30))),
+            // A newer binary's type: never decayed away by this binary.
+            MemoryType::Other(_) => Some(Decay::none()),
         }
     }
 
@@ -86,7 +217,7 @@ impl MemoryType {
             | MemoryType::Convention
             | MemoryType::Relationship
             | MemoryType::Hazard => Epistemic::Fact,
-            MemoryType::Debug => Epistemic::Observation,
+            MemoryType::Debug | MemoryType::Other(_) => Epistemic::Observation,
             MemoryType::Decision | MemoryType::Intent | MemoryType::Preference => {
                 Epistemic::Decision
             }
@@ -638,6 +769,63 @@ impl MemoryUpdate {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_unknown_type_round_trips_verbatim() {
+        let t = MemoryType::from_stored("handoff").unwrap();
+        assert!(!t.is_known());
+        assert_eq!(t.as_str(), "handoff");
+        assert_eq!(MemoryType::from_stored("handoff"), Some(t), "interned once");
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(json, "\"handoff\"");
+        assert_eq!(serde_json::from_str::<MemoryType>(&json).unwrap(), t);
+        let decay = t.default_decay().unwrap();
+        assert_eq!(decay.strategy, Decay::none().strategy);
+        assert_eq!(t.default_epistemic(), Epistemic::Observation);
+        assert_eq!(
+            format!("{:?}", default_decay(t, t.default_epistemic())),
+            format!("{:?}", t.default_decay())
+        );
+    }
+
+    #[test]
+    fn known_types_stay_known_and_strict_parsing_stays_strict() {
+        for t in MemoryType::KNOWN {
+            assert_eq!(MemoryType::from_stored(t.as_str()), Some(t));
+            assert_eq!(MemoryType::known(t.as_str()), Some(t));
+            assert_eq!(
+                serde_json::to_string(&t).unwrap(),
+                format!("\"{}\"", t.as_str())
+            );
+        }
+        assert_eq!(MemoryType::known("handoff"), None);
+        assert!(
+            UnknownType::intern("decision").is_none(),
+            "a known name is not Other"
+        );
+    }
+
+    #[test]
+    fn only_type_like_names_become_other() {
+        for bad in ["", "Handoff", "two words", "9lives", "a/b", &"x".repeat(33)] {
+            assert!(MemoryType::from_stored(bad).is_none(), "{bad:?}");
+            assert!(serde_json::from_str::<MemoryType>(&format!("{bad:?}")).is_err());
+        }
+        assert!(MemoryType::from_stored("work-note_2").is_some());
+    }
+
+    #[test]
+    fn interning_stops_at_the_limit() {
+        let mut taken = 0;
+        for i in 0..UnknownType::MAX_NAMES + 5 {
+            if UnknownType::intern(&format!("limit-{i}")).is_some() {
+                taken += 1;
+            }
+        }
+        assert!(taken <= UnknownType::MAX_NAMES);
+        assert!(UnknownType::intern("limit-overflow").is_none());
+        // A name already interned still resolves.
+        assert!(UnknownType::intern("limit-0").is_some());
+    }
 
     #[test]
     fn as_str_is_the_lowercased_debug_name() {

@@ -49,6 +49,9 @@ pub struct ScanReport {
     pub git_skipped: Vec<String>,
     /// Memories whose file was removed and a `delete` sent.
     pub deleted: Vec<String>,
+    /// Live memories of the op log with no file that this binary cannot
+    /// materialize (a newer binary's memory): kept, never a delete.
+    pub unmaterializable: Vec<String>,
     /// Files that did not parse: nothing was produced for them.
     pub unparseable: Vec<UnparseableMemoryFile>,
     /// Memories whose index row changed, as their file now reads, for the
@@ -191,6 +194,28 @@ impl MemoryStore {
                 continue; // git removed it earlier; still no tombstone
             }
             removed.push(id.clone());
+        }
+        // A live memory the fold cannot materialize has no file because
+        // this binary could not write one (a newer binary's field or type),
+        // not because someone removed it. Never a delete: that would erase
+        // the memory on every device (deletes are final).
+        if !removed.is_empty() {
+            let unreadable: HashSet<String> = sync.with_fold(|cache| {
+                Ok(removed
+                    .iter()
+                    .filter(|id| crate::oplog::convert::materialize(cache.state(), id).is_err())
+                    .cloned()
+                    .collect())
+            })?;
+            for id in &unreadable {
+                tracing::warn!(
+                    "memory {id} is live in the op log but this binary cannot read it \
+                     (written by a newer engramdb?); kept, not deleted"
+                );
+            }
+            removed.retain(|id| !unreadable.contains(id));
+            report.unmaterializable = unreadable.into_iter().collect();
+            report.unmaterializable.sort();
         }
         removed.sort();
 

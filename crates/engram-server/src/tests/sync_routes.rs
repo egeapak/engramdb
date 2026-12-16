@@ -150,16 +150,34 @@ async fn a_pull_carries_the_servers_own_writes() {
     assert_eq!(snap.seq, reply.head);
     assert!(snap.snapshot.state.memories.contains_key(&id));
 
+    // A device that lacks a required feature (one built before it) is
+    // refused before anything is recorded.
+    let r = http()
+        .post(url(&f, "/sync/v1/hello"))
+        .json(&json!({ "device": DEVICE, "label": "old", "stores": [store] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 409);
+    let err: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(err["error"], "upgrade_required");
+
     // Hello records the device and answers the same heads.
     let r = http()
         .post(url(&f, "/sync/v1/hello"))
-        .json(&json!({ "device": DEVICE, "label": "laptop", "stores": [store] }))
+        .json(&json!({
+            "device": DEVICE,
+            "label": "laptop",
+            "stores": [store],
+            "features": engramdb::types::sync_wire::FEATURES,
+        }))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 200);
     let hello: HelloReply = r.json().await.unwrap();
     assert_eq!(hello.heads.get(&store), Some(&reply.head));
+    assert!(engramdb::types::sync_wire::missing_features(&hello.features).is_empty());
     let devices =
         engramdb::storage::oplog::load_devices(&engramdb::storage::oplog::devices_path().unwrap())
             .unwrap();

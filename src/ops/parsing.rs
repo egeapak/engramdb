@@ -11,16 +11,11 @@ use anyhow::{bail, Result};
 
 /// Parse a string into a MemoryType enum.
 pub fn parse_memory_type(s: &str) -> Result<MemoryType> {
-    match s.to_lowercase().as_str() {
-        "decision" => Ok(MemoryType::Decision),
-        "convention" => Ok(MemoryType::Convention),
-        "hazard" => Ok(MemoryType::Hazard),
-        "context" => Ok(MemoryType::Context),
-        "intent" => Ok(MemoryType::Intent),
-        "relationship" => Ok(MemoryType::Relationship),
-        "debug" => Ok(MemoryType::Debug),
-        "preference" => Ok(MemoryType::Preference),
-        _ => bail!(
+    // Strict: only the types this binary knows. `MemoryType::Other` comes
+    // only from storage, never from user input.
+    match MemoryType::known(&s.to_lowercase()) {
+        Some(t) => Ok(t),
+        None => bail!(
             "Invalid memory type: {}. Valid types: decision, convention, hazard, context, intent, relationship, debug, preference",
             s
         ),

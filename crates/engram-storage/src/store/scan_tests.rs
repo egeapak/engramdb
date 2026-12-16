@@ -558,3 +558,71 @@ async fn an_edit_made_while_sync_was_off_is_found_by_the_full_scan_only() {
     // Unchanged files produce nothing on a second full scan.
     assert!(f.store.scan_external_full().await.unwrap().is_empty());
 }
+
+/// A live memory the fold cannot materialize (here: a type that is not a
+/// type name, standing in for anything a newer binary may write) has no file
+/// on this device. The scan must keep it, never send a delete for it.
+#[tokio::test]
+async fn a_memory_this_binary_cannot_read_is_never_deleted() {
+    let f = fixture().await;
+    let m = memory("from a newer binary");
+    f.store.create(&m).await.unwrap();
+    f.sync
+        .log()
+        .append_local(vec![OpBody::Set {
+            mem: m.id.clone(),
+            field: "type".into(),
+            val: serde_json::json!("Not A Type!"),
+        }])
+        .unwrap();
+    std::fs::remove_file(f.path_of(&m.id).await).unwrap();
+
+    let report = f.scan().await;
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert_eq!(report.unmaterializable, vec![m.id.clone()]);
+    let fold = f.sync.log().fold().unwrap();
+    assert!(!fold.deleted.contains_key(&m.id));
+    assert!(fold.memories[&m.id].exists());
+}
+
+/// A newer binary's memory type materializes as `MemoryType::Other`, so the
+/// memory is written, listed and read back with its type kept verbatim.
+#[tokio::test]
+async fn an_unknown_type_from_the_fold_round_trips() {
+    let f = fixture().await;
+    let m = memory("a handoff, written by a newer binary");
+    f.store.create(&m).await.unwrap();
+    f.sync
+        .log()
+        .append_local(vec![OpBody::Set {
+            mem: m.id.clone(),
+            field: "type".into(),
+            val: serde_json::json!("handoff"),
+        }])
+        .unwrap();
+    let folded = f.folded(&m.id);
+    assert_eq!(folded.type_.as_str(), "handoff");
+    assert!(!folded.type_.is_known());
+    let text = memory_file::write_memory_file(&folded).unwrap();
+    let back = memory_file::parse_memory_file(&text).unwrap();
+    assert_eq!(back.type_, folded.type_);
+}
+
+/// A store holding one memory of a type this binary does not know still
+/// lists and filters: the index row decoders read the type as `Other`.
+#[tokio::test]
+async fn a_store_with_an_unknown_type_still_lists() {
+    let f = fixture().await;
+    let other = MemoryType::from_stored("handoff").unwrap();
+    let mut m = memory("newer type");
+    m.type_ = other;
+    f.store.create(&m).await.unwrap();
+    f.store.create(&memory("known type")).await.unwrap();
+    let rows = f.store.list_for_filtering().await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|r| r.type_ == other));
+    assert_eq!(f.store.list_summary().await.unwrap().len(), 2);
+    assert_eq!(f.store.get(&m.id).await.unwrap().type_, other);
+    let after = f.scan().await;
+    assert!(after.deleted.is_empty(), "{after:?}");
+}
