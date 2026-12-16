@@ -689,7 +689,7 @@ fn default_criticality_for_type(type_: MemoryType) -> f64 {
         MemoryType::Intent => 0.6,
         MemoryType::Relationship => 0.6,
         MemoryType::Debug => 0.4,
-        MemoryType::Preference => 0.5,
+        MemoryType::Preference | MemoryType::Other(_) => 0.5,
     }
 }
 

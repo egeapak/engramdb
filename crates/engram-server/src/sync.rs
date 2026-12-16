@@ -716,6 +716,22 @@ impl SyncHub {
 
     /// Record a device and answer with the heads.
     pub async fn hello(&self, hello: Hello) -> Result<HelloReply, SyncFailure> {
+        // A device without a required feature would turn this server's
+        // memories of a type it does not know into deletes: refuse it
+        // before it records anything or pulls an op.
+        let missing = engramdb::types::sync_wire::missing_features(&hello.features);
+        if !missing.is_empty() {
+            return Err(SyncFailure::new(
+                StatusCode::CONFLICT,
+                engramdb::types::sync_wire::UPGRADE_REQUIRED,
+                format!(
+                    "this device's engramdb ({}) lacks {}; upgrade it to the server's version ({})",
+                    hello.version.as_deref().unwrap_or("unknown version"),
+                    missing.join(", "),
+                    env!("CARGO_PKG_VERSION"),
+                ),
+            ));
+        }
         if let Some(device) = hello.device {
             let record = DeviceRecord {
                 label: hello.label.clone(),
@@ -732,6 +748,7 @@ impl SyncHub {
             server_device: Some(self.device),
             heads: heads.heads,
             epochs: heads.epochs,
+            features: engramdb::types::sync_wire::own_features(),
             extra: Default::default(),
         })
     }
