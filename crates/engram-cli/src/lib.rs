@@ -903,6 +903,17 @@ pub async fn run(cli: Cli) -> Result<()> {
             kind,
             global,
         }) => commands::run_links(&dir, global, &id, all, &kind, &formatter).await,
+        Command::Handoff { command } => {
+            commands::run_handoff(
+                &dir,
+                command,
+                backend,
+                &formatter,
+                &daemon_cell,
+                daemon_policy,
+            )
+            .await
+        }
         Command::Task { command } => match command {
             TaskCommand::Current {
                 name,

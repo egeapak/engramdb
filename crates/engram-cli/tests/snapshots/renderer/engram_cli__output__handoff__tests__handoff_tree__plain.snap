@@ -1,0 +1,11 @@
+---
+source: crates/engram-cli/src/output/handoff.rs
+expression: cap.transcript()
+---
+--- stdout ---
+fuzzy-sleeping-peach (01900001-0000)  continued  2026-12-01 10:00  [feat/parser]  1 open task(s)  Work item 1
+  └ brave-diving-otter (01900002-0000)  open  2026-12-02 10:00  [feat/parser]  2 open task(s)  Work item 2
+    └ tidy-mapping-owl (01900004-0000)  open  2026-12-04 10:00  [feat/parser]  4 open task(s)  Work item 4
+  └ calm-reading-fern (01900003-0000)  open  2026-12-03 10:00  [feat/parser]  3 open task(s)  Work item 3
+    └ tidy-mapping-owl (01900004-0000) (shown above)
+--- stderr ---

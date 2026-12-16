@@ -1,0 +1,21 @@
+---
+source: crates/engram-cli/src/output/handoff.rs
+expression: cap.transcript()
+---
+--- stdout ---
+Handoff tidy-mapping-owl (01900004-0000)  open  2026-12-04 10:00  [feat/parser]  4 open task(s)  Work item 4
+No open handoff on main; this is the project's newest open one.
+Since the save:
+  - saved on branch feat/parser; this checkout is on main
+
+## What Was Worked On
+Work item 4
+
+## Current State
+- Branch: feat/parser
+- Saved at: 2026-12-04 10:00 UTC
+
+## From calm-reading-fern (01900003-0000): Work item 3
+### Pending Items
+- write the docs
+--- stderr ---

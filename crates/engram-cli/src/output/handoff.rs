@@ -1,0 +1,344 @@
+//! Rendering of `engramdb handoff` results.
+//!
+//! Every string here comes from a memory file, which another program or a
+//! model may have written, so it is sanitized before it reaches a terminal.
+
+use std::collections::{HashMap, HashSet};
+
+use engramdb::ops::handoff::{CloseResult, HandoffSummary, LoadResult, SaveResult};
+use engramdb::storage::transcripts::{sanitize_for_terminal, sanitize_one_line};
+use owo_colors::{OwoColorize, Stream};
+
+use super::{outln, short_id, OutputFormatter};
+
+impl OutputFormatter {
+    fn handoff_name(&self, name: &str) -> String {
+        let name = sanitize_one_line(name);
+        if self.styled() {
+            name.if_supports_color(Stream::Stdout, |t| t.cyan())
+                .to_string()
+        } else {
+            name.to_string()
+        }
+    }
+
+    /// `name (id)`, as every handoff line starts.
+    fn handoff_label(&self, h: &HandoffSummary) -> String {
+        format!("{} ({})", self.handoff_name(&h.name), short_id(&h.id))
+    }
+
+    fn handoff_line(&self, h: &HandoffSummary) -> String {
+        let mut line = format!(
+            "{}  {}  {}",
+            self.handoff_label(h),
+            h.status,
+            h.saved_at.format("%Y-%m-%d %H:%M")
+        );
+        if let Some(b) = &h.branch {
+            line.push_str(&format!("  [{}]", sanitize_one_line(b)));
+        }
+        if h.open_tasks > 0 {
+            line.push_str(&format!("  {} open task(s)", h.open_tasks));
+        }
+        line.push_str(&format!("  {}", sanitize_one_line(&h.title)));
+        line
+    }
+
+    fn print_json<T: serde::Serialize>(&self, value: &T) {
+        outln!(self, "{}", serde_json::to_string_pretty(value).unwrap());
+    }
+
+    /// `handoff save`.
+    pub fn print_handoff_saved(&self, r: &SaveResult) {
+        if self.silent {
+            return;
+        }
+        if self.is_json() {
+            self.print_json(r);
+        } else {
+            self.print_success(&format!(
+                "Saved handoff {} ({}): {}",
+                sanitize_one_line(&r.name),
+                short_id(&r.id),
+                sanitize_one_line(&r.title)
+            ));
+            if r.continues.is_empty() {
+                outln!(self, "  Continues: nothing");
+            } else {
+                let names: Vec<String> =
+                    r.continues.iter().map(|h| self.handoff_label(h)).collect();
+                outln!(self, "  Continues: {}", names.join(", "));
+            }
+            if !r.other_open.is_empty() {
+                outln!(self, "  Also open on this branch:");
+                for h in &r.other_open {
+                    outln!(self, "    {}", self.handoff_line(h));
+                }
+            }
+            if !r.learned.is_empty() {
+                let ids: Vec<&str> = r.learned.iter().map(|id| short_id(id)).collect();
+                outln!(
+                    self,
+                    "  Learned: {} memor(ies) saved ({})",
+                    r.learned.len(),
+                    ids.join(", ")
+                );
+            }
+        }
+        for w in &r.warnings {
+            self.print_warning(w);
+        }
+    }
+
+    /// `handoff load`.
+    pub fn print_handoff_loaded(&self, r: &LoadResult) {
+        if self.silent {
+            return;
+        }
+        if self.is_json() {
+            self.print_json(r);
+            return;
+        }
+        let branch = r
+            .branch
+            .as_deref()
+            .map(|b| sanitize_one_line(b).into_owned())
+            .unwrap_or_else(|| "(no branch)".to_string());
+        if !r.candidates.is_empty() {
+            outln!(
+                self,
+                "{} handoffs match; load one by name or id:",
+                r.candidates.len()
+            );
+            for h in &r.candidates {
+                outln!(self, "  {}", self.handoff_line(h));
+            }
+            return;
+        }
+        let Some(h) = &r.loaded else {
+            outln!(self, "No open handoff in this project.");
+            return;
+        };
+        outln!(self, "Handoff {}", self.handoff_line(&h.summary));
+        if r.fallback {
+            outln!(
+                self,
+                "No open handoff on {branch}; this is the project's newest open one."
+            );
+        }
+        if !h.drift.is_empty() {
+            outln!(self, "Since the save:");
+            for d in &h.drift {
+                outln!(self, "  - {}", sanitize_one_line(d));
+            }
+        }
+        outln!(self);
+        outln!(self, "{}", sanitize_for_terminal(&h.content));
+        for a in &h.ancestry {
+            outln!(self);
+            outln!(
+                self,
+                "## From {} ({}): {}",
+                sanitize_one_line(&a.name),
+                short_id(&a.id),
+                sanitize_one_line(&a.title)
+            );
+            if let Some(p) = &a.pending_items {
+                outln!(self, "### Pending Items\n{}", sanitize_for_terminal(p));
+            }
+            if let Some(l) = &a.lessons_learned {
+                outln!(self, "### Lessons Learned\n{}", sanitize_for_terminal(l));
+            }
+        }
+    }
+
+    /// `handoff list`; with `tree`, each handoff under the one it continues.
+    pub fn print_handoff_list(&self, handoffs: &[HandoffSummary], tree: bool) {
+        if self.silent {
+            return;
+        }
+        if self.is_json() {
+            self.print_json(&serde_json::json!({ "handoffs": handoffs }));
+            return;
+        }
+        if handoffs.is_empty() {
+            outln!(self, "No handoffs.");
+            return;
+        }
+        if !tree {
+            for h in handoffs {
+                outln!(self, "{}", self.handoff_line(h));
+            }
+            return;
+        }
+        // Oldest first, so a chain reads downwards.
+        let mut ordered: Vec<&HandoffSummary> = handoffs.iter().collect();
+        ordered.sort_by(|a, b| a.saved_at.cmp(&b.saved_at).then(a.id.cmp(&b.id)));
+        let listed: HashSet<&str> = ordered.iter().map(|h| h.id.as_str()).collect();
+        let by_id: HashMap<&str, &HandoffSummary> =
+            ordered.iter().map(|h| (h.id.as_str(), *h)).collect();
+        let mut shown: HashSet<&str> = HashSet::new();
+        let roots: Vec<&HandoffSummary> = ordered
+            .iter()
+            .copied()
+            .filter(|h| !h.predecessors.iter().any(|p| listed.contains(p.as_str())))
+            .collect();
+        let mut stack: Vec<(&HandoffSummary, usize)> =
+            roots.into_iter().rev().map(|h| (h, 0)).collect();
+        while let Some((h, depth)) = stack.pop() {
+            let indent = "  ".repeat(depth);
+            if !shown.insert(h.id.as_str()) {
+                outln!(self, "{indent}└ {} (shown above)", self.handoff_label(h));
+                continue;
+            }
+            let mark = if depth == 0 { "" } else { "└ " };
+            outln!(self, "{indent}{mark}{}", self.handoff_line(h));
+            let mut children: Vec<&HandoffSummary> = ordered
+                .iter()
+                .copied()
+                .filter(|c| c.predecessors.iter().any(|p| p == &h.id))
+                .collect();
+            children.retain(|c| by_id.contains_key(c.id.as_str()));
+            for c in children.into_iter().rev() {
+                stack.push((c, depth + 1));
+            }
+        }
+    }
+
+    /// `handoff close` and `handoff reopen`.
+    pub fn print_handoff_closed(&self, r: &CloseResult, reopen: bool) {
+        if self.silent {
+            return;
+        }
+        if self.is_json() {
+            self.print_json(r);
+            return;
+        }
+        let label = format!(
+            "{} ({})",
+            sanitize_one_line(&r.handoff.name),
+            short_id(&r.handoff.id)
+        );
+        match (reopen, r.changed) {
+            (false, true) => self.print_success(&format!(
+                "Closed handoff {label} ({}).",
+                r.handoff.closed_reason.as_deref().unwrap_or("finished")
+            )),
+            (false, false) => self.print_message(&format!("Handoff {label} was already closed.")),
+            (true, true) => self.print_success(&format!(
+                "Reopened handoff {label}; it is {} now.",
+                r.handoff.status
+            )),
+            (true, false) => self.print_message(&format!("Handoff {label} was not closed.")),
+        }
+        if let Some((task, demoted)) = &r.task_completed {
+            outln!(
+                self,
+                "  Task '{}' complete: {demoted} memor(ies) demoted.",
+                sanitize_one_line(task)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::OutputFormat;
+    use chrono::TimeZone as _;
+    use engramdb::ops::handoff::{Ancestor, LoadedHandoff};
+
+    fn snap_formats(case: &str, body: impl Fn(&OutputFormatter)) {
+        for (format, suffix) in [
+            (OutputFormat::Pretty, "pretty"),
+            (OutputFormat::Json, "json"),
+            (OutputFormat::Plain, "plain"),
+        ] {
+            let (formatter, cap) = OutputFormatter::capturing(format);
+            body(&formatter);
+            insta::with_settings!({snapshot_path => "../../tests/snapshots/renderer"}, {
+                insta::assert_snapshot!(format!("{case}__{suffix}"), cap.transcript());
+            });
+        }
+    }
+
+    fn summary(n: u8, name: &str, preds: &[&HandoffSummary]) -> HandoffSummary {
+        HandoffSummary {
+            id: format!("0190000{n}-0000-7000-8000-000000000000"),
+            name: name.into(),
+            title: format!("Work item {n}"),
+            status: "open",
+            branch: Some("feat/parser".into()),
+            saved_at: chrono::Utc
+                .with_ymd_and_hms(2026, 12, n.into(), 10, 0, 0)
+                .unwrap(),
+            origin: Some("agent".into()),
+            session_id: Some("s1".into()),
+            device: None,
+            task: None,
+            open_tasks: n.into(),
+            predecessors: preds.iter().map(|p| p.id.clone()).collect(),
+            successors: vec![],
+            closed_at: None,
+            closed_reason: None,
+            visibility: "personal",
+        }
+    }
+
+    fn chain() -> Vec<HandoffSummary> {
+        let a = summary(1, "fuzzy-sleeping-peach", &[]);
+        let b = summary(2, "brave-diving-otter", &[&a]);
+        let c = summary(3, "calm-reading-fern", &[&a]);
+        let d = summary(4, "tidy-mapping-owl", &[&b, &c]);
+        let mut a = a;
+        a.status = "continued";
+        vec![d, c, b, a]
+    }
+
+    #[test]
+    fn handoff_list_renders() {
+        snap_formats("handoff_list", |f| f.print_handoff_list(&chain(), false));
+    }
+
+    /// A handoff with two predecessors is drawn once and named again under
+    /// its second predecessor.
+    #[test]
+    fn handoff_tree_renders() {
+        let (f, cap) = OutputFormatter::capturing(OutputFormat::Plain);
+        f.print_handoff_list(&chain(), true);
+        insta::with_settings!({snapshot_path => "../../tests/snapshots/renderer"}, {
+            insta::assert_snapshot!("handoff_tree__plain", cap.transcript());
+        });
+    }
+
+    #[test]
+    fn handoff_load_renders() {
+        let list = chain();
+        let result = LoadResult {
+            branch: Some("main".into()),
+            loaded: Some(LoadedHandoff {
+                summary: list[0].clone(),
+                content: "## What Was Worked On\nWork item 4\n\n## Current State\n- Branch: feat/parser\n- Saved at: 2026-12-04 10:00 UTC".into(),
+                drift: vec!["saved on branch feat/parser; this checkout is on main".into()],
+                ancestry: vec![Ancestor {
+                    id: list[1].id.clone(),
+                    name: list[1].name.clone(),
+                    title: list[1].title.clone(),
+                    pending_items: Some("- write the docs".into()),
+                    lessons_learned: None,
+                }],
+                recorded: true,
+            }),
+            candidates: vec![],
+            fallback: true,
+        };
+        snap_formats("handoff_load", |f| f.print_handoff_loaded(&result));
+        let several = LoadResult {
+            branch: Some("feat/parser".into()),
+            loaded: None,
+            candidates: list[..2].to_vec(),
+            fallback: false,
+        };
+        snap_formats("handoff_load_choose", |f| f.print_handoff_loaded(&several));
+    }
+}

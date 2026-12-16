@@ -49,6 +49,7 @@ set edit:completion:arg-completer[engramdb] = {|@words|
             cand update 'Update an existing memory'
             cand delete 'Delete a memory'
             cand task 'Task lifecycle: declare or complete the task this session works on'
+            cand handoff 'Handoffs: notes one session leaves for the next (save, load, list, close, reopen)'
             cand verify 'Confirm a memory is still accurate (stamps verified_at; clears doctor-flagged needs_review)'
             cand link 'Link two memories with a typed edge (or update an existing edge)'
             cand unlink 'Remove an edge between two memories'
@@ -377,6 +378,150 @@ set edit:completion:arg-completer[engramdb] = {|@words|
         &'engramdb;task;help;complete'= {
         }
         &'engramdb;task;help;help'= {
+        }
+        &'engramdb;handoff'= {
+            cand --format 'Output format'
+            cand --dir 'Working directory (default: current directory)'
+            cand --embedding-backend 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)'
+            cand --json 'Output as JSON'
+            cand -q 'Suppress non-essential output'
+            cand --quiet 'Suppress non-essential output'
+            cand -v 'Verbose output'
+            cand --verbose 'Verbose output'
+            cand --no-color 'No colored output'
+            cand --in-process 'Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1'
+            cand --spawn-daemon 'Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)'
+            cand --no-maintenance 'Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1'
+            cand -h 'Print help (see more with ''--help'')'
+            cand --help 'Print help (see more with ''--help'')'
+            cand save 'Save a handoff: the note this session leaves for the next one'
+            cand load 'Load a handoff: by name or id, or this branch''s open one'
+            cand list 'List handoffs, newest first'
+            cand close 'Close a handoff: the work is finished, with nothing next'
+            cand reopen 'Undo `handoff close`'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'engramdb;handoff;save'= {
+            cand -f 'Read the body from this file (`-` for stdin)'
+            cand --file 'Read the body from this file (`-` for stdin)'
+            cand --section 'One section as NAME=TEXT (repeatable), e.g. --section "In Progress=step 3"'
+            cand --title 'Title (default: the first line of What Was Worked On)'
+            cand --predecessor 'A handoff this one continues: name or id prefix (repeatable)'
+            cand --learned 'A fact learned this session, saved as its own memory and linked from the handoff (repeatable)'
+            cand --learned-type 'Memory type of the --learned facts'
+            cand --task 'The task this work belongs to'
+            cand --visibility 'personal (default from [handoff] visibility) or shared'
+            cand --session-id 'Session id (defaults to $CLAUDE_SESSION_ID / $MCP_SESSION_ID)'
+            cand --format 'Output format'
+            cand --dir 'Working directory (default: current directory)'
+            cand --embedding-backend 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)'
+            cand -e 'Write the body in $EDITOR, starting from the section template'
+            cand --editor 'Write the body in $EDITOR, starting from the section template'
+            cand --no-predecessor 'This handoff continues none'
+            cand --json 'Output as JSON'
+            cand -q 'Suppress non-essential output'
+            cand --quiet 'Suppress non-essential output'
+            cand -v 'Verbose output'
+            cand --verbose 'Verbose output'
+            cand --no-color 'No colored output'
+            cand --in-process 'Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1'
+            cand --spawn-daemon 'Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)'
+            cand --no-maintenance 'Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1'
+            cand -h 'Print help (see more with ''--help'')'
+            cand --help 'Print help (see more with ''--help'')'
+        }
+        &'engramdb;handoff;load'= {
+            cand --branch 'Load for this branch instead of the current one'
+            cand --ancestry 'Add the Pending Items and Lessons Learned of up to N predecessors'
+            cand --session-id 'Session id (defaults to $CLAUDE_SESSION_ID / $MCP_SESSION_ID)'
+            cand --format 'Output format'
+            cand --dir 'Working directory (default: current directory)'
+            cand --embedding-backend 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)'
+            cand --all-branches 'Consider open handoffs of every branch'
+            cand --json 'Output as JSON'
+            cand -q 'Suppress non-essential output'
+            cand --quiet 'Suppress non-essential output'
+            cand -v 'Verbose output'
+            cand --verbose 'Verbose output'
+            cand --no-color 'No colored output'
+            cand --in-process 'Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1'
+            cand --spawn-daemon 'Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)'
+            cand --no-maintenance 'Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1'
+            cand -h 'Print help (see more with ''--help'')'
+            cand --help 'Print help (see more with ''--help'')'
+        }
+        &'engramdb;handoff;list'= {
+            cand --branch 'Only handoffs saved on this branch'
+            cand --format 'Output format'
+            cand --dir 'Working directory (default: current directory)'
+            cand --embedding-backend 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)'
+            cand --open 'Only open handoffs'
+            cand --tree 'Show how the handoffs continue each other'
+            cand --json 'Output as JSON'
+            cand -q 'Suppress non-essential output'
+            cand --quiet 'Suppress non-essential output'
+            cand -v 'Verbose output'
+            cand --verbose 'Verbose output'
+            cand --no-color 'No colored output'
+            cand --in-process 'Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1'
+            cand --spawn-daemon 'Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)'
+            cand --no-maintenance 'Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1'
+            cand -h 'Print help (see more with ''--help'')'
+            cand --help 'Print help (see more with ''--help'')'
+        }
+        &'engramdb;handoff;close'= {
+            cand --reason 'finished, merged, superseded or abandoned'
+            cand --format 'Output format'
+            cand --dir 'Working directory (default: current directory)'
+            cand --embedding-backend 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)'
+            cand --complete-task 'Also complete the handoff''s task (as `task complete` does)'
+            cand --json 'Output as JSON'
+            cand -q 'Suppress non-essential output'
+            cand --quiet 'Suppress non-essential output'
+            cand -v 'Verbose output'
+            cand --verbose 'Verbose output'
+            cand --no-color 'No colored output'
+            cand --in-process 'Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1'
+            cand --spawn-daemon 'Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)'
+            cand --no-maintenance 'Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1'
+            cand -h 'Print help (see more with ''--help'')'
+            cand --help 'Print help (see more with ''--help'')'
+        }
+        &'engramdb;handoff;reopen'= {
+            cand --format 'Output format'
+            cand --dir 'Working directory (default: current directory)'
+            cand --embedding-backend 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)'
+            cand --json 'Output as JSON'
+            cand -q 'Suppress non-essential output'
+            cand --quiet 'Suppress non-essential output'
+            cand -v 'Verbose output'
+            cand --verbose 'Verbose output'
+            cand --no-color 'No colored output'
+            cand --in-process 'Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1'
+            cand --spawn-daemon 'Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)'
+            cand --no-maintenance 'Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1'
+            cand -h 'Print help (see more with ''--help'')'
+            cand --help 'Print help (see more with ''--help'')'
+        }
+        &'engramdb;handoff;help'= {
+            cand save 'Save a handoff: the note this session leaves for the next one'
+            cand load 'Load a handoff: by name or id, or this branch''s open one'
+            cand list 'List handoffs, newest first'
+            cand close 'Close a handoff: the work is finished, with nothing next'
+            cand reopen 'Undo `handoff close`'
+            cand help 'Print this message or the help of the given subcommand(s)'
+        }
+        &'engramdb;handoff;help;save'= {
+        }
+        &'engramdb;handoff;help;load'= {
+        }
+        &'engramdb;handoff;help;list'= {
+        }
+        &'engramdb;handoff;help;close'= {
+        }
+        &'engramdb;handoff;help;reopen'= {
+        }
+        &'engramdb;handoff;help;help'= {
         }
         &'engramdb;verify'= {
             cand --format 'Output format'
@@ -2057,6 +2202,7 @@ set edit:completion:arg-completer[engramdb] = {|@words|
             cand update 'Update an existing memory'
             cand delete 'Delete a memory'
             cand task 'Task lifecycle: declare or complete the task this session works on'
+            cand handoff 'Handoffs: notes one session leaves for the next (save, load, list, close, reopen)'
             cand verify 'Confirm a memory is still accurate (stamps verified_at; clears doctor-flagged needs_review)'
             cand link 'Link two memories with a typed edge (or update an existing edge)'
             cand unlink 'Remove an edge between two memories'
@@ -2106,6 +2252,23 @@ set edit:completion:arg-completer[engramdb] = {|@words|
         &'engramdb;help;task;current'= {
         }
         &'engramdb;help;task;complete'= {
+        }
+        &'engramdb;help;handoff'= {
+            cand save 'Save a handoff: the note this session leaves for the next one'
+            cand load 'Load a handoff: by name or id, or this branch''s open one'
+            cand list 'List handoffs, newest first'
+            cand close 'Close a handoff: the work is finished, with nothing next'
+            cand reopen 'Undo `handoff close`'
+        }
+        &'engramdb;help;handoff;save'= {
+        }
+        &'engramdb;help;handoff;load'= {
+        }
+        &'engramdb;help;handoff;list'= {
+        }
+        &'engramdb;help;handoff;close'= {
+        }
+        &'engramdb;help;handoff;reopen'= {
         }
         &'engramdb;help;verify'= {
         }

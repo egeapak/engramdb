@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex};
 
 use super::app::OutputFormat;
 
+mod handoff;
+
 /// Where a rendered line goes.
 ///
 /// Production always uses [`Sink::Stdout`] / [`Sink::Stderr`], which forward to

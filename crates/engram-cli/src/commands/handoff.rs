@@ -1,0 +1,462 @@
+//! `engramdb handoff`: save, load, list, close and reopen handoffs (the
+//! logic is `engramdb::ops::handoff`).
+
+use std::io::{IsTerminal, Read as _};
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{anyhow, bail, Context, Result};
+use engramdb::daemon::{DaemonCell, DaemonPolicy};
+use engramdb::ops::handoff::{self, LearnedInput, ListFilter, LoadQuery, Predecessors, SaveInput};
+use engramdb::ops::usage::Surface;
+use engramdb::storage::MemoryStore;
+use engramdb::types::{EmbeddingBackend, EngramConfig, HandoffConfig};
+
+use crate::app::HandoffCommand;
+use crate::output::OutputFormatter;
+
+/// Where `handoff save` reads its body from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodySource {
+    File(std::path::PathBuf),
+    Editor,
+    Sections(Vec<String>),
+    Stdin,
+}
+
+/// The session id: the flag, else `$CLAUDE_SESSION_ID` / `$MCP_SESSION_ID`.
+fn session_id(flag: Option<String>) -> Option<String> {
+    flag.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(engramdb::ops::usage::session_id_from_env)
+}
+
+async fn config_of(store: &MemoryStore) -> EngramConfig {
+    engramdb::storage::config::load_config_or_default(
+        &store.project_dir.join(".engramdb").join("config.toml"),
+    )
+    .await
+}
+
+/// Run one `handoff` subcommand.
+pub async fn run_handoff(
+    dir: &Path,
+    command: HandoffCommand,
+    backend: Option<EmbeddingBackend>,
+    formatter: &OutputFormatter,
+    cell: &Arc<DaemonCell>,
+    policy: DaemonPolicy,
+) -> Result<()> {
+    let store = super::open_store(dir, false).await?;
+    let config = config_of(&store).await;
+    match command {
+        HandoffCommand::Save {
+            file,
+            editor,
+            section,
+            title,
+            predecessors,
+            no_predecessor,
+            learned,
+            learned_type,
+            task,
+            visibility,
+            session_id: sid,
+        } => {
+            let source = if let Some(f) = file {
+                BodySource::File(f)
+            } else if editor {
+                BodySource::Editor
+            } else if !section.is_empty() {
+                BodySource::Sections(section)
+            } else {
+                BodySource::Stdin
+            };
+            let content = read_body(&source, &config.handoff)?;
+            let learned_type = engramdb::ops::parse_memory_type(&learned_type)?;
+            if learned_type == engramdb::types::MemoryType::Handoff {
+                bail!("--learned-type cannot be handoff");
+            }
+            let mut input = SaveInput::new(content);
+            input.title = title;
+            input.predecessors = if no_predecessor {
+                Predecessors::None
+            } else if !predecessors.is_empty() {
+                Predecessors::Named(predecessors)
+            } else {
+                Predecessors::Default
+            };
+            input.session_id = session_id(sid);
+            input.task = task;
+            input.visibility = visibility
+                .as_deref()
+                .map(engramdb::ops::parse_visibility)
+                .transpose()?;
+            input.learned = learned
+                .into_iter()
+                .filter(|l| !l.trim().is_empty())
+                .map(|content| LearnedInput {
+                    content,
+                    summary: None,
+                    type_: Some(learned_type),
+                })
+                .collect();
+            // Learned memories run the usual create checks (NLI, titles);
+            // the handoff alone needs only its embedding.
+            let model_config = if input.learned.is_empty() {
+                engramdb::ops::embed_model_config(&config)
+            } else {
+                config.clone()
+            };
+            let providers =
+                engramdb::daemon::resolve_providers(cell, &model_config, backend, policy).await;
+            let engine = engramdb::ops::assemble_engine(store.clone(), config.clone(), providers);
+            let result = handoff::save(&store, Some(&engine), &config, input, Surface::Cli).await?;
+            formatter.print_handoff_saved(&result);
+        }
+        HandoffCommand::Load {
+            target,
+            branch,
+            all_branches,
+            ancestry,
+            session_id: sid,
+        } => {
+            let query = LoadQuery {
+                target,
+                branch,
+                all_branches,
+                ancestry,
+                session_id: session_id(sid),
+                git_dir: Some(dir.to_path_buf()),
+            };
+            let result = handoff::load(&store, &config, &query, Surface::Cli).await?;
+            formatter.print_handoff_loaded(&result);
+        }
+        HandoffCommand::List { branch, open, tree } => {
+            let filter = ListFilter {
+                branch,
+                open_only: open,
+            };
+            let list = handoff::list(&store, &filter).await?;
+            formatter.print_handoff_list(&list, tree);
+        }
+        HandoffCommand::Close {
+            target,
+            reason,
+            complete_task,
+        } => {
+            let result = handoff::close(&store, &config, &target, &reason, complete_task).await?;
+            formatter.print_handoff_closed(&result, false);
+        }
+        HandoffCommand::Reopen { target } => {
+            let result = handoff::reopen(&store, &target).await?;
+            formatter.print_handoff_closed(&result, true);
+        }
+    }
+    Ok(())
+}
+
+/// The body of a save.
+fn read_body(source: &BodySource, cfg: &HandoffConfig) -> Result<String> {
+    let body = match source {
+        BodySource::File(p) if p.as_os_str() == "-" => read_stdin()?,
+        BodySource::File(p) => {
+            std::fs::read_to_string(p).with_context(|| format!("could not read {}", p.display()))?
+        }
+        BodySource::Editor => edit(&handoff::sections::template(cfg))?,
+        BodySource::Sections(items) => sections_body(items, cfg)?,
+        BodySource::Stdin => {
+            if std::io::stdin().is_terminal() {
+                bail!(
+                    "no handoff body: pass --file, -e, --section NAME=TEXT, or pipe the markdown on stdin"
+                );
+            }
+            read_stdin()?
+        }
+    };
+    if body.trim().is_empty() {
+        bail!("the handoff body is empty");
+    }
+    Ok(body)
+}
+
+fn read_stdin() -> Result<String> {
+    let mut s = String::new();
+    std::io::stdin()
+        .read_to_string(&mut s)
+        .context("could not read the handoff from stdin")?;
+    Ok(s)
+}
+
+/// `--section NAME=TEXT` flags as markdown, in the configured order; a name
+/// the config does not list comes after, in flag order.
+pub fn sections_body(items: &[String], cfg: &HandoffConfig) -> Result<String> {
+    let mut parts: Vec<(String, String)> = Vec::new();
+    for item in items {
+        let (name, text) = item
+            .split_once('=')
+            .ok_or_else(|| anyhow!("--section {item:?}: write it as NAME=TEXT"))?;
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("--section {item:?}: the section name is empty");
+        }
+        // The configured spelling, so `in progress` and `In Progress` match.
+        let name = cfg
+            .sections
+            .iter()
+            .find(|s| s.eq_ignore_ascii_case(name))
+            .cloned()
+            .unwrap_or_else(|| name.to_string());
+        match parts.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, t)) => {
+                t.push('\n');
+                t.push_str(text.trim());
+            }
+            None => parts.push((name, text.trim().to_string())),
+        }
+    }
+    let rank = |n: &str| {
+        cfg.sections
+            .iter()
+            .position(|s| s == n)
+            .unwrap_or(usize::MAX)
+    };
+    parts.sort_by_key(|(n, _)| rank(n));
+    Ok(parts
+        .into_iter()
+        .map(|(n, t)| format!("## {n}\n{t}\n"))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// Write `template` in `$EDITOR` and return what was saved.
+fn edit(template: &str) -> Result<String> {
+    use std::io::Write as _;
+    // Private (0600, O_EXCL) and deleted on every exit path, as `add -e`.
+    let mut draft = tempfile::Builder::new()
+        .prefix("engramdb-handoff-")
+        .suffix(".md")
+        .tempfile()
+        .context("could not create the draft file")?;
+    draft
+        .write_all(template.as_bytes())
+        .and_then(|()| draft.flush())
+        .context("could not write the draft file")?;
+    let path = draft.path().to_path_buf();
+    let raw = std::env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
+    let parts =
+        shell_words::split(&raw).map_err(|e| anyhow!("invalid EDITOR value '{raw}': {e}"))?;
+    let (cmd, args) = parts
+        .split_first()
+        .ok_or_else(|| anyhow!("EDITOR is empty"))?;
+    let status = std::process::Command::new(cmd)
+        .args(args)
+        .arg(&path)
+        .status()
+        .with_context(|| format!("could not start the editor '{cmd}'"))?;
+    if !status.success() {
+        bail!("the editor exited with an error; nothing was saved");
+    }
+    // Read back by path: an editor may replace the file by rename.
+    let text = std::fs::read_to_string(&path).context("could not read the draft back")?;
+    // Unfilled headings are dropped, so an untouched template reads empty.
+    let parsed = handoff::sections::parse(&text);
+    Ok(parsed
+        .iter()
+        .filter(|s| !s.body.trim().is_empty())
+        .map(|s| {
+            if s.heading.is_empty() {
+                s.body.to_string()
+            } else {
+                format!("## {}\n{}", s.heading, s.body)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{capturing_json, capturing_plain, snap_command, TempProject};
+
+    /// Names are random and times are now: both are redacted.
+    fn redact(raw: &str) -> String {
+        let name = regex::Regex::new(r"[a-z]+-[a-z]+ing-[a-z]+(-\d+)?").unwrap();
+        let time = regex::Regex::new(
+            r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}| UTC)?)?",
+        )
+        .unwrap();
+        let out = name.replace_all(raw, "[NAME]");
+        time.replace_all(&out, "[TIME]").into_owned()
+    }
+
+    /// A project whose config loads no model.
+    async fn project() -> TempProject {
+        // Nextest runs each test in its own process: no other test sees this.
+        std::env::remove_var("CLAUDE_SESSION_ID");
+        std::env::remove_var("MCP_SESSION_ID");
+        let p = TempProject::new();
+        p.init_store().await;
+        let mut config = EngramConfig::default();
+        config.embeddings.provider = "no-model-in-tests".into();
+        config.nli.enabled = false;
+        config.rerank.enabled = false;
+        std::fs::write(
+            p.path().join(".engramdb").join("config.toml"),
+            toml::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
+        p
+    }
+
+    fn save_cmd(sections: &[&str], preds: &[&str], no_predecessor: bool) -> HandoffCommand {
+        HandoffCommand::Save {
+            file: None,
+            editor: false,
+            section: sections.iter().map(|s| s.to_string()).collect(),
+            title: None,
+            predecessors: preds.iter().map(|s| s.to_string()).collect(),
+            no_predecessor,
+            learned: vec![],
+            learned_type: "hazard".into(),
+            task: None,
+            visibility: None,
+            session_id: None,
+        }
+    }
+
+    async fn run(p: &TempProject, f: &OutputFormatter, cmd: HandoffCommand) -> Result<()> {
+        run_handoff(
+            p.path(),
+            cmd,
+            None,
+            f,
+            &Arc::new(DaemonCell::new()),
+            DaemonPolicy::InProcess,
+        )
+        .await
+    }
+
+    #[test]
+    fn section_flags_become_markdown_in_the_configured_order() {
+        let cfg = HandoffConfig::default();
+        let body = sections_body(
+            &[
+                "in progress=step 3".into(),
+                "What Was Worked On=the parser".into(),
+                "Odd=x".into(),
+                "In Progress=file a.rs".into(),
+            ],
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            body,
+            "## What Was Worked On\nthe parser\n\n## In Progress\nstep 3\nfile a.rs\n\n## Odd\nx\n"
+        );
+        assert!(sections_body(&["no equals".into()], &cfg).is_err());
+    }
+
+    /// Save, a second save that continues the first, list, tree, load,
+    /// close and reopen, in one plain transcript.
+    #[tokio::test]
+    async fn handoff_lifecycle_plain() {
+        let p = project().await;
+        let (f, cap) = capturing_plain();
+        run(
+            &p,
+            &f,
+            save_cmd(
+                &[
+                    "What Was Worked On=Split the parser",
+                    "Open Task List=- [x] lexer\n- [ ] tests",
+                ],
+                &[],
+                true,
+            ),
+        )
+        .await
+        .unwrap();
+        // No session and no choice: refused.
+        let err = run(&p, &f, save_cmd(&["What Was Worked On=again"], &[], false))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no session"), "{err}");
+        let store = super::super::open_store(p.path(), false).await.unwrap();
+        let first = handoff::list(&store, &ListFilter::default()).await.unwrap()[0]
+            .name
+            .clone();
+        run(
+            &p,
+            &f,
+            save_cmd(&["What Was Worked On=Wrote the tests"], &[&first], false),
+        )
+        .await
+        .unwrap();
+        for cmd in [
+            HandoffCommand::List {
+                branch: None,
+                open: false,
+                tree: false,
+            },
+            HandoffCommand::List {
+                branch: None,
+                open: false,
+                tree: true,
+            },
+            HandoffCommand::Load {
+                target: None,
+                branch: None,
+                all_branches: false,
+                ancestry: 1,
+                session_id: None,
+            },
+            HandoffCommand::Close {
+                target: first.clone(),
+                reason: "superseded".into(),
+                complete_task: false,
+            },
+            HandoffCommand::Reopen {
+                target: first.clone(),
+            },
+        ] {
+            run(&p, &f, cmd).await.unwrap();
+        }
+        snap_command(
+            "handoff_lifecycle_plain",
+            p.path(),
+            redact(&cap.transcript()),
+        );
+    }
+
+    #[tokio::test]
+    async fn handoff_list_json() {
+        let p = project().await;
+        let (f, _) = capturing_plain();
+        run(
+            &p,
+            &f,
+            save_cmd(&["What Was Worked On=Split the parser"], &[], true),
+        )
+        .await
+        .unwrap();
+        let (f, cap) = capturing_json();
+        run(
+            &p,
+            &f,
+            HandoffCommand::List {
+                branch: None,
+                open: true,
+                tree: false,
+            },
+        )
+        .await
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&cap.stdout()).unwrap();
+        let h = &v["handoffs"][0];
+        assert_eq!(h["status"], "open");
+        assert_eq!(h["title"], "Split the parser");
+        assert_eq!(h["visibility"], "personal");
+    }
+}

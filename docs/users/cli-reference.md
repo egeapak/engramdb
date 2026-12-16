@@ -197,6 +197,24 @@ engramdb task complete <NAME> [--global]
 
 `task complete NAME` marks the task finished and demotes its task-scoped memories to fast decay (memories with custom decay are left alone and reported separately).
 
+## `handoff` — notes one session leaves for the next
+
+```bash
+engramdb handoff save [--file <path>|-e|--section "NAME=TEXT"...] [--title <t>] [--predecessor <name-or-id>...|--no-predecessor] [--learned <text>... [--learned-type <type>]] [--task <t>] [--visibility personal|shared] [--session-id <id>]
+engramdb handoff load [<name-or-id>] [--branch <b>|--all-branches] [--ancestry <N>] [--session-id <id>]
+engramdb handoff list [--branch <b>] [--open] [--tree]
+engramdb handoff close <name-or-id> [--reason finished|merged|superseded|abandoned] [--complete-task]
+engramdb handoff reopen <name-or-id>
+```
+
+A handoff is a memory of type `handoff`: markdown with one `## <section>` heading per part (`[handoff] sections` in [configuration.md](./configuration.md); "What Was Worked On" is required). `save` reads the body from `--file` (`-` for stdin), from `$EDITOR` with the section template (`-e`), from `--section` flags, or from stdin. It records the branch, base branch, HEAD and working-tree status from git, gives the handoff a name such as `fuzzy-sleeping-peach`, and refuses a body over `max_lines`. A Current State section in the body is dropped: it is rendered from the recorded values.
+
+Handoffs form chains. A new handoff names the handoffs it continues (its predecessors), and each of them gets a successor marker. A handoff is **open** until a live handoff continues it or `close` closes it. Without `--predecessor` or `--no-predecessor`, `save` continues this session's last save, else the handoffs this session loaded; that needs a session id (`--session-id`, or `CLAUDE_SESSION_ID` / `MCP_SESSION_ID`). A predecessor must have the same visibility. Each `--learned` text becomes its own memory (tag `from-handoff`, type `hazard` by default), linked from the handoff with a `learned` link.
+
+`load` with no name loads the open handoff of the current branch; when the branch has several it lists them, and when it has none it loads the project's newest open handoff. It prints what changed since the save (age over 24 hours, another branch, commits since the saved HEAD, uncommitted changes, Important Files that are gone) and, with a session id, records the session in the handoff's `loaded_by_sessions`. `--ancestry N` adds the Pending Items and Lessons Learned of up to N predecessors.
+
+`close` keeps the file; `reopen` undoes it. gc deletes a continued or closed handoff `[handoff] keep_closed_days` after it was continued or closed, never one whose successor is still open. Handoffs are left out of `query` and of what the hooks inject unless `--type handoff` names them.
+
 ## `challenge` — flag a memory
 
 ```bash
