@@ -230,3 +230,33 @@ async fn successor_view_reads_two_levels() {
     assert_eq!(memories, vec![b.id.clone()]);
     assert!(c_live);
 }
+
+#[tokio::test]
+async fn a_successor_whose_file_does_not_parse_is_live_but_unread() {
+    let f = fixture().await;
+    let a = handoff("a", &[]);
+    f.store.create(&a).await.unwrap();
+    let b = handoff("b", &[&a.id]);
+    save(&f.store, &b).await;
+
+    // A merge conflict in b's hidden block.
+    let dir = paths::personal_memories_dir(&f.store.project_id).unwrap();
+    let path = find_memory_files(&dir, &b.id).await.unwrap().remove(0);
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace("<!-- engramdb", "<<<<<<< HEAD\n<!-- engramdb"),
+    )
+    .unwrap();
+    assert!(f.store.get(&b.id).await.is_err());
+
+    let mut seen = None;
+    f.store
+        .delete_batch_if_with_successors(std::slice::from_ref(&a.id), |_, view| {
+            seen = Some((view.memories.contains_key(&b.id), view.live.contains(&b.id)));
+            false
+        })
+        .await
+        .unwrap();
+    assert_eq!(seen, Some((false, true)));
+}

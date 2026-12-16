@@ -430,3 +430,23 @@ fn update_editor_refuses_an_unknown_type() {
         "{get}"
     );
 }
+
+/// Only `handoff save` makes a handoff: `update -e` refuses a type change to
+/// `handoff` and puts the file back.
+#[test]
+fn update_editor_refuses_a_change_to_handoff() {
+    let f = Fixture::new();
+    f.init();
+    let id = add_one(&f);
+    let editor = substituting_editor(&f, "to-handoff.sh", "^type: convention$", "type: handoff");
+    let out = f.run_with_editor(&["update", &id, "-e"], &editor_arg(&editor));
+    assert!(
+        out.contains("cannot be changed to or from handoff"),
+        "{out}"
+    );
+    let get = f.run(&["get", &id]);
+    assert!(
+        get.contains("convention") && !get.contains("handoff"),
+        "{get}"
+    );
+}

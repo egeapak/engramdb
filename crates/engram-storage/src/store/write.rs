@@ -109,7 +109,11 @@ impl MemoryStore {
 
         let mut posts = vec![memory.clone()];
         let mut old_visibility = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::new();
         for id in ids {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
             let mut m = self.get(id).await?;
             if m.id == memory.id {
                 return Err(StorageError::Validation(format!(
@@ -960,18 +964,19 @@ impl MemoryStore {
         }
         let refs: Vec<&str> = first.into_iter().collect();
         view.memories = self.get_batch(&refs).await?.into_iter().collect();
-        let second: Vec<String> = view
-            .memories
-            .values()
-            .flat_map(|m| m.successors.iter().cloned())
-            .filter(|s| !view.memories.contains_key(s))
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        view.live = view.memories.keys().cloned().collect();
-        if !second.is_empty() {
-            view.live.extend(self.batch_exists(&second).await?);
-        }
+        // Liveness comes from the files on disk, not from what parsed: a
+        // successor whose file does not parse is live and absent from
+        // `memories`, which the predicate must read as "cannot judge".
+        let mut ids: std::collections::BTreeSet<String> =
+            refs.iter().map(|s| s.to_string()).collect();
+        ids.extend(
+            view.memories
+                .values()
+                .flat_map(|m| m.successors.iter().cloned()),
+        );
+        let ids: Vec<String> = ids.into_iter().collect();
+        view.live = self.batch_exists(&ids).await?;
+        view.live.extend(view.memories.keys().cloned());
         Ok(view)
     }
 

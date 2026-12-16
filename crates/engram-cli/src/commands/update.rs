@@ -130,8 +130,22 @@ pub async fn run_update(
                     .and_then(|t| engramdb::storage::memory_file::parse_memory_file(t).ok())
                     .map(|m| m.type_)
             };
+            let was = type_of(&before);
             if let Some(t) = type_of(&after) {
-                if !t.is_known() && type_of(&before) != Some(t) {
+                // Only `handoff save` makes a handoff, and a handoff's type is
+                // fixed (its links name handoffs).
+                let handoff_change = was.is_some_and(|w| w != t)
+                    && (t == engramdb::types::MemoryType::Handoff
+                        || was == Some(engramdb::types::MemoryType::Handoff));
+                if handoff_change {
+                    if let Some(original) = &before {
+                        tokio::fs::write(&memory_file_path, original).await?;
+                    }
+                    anyhow::bail!(
+                        "A memory's type cannot be changed to or from handoff. The edit was not kept."
+                    );
+                }
+                if !t.is_known() && was != Some(t) {
                     if let Some(original) = &before {
                         tokio::fs::write(&memory_file_path, original).await?;
                     }

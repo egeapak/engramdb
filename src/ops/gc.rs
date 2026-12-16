@@ -145,6 +145,10 @@ pub async fn plan_gc(
             .map(|(_, m)| m)
             .filter(|m| m.type_ == MemoryType::Handoff),
     );
+    // A file that is on disk but does not parse is still live: a handoff
+    // whose successor is in that state is kept (`gc_due`: cannot judge).
+    let mut handoff_view = handoff_view;
+    handoff_view.live.extend(unparseable.iter().cloned());
 
     let mut candidates = Vec::new();
     for (_, memory) in &loaded {
