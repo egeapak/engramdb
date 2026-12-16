@@ -389,6 +389,8 @@ enum FixAction {
     PruneProjects,
     /// Re-key a project whose ID drifted out from under its registry entry.
     RepairProjectId,
+    /// Rewrite handoff successor markers from the successors' predecessors.
+    RepairHandoffMarkers,
 }
 
 impl FixAction {
@@ -408,6 +410,9 @@ impl FixAction {
             }
             FixAction::RepairProjectId => {
                 "Re-key this project's registration to its current ID (engramdb projects repair)?"
+            }
+            FixAction::RepairHandoffMarkers => {
+                "Rewrite the handoff successor markers that disagree with their successors?"
             }
         }
     }
@@ -485,6 +490,16 @@ impl FixAction {
                 )
                 .await
             }
+            FixAction::RepairHandoffMarkers => {
+                let store = super::open_store(dir, global).await?;
+                let fixed = engramdb::ops::handoff::repair_markers(&store).await?;
+                formatter.print_success(&format!(
+                    "Rewrote handoff markers: {} added, {} removed.",
+                    fixed.missing.len(),
+                    fixed.stale.len()
+                ));
+                Ok(())
+            }
             FixAction::PruneProjects => {
                 let registry = engramdb::storage::FileRegistry::global()?;
                 // `force: true` — the doctor already reported the findings and
@@ -528,6 +543,10 @@ fn collect_fix_actions(result: &EnvironmentDoctorResult) -> Vec<FixAction> {
             "Embedding model cache" if warn => push(FixAction::DownloadEmbedding),
             "Registered projects" if warn => push(FixAction::PruneProjects),
             "Project identity" if warn => push(FixAction::RepairProjectId),
+            // A check that could not run carries no suggestion: no fix.
+            "Handoff links" if warn && check.suggestion.is_some() => {
+                push(FixAction::RepairHandoffMarkers)
+            }
             _ => {}
         }
     }
@@ -1026,6 +1045,18 @@ mod tests {
         assert_eq!(
             collect_fix_actions(&result),
             vec![FixAction::RepairProjectId]
+        );
+    }
+
+    #[test]
+    fn collect_fix_actions_maps_handoff_links() {
+        let mut warn = check("Handoff links", true, Some(CheckStatus::Warn));
+        // A check that could not run has no suggestion and offers no fix.
+        assert!(collect_fix_actions(&result_with(vec![warn.clone()])).is_empty());
+        warn.suggestion = Some("run doctor --fix".into());
+        assert_eq!(
+            collect_fix_actions(&result_with(vec![warn])),
+            vec![FixAction::RepairHandoffMarkers]
         );
     }
 

@@ -149,6 +149,15 @@ open_enum! {
         RelatedTo => "related_to",
         /// The two say the same thing. Symmetric.
         Duplicates => "duplicates",
+        /// The source handoff continues the target handoff. Directed; the
+        /// canonical record is the handoff's write-once `predecessors` and
+        /// the predecessor's `successors` set, which the edges table mirrors.
+        /// Never a `links` entry: only `handoff save` records one.
+        Continues => "continues",
+        /// The source handoff's session learned the target memory: the
+        /// handoff save created it. Directed, from the handoff, so a shared
+        /// learned memory never names a personal handoff.
+        Learned => "learned",
     }
 }
 

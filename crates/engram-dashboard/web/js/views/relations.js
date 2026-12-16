@@ -45,6 +45,8 @@ const PHRASE = Object.freeze({
   derived_from: 'is derived from',
   related_to: 'is related to',
   duplicates: 'duplicates',
+  continues: 'continues',
+  learned: 'learned',
 });
 const phrase = (kind) => (Object.hasOwn(PHRASE, kind) && PHRASE[kind]) || String(kind).replace(/_/g, ' ');
 

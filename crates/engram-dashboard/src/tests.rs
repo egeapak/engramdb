@@ -2029,6 +2029,8 @@ fn the_details_panel_words_every_relation_kind() {
         ("derived_from", "Derived from", "Source of"),
         ("duplicates", "Duplicates", "Duplicates"),
         ("related_to", "Related to", "Related to"),
+        ("continues", "Continues", "Continued by"),
+        ("learned", "Learned", "Learned in"),
     ];
     for (kind, out, inn) in want {
         assert_eq!(

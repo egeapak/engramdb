@@ -28,18 +28,21 @@
 [data-graph-style="plain"] body {
   --pl-contradicts: #d1242f; --pl-supersedes: #1d2430; --pl-supports: #11845b;
   --pl-derived_from: #2368c9; --pl-duplicates: #7c3fcf; --pl-related_to: #7f8a96;
+  --pl-continues: #0e7c86; --pl-learned: #a8650a;
   --pl-node: #6b7480; --pl-region-a: .065;
 }
 @media (prefers-color-scheme: dark) {
   [data-graph-style="plain"] body:is(:root:not([data-theme="light"]) *) {
     --pl-contradicts: #ff5d5d; --pl-supersedes: #e6ebf0; --pl-supports: #2fc488;
     --pl-derived_from: #5aa2ff; --pl-duplicates: #ae93f7; --pl-related_to: #7b8995;
+    --pl-continues: #3cc3cc; --pl-learned: #e6a54a;
     --pl-node: #8593a0; --pl-region-a: .11;
   }
 }
 [data-graph-style="plain"] body:is([data-theme="dark"] *) {
   --pl-contradicts: #ff5d5d; --pl-supersedes: #e6ebf0; --pl-supports: #2fc488;
   --pl-derived_from: #5aa2ff; --pl-duplicates: #ae93f7; --pl-related_to: #7b8995;
+  --pl-continues: #3cc3cc; --pl-learned: #e6a54a;
   --pl-node: #8593a0; --pl-region-a: .11;
 }
 [data-graph-style="plain"] .scope-regions .region { fill-opacity: var(--pl-region-a); stroke: none; }
@@ -63,6 +66,8 @@
 [data-graph-style="plain"] .cx.k-supports .rel { fill: var(--pl-supports); }
 [data-graph-style="plain"] .cx.k-derived_from .rel { fill: var(--pl-derived_from); }
 [data-graph-style="plain"] .cx.k-duplicates .rel { fill: var(--pl-duplicates); }
+[data-graph-style="plain"] .cx.k-continues .rel { fill: var(--pl-continues); }
+[data-graph-style="plain"] .cx.k-learned .rel { fill: var(--pl-learned); }
 [data-graph-style="plain"] .cx.s-rejected .rel { fill-opacity: .55; }
 [data-graph-style="plain"] .graph .cx .hit { stroke-width: 12px; vector-effect: non-scaling-stroke; }
 /* Highlighting: the core toggles .has-focus on the graph, .on on what is lit

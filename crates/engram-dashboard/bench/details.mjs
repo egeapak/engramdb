@@ -15,6 +15,8 @@ const WANT = {
   derived_from: ['Derived from', 'Source of'],
   duplicates: ['Duplicates', 'Duplicates'],
   related_to: ['Related to', 'Related to'],
+  continues: ['Continues', 'Continued by'],
+  learned: ['Learned', 'Learned in'],
   future_kind: ['future kind', 'future kind (from the other memory)'],
 };
 let bad = 0;

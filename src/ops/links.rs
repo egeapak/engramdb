@@ -461,6 +461,12 @@ async fn plan_link(store: &MemoryStore, params: LinkParams) -> Result<Plan> {
             LinkStatus::known_list()
         );
     }
+    if params.kind == LinkKind::Continues {
+        refuse!(
+            "a `continues` edge is recorded only by `handoff save`: it is the handoff's \
+             predecessors, which never change once saved"
+        );
+    }
     if params.kind == LinkKind::Supersedes && status != LinkStatus::Confirmed {
         refuse!(
             "a supersession is never {status}: it closes the target's validity window, so it is \
@@ -474,6 +480,13 @@ async fn plan_link(store: &MemoryStore, params: LinkParams) -> Result<Plan> {
     let target = resolve_target(store, &params.dst, dst_store.as_deref()).await?;
     if dst_store.is_none() && target.id == src.id {
         refuse!("a memory cannot link to itself");
+    }
+    if params.kind == LinkKind::Learned && src.type_ != crate::types::MemoryType::Handoff {
+        refuse!(
+            "a `learned` edge goes from a handoff to a memory its session learned; {} is not a \
+             handoff",
+            src.id
+        );
     }
 
     let edge = Link {
@@ -833,6 +846,12 @@ pub async fn unlink(
     edge: EdgeRef,
     surface: super::usage::Surface,
 ) -> Result<UnlinkResult> {
+    if edge.kind == LinkKind::Continues {
+        refuse!(
+            "a `continues` edge is a handoff's predecessor, which never changes once saved. \
+             Close or delete the handoff instead"
+        );
+    }
     if edge.kind == LinkKind::Supersedes {
         return unlink_supersedes(store, edge, surface).await;
     }
@@ -1030,6 +1049,9 @@ pub async fn set_link_status(
             status.as_str(),
             LinkStatus::known_list()
         );
+    }
+    if edge.kind == LinkKind::Continues {
+        refuse!("a `continues` edge has no review status: it is a handoff's predecessor");
     }
     if edge.kind == LinkKind::Supersedes {
         // A supersession is recorded or it is not (see `link`): flipping
@@ -2254,7 +2276,10 @@ pub async fn edge_health(store: &MemoryStore) -> Result<EdgeHealth> {
             continue;
         }
         let gone = !visibility.contains_key(&e.src_id) || !visibility.contains_key(&e.dst_id);
-        if gone {
+        // A handoff's `predecessors` is write-once, so a predecessor gc
+        // removed by its retention rule stays named for good; that is
+        // expected, and the handoff marker check reports what is not.
+        if gone && e.kind != LinkKind::Continues {
             health.dangling.push(DanglingEdge {
                 src: e.src_id.clone(),
                 dst: e.dst_id.clone(),

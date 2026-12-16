@@ -10,6 +10,8 @@
 //   supports      ink line, arrow toward what it supports
 //   derived_from  dotted ink line, arrow toward the source it came from
 //   related_to    thin grey line; duplicates thin grey dash-dot
+//   continues     long-dashed ink line, arrow toward the earlier handoff
+//   learned       thin ink line, arrow toward the memory the handoff learned
 //   proposed      dashed (any kind); rejected: faint dotted
 
 import { s } from '../../../dom.js';

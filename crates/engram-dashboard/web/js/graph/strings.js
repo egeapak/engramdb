@@ -81,6 +81,11 @@ export const CORE = {
   relSourceOf: 'Source of',
   relDuplicates: 'Duplicates',
   relRelatedTo: 'Related to',
+  // A handoff's chain and the memories its session learned.
+  relContinues: 'Continues',
+  relContinuedBy: 'Continued by',
+  relLearned: 'Learned',
+  relLearnedIn: 'Learned in',
   // A kind this page has no words for (a newer binary's): its name, and
   // which way it points when it has a direction.
   relOther: (name, incoming) => (incoming ? `${name} (from the other memory)` : name),

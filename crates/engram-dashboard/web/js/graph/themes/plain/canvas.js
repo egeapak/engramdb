@@ -34,10 +34,10 @@ import { relationShape, path2dSink, UNIT, SHORT_PX, zoomFactor, FADE_TO, FADE_TO
  */
 const look = Object.freeze({ fadeNode: 0.14, fadeEdge: 0.14, fadeLabel: 0.24, fadeBackdrop: 1, litWidth: 1.5, hitWidth: 12, labelWeight: Object.freeze({ focus: 700, nb: 500 }) });
 
-const KINDS = ['contradicts', 'supersedes', 'supports', 'derived_from', 'duplicates', 'related_to'];
+const KINDS = ['contradicts', 'supersedes', 'supports', 'derived_from', 'duplicates', 'related_to', 'continues', 'learned'];
 
 /** Fill order of relation groups: faint and common first, so the strongest cue is on top. */
-const KIND_ORDER = ['related_to', 'duplicates', 'derived_from', 'supports', 'supersedes', 'contradicts'];
+const KIND_ORDER = ['related_to', 'learned', 'continues', 'duplicates', 'derived_from', 'supports', 'supersedes', 'contradicts'];
 
 /** The region / texture opacities and the name look, from plain.css. */
 const TEX_ALPHA = 0.28;
@@ -330,7 +330,7 @@ function warmStep(deadline) {
     const p = new Path2D();
     for (let j = 0; j < 60 && warmed < WARM_CALLS; j++, warmed++) {
       const i = warmed;
-      relationShape(placedSink(p, r, 1), KINDS[i % 6], statuses[(i >> 1) % 4], 24 + ((i * 37) % 160), 1, { end: i % 23 === 0 ? 'bar' : null, chevron: i % 7 === 0 });
+      relationShape(placedSink(p, r, 1), KINDS[i % KINDS.length], statuses[(i >> 1) % 4], 24 + ((i * 37) % 160), 1, { end: i % 23 === 0 ? 'bar' : null, chevron: i % 7 === 0 });
     }
   }
   if (warmed < WARM_CALLS) requestIdleCallback(warmStep, { timeout: 1000 });

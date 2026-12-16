@@ -312,6 +312,71 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
     })
 }
 
+/// The "Handoff links" check (plan D16). `None` for a store with no
+/// handoffs. A Warn, never a failure: a missing marker shows a continued
+/// handoff as open, a stale one hides an open handoff; `doctor --fix`
+/// rewrites the predecessors' `successors` sets
+/// (`ops::handoff::repair_markers`).
+async fn check_handoff_markers(store: &MemoryStore) -> Option<EnvironmentCheck> {
+    let health = match super::handoff::marker_health(store).await {
+        Ok(h) => h,
+        Err(e) => {
+            return Some(EnvironmentCheck {
+                name: "Handoff links".to_string(),
+                passed: true,
+                message: format!("not checked: {e:#}"),
+                suggestion: None,
+                details: vec![],
+                status: Some(CheckStatus::Warn),
+            })
+        }
+    };
+    if health.handoffs == 0 {
+        return None;
+    }
+    if health.is_clean() {
+        return Some(EnvironmentCheck {
+            name: "Handoff links".to_string(),
+            passed: true,
+            message: format!(
+                "{} handoff(s), every successor marker in place",
+                health.handoffs
+            ),
+            suggestion: None,
+            details: vec![],
+            status: None,
+        });
+    }
+    let mut details = Vec::new();
+    for m in health.missing.iter().take(10) {
+        details.push(format!(
+            "missing: {} does not record its successor {}",
+            m.predecessor, m.successor
+        ));
+    }
+    for m in health.stale.iter().take(10) {
+        details.push(format!(
+            "stale: {} records {} as a successor, which does not continue it",
+            m.predecessor, m.successor
+        ));
+    }
+    Some(EnvironmentCheck {
+        name: "Handoff links".to_string(),
+        passed: true,
+        message: format!(
+            "{} missing and {} stale successor marker(s)",
+            health.missing.len(),
+            health.stale.len()
+        ),
+        suggestion: Some(
+            "Run `engramdb doctor --fix` to rewrite the markers from the handoffs' predecessors"
+                .to_string(),
+        ),
+        details,
+        status: Some(CheckStatus::Warn),
+    })
+}
+
 /// Scan a directory for `.md` memory files, counting total and collecting orphans.
 async fn collect_orphans(
     dir: &Path,
@@ -593,6 +658,9 @@ pub async fn doctor_environment(
                 project_checks.push(check);
             }
             if let Some(check) = check_memory_edges(s).await {
+                project_checks.push(check);
+            }
+            if let Some(check) = check_handoff_markers(s).await {
                 project_checks.push(check);
             }
             if let Some(check) = check_cross_dir_duplicates(s).await {
@@ -3588,6 +3656,39 @@ mod tests {
     /// The hidden-block risk end to end: a merge conflict in the metadata
     /// block must neither reset the hidden fields nor let any write rewrite
     /// the file, and doctor must say why the memory vanished.
+    #[tokio::test]
+    async fn the_handoff_links_check_reports_and_suggests_a_fix() {
+        let temp_dir = TempDir::new().unwrap();
+        let store = MemoryStore::init(temp_dir.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        assert!(check_handoff_markers(&store).await.is_none(), "no handoffs");
+        let handoff = |pred: Option<&str>| {
+            let mut m = Memory::new(
+                crate::types::MemoryType::Handoff,
+                "h",
+                "body",
+                crate::types::Provenance::human(),
+            );
+            m.handoff = Some(crate::types::HandoffMeta::new(
+                "h",
+                crate::types::HandoffMeta::ORIGIN_AGENT,
+            ));
+            m.predecessors = pred.into_iter().map(str::to_string).collect();
+            m
+        };
+        let a = handoff(None);
+        store.create(&a).await.unwrap();
+        let clean = check_handoff_markers(&store).await.unwrap();
+        assert_eq!(clean.status, None, "{clean:?}");
+        // A successor whose marker was never written.
+        store.create(&handoff(Some(&a.id))).await.unwrap();
+        let warn = check_handoff_markers(&store).await.unwrap();
+        assert_eq!(warn.status, Some(CheckStatus::Warn), "{warn:?}");
+        assert!(warn.message.contains("1 missing"), "{warn:?}");
+        assert!(warn.suggestion.is_some());
+    }
+
     #[tokio::test]
     async fn test_doctor_names_a_conflicted_hidden_block_and_nothing_is_reset() {
         let temp_dir = TempDir::new().unwrap();

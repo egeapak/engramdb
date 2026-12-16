@@ -29,6 +29,8 @@
 [data-graph-style="grid"] .cx.k-related_to .cn, [data-graph-style="grid"] .cx.k-duplicates .cn { stroke: var(--ink-3); stroke-width: 1.8; }
 [data-graph-style="grid"] .cx.k-duplicates .cn { stroke-dasharray: 9 3 2 3; }
 [data-graph-style="grid"] .cx.k-contradicts .cn { stroke: var(--red); stroke-width: 4; }
+[data-graph-style="grid"] .cx.k-continues .cn { stroke-dasharray: 12 4; }
+[data-graph-style="grid"] .cx.k-learned .cn { stroke: var(--ink-2); stroke-width: 1.8; }
 /* Proposed: each kind keeps its own pattern, faded, so a proposed
    "derived from" still reads as dotted. A contradiction stays red and gains
    a dash, since it is the one proposal that asks for attention. */
