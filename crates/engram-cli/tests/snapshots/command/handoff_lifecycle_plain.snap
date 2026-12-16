@@ -1,0 +1,26 @@
+---
+source: crates/engram-cli/src/testutil.rs
+expression: body
+---
+--- stdout ---
+Saved handoff [NAME] ([ID13]): Split the parser
+  Continues: nothing
+Saved handoff [NAME] ([ID13]): Wrote the tests
+  Continues: [NAME] ([ID13])
+[NAME] ([ID13])  open  [TIME]  Wrote the tests
+[NAME] ([ID13])  continued  [TIME]  1 open task(s)  Split the parser
+[NAME] ([ID13])  continued  [TIME]  1 open task(s)  Split the parser
+  └ [NAME] ([ID13])  open  [TIME]  Wrote the tests
+Handoff [NAME] ([ID13])  open  [TIME]  Wrote the tests
+
+## What Was Worked On
+Wrote the tests
+
+## Current State
+- Branch: unknown
+- Saved at: [TIME]
+
+## From [NAME] ([ID13]): Split the parser
+Closed handoff [NAME] ([ID13]) (superseded).
+Reopened handoff [NAME] ([ID13]); it is continued now.
+--- stderr ---

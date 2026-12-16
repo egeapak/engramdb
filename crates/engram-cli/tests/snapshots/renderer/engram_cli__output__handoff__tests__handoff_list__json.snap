@@ -1,0 +1,89 @@
+---
+source: crates/engram-cli/src/output/handoff.rs
+expression: cap.transcript()
+---
+--- stdout ---
+{
+  "handoffs": [
+    {
+      "id": "01900004-0000-7000-8000-000000000000",
+      "name": "tidy-mapping-owl",
+      "title": "Work item 4",
+      "status": "open",
+      "branch": "feat/parser",
+      "saved_at": "2026-12-04T10:00:00Z",
+      "origin": "agent",
+      "session_id": "s1",
+      "device": null,
+      "task": null,
+      "open_tasks": 4,
+      "predecessors": [
+        "01900002-0000-7000-8000-000000000000",
+        "01900003-0000-7000-8000-000000000000"
+      ],
+      "successors": [],
+      "closed_at": null,
+      "closed_reason": null,
+      "visibility": "personal"
+    },
+    {
+      "id": "01900003-0000-7000-8000-000000000000",
+      "name": "calm-reading-fern",
+      "title": "Work item 3",
+      "status": "open",
+      "branch": "feat/parser",
+      "saved_at": "2026-12-03T10:00:00Z",
+      "origin": "agent",
+      "session_id": "s1",
+      "device": null,
+      "task": null,
+      "open_tasks": 3,
+      "predecessors": [
+        "01900001-0000-7000-8000-000000000000"
+      ],
+      "successors": [],
+      "closed_at": null,
+      "closed_reason": null,
+      "visibility": "personal"
+    },
+    {
+      "id": "01900002-0000-7000-8000-000000000000",
+      "name": "brave-diving-otter",
+      "title": "Work item 2",
+      "status": "open",
+      "branch": "feat/parser",
+      "saved_at": "2026-12-02T10:00:00Z",
+      "origin": "agent",
+      "session_id": "s1",
+      "device": null,
+      "task": null,
+      "open_tasks": 2,
+      "predecessors": [
+        "01900001-0000-7000-8000-000000000000"
+      ],
+      "successors": [],
+      "closed_at": null,
+      "closed_reason": null,
+      "visibility": "personal"
+    },
+    {
+      "id": "01900001-0000-7000-8000-000000000000",
+      "name": "fuzzy-sleeping-peach",
+      "title": "Work item 1",
+      "status": "continued",
+      "branch": "feat/parser",
+      "saved_at": "2026-12-01T10:00:00Z",
+      "origin": "agent",
+      "session_id": "s1",
+      "device": null,
+      "task": null,
+      "open_tasks": 1,
+      "predecessors": [],
+      "successors": [],
+      "closed_at": null,
+      "closed_reason": null,
+      "visibility": "personal"
+    }
+  ]
+}
+--- stderr ---

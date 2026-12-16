@@ -18,6 +18,7 @@ Commands:
   update       Update an existing memory
   delete       Delete a memory
   task         Task lifecycle: declare or complete the task this session works on
+  handoff      Handoffs: notes one session leaves for the next (save, load, list, close, reopen)
   verify       Confirm a memory is still accurate (stamps verified_at; clears doctor-flagged needs_review)
   link         Link two memories with a typed edge (or update an existing edge)
   unlink       Remove an edge between two memories

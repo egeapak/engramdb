@@ -11,6 +11,20 @@
 //! continued or closed, and never deletes one whose successor is still
 //! open ([`gc_due`]).
 
+mod close;
+pub mod git;
+pub mod names;
+mod read;
+mod save;
+pub mod sections;
+
+pub use close::{close, reopen, CloseResult};
+pub use read::{
+    list, load, Ancestor, HandoffSummary, Handoffs, ListFilter, LoadQuery, LoadResult,
+    LoadedHandoff, Lookup,
+};
+pub use save::{save, LearnedInput, PredecessorSource, Predecessors, SaveInput, SaveResult};
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
@@ -524,3 +538,6 @@ mod store_tests {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+mod ops_tests;

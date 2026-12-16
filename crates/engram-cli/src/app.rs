@@ -142,6 +142,123 @@ fn parse_memory_id(value: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Subcommands for `engramdb handoff`.
+#[derive(Subcommand)]
+pub enum HandoffCommand {
+    /// Save a handoff: the note this session leaves for the next one
+    ///
+    /// The body is markdown with one `## <section>` heading per part (see
+    /// `[handoff] sections`), read from --file, from the editor (-e), from
+    /// --section flags, or from stdin. Branch, HEAD and status are read from
+    /// git. Without --predecessor or --no-predecessor, the new handoff
+    /// continues this session's last save, else the handoffs this session
+    /// loaded; that needs a session id.
+    Save {
+        /// Read the body from this file (`-` for stdin)
+        #[arg(long, short = 'f', conflicts_with_all = ["editor", "section"])]
+        file: Option<PathBuf>,
+
+        /// Write the body in $EDITOR, starting from the section template
+        #[arg(long, short = 'e', conflicts_with = "section")]
+        editor: bool,
+
+        /// One section as NAME=TEXT (repeatable), e.g. --section "In Progress=step 3"
+        #[arg(long = "section", value_name = "NAME=TEXT")]
+        section: Vec<String>,
+
+        /// Title (default: the first line of What Was Worked On)
+        #[arg(long)]
+        title: Option<String>,
+
+        /// A handoff this one continues: name or id prefix (repeatable)
+        #[arg(long = "predecessor", value_name = "NAME_OR_ID")]
+        predecessors: Vec<String>,
+
+        /// This handoff continues none
+        #[arg(long, conflicts_with = "predecessors")]
+        no_predecessor: bool,
+
+        /// A fact learned this session, saved as its own memory and linked
+        /// from the handoff (repeatable)
+        #[arg(long = "learned", value_name = "TEXT")]
+        learned: Vec<String>,
+
+        /// Memory type of the --learned facts
+        #[arg(long = "learned-type", default_value = "hazard")]
+        learned_type: String,
+
+        /// The task this work belongs to
+        #[arg(long)]
+        task: Option<String>,
+
+        /// personal (default from [handoff] visibility) or shared
+        #[arg(long)]
+        visibility: Option<String>,
+
+        /// Session id (defaults to $CLAUDE_SESSION_ID / $MCP_SESSION_ID)
+        #[arg(long = "session-id")]
+        session_id: Option<String>,
+    },
+    /// Load a handoff: by name or id, or this branch's open one
+    ///
+    /// With no NAME, loads the open handoff of the current branch; when the
+    /// branch has several they are listed, and when it has none the
+    /// project's newest open handoff is loaded. Prints what changed since
+    /// the save, and records the load for the session.
+    Load {
+        /// A handoff name or id prefix
+        target: Option<String>,
+
+        /// Load for this branch instead of the current one
+        #[arg(long, conflicts_with = "all_branches")]
+        branch: Option<String>,
+
+        /// Consider open handoffs of every branch
+        #[arg(long)]
+        all_branches: bool,
+
+        /// Add the Pending Items and Lessons Learned of up to N predecessors
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        ancestry: usize,
+
+        /// Session id (defaults to $CLAUDE_SESSION_ID / $MCP_SESSION_ID)
+        #[arg(long = "session-id")]
+        session_id: Option<String>,
+    },
+    /// List handoffs, newest first
+    List {
+        /// Only handoffs saved on this branch
+        #[arg(long)]
+        branch: Option<String>,
+
+        /// Only open handoffs
+        #[arg(long)]
+        open: bool,
+
+        /// Show how the handoffs continue each other
+        #[arg(long)]
+        tree: bool,
+    },
+    /// Close a handoff: the work is finished, with nothing next
+    Close {
+        /// A handoff name or id prefix
+        target: String,
+
+        /// finished, merged, superseded or abandoned
+        #[arg(long, default_value = "finished")]
+        reason: String,
+
+        /// Also complete the handoff's task (as `task complete` does)
+        #[arg(long)]
+        complete_task: bool,
+    },
+    /// Undo `handoff close`
+    Reopen {
+        /// A handoff name or id prefix
+        target: String,
+    },
+}
+
 /// Subcommands for `engramdb harvest`.
 #[derive(Subcommand)]
 pub enum HarvestCommand {
@@ -741,6 +858,13 @@ pub enum Command {
     Task {
         #[command(subcommand)]
         command: TaskCommand,
+    },
+
+    /// Handoffs: notes one session leaves for the next (save, load, list,
+    /// close, reopen)
+    Handoff {
+        #[command(subcommand)]
+        command: HandoffCommand,
     },
 
     /// Confirm a memory is still accurate (stamps verified_at; clears

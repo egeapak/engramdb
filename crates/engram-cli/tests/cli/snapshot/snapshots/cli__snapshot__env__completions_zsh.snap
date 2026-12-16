@@ -423,6 +423,203 @@ esac
     ;;
 esac
 ;;
+(handoff)
+_arguments "${_arguments_options[@]}" : \
+'(--json)--format=[Output format]:FORMAT:((pretty\:"Human-friendly colored output with formatting"
+json\:"JSON output for programmatic parsing"
+plain\:"Plain text output without colors"))' \
+'--dir=[Working directory (default\: current directory)]:DIR:_files' \
+'--embedding-backend=[Embedding backend\: auto, burn, or ollama ("onnx" is an alias of burn)]:EMBEDDING_BACKEND:_default' \
+'--json[Output as JSON]' \
+'-q[Suppress non-essential output]' \
+'--quiet[Suppress non-essential output]' \
+'-v[Verbose output]' \
+'--verbose[Verbose output]' \
+'--no-color[No colored output]' \
+'--in-process[Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1]' \
+'--spawn-daemon[Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)]' \
+'--no-maintenance[Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+":: :_engramdb__subcmd__handoff_commands" \
+"*::: :->handoff" \
+&& ret=0
+
+    case $state in
+    (handoff)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:engramdb-handoff-command-$line[1]:"
+        case $line[1] in
+            (save)
+_arguments "${_arguments_options[@]}" : \
+'(-e --editor --section)-f+[Read the body from this file (\`-\` for stdin)]:FILE:_files' \
+'(-e --editor --section)--file=[Read the body from this file (\`-\` for stdin)]:FILE:_files' \
+'*--section=[One section as NAME=TEXT (repeatable), e.g. --section "In Progress=step 3"]:NAME=TEXT:_default' \
+'--title=[Title (default\: the first line of What Was Worked On)]:TITLE:_default' \
+'*--predecessor=[A handoff this one continues\: name or id prefix (repeatable)]:NAME_OR_ID:_default' \
+'*--learned=[A fact learned this session, saved as its own memory and linked from the handoff (repeatable)]:TEXT:_default' \
+'--learned-type=[Memory type of the --learned facts]:LEARNED_TYPE:_default' \
+'--task=[The task this work belongs to]:TASK:_default' \
+'--visibility=[personal (default from \[handoff\] visibility) or shared]:VISIBILITY:_default' \
+'--session-id=[Session id (defaults to \$CLAUDE_SESSION_ID / \$MCP_SESSION_ID)]:SESSION_ID:_default' \
+'(--json)--format=[Output format]:FORMAT:((pretty\:"Human-friendly colored output with formatting"
+json\:"JSON output for programmatic parsing"
+plain\:"Plain text output without colors"))' \
+'--dir=[Working directory (default\: current directory)]:DIR:_files' \
+'--embedding-backend=[Embedding backend\: auto, burn, or ollama ("onnx" is an alias of burn)]:EMBEDDING_BACKEND:_default' \
+'(--section)-e[Write the body in \$EDITOR, starting from the section template]' \
+'(--section)--editor[Write the body in \$EDITOR, starting from the section template]' \
+'(--predecessor)--no-predecessor[This handoff continues none]' \
+'--json[Output as JSON]' \
+'-q[Suppress non-essential output]' \
+'--quiet[Suppress non-essential output]' \
+'-v[Verbose output]' \
+'--verbose[Verbose output]' \
+'--no-color[No colored output]' \
+'--in-process[Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1]' \
+'--spawn-daemon[Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)]' \
+'--no-maintenance[Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
+(load)
+_arguments "${_arguments_options[@]}" : \
+'(--all-branches)--branch=[Load for this branch instead of the current one]:BRANCH:_default' \
+'--ancestry=[Add the Pending Items and Lessons Learned of up to N predecessors]:N:_default' \
+'--session-id=[Session id (defaults to \$CLAUDE_SESSION_ID / \$MCP_SESSION_ID)]:SESSION_ID:_default' \
+'(--json)--format=[Output format]:FORMAT:((pretty\:"Human-friendly colored output with formatting"
+json\:"JSON output for programmatic parsing"
+plain\:"Plain text output without colors"))' \
+'--dir=[Working directory (default\: current directory)]:DIR:_files' \
+'--embedding-backend=[Embedding backend\: auto, burn, or ollama ("onnx" is an alias of burn)]:EMBEDDING_BACKEND:_default' \
+'--all-branches[Consider open handoffs of every branch]' \
+'--json[Output as JSON]' \
+'-q[Suppress non-essential output]' \
+'--quiet[Suppress non-essential output]' \
+'-v[Verbose output]' \
+'--verbose[Verbose output]' \
+'--no-color[No colored output]' \
+'--in-process[Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1]' \
+'--spawn-daemon[Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)]' \
+'--no-maintenance[Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'::target -- A handoff name or id prefix:_default' \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+'--branch=[Only handoffs saved on this branch]:BRANCH:_default' \
+'(--json)--format=[Output format]:FORMAT:((pretty\:"Human-friendly colored output with formatting"
+json\:"JSON output for programmatic parsing"
+plain\:"Plain text output without colors"))' \
+'--dir=[Working directory (default\: current directory)]:DIR:_files' \
+'--embedding-backend=[Embedding backend\: auto, burn, or ollama ("onnx" is an alias of burn)]:EMBEDDING_BACKEND:_default' \
+'--open[Only open handoffs]' \
+'--tree[Show how the handoffs continue each other]' \
+'--json[Output as JSON]' \
+'-q[Suppress non-essential output]' \
+'--quiet[Suppress non-essential output]' \
+'-v[Verbose output]' \
+'--verbose[Verbose output]' \
+'--no-color[No colored output]' \
+'--in-process[Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1]' \
+'--spawn-daemon[Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)]' \
+'--no-maintenance[Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
+(close)
+_arguments "${_arguments_options[@]}" : \
+'--reason=[finished, merged, superseded or abandoned]:REASON:_default' \
+'(--json)--format=[Output format]:FORMAT:((pretty\:"Human-friendly colored output with formatting"
+json\:"JSON output for programmatic parsing"
+plain\:"Plain text output without colors"))' \
+'--dir=[Working directory (default\: current directory)]:DIR:_files' \
+'--embedding-backend=[Embedding backend\: auto, burn, or ollama ("onnx" is an alias of burn)]:EMBEDDING_BACKEND:_default' \
+'--complete-task[Also complete the handoff'\''s task (as \`task complete\` does)]' \
+'--json[Output as JSON]' \
+'-q[Suppress non-essential output]' \
+'--quiet[Suppress non-essential output]' \
+'-v[Verbose output]' \
+'--verbose[Verbose output]' \
+'--no-color[No colored output]' \
+'--in-process[Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1]' \
+'--spawn-daemon[Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)]' \
+'--no-maintenance[Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+':target -- A handoff name or id prefix:_default' \
+&& ret=0
+;;
+(reopen)
+_arguments "${_arguments_options[@]}" : \
+'(--json)--format=[Output format]:FORMAT:((pretty\:"Human-friendly colored output with formatting"
+json\:"JSON output for programmatic parsing"
+plain\:"Plain text output without colors"))' \
+'--dir=[Working directory (default\: current directory)]:DIR:_files' \
+'--embedding-backend=[Embedding backend\: auto, burn, or ollama ("onnx" is an alias of burn)]:EMBEDDING_BACKEND:_default' \
+'--json[Output as JSON]' \
+'-q[Suppress non-essential output]' \
+'--quiet[Suppress non-essential output]' \
+'-v[Verbose output]' \
+'--verbose[Verbose output]' \
+'--no-color[No colored output]' \
+'--in-process[Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1]' \
+'--spawn-daemon[Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)]' \
+'--no-maintenance[Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+':target -- A handoff name or id prefix:_default' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_engramdb__subcmd__handoff__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:engramdb-handoff-help-command-$line[1]:"
+        case $line[1] in
+            (save)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(load)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(close)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(reopen)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+;;
 (verify)
 _arguments "${_arguments_options[@]}" : \
 '(--json)--format=[Output format]:FORMAT:((pretty\:"Human-friendly colored output with formatting"
@@ -2735,6 +2932,42 @@ _arguments "${_arguments_options[@]}" : \
     ;;
 esac
 ;;
+(handoff)
+_arguments "${_arguments_options[@]}" : \
+":: :_engramdb__subcmd__help__subcmd__handoff_commands" \
+"*::: :->handoff" \
+&& ret=0
+
+    case $state in
+    (handoff)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:engramdb-help-handoff-command-$line[1]:"
+        case $line[1] in
+            (save)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(load)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(close)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(reopen)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
 (verify)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -3159,6 +3392,7 @@ _engramdb_commands() {
 'update:Update an existing memory' \
 'delete:Delete a memory' \
 'task:Task lifecycle\: declare or complete the task this session works on' \
+'handoff:Handoffs\: notes one session leaves for the next (save, load, list, close, reopen)' \
 'verify:Confirm a memory is still accurate (stamps verified_at; clears doctor-flagged needs_review)' \
 'link:Link two memories with a typed edge (or update an existing edge)' \
 'unlink:Remove an edge between two memories' \
@@ -3423,6 +3657,85 @@ _engramdb__subcmd__groups__subcmd__unsubscribe_commands() {
     local commands; commands=()
     _describe -t commands 'engramdb groups unsubscribe commands' commands "$@"
 }
+(( $+functions[_engramdb__subcmd__handoff_commands] )) ||
+_engramdb__subcmd__handoff_commands() {
+    local commands; commands=(
+'save:Save a handoff\: the note this session leaves for the next one' \
+'load:Load a handoff\: by name or id, or this branch'\''s open one' \
+'list:List handoffs, newest first' \
+'close:Close a handoff\: the work is finished, with nothing next' \
+'reopen:Undo \`handoff close\`' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'engramdb handoff commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__handoff__subcmd__close_commands] )) ||
+_engramdb__subcmd__handoff__subcmd__close_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb handoff close commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__handoff__subcmd__help_commands] )) ||
+_engramdb__subcmd__handoff__subcmd__help_commands() {
+    local commands; commands=(
+'save:Save a handoff\: the note this session leaves for the next one' \
+'load:Load a handoff\: by name or id, or this branch'\''s open one' \
+'list:List handoffs, newest first' \
+'close:Close a handoff\: the work is finished, with nothing next' \
+'reopen:Undo \`handoff close\`' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'engramdb handoff help commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__handoff__subcmd__help__subcmd__close_commands] )) ||
+_engramdb__subcmd__handoff__subcmd__help__subcmd__close_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb handoff help close commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__handoff__subcmd__help__subcmd__help_commands] )) ||
+_engramdb__subcmd__handoff__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb handoff help help commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__handoff__subcmd__help__subcmd__list_commands] )) ||
+_engramdb__subcmd__handoff__subcmd__help__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb handoff help list commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__handoff__subcmd__help__subcmd__load_commands] )) ||
+_engramdb__subcmd__handoff__subcmd__help__subcmd__load_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb handoff help load commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__handoff__subcmd__help__subcmd__reopen_commands] )) ||
+_engramdb__subcmd__handoff__subcmd__help__subcmd__reopen_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb handoff help reopen commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__handoff__subcmd__help__subcmd__save_commands] )) ||
+_engramdb__subcmd__handoff__subcmd__help__subcmd__save_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb handoff help save commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__handoff__subcmd__list_commands] )) ||
+_engramdb__subcmd__handoff__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb handoff list commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__handoff__subcmd__load_commands] )) ||
+_engramdb__subcmd__handoff__subcmd__load_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb handoff load commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__handoff__subcmd__reopen_commands] )) ||
+_engramdb__subcmd__handoff__subcmd__reopen_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb handoff reopen commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__handoff__subcmd__save_commands] )) ||
+_engramdb__subcmd__handoff__subcmd__save_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb handoff save commands' commands "$@"
+}
 (( $+functions[_engramdb__subcmd__harvest_commands] )) ||
 _engramdb__subcmd__harvest_commands() {
     local commands; commands=(
@@ -3654,6 +3967,7 @@ _engramdb__subcmd__help_commands() {
 'update:Update an existing memory' \
 'delete:Delete a memory' \
 'task:Task lifecycle\: declare or complete the task this session works on' \
+'handoff:Handoffs\: notes one session leaves for the next (save, load, list, close, reopen)' \
 'verify:Confirm a memory is still accurate (stamps verified_at; clears doctor-flagged needs_review)' \
 'link:Link two memories with a typed edge (or update an existing edge)' \
 'unlink:Remove an edge between two memories' \
@@ -3812,6 +4126,42 @@ _engramdb__subcmd__help__subcmd__groups__subcmd__subscribe_commands() {
 _engramdb__subcmd__help__subcmd__groups__subcmd__unsubscribe_commands() {
     local commands; commands=()
     _describe -t commands 'engramdb help groups unsubscribe commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__help__subcmd__handoff_commands] )) ||
+_engramdb__subcmd__help__subcmd__handoff_commands() {
+    local commands; commands=(
+'save:Save a handoff\: the note this session leaves for the next one' \
+'load:Load a handoff\: by name or id, or this branch'\''s open one' \
+'list:List handoffs, newest first' \
+'close:Close a handoff\: the work is finished, with nothing next' \
+'reopen:Undo \`handoff close\`' \
+    )
+    _describe -t commands 'engramdb help handoff commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__help__subcmd__handoff__subcmd__close_commands] )) ||
+_engramdb__subcmd__help__subcmd__handoff__subcmd__close_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb help handoff close commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__help__subcmd__handoff__subcmd__list_commands] )) ||
+_engramdb__subcmd__help__subcmd__handoff__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb help handoff list commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__help__subcmd__handoff__subcmd__load_commands] )) ||
+_engramdb__subcmd__help__subcmd__handoff__subcmd__load_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb help handoff load commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__help__subcmd__handoff__subcmd__reopen_commands] )) ||
+_engramdb__subcmd__help__subcmd__handoff__subcmd__reopen_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb help handoff reopen commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__help__subcmd__handoff__subcmd__save_commands] )) ||
+_engramdb__subcmd__help__subcmd__handoff__subcmd__save_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb help handoff save commands' commands "$@"
 }
 (( $+functions[_engramdb__subcmd__help__subcmd__harvest_commands] )) ||
 _engramdb__subcmd__help__subcmd__harvest_commands() {
