@@ -13,16 +13,18 @@ export const KIND_LABEL = Object.freeze({
   derived_from: 'Derived from',
   related_to: 'Related to',
   duplicates: 'Duplicates',
+  continues: 'Continues',
+  learned: 'Learned',
 });
 
-export const KINDS = ['contradicts', 'supersedes', 'supports', 'derived_from', 'related_to', 'duplicates'];
+export const KINDS = ['contradicts', 'supersedes', 'supports', 'derived_from', 'related_to', 'duplicates', 'continues', 'learned'];
 
 /**
  * Kinds that point from one memory to another. No prototype: a kind is any
  * string a newer binary (or a hand edit) wrote, and `constructor` or
  * `toString` must not read as directed.
  */
-export const DIRECTED = Object.freeze({ __proto__: null, supersedes: true, supports: true, derived_from: true });
+export const DIRECTED = Object.freeze({ __proto__: null, supersedes: true, supports: true, derived_from: true, continues: true, learned: true });
 
 /** Whether relation kind `k` has a direction (own keys of DIRECTED only). */
 export const isDirected = (k) => Object.hasOwn(DIRECTED, k);

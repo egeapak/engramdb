@@ -23,7 +23,7 @@
 
 import { relationPath, zoomFactor, redrawOnZoom, UNIT } from '../web/js/graph/themes/plain/relations.js';
 
-const KINDS = ['contradicts', 'supersedes', 'supports', 'derived_from', 'related_to', 'duplicates', 'unknown_kind', 'constructor', 'toString', '__proto__'];
+const KINDS = ['contradicts', 'supersedes', 'supports', 'derived_from', 'related_to', 'duplicates', 'continues', 'learned', 'unknown_kind', 'constructor', 'toString', '__proto__'];
 const STATUSES = ['confirmed', 'proposed', 'rejected', 'other', undefined, null];
 const LENGTHS = [0, 0.4, 1, 3, 12, 40, 200, 1000, 5000];
 const UNITS = [0.25, 0.5, 1, 2, 8];
@@ -77,7 +77,7 @@ for (const kind of KINDS)
         }
 
 // Direction: a confirmed directed relation is wide at the source.
-for (const kind of ['supports', 'supersedes', 'derived_from'])
+for (const kind of ['supports', 'supersedes', 'derived_from', 'continues'])
   for (const L of [12, 40, 200, 1000]) {
     const d = relationPath(kind, 'confirmed', L, 1);
     const a = halfAt(d, 0);
@@ -91,8 +91,17 @@ for (const kind of ['related_to', 'duplicates', 'unknown_kind', 'constructor', '
   if (kind !== 'duplicates' && kind !== 'related_to' && d !== relationPath('unknown_kind', 'proposed', 200, 1, { chevron: true })) fail(`${kind}: not drawn like an unknown kind`);
   if (/,0Z/.test(d)) fail(`${kind}: has a chevron`);
 }
+// A handoff's chain and its learned memories always carry the chevron;
+// `learned` is thin (the chevron alone gives its direction).
+for (const kind of ['continues', 'learned']) {
+  if (!polys(relationPath(kind, 'confirmed', 200, 1)).some((pg) => pg.length === 6)) fail(`${kind}: no chevron`);
+}
+{
+  const d = relationPath('learned', 'confirmed', 12, 1);
+  if (Math.abs(halfAt(d, 0) - halfAt(d, 12)) > 0.02) fail('learned: tapered');
+}
 // Chevron: its tip (y = 0 vertex) lies past its arms, toward +x.
-for (const kind of ['supports', 'supersedes', 'derived_from'])
+for (const kind of ['supports', 'supersedes', 'derived_from', 'continues', 'learned'])
   for (const st of ['proposed', 'confirmed']) {
     const d = relationPath(kind, st, 200, 1, { chevron: st === 'confirmed' });
     const chev = polys(d).find((pg) => pg.length === 6);

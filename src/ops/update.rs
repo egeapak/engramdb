@@ -174,6 +174,21 @@ async fn update_memory_unrecorded(
             );
         }
         let visibility = params.visibility.unwrap_or(current.visibility);
+        // A handoff shares its visibility with the handoffs it continues and
+        // that continue it (both files name the other), so a chained one
+        // keeps the visibility it was saved with.
+        if current.type_ == crate::types::MemoryType::Handoff
+            && visibility != current.visibility
+            && !(current.predecessors.is_empty() && current.successors.is_empty())
+        {
+            return Err(super::links::LinkRefused(format!(
+                "refusing to make handoff {} {}: it is chained to other handoffs, \
+                 which keep the visibility they were saved with",
+                current.id,
+                visibility.as_str()
+            ))
+            .into());
+        }
         let supersedes = params
             .supersedes
             .clone()
@@ -392,7 +407,7 @@ async fn update_memory_unrecorded(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::storage::{InMemoryRegistry, MemoryStore};
     use crate::types::{Memory, MemoryType, Provenance};
@@ -594,7 +609,7 @@ mod tests {
         );
     }
 
-    fn empty_update_params() -> UpdateParams {
+    pub(crate) fn empty_update_params() -> UpdateParams {
         UpdateParams {
             type_: None,
             content: None,

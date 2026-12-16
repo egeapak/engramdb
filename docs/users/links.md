@@ -28,6 +28,8 @@ beside the memory's own `links` list (its outbound links as stored).
 | `supports` | `src → dst` | `src` is evidence for `dst`. |
 | `derived_from` | `src → dst` | `src` was derived from `dst`. |
 | `supersedes` | `src → dst` | `src` replaces `dst`. Same as `add --supersedes`: `dst`'s validity window closes. `unlink` reopens it, unless another memory also supersedes `dst` (that one then becomes its successor). A supersession has no review status — it is never proposed or rejected; to reject one, `unlink` it. |
+| `continues` | `src → dst` | Handoff `src` continues the earlier handoff `dst`. Only `handoff save` records one, from the handoff's predecessors; `link` and `unlink` refuse it, and it has no review status. A predecessor that was deleted is not reported as dangling. |
+| `learned` | `src → dst` | The session that wrote handoff `src` learned memory `dst`. `src` must be a handoff. |
 
 A **symmetric** link is stored once, on whichever memory it was first written
 to, and is listed on both. Linking the reverse direction updates that one copy.

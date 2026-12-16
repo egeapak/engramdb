@@ -11,9 +11,14 @@
 //! continued or closed, and never deletes one whose successor is still
 //! open ([`gc_due`]).
 
-use crate::storage::SuccessorView;
-use crate::types::{Memory, MemoryType};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use anyhow::Result;
 use chrono::{DateTime, Utc};
+use serde::Serialize;
+
+use crate::storage::{MemoryStore, SuccessorView};
+use crate::types::{Memory, MemoryType};
 
 /// Where a handoff stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +94,124 @@ pub fn view_of<'a>(memories: impl Iterator<Item = &'a Memory>) -> SuccessorView 
     view
 }
 
+/// One successor marker that is wrong in a predecessor's file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct MarkerProblem {
+    /// The handoff whose `successors` set is wrong.
+    pub predecessor: String,
+    /// The successor it lacks (missing) or wrongly names (stale).
+    pub successor: String,
+}
+
+/// What `doctor` reports about handoff chains (plan D16): the `successors`
+/// markers that disagree with the `predecessors` the successors name.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MarkerHealth {
+    /// Handoffs in the store.
+    pub handoffs: usize,
+    /// A live handoff names this predecessor, whose file lacks the marker
+    /// (a crash between the two writes, or a file from another device).
+    pub missing: Vec<MarkerProblem>,
+    /// A predecessor names a successor that is gone or does not name it
+    /// back (a delete whose marker removal failed, a hand edit).
+    pub stale: Vec<MarkerProblem>,
+}
+
+impl MarkerHealth {
+    pub fn is_clean(&self) -> bool {
+        self.missing.is_empty() && self.stale.is_empty()
+    }
+}
+
+/// Compare every handoff's `predecessors` with its predecessors'
+/// `successors` sets. Side-effect free.
+///
+/// A predecessor that is gone is not a problem: `predecessors` is write-once
+/// and gc removes old handoffs by design. A live id whose file does not parse
+/// is never judged: its markers are neither missing nor stale until it reads.
+pub async fn marker_health(store: &MemoryStore) -> Result<MarkerHealth> {
+    let rows = store.list_filterable().await?;
+    let live: HashSet<String> = store.list_ids().await?.into_iter().collect();
+    let ids: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.type_ == MemoryType::Handoff)
+        .map(|r| r.id.as_str())
+        .collect();
+    let handoffs: HashMap<String, Memory> = store.get_batch(&ids).await?.into_iter().collect();
+    let mut health = MarkerHealth {
+        handoffs: ids.len(),
+        ..Default::default()
+    };
+    for h in handoffs.values() {
+        for p in &h.predecessors {
+            if let Some(pred) = handoffs.get(p) {
+                if !pred.successors.contains(&h.id) {
+                    health.missing.push(MarkerProblem {
+                        predecessor: p.clone(),
+                        successor: h.id.clone(),
+                    });
+                }
+            }
+        }
+        for s in &h.successors {
+            let wrong = if !live.contains(s) {
+                true
+            } else if let Some(succ) = handoffs.get(s) {
+                !succ.predecessors.contains(&h.id)
+            } else {
+                // Live but unread: an unparseable file, or (in a hand-edited
+                // store) a memory that is not a handoff.
+                rows.iter()
+                    .any(|r| r.id == *s && r.type_ != MemoryType::Handoff)
+            };
+            if wrong {
+                health.stale.push(MarkerProblem {
+                    predecessor: h.id.clone(),
+                    successor: s.clone(),
+                });
+            }
+        }
+    }
+    health.missing.sort();
+    health.stale.sort();
+    Ok(health)
+}
+
+/// `doctor --fix`: write every missing marker and drop every stale one.
+/// Returns what it found before repairing. Each predecessor is one write.
+pub async fn repair_markers(store: &MemoryStore) -> Result<MarkerHealth> {
+    let health = marker_health(store).await?;
+    let mut changes: BTreeMap<&str, (BTreeSet<&str>, BTreeSet<&str>)> = BTreeMap::new();
+    for m in &health.missing {
+        changes
+            .entry(&m.predecessor)
+            .or_default()
+            .0
+            .insert(&m.successor);
+    }
+    for m in &health.stale {
+        changes
+            .entry(&m.predecessor)
+            .or_default()
+            .1
+            .insert(&m.successor);
+    }
+    for (pred, (add, drop)) in changes {
+        store
+            .update_with(pred, |m| {
+                m.successors.retain(|s| !drop.contains(s.as_str()));
+                for s in &add {
+                    if !m.successors.iter().any(|x| x == s) {
+                        m.successors.push((*s).to_string());
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+    }
+    Ok(health)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,5 +278,199 @@ mod tests {
         let mut view = view_of([&a].into_iter());
         view.live.insert("b".into());
         assert!(!gc_due(&a, &view, Utc::now()));
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+    use crate::ops::links::{link, unlink, EdgeRef, LinkParams};
+    use crate::ops::usage::Surface;
+    use crate::storage::InMemoryRegistry;
+    use crate::types::{HandoffMeta, LinkKind, LinkOrigin, Provenance, Visibility};
+    use tempfile::TempDir;
+
+    async fn store() -> (TempDir, MemoryStore) {
+        let dir = TempDir::new().unwrap();
+        let store = MemoryStore::init(dir.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        (dir, store)
+    }
+
+    fn handoff(id: &str, predecessors: &[&str]) -> Memory {
+        let mut m = Memory::new(MemoryType::Handoff, id, "body", Provenance::human());
+        m.id = format!("{id:0<8}-0000-7000-8000-000000000000");
+        m.handoff = Some(HandoffMeta::new(id, HandoffMeta::ORIGIN_AGENT));
+        m.visibility = Visibility::Personal;
+        m.predecessors = predecessors
+            .iter()
+            .map(|p| format!("{p:0<8}-0000-7000-8000-000000000000"))
+            .collect();
+        m
+    }
+
+    fn id(short: &str) -> String {
+        format!("{short:0<8}-0000-7000-8000-000000000000")
+    }
+
+    fn problem(p: &str, s: &str) -> MarkerProblem {
+        MarkerProblem {
+            predecessor: id(p),
+            successor: id(s),
+        }
+    }
+
+    /// A chain saved with `create_with_updates` is clean; a lost marker and
+    /// a marker naming a gone or unrelated handoff are reported, and the
+    /// repair fixes both in the predecessor's file.
+    #[tokio::test]
+    async fn markers_are_checked_and_repaired() {
+        let (_dir, store) = store().await;
+        let a = handoff("a", &[]);
+        store.create(&a).await.unwrap();
+        store
+            .create_with_updates(&handoff("b", &["a"]), &[id("a")], |m| {
+                m.successors.push(id("b"));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let clean = marker_health(&store).await.unwrap();
+        assert_eq!(clean.handoffs, 2);
+        assert!(clean.is_clean(), "{clean:?}");
+
+        // A successor whose marker was never written, a marker naming a
+        // handoff that never existed, and one naming a handoff that does not
+        // continue it.
+        store.create(&handoff("c", &["a"])).await.unwrap();
+        store.create(&handoff("d", &[])).await.unwrap();
+        store
+            .update_with(&id("a"), |m| {
+                m.successors.push(id("e"));
+                m.successors.push(id("d"));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // A predecessor that is gone is expected (gc), never reported.
+        store.create(&handoff("f", &["gone"])).await.unwrap();
+
+        let found = repair_markers(&store).await.unwrap();
+        assert_eq!(found.missing, vec![problem("a", "c")]);
+        assert_eq!(found.stale, vec![problem("a", "d"), problem("a", "e")]);
+        let after = marker_health(&store).await.unwrap();
+        assert!(after.is_clean(), "{after:?}");
+        let mut succ = store.get(&id("a")).await.unwrap().successors;
+        succ.sort();
+        assert_eq!(succ, vec![id("b"), id("c")]);
+    }
+
+    /// The chain is drawn as `continues` edges from both files, so the edge
+    /// health check and the dashboard see one edge; `link` and `unlink`
+    /// never write one, and a `learned` edge starts at a handoff.
+    #[tokio::test]
+    async fn the_chain_is_a_continues_edge_only_save_writes() {
+        let (_dir, store) = store().await;
+        store.create(&handoff("a", &[])).await.unwrap();
+        store
+            .create_with_updates(&handoff("b", &["a"]), &[id("a")], |m| {
+                m.successors.push(id("b"));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let rows = crate::storage::edge_index::dedupe(store.list_edge_rows().await.unwrap());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, LinkKind::Continues);
+        assert_eq!(
+            (rows[0].src_id.clone(), rows[0].dst_id.clone()),
+            (id("b"), id("a"))
+        );
+
+        let params = |src: &str, kind: LinkKind, dst: &str| LinkParams {
+            src: src.to_string(),
+            kind,
+            dst: dst.to_string(),
+            dst_store: None,
+            confidence: None,
+            origin: LinkOrigin::Agent,
+            status: None,
+            note: None,
+        };
+        let err = link(
+            &store,
+            params(&id("b"), LinkKind::Continues, &id("a")),
+            Surface::Cli,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("handoff save"), "{err}");
+        let err = unlink(
+            &store,
+            EdgeRef {
+                src: id("b"),
+                kind: LinkKind::Continues,
+                dst: id("a"),
+                dst_store: None,
+            },
+            Surface::Cli,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("never changes"), "{err}");
+
+        let fact = Memory::new(MemoryType::Hazard, "fact", "body", Provenance::human());
+        store.create(&fact).await.unwrap();
+        let err = link(
+            &store,
+            params(&fact.id, LinkKind::Learned, &id("a")),
+            Surface::Cli,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not a handoff"), "{err}");
+        link(
+            &store,
+            params(&id("b"), LinkKind::Learned, &fact.id),
+            Surface::Cli,
+        )
+        .await
+        .unwrap();
+
+        // Gone predecessors are not dangling edges (gc removes them by
+        // design); the marker check covers the chain.
+        store.delete(&id("a")).await.unwrap();
+        let health = crate::ops::links::edge_health(&store).await.unwrap();
+        assert!(health.dangling.is_empty(), "{health:?}");
+    }
+
+    /// A chained handoff keeps its visibility: the other handoffs' files
+    /// name it.
+    #[tokio::test]
+    async fn a_chained_handoff_keeps_its_visibility() {
+        let (_dir, store) = store().await;
+        store.create(&handoff("a", &[])).await.unwrap();
+        store
+            .create_with_updates(&handoff("b", &["a"]), &[id("a")], |m| {
+                m.successors.push(id("b"));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for h in ["a", "b"] {
+            let mut params = crate::ops::update::tests::empty_update_params();
+            params.visibility = Some(Visibility::Shared);
+            let err = crate::ops::update_memory(&store, &id(h), params, None, Surface::Cli)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("chained"), "{err}");
+        }
+        store.create(&handoff("c", &[])).await.unwrap();
+        let mut params = crate::ops::update::tests::empty_update_params();
+        params.visibility = Some(Visibility::Shared);
+        crate::ops::update_memory(&store, &id("c"), params, None, Surface::Cli)
+            .await
+            .unwrap();
     }
 }

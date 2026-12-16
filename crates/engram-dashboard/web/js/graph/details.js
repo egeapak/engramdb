@@ -41,6 +41,8 @@ export const PANEL_GROUPS = Object.freeze([
   { kind: 'derived_from', out: 'relDerivedFrom', in: 'relSourceOf' },
   { kind: 'duplicates', out: 'relDuplicates', in: 'relDuplicates' },
   { kind: 'related_to', out: 'relRelatedTo', in: 'relRelatedTo' },
+  { kind: 'continues', out: 'relContinues', in: 'relContinuedBy' },
+  { kind: 'learned', out: 'relLearned', in: 'relLearnedIn' },
 ]);
 
 const KNOWN = new Map(PANEL_GROUPS.map((gr, i) => [gr.kind, i]));

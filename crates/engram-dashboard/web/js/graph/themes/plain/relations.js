@@ -20,6 +20,10 @@
 //   contradicts   red zigzag
 //   duplicates    violet double stroke
 //   related_to    thin grey stroke
+//   continues     teal wedge that always carries the mid chevron: a
+//                 handoff's chain reads as a run of arrows
+//   learned       thin amber stroke with the mid chevron (handoff → what
+//                 its session learned)
 //   proposed      dashed, with one mid-relation chevron pointing source →
 //                 target (directed kinds only; symmetric ones are dashed only)
 //   rejected      faint and dotted (drawn only with the Rejected filter on)
@@ -28,7 +32,8 @@
 //                 a short bar; any other far end not drawn here (a store not
 //                 checked, or a live memory in another store) just fades out
 // Every kind differs by shape as well as colour (wedge / comb / heavy wedge /
-// zigzag / double / thin), so colour is never the only cue.
+// zigzag / double / thin / chevroned wedge / chevroned thin), so colour is
+// never the only cue.
 //
 // **Geometry.** Everything is filled bands in a local frame: x runs along
 // the relation from the source's edge (0) to the target's edge (L), y is
@@ -53,6 +58,11 @@
 
 import { s } from '../../../dom.js';
 import { isDirected, edgeClass } from '../../../relations.js';
+
+/** Kinds whose confirmed relations always carry the mid chevron. */
+const CHEVRONED = Object.freeze({ __proto__: null, continues: true, learned: true });
+/** Directed kinds drawn thin and untapered (the chevron gives the direction). */
+const THIN_DIRECTED = Object.freeze({ __proto__: null, learned: true });
 
 /** Widths across a relation, in screen px at scale 1 (before `--zw`). */
 const W = {
@@ -235,7 +245,7 @@ function bandsOf(kind, L, k) {
       { c: () => W.doubleGap, hw, from: 0, to: L },
     ];
   }
-  if (isDirected(kind)) {
+  if (isDirected(kind) && !Object.hasOwn(THIN_DIRECTED, kind)) {
     const m = kind === 'supersedes' ? W.heavy : 1;
     const h0 = (W.source * m) / 2;
     const h1 = (W.target * m) / 2;
@@ -274,7 +284,7 @@ export function relationShape(out, kind, status, L, k = 1, opts = {}) {
   k = Math.max(k, L / MAX_DETAIL_PX);
   const directed = isDirected(kind);
   const depth = A.chevDepth * k;
-  const chev = directed && (status === 'proposed' || (opts.chevron && status !== 'rejected')) && L > 3 * depth;
+  const chev = directed && (status === 'proposed' || ((opts.chevron || Object.hasOwn(CHEVRONED, kind)) && status !== 'rejected')) && L > 3 * depth;
   const mid = L / 2;
   const hole = chev ? [mid - depth / 2 - A.chevClear * k, mid + depth / 2 + A.chevClear * k] : null;
   // The common case, a solid untapered or tapered band (or duplicates'
@@ -285,7 +295,7 @@ export function relationShape(out, kind, status, L, k = 1, opts = {}) {
       const hw = W.double / 2;
       solid(out, L, -W.doubleGap, hw, hw);
       solid(out, L, W.doubleGap, hw, hw);
-    } else if (directed) {
+    } else if (directed && !Object.hasOwn(THIN_DIRECTED, kind)) {
       const m = kind === 'supersedes' ? W.heavy : 1;
       const h0 = (W.source * m) / 2;
       const h1 = (W.target * m) / 2;

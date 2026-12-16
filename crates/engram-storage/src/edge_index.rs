@@ -5,7 +5,8 @@
 //!
 //! Edges are *meaning*, so they live in the `.md` files: a memory's outbound
 //! [`Link`]s in its hidden block, plus the older `supersedes` /
-//! `superseded_by` fields, which stay canonical for that kind. This table is
+//! `superseded_by` fields, which stay canonical for that kind, and a
+//! handoff's `predecessors` / `successors` (kind `continues`). This table is
 //! rebuilt from those files by every `reindex` (including the on-open schema
 //! migration) and maintained by every write, so it can never hold an edge no
 //! file declares. Its only job is the question a file cannot answer cheaply:
@@ -66,6 +67,12 @@ pub enum EdgeField {
     Supersedes,
     /// The owner's `superseded_by` (that id → owner).
     SupersededBy,
+    /// An id in a handoff's write-once `predecessors` (owner → id, kind
+    /// `continues`).
+    Predecessors,
+    /// An id in a handoff's `successors` set (that id → owner, kind
+    /// `continues`).
+    Successors,
 }
 
 impl EdgeField {
@@ -74,6 +81,8 @@ impl EdgeField {
             Self::Links => "links",
             Self::Supersedes => "supersedes",
             Self::SupersededBy => "superseded_by",
+            Self::Predecessors => "predecessors",
+            Self::Successors => "successors",
         }
     }
 
@@ -81,6 +90,8 @@ impl EdgeField {
         match s {
             "supersedes" => Self::Supersedes,
             "superseded_by" => Self::SupersededBy,
+            "predecessors" => Self::Predecessors,
+            "successors" => Self::Successors,
             _ => Self::Links,
         }
     }
@@ -178,6 +189,9 @@ pub fn edges_of(memory: &Memory) -> Vec<EdgeRow> {
         {
             continue;
         }
+        if link.kind == LinkKind::Continues && link.store.is_none() {
+            continue;
+        }
         push(row_from_link(memory, link, now_invalid), &mut rows);
     }
     for target in &memory.supersedes {
@@ -196,6 +210,35 @@ pub fn edges_of(memory: &Memory) -> Vec<EdgeRow> {
                 note: None,
                 field: EdgeField::Supersedes,
             },
+            &mut rows,
+        );
+    }
+    // A handoff's chain (`continues`) is canonical in its two fields, like
+    // `supersedes`: a `links` entry of that kind is never written, and one
+    // found in a file is inert (skipped in the loop above).
+    for target in &memory.predecessors {
+        push(
+            continues_row(
+                memory,
+                &memory.id,
+                target,
+                at,
+                now_invalid,
+                EdgeField::Predecessors,
+            ),
+            &mut rows,
+        );
+    }
+    for successor in &memory.successors {
+        push(
+            continues_row(
+                memory,
+                successor,
+                &memory.id,
+                at,
+                false,
+                EdgeField::Successors,
+            ),
             &mut rows,
         );
     }
@@ -219,6 +262,30 @@ pub fn edges_of(memory: &Memory) -> Vec<EdgeRow> {
         );
     }
     rows
+}
+
+fn continues_row(
+    owner: &Memory,
+    src: &str,
+    dst: &str,
+    at: DateTime<Utc>,
+    src_invalidated: bool,
+    field: EdgeField,
+) -> EdgeRow {
+    EdgeRow {
+        owner_id: owner.id.clone(),
+        src_id: src.to_string(),
+        dst_id: dst.to_string(),
+        dst_store: None,
+        kind: LinkKind::Continues,
+        confidence: 1.0,
+        origin: LinkOrigin::Agent,
+        status: LinkStatus::Confirmed,
+        created_at: at,
+        src_invalidated,
+        note: None,
+        field,
+    }
 }
 
 fn row_from_link(memory: &Memory, link: &Link, src_invalidated: bool) -> EdgeRow {
@@ -677,6 +744,33 @@ mod tests {
         let folded = dedupe(b_rows.into_iter().chain(rows).collect());
         assert_eq!(folded.len(), 1);
         assert_eq!(folded[0].owner_id, "a");
+    }
+
+    /// A handoff's chain is mirrored from both files as `continues` rows,
+    /// which fold into one edge from the successor to the predecessor.
+    #[test]
+    fn handoff_chains_are_mirrored_and_folded() {
+        let mut h = mem("h");
+        h.predecessors = vec!["p".into()];
+        let mut p = mem("p");
+        p.successors = vec!["h".into()];
+        // A hand-written `continues` link entry is inert.
+        p.links
+            .push(Link::new("x", LinkKind::Continues, LinkOrigin::Human));
+        let (rh, rp) = (edges_of(&h), edges_of(&p));
+        assert_eq!(rh.len(), 1);
+        assert_eq!(rp.len(), 1);
+        assert_eq!(rh[0].field, EdgeField::Predecessors);
+        assert_eq!(rp[0].field, EdgeField::Successors);
+        assert_eq!((rp[0].src_id.as_str(), rp[0].dst_id.as_str()), ("h", "p"));
+        assert_eq!(rp[0].owner_id, "p");
+        for r in rh.iter().chain(&rp) {
+            assert_eq!(r.kind, LinkKind::Continues);
+            assert_eq!(EdgeField::parse(r.field.as_str()), r.field);
+        }
+        let folded = dedupe(rp.into_iter().chain(rh).collect());
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].owner_id, "h");
     }
 
     /// Two copies of one symmetric edge with the same status fold to the

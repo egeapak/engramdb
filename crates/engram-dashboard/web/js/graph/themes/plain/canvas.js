@@ -34,10 +34,10 @@ import { relationShape, path2dSink, UNIT, SHORT_PX, zoomFactor, FADE_TO, FADE_TO
  */
 const look = Object.freeze({ fadeNode: 0.14, fadeEdge: 0.14, fadeLabel: 0.24, fadeBackdrop: 1, litWidth: 1.5, hitWidth: 12, labelWeight: Object.freeze({ focus: 700, nb: 500 }) });
 
-const KINDS = ['contradicts', 'supersedes', 'supports', 'derived_from', 'duplicates', 'related_to'];
+const KINDS = ['contradicts', 'supersedes', 'supports', 'derived_from', 'duplicates', 'related_to', 'continues', 'learned'];
 
 /** Fill order of relation groups: faint and common first, so the strongest cue is on top. */
-const KIND_ORDER = ['related_to', 'duplicates', 'derived_from', 'supports', 'supersedes', 'contradicts'];
+const KIND_ORDER = ['related_to', 'learned', 'continues', 'duplicates', 'derived_from', 'supports', 'supersedes', 'contradicts'];
 
 /** The region / texture opacities and the name look, from plain.css. */
 const TEX_ALPHA = 0.28;
