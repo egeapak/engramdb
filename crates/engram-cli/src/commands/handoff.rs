@@ -39,8 +39,14 @@ async fn config_of(store: &MemoryStore) -> EngramConfig {
 }
 
 /// Run one `handoff` subcommand.
+///
+/// `dir` is the project (a worktree's main checkout); `checkout` is where
+/// the command ran, which is where git is read, so a save in a worktree
+/// records that worktree's branch.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_handoff(
     dir: &Path,
+    checkout: &Path,
     command: HandoffCommand,
     backend: Option<EmbeddingBackend>,
     formatter: &OutputFormatter,
@@ -72,26 +78,38 @@ pub async fn run_handoff(
             } else {
                 BodySource::Stdin
             };
-            let content = read_body(&source, &config.handoff)?;
+            // Every check that needs no store comes before the body is read,
+            // so a refusal never throws away an editor draft.
             let learned_type = engramdb::ops::parse_memory_type(&learned_type)?;
             if learned_type == engramdb::types::MemoryType::Handoff {
                 bail!("--learned-type cannot be handoff");
             }
-            let mut input = SaveInput::new(content);
-            input.title = title;
-            input.predecessors = if no_predecessor {
+            let visibility = visibility
+                .as_deref()
+                .map(engramdb::ops::parse_visibility)
+                .transpose()?;
+            let predecessors = if no_predecessor {
                 Predecessors::None
             } else if !predecessors.is_empty() {
                 Predecessors::Named(predecessors)
             } else {
                 Predecessors::Default
             };
-            input.session_id = session_id(sid);
+            let session = session_id(sid);
+            if predecessors == Predecessors::Default && session.is_none() {
+                bail!(
+                    "no session is known, so the handoff this one continues cannot be chosen: \
+                     pass --predecessor <name>, or --no-predecessor"
+                );
+            }
+            let content = read_body(&source, &config.handoff)?;
+            let mut input = SaveInput::new(content);
+            input.title = title;
+            input.predecessors = predecessors;
+            input.session_id = session;
             input.task = task;
-            input.visibility = visibility
-                .as_deref()
-                .map(engramdb::ops::parse_visibility)
-                .transpose()?;
+            input.visibility = visibility;
+            input.git = Some(handoff::git::probe(checkout).await);
             input.learned = learned
                 .into_iter()
                 .filter(|l| !l.trim().is_empty())
@@ -127,7 +145,7 @@ pub async fn run_handoff(
                 all_branches,
                 ancestry,
                 session_id: session_id(sid),
-                git_dir: Some(dir.to_path_buf()),
+                git_dir: Some(checkout.to_path_buf()),
             };
             let result = handoff::load(&store, &config, &query, Surface::Cli).await?;
             formatter.print_handoff_loaded(&result);
@@ -328,6 +346,7 @@ mod tests {
 
     async fn run(p: &TempProject, f: &OutputFormatter, cmd: HandoffCommand) -> Result<()> {
         run_handoff(
+            p.path(),
             p.path(),
             cmd,
             None,

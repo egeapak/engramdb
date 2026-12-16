@@ -536,6 +536,9 @@ pub async fn run(cli: Cli) -> Result<()> {
     // project) rather than inside a linked git worktree — decided from the
     // *original* cwd before resolution rewrites it to the main root.
     let on_main_worktree = engramdb::storage::detect_worktree_main(&dir).is_none();
+    // The checkout the command ran in, before a worktree is routed to its
+    // main project: `handoff` reads git from here.
+    let checkout_dir = dir.clone();
     let dir = resolve_command_dir(dir, &registry, is_exempt, is_hook).await?;
 
     // Load the project config once (best-effort: defaults if absent/unreadable)
@@ -906,6 +909,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Handoff { command } => {
             commands::run_handoff(
                 &dir,
+                &checkout_dir,
                 command,
                 backend,
                 &formatter,

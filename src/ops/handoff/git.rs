@@ -1,8 +1,9 @@
 //! What a handoff records from git (its Current State), and the drift
 //! checks `handoff load` runs against it.
 //!
-//! Every call runs `git -C <dir>` with the repository-selecting variables
-//! removed (a hook started inside `git commit` inherits `GIT_DIR`), no
+//! Every call runs `git -C <dir>` with every `GIT_*` variable removed (a hook
+//! started inside `git commit` inherits `GIT_DIR`, and an inherited
+//! `GIT_CONFIG_*` could make `git status` run a command), no
 //! optional locks, no stdin and a 2 s limit. Any failure is "unknown"
 //! (`None`), never an error: a handoff saved outside a repository simply has
 //! no branch.
@@ -31,26 +32,22 @@ pub async fn git(dir: &Path, args: &[&str]) -> Option<String> {
     cmd.arg("-C")
         .arg(dir)
         .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    for var in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_NAMESPACE",
-        "GIT_PREFIX",
-    ] {
-        cmd.env_remove(var);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(&key);
+        }
     }
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0");
     match tokio::time::timeout(GIT_TIMEOUT, cmd.output()).await {
+        // Only the end is trimmed: a porcelain line starts with a
+        // meaningful space.
         Ok(Ok(out)) if out.status.success() => {
-            Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            Some(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
         }
         _ => None,
     }
@@ -84,9 +81,11 @@ pub async fn status(dir: &Path) -> Option<String> {
 }
 
 /// The branch this one is likely to merge into: the remote's default
-/// branch, else a local `main` or `master`.
-pub async fn base_branch(dir: &Path, branch: Option<&str>) -> Option<String> {
-    let base = match git(
+/// branch, else a local `main` or `master`. Returns the name to show and the
+/// ref to count commits against (`origin/main` when the remote names it, so
+/// a clone with no local `main`, or a stale one, still counts right).
+pub async fn base_branch(dir: &Path, branch: Option<&str>) -> Option<(String, String)> {
+    let (name, rev) = match git(
         dir,
         &[
             "symbolic-ref",
@@ -97,7 +96,7 @@ pub async fn base_branch(dir: &Path, branch: Option<&str>) -> Option<String> {
     )
     .await
     {
-        Some(r) if !r.is_empty() => r.strip_prefix("origin/").unwrap_or(&r).to_string(),
+        Some(r) if !r.is_empty() => (r.strip_prefix("origin/").unwrap_or(&r).to_string(), r),
         _ => {
             let mut found = None;
             for b in ["main", "master"] {
@@ -106,21 +105,25 @@ pub async fn base_branch(dir: &Path, branch: Option<&str>) -> Option<String> {
                     .await
                     .is_some()
                 {
-                    found = Some(b.to_string());
+                    found = Some((b.to_string(), r));
                     break;
                 }
             }
             found?
         }
     };
-    (Some(base.as_str()) != branch).then_some(base)
+    (Some(name.as_str()) != branch).then_some((name, rev))
 }
 
-/// Commits on HEAD that `since` (a commit or branch) does not have.
+/// Commits on HEAD that `since` (a commit or ref) does not have. A `since`
+/// that starts with `-` is refused rather than passed as a flag.
 pub async fn commits_since(dir: &Path, since: &str) -> Option<u32> {
-    // `--end-of-options` keeps a name starting with `-` from being a flag.
+    if since.is_empty() || since.starts_with('-') {
+        return None;
+    }
     let range = format!("{since}..HEAD");
-    git(dir, &["rev-list", "--count", "--end-of-options", &range])
+    // The trailing `--` keeps a ref that is also a file name unambiguous.
+    git(dir, &["rev-list", "--count", &range, "--"])
         .await?
         .parse()
         .ok()
@@ -137,14 +140,14 @@ pub async fn probe(dir: &Path) -> GitState {
         };
     };
     let branch = current_branch(dir).await;
-    let base_branch = base_branch(dir, branch.as_deref()).await;
-    let commits_since_base = match &base_branch {
-        Some(b) => commits_since(dir, b).await,
+    let base = base_branch(dir, branch.as_deref()).await;
+    let commits_since_base = match &base {
+        Some((_, rev)) => commits_since(dir, rev).await,
         None => None,
     };
     GitState {
         branch,
-        base_branch,
+        base_branch: base.map(|(name, _)| name),
         head: Some(head),
         status: status(dir).await,
         commits_since_base,
@@ -194,6 +197,12 @@ mod tests {
         assert_eq!(status(d).await.as_deref(), Some("uncommitted"));
         run(d, &["add", "x"]);
         assert_eq!(status(d).await.as_deref(), Some("staged"));
+        // A tracked file changed only in the working tree: porcelain prints
+        // " M x", whose leading space must survive.
+        run(d, &["commit", "-q", "-m", "x"]);
+        std::fs::write(d.join("x"), "y").unwrap();
+        assert_eq!(status(d).await.as_deref(), Some("uncommitted"));
+        run(d, &["checkout", "-q", "--", "x"]);
         // On the base branch itself there is no base.
         run(d, &["checkout", "-q", "master"]);
         assert_eq!(probe(d).await.base_branch, None);

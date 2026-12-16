@@ -106,7 +106,9 @@ impl Handoffs {
                 "{query:?} names {} handoffs; use an id: {}",
                 ms.len(),
                 ms.iter()
-                    .map(|m| format!("{} ({})", short(&m.id), name_of(m)))
+                    // Names come from files: quoted, so a control character
+                    // cannot reach the terminal raw.
+                    .map(|m| format!("{} ({:?})", short(&m.id), name_of(m)))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -115,7 +117,11 @@ impl Handoffs {
             }
             Lookup::None(close) => anyhow::bail!(
                 "no handoff is named {query:?}; close matches: {}",
-                close.join(", ")
+                close
+                    .iter()
+                    .map(|c| format!("{c:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         }
     }
@@ -287,6 +293,9 @@ pub async fn load(
     query: &LoadQuery,
     surface: Surface,
 ) -> Result<LoadResult> {
+    if let Some(s) = query.session_id.as_deref().filter(|s| !s.is_empty()) {
+        super::save::check_session_id(s)?;
+    }
     let hs = Handoffs::read(store).await?;
     let dir = query.git_dir.as_deref().unwrap_or(&store.project_dir);
     let current = git::current_branch(dir).await;
@@ -305,8 +314,9 @@ pub async fn load(
                 return Ok(result);
             }
             Lookup::None(_) => {
-                hs.resolve(target)?;
-                unreachable!("resolve fails when lookup finds nothing")
+                return Err(hs.resolve(target).err().unwrap_or_else(|| {
+                    anyhow::anyhow!("no handoff is named {target:?} or has an id starting with it")
+                }))
             }
         }
     } else {
@@ -404,7 +414,12 @@ async fn drift(
         _ => {}
     }
     let head_now = git::head(dir).await;
-    if let (Some(saved), Some(head_now)) = (meta.head.as_deref(), head_now.as_deref()) {
+    // A saved HEAD comes from a file: only a hex id is handed to git.
+    let saved_head = meta
+        .head
+        .as_deref()
+        .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    if let (Some(saved), Some(head_now)) = (saved_head, head_now.as_deref()) {
         if saved != head_now {
             match git::commits_since(dir, saved).await {
                 Some(0) => out.push(format!(

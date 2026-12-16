@@ -139,18 +139,16 @@ pub async fn save(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if let Some(s) = session {
+        check_session_id(s)?;
+    }
 
     let hs = Handoffs::read(store).await?;
-    let (predecessors, source) = resolve_predecessors(&hs, &input.predecessors, session)?;
+    let (predecessors, source, skipped) =
+        resolve_predecessors(&hs, &input.predecessors, session, visibility)?;
+    warnings.extend(skipped);
     for p in &predecessors {
-        if p.visibility != visibility {
-            anyhow::bail!(
-                "handoff {} is {} and this one would be {}; a handoff continues only handoffs of its own visibility",
-                name_of(p),
-                p.visibility.as_str(),
-                visibility.as_str()
-            );
-        }
+        check_visibility(p, visibility)?;
     }
 
     let state = match input.git {
@@ -193,6 +191,10 @@ pub async fn save(
 
     store
         .create_with_updates(&memory, &memory.predecessors, |p| {
+            // Again under the lock: a predecessor with no chain yet can still
+            // change visibility, and a shared file must never name a
+            // personal handoff.
+            check_visibility(p, visibility)?;
             if !p.successors.iter().any(|s| s == &new_id) {
                 p.successors.push(new_id.clone());
             }
@@ -223,7 +225,13 @@ pub async fn save(
         )
         .await
         {
-            Ok(id) => learned.push(id),
+            Ok((id, None)) => learned.push(id),
+            Ok((id, Some(e))) => {
+                warnings.push(format!(
+                    "learned memory saved as {id} but not linked from the handoff: {e:#}"
+                ));
+                learned.push(id);
+            }
             Err(e) => warnings.push(format!("a learned memory was not saved: {e:#}")),
         }
     }
@@ -251,13 +259,38 @@ pub async fn save(
     })
 }
 
-/// Plan D15, and the checks every named predecessor passes.
+/// A session id names files nowhere here, but it is stored and compared, so
+/// it gets the same narrow shape every other session id gets.
+pub(super) fn check_session_id(s: &str) -> Result<()> {
+    if !crate::storage::transcripts::is_valid_session_id(s) {
+        anyhow::bail!("invalid session id {s:?}");
+    }
+    Ok(())
+}
+
+/// A handoff continues only handoffs of its own visibility.
+fn check_visibility(p: &Memory, visibility: Visibility) -> Result<()> {
+    if p.visibility != visibility {
+        anyhow::bail!(
+            "handoff {:?} is {} and this one would be {}; a handoff continues only handoffs of its own visibility",
+            name_of(p),
+            p.visibility.as_str(),
+            visibility.as_str()
+        );
+    }
+    Ok(())
+}
+
+/// Plan D15, and the checks every named predecessor passes. The third value
+/// holds warnings for loaded handoffs the default left out.
 fn resolve_predecessors<'a>(
     hs: &'a Handoffs,
     choice: &Predecessors,
     session: Option<&str>,
-) -> Result<(Vec<&'a Memory>, PredecessorSource)> {
+    visibility: Visibility,
+) -> Result<(Vec<&'a Memory>, PredecessorSource, Vec<String>)> {
     let mut out: Vec<&Memory> = Vec::new();
+    let mut skipped = Vec::new();
     let source = match choice {
         Predecessors::None => PredecessorSource::None,
         Predecessors::Named(names) => {
@@ -287,11 +320,25 @@ fn resolve_predecessors<'a>(
                 out.push(last);
                 PredecessorSource::SessionSave
             } else {
-                out.extend(
-                    hs.all
-                        .iter()
-                        .filter(|m| m.loaded_by_sessions.iter().any(|s| s == session)),
-                );
+                // Only open ones: a closed handoff loaded by name, or one
+                // another session has continued since, would fork the chain.
+                for m in hs
+                    .all
+                    .iter()
+                    .filter(|m| m.loaded_by_sessions.iter().any(|s| s == session))
+                    .filter(|m| hs.status(m) == HandoffStatus::Open)
+                {
+                    if m.visibility == visibility {
+                        out.push(m);
+                    } else {
+                        skipped.push(format!(
+                            "loaded handoff {:?} is {}, so this {} one does not continue it",
+                            name_of(m),
+                            m.visibility.as_str(),
+                            visibility.as_str()
+                        ));
+                    }
+                }
                 if out.is_empty() {
                     PredecessorSource::None
                 } else {
@@ -300,12 +347,13 @@ fn resolve_predecessors<'a>(
             }
         }
     };
-    Ok((out, source))
+    Ok((out, source, skipped))
 }
 
 /// Create one learned memory and link it from the handoff (plan D3). The
 /// link goes from the handoff, because a shared memory may not name a
-/// personal one.
+/// personal one. A memory that was created but not fully recorded comes
+/// back with the error, so its id is still reported.
 async fn save_learned(
     store: &MemoryStore,
     engine: Option<&RetrievalEngine>,
@@ -314,7 +362,7 @@ async fn save_learned(
     embed_async: bool,
     item: LearnedInput,
     surface: Surface,
-) -> Result<String> {
+) -> Result<(String, Option<anyhow::Error>)> {
     let type_ = item.type_.unwrap_or(MemoryType::Hazard);
     let summary_max = engine
         .map(RetrievalEngine::summary_max_chars)
@@ -366,16 +414,19 @@ async fn save_learned(
     if let Some(s) = session {
         // The session it was learned in, so it can be traced without naming
         // the (personal) handoff.
-        store
+        if let Err(e) = store
             .update_with(&created.id, |m| {
                 if !m.source_sessions.iter().any(|x| x == s) {
                     m.source_sessions.push(s.to_string());
                 }
                 Ok(())
             })
-            .await?;
+            .await
+        {
+            return Ok((created.id, Some(e.into())));
+        }
     }
-    link(
+    let linked = link(
         store,
         LinkParams {
             src: handoff_id.to_string(),
@@ -389,8 +440,8 @@ async fn save_learned(
         },
         surface,
     )
-    .await?;
-    Ok(created.id)
+    .await;
+    Ok((created.id, linked.err()))
 }
 
 /// This machine's sync device id, when it has one. Never creates one: a

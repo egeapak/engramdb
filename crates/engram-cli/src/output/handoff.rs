@@ -85,8 +85,9 @@ impl OutputFormatter {
                 );
             }
         }
+        // A warning can quote a heading or a name from a file.
         for w in &r.warnings {
-            self.print_warning(w);
+            self.print_warning(&sanitize_one_line(w));
         }
     }
 
@@ -185,7 +186,13 @@ impl OutputFormatter {
             .collect();
         let mut stack: Vec<(&HandoffSummary, usize)> =
             roots.into_iter().rev().map(|h| (h, 0)).collect();
-        while let Some((h, depth)) = stack.pop() {
+        // A hand-edited cycle has no root: once the roots are done, the
+        // oldest handoff not yet shown starts a tree of its own.
+        let mut rest = ordered.iter().copied();
+        while let Some((h, depth)) = stack.pop().or_else(|| {
+            rest.find(|h| !shown.contains(h.id.as_str()))
+                .map(|h| (h, 0))
+        }) {
             let indent = "  ".repeat(depth);
             if !shown.insert(h.id.as_str()) {
                 outln!(self, "{indent}└ {} (shown above)", self.handoff_label(h));
@@ -237,6 +244,9 @@ impl OutputFormatter {
                 "  Task '{}' complete: {demoted} memor(ies) demoted.",
                 sanitize_one_line(task)
             );
+        }
+        for w in &r.warnings {
+            self.print_warning(&sanitize_one_line(w));
         }
     }
 }
@@ -309,6 +319,21 @@ mod tests {
         insta::with_settings!({snapshot_path => "../../tests/snapshots/renderer"}, {
             insta::assert_snapshot!("handoff_tree__plain", cap.transcript());
         });
+    }
+
+    /// A hand-edited cycle has no root; every handoff is still printed.
+    #[test]
+    fn handoff_tree_prints_a_cycle() {
+        let mut list = chain();
+        let first = list[0].id.clone();
+        let last = list.len() - 1;
+        list[last].predecessors = vec![first];
+        let (f, cap) = OutputFormatter::capturing(OutputFormat::Plain);
+        f.print_handoff_list(&list, true);
+        let out = cap.transcript();
+        for h in &list {
+            assert!(out.contains(&h.name), "{} missing from\n{out}", h.name);
+        }
     }
 
     #[test]

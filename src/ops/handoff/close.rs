@@ -18,6 +18,10 @@ pub struct CloseResult {
     /// The task `--complete-task` completed, with how many memories it
     /// demoted.
     pub task_completed: Option<(String, usize)>,
+    /// What went wrong after the close was written (a task that would not
+    /// complete): the close stands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Close a handoff: work that is finished with nothing next. `reason` is
@@ -53,11 +57,17 @@ pub async fn close(
             .await?;
     }
     let task = m.handoff.as_ref().and_then(|h| h.task.clone());
+    let mut warnings = Vec::new();
     let task_completed = match task.filter(|_| complete_task) {
-        Some(task) => {
-            let done = crate::ops::task_complete(store, &task, &config.epistemic).await?;
-            Some((task, done.demoted.len()))
-        }
+        Some(task) => match crate::ops::task_complete(store, &task, &config.epistemic).await {
+            Ok(done) => Some((task, done.demoted.len())),
+            Err(e) => {
+                warnings.push(format!(
+                    "the handoff is closed, but task {task:?} was not completed: {e:#}"
+                ));
+                None
+            }
+        },
         None => None,
     };
     let hs = Handoffs::read(store).await?;
@@ -66,6 +76,7 @@ pub async fn close(
         handoff,
         changed,
         task_completed,
+        warnings,
     })
 }
 
@@ -90,5 +101,6 @@ pub async fn reopen(store: &MemoryStore, target: &str) -> Result<CloseResult> {
         handoff,
         changed,
         task_completed: None,
+        warnings: Vec::new(),
     })
 }

@@ -36,17 +36,21 @@ pub fn parse(content: &str) -> Vec<Section<'_>> {
     let mut out = Vec::new();
     let mut heading = "";
     let mut start = 0;
-    let mut fence: Option<&str> = None;
+    // The open fence: its character and length. As in CommonMark, it
+    // closes on a run of the same character at least as long, with nothing
+    // after it, so a four-backtick block can hold a three-backtick line.
+    let mut fence: Option<(u8, usize)> = None;
     let mut offset = 0;
     for line in content.split_inclusive('\n') {
         let text = line.trim_end_matches(['\n', '\r']);
         let trimmed = text.trim_start();
-        if let Some(open) = fence {
-            if trimmed.starts_with(open) {
+        let run = |c: u8| trimmed.bytes().take_while(|&b| b == c).count();
+        if let Some((c, len)) = fence {
+            if run(c) >= len && trimmed[run(c)..].trim().is_empty() {
                 fence = None;
             }
-        } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fence = Some(&trimmed[..3]);
+        } else if let Some(c) = b"`~".iter().copied().find(|&c| run(c) >= 3) {
+            fence = Some((c, run(c)));
         } else if let Some(rest) = text.strip_prefix("## ") {
             push(&mut out, heading, &content[start..offset]);
             heading = rest.trim();
@@ -366,6 +370,21 @@ More text.
             .unwrap()
             .contains("## Not a heading"));
         assert_eq!(find(&s, ""), Some("Intro line."));
+    }
+
+    #[test]
+    fn a_longer_fence_holds_a_shorter_one_and_crlf_parses() {
+        let text = "## A\n````md\n```\n## inside\n```\n````\n## B\nb\n";
+        let s = parse(text);
+        let headings: Vec<&str> = s.iter().map(|s| s.heading).collect();
+        assert_eq!(headings, ["A", "B"]);
+        assert!(find(&s, "a").unwrap().contains("## inside"));
+
+        let crlf = "## What Was Worked On\r\nthe parser\r\n\r\n## Current State\r\n- Branch: x\r\n";
+        let s = parse(crlf);
+        assert_eq!(find(&s, WORKED_ON), Some("the parser"));
+        assert!(!strip_current_state(crlf).contains("Branch: x"));
+        assert!(check(crlf, &HandoffConfig::default()).is_ok());
     }
 
     #[test]

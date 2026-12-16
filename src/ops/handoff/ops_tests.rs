@@ -266,3 +266,67 @@ async fn learned_facts_become_linked_memories() {
     // The shared fact names nothing personal.
     assert!(fact.links.is_empty());
 }
+
+/// The session-load default takes only open handoffs of the save's own
+/// visibility: a closed or continued one would fork the chain, and one of
+/// the other visibility is skipped with a warning rather than failing.
+#[tokio::test]
+async fn the_session_loads_default_takes_only_open_handoffs_of_its_visibility() {
+    let (d, store) = store().await;
+    let cfg = EngramConfig::default();
+    let closed = save_one(&store, input("closed", Some("s0"), Predecessors::None)).await;
+    close(&store, &cfg, &closed.id, "finished", false)
+        .await
+        .unwrap();
+    let continued = save_one(&store, input("cont", Some("s0"), Predecessors::None)).await;
+    save_one(
+        &store,
+        input(
+            "next",
+            Some("s0"),
+            Predecessors::Named(vec![continued.id.clone()]),
+        ),
+    )
+    .await;
+    let mut shared = input("shared", Some("s0"), Predecessors::None);
+    shared.visibility = Some(Visibility::Shared);
+    let shared = save_one(&store, shared).await;
+    let open = save_one(&store, input("open", Some("s0"), Predecessors::None)).await;
+
+    for id in [&closed.id, &continued.id, &shared.id, &open.id] {
+        let q = LoadQuery {
+            target: Some(id.clone()),
+            session_id: Some("s9".into()),
+            git_dir: Some(d.path().to_path_buf()),
+            ..Default::default()
+        };
+        load(&store, &cfg, &q, Surface::Cli).await.unwrap();
+    }
+    let r = save_one(&store, input("mine", Some("s9"), Predecessors::Default)).await;
+    assert_eq!(r.predecessor_source, PredecessorSource::SessionLoads);
+    let ids: Vec<&str> = r.continues.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(ids, vec![open.id.as_str()]);
+    assert!(
+        r.warnings.iter().any(|w| w.contains("shared")),
+        "{:?}",
+        r.warnings
+    );
+
+    // A session id with a path in it is refused on save and on load.
+    let err = save(
+        &store,
+        None,
+        &cfg,
+        input("bad", Some("../x"), Predecessors::None),
+        Surface::Cli,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("invalid session id"), "{err}");
+    let q = LoadQuery {
+        target: Some(open.id.clone()),
+        session_id: Some("a/b".into()),
+        ..Default::default()
+    };
+    assert!(load(&store, &cfg, &q, Surface::Cli).await.is_err());
+}
