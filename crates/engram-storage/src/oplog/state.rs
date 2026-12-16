@@ -13,7 +13,7 @@
 //! | `delete` | permanent: the memory folds to a marker (id + earliest delete HLC) and every other op for it is ignored, before or after |
 //! | Links | presence: latest of put / delete; attributes: last writer wins per attribute, only those after the latest delete count |
 //! | `link_propose` | counts only while the key has no put and no delete at all; the latest proposal wins |
-//! | `supersedes`, `source_sessions` | observed-remove sets: an element is present while one of its add tags is not removed |
+//! | `supersedes`, `source_sessions`, `successors`, `loaded_by_sessions` | observed-remove sets: an element is present while one of its add tags is not removed |
 //! | Challenges | observed-remove by content id: a cleared id stays cleared |
 //! | Unknown kinds, and ops with unknown keys | carried verbatim by op id (a known op is folded as well) |
 //! | Lines that are JSON but not ops | carried verbatim in `raw` |

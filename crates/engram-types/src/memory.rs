@@ -16,7 +16,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Challenge, Decay, Epistemic, Link, Provenance, Validity};
+use super::{Challenge, Decay, Epistemic, HandoffMeta, Link, Provenance, Validity};
 
 /// Type of memory - categorizes the kind of knowledge stored
 ///
@@ -42,6 +42,11 @@ pub enum MemoryType {
     Debug,
     /// User or agent preference
     Preference,
+    /// A note one agent session writes for the next one on the same work:
+    /// what was done, what is next, what was learned. Only the handoff
+    /// commands create one (`ops::handoff`); `create --type handoff` is
+    /// refused, so no handoff skips their rules. See [`HandoffMeta`].
+    Handoff,
     /// A type this binary does not know, kept verbatim (see [`UnknownType`]).
     Other(UnknownType),
 }
@@ -112,7 +117,7 @@ impl std::fmt::Debug for UnknownType {
 
 impl MemoryType {
     /// Every type this binary knows, in declaration order.
-    pub const KNOWN: [MemoryType; 8] = [
+    pub const KNOWN: [MemoryType; 9] = [
         MemoryType::Decision,
         MemoryType::Convention,
         MemoryType::Hazard,
@@ -121,6 +126,7 @@ impl MemoryType {
         MemoryType::Relationship,
         MemoryType::Debug,
         MemoryType::Preference,
+        MemoryType::Handoff,
     ];
 
     /// The lowercase name (`{:?}` lowercased, and the serde spelling). For
@@ -135,6 +141,7 @@ impl MemoryType {
             MemoryType::Relationship => "relationship",
             MemoryType::Debug => "debug",
             MemoryType::Preference => "preference",
+            MemoryType::Handoff => "handoff",
             MemoryType::Other(name) => name.as_str(),
         }
     }
@@ -204,6 +211,9 @@ impl MemoryType {
             MemoryType::Hazard => Some(Decay::none_with_floor(0.5)),
             MemoryType::Intent => Some(Decay::exponential(Duration::days(14))),
             MemoryType::Debug => Some(Decay::exponential(Duration::days(30))),
+            // A handoff stops loading by the handoff rules (open, continued,
+            // closed, `[handoff] max_age_days`), never by decay.
+            MemoryType::Handoff => Some(Decay::none()),
             // A newer binary's type: never decayed away by this binary.
             MemoryType::Other(_) => Some(Decay::none()),
         }
@@ -224,7 +234,9 @@ impl MemoryType {
             | MemoryType::Convention
             | MemoryType::Relationship
             | MemoryType::Hazard => Epistemic::Fact,
-            MemoryType::Debug | MemoryType::Other(_) => Epistemic::Observation,
+            MemoryType::Debug | MemoryType::Handoff | MemoryType::Other(_) => {
+                Epistemic::Observation
+            }
             MemoryType::Decision | MemoryType::Intent | MemoryType::Preference => {
                 Epistemic::Decision
             }
@@ -478,6 +490,39 @@ pub struct Memory {
     /// Optional expiration timestamp
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
+
+    /// Handoffs only: what the save recorded (name, branch, HEAD, session,
+    /// origin). Written once, at save, and never changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<HandoffMeta>,
+
+    /// Handoffs only: the handoffs this one continues. Fixed at save, so no
+    /// cycle can form. Each one lists this handoff in its `successors`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub predecessors: Vec<String>,
+
+    /// Handoffs only: the handoffs that continue this one. An observed-remove
+    /// set in the op log, so two devices that continue the same handoff at
+    /// once both keep their marker. A marker can name a handoff that is gone:
+    /// whether a handoff is still open is checked against live ids on read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub successors: Vec<String>,
+
+    /// Handoffs only: the sessions that loaded it. An observed-remove set, so
+    /// loads on two devices both survive the merge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded_by_sessions: Vec<String>,
+
+    /// Handoffs only: when `handoff close` closed it. Its own field, so a
+    /// close never races with another change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<DateTime<Utc>>,
+
+    /// Handoffs only: why it was closed (see
+    /// [`crate::handoff::close_reason`]). A string, so a newer binary's
+    /// reason round-trips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_reason: Option<String>,
 }
 
 impl Memory {
@@ -522,6 +567,12 @@ impl Memory {
             updated_at: now,
             accessed_at: now,
             expires_at: None,
+            handoff: None,
+            predecessors: vec![],
+            successors: vec![],
+            loaded_by_sessions: vec![],
+            closed_at: None,
+            closed_reason: None,
         }
     }
 

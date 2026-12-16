@@ -66,7 +66,7 @@ pub async fn compress_candidates(
         .filter(|e| e.criticality <= threshold)
         .map(|e| CompressCandidate {
             id: e.id.clone(),
-            type_: format!("{:?}", e.type_).to_lowercase(),
+            type_: e.type_.as_str().to_string(),
             summary: e.summary.clone(),
             criticality: e.criticality,
         })

@@ -106,6 +106,17 @@ async fn title_for(
 /// (default [`crate::types::DEFAULT_SUMMARY_MAX_CHARS`]); callers without a
 /// resolved config should pass that default. The bound is measured in
 /// characters, not bytes, so multibyte summaries are not penalized.
+/// Refuse to create a handoff here: only the handoff commands create one,
+/// so no handoff skips their rules (name, predecessors, markers).
+pub(crate) fn refuse_handoff_type(type_: MemoryType) -> Result<()> {
+    if type_ == MemoryType::Handoff {
+        anyhow::bail!(
+            "a handoff is saved with `handoff save` (MCP `handoff_save`), not created as a memory"
+        );
+    }
+    Ok(())
+}
+
 pub fn validate_summary(summary: &str, max_chars: usize) -> Result<()> {
     let trimmed = summary.trim();
     if trimmed.is_empty() {
@@ -154,6 +165,7 @@ async fn create_memory_unrecorded(
         .map(RetrievalEngine::summary_max_chars)
         .unwrap_or(crate::types::DEFAULT_SUMMARY_MAX_CHARS);
     validate_summary(&params.summary, summary_max_chars)?;
+    refuse_handoff_type(params.type_)?;
     // Validate scores here, in the shared ops core, so EVERY create path
     // (direct CLI flags, interactive prompts, editor, MCP) is covered — not
     // just the CLI direct path. Out-of-range/NaN scores corrupt the scoring
@@ -1270,5 +1282,23 @@ mod epistemic_create_tests {
             .unwrap()
             .invalidated_at
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_handoff_is_never_created_as_a_memory() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = MemoryStore::init(tmp.path(), &crate::storage::InMemoryRegistry::new())
+            .await
+            .unwrap();
+        let err = create_memory(
+            &store,
+            params(MemoryType::Handoff),
+            None,
+            crate::ops::usage::Surface::Cli,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("handoff save"), "{err}");
+        assert!(store.list_ids().await.unwrap().is_empty());
     }
 }

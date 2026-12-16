@@ -2605,6 +2605,12 @@ mod tests {
             updated_at: fixed(2026, 1, 2, 3, 4, 5),
             accessed_at: fixed(2026, 1, 2, 3, 4, 5),
             expires_at: None,
+            handoff: None,
+            predecessors: vec![],
+            successors: vec![],
+            loaded_by_sessions: vec![],
+            closed_at: None,
+            closed_reason: None,
         }
     }
 
@@ -3648,6 +3654,12 @@ mod tests {
             updated_at: fixed(2026, 1, 3, 4, 5, 6),
             accessed_at: fixed(2026, 1, 4, 5, 6, 7),
             expires_at: Some(fixed(2027, 1, 1, 0, 0, 0)),
+            handoff: None,
+            predecessors: vec![],
+            successors: vec![],
+            loaded_by_sessions: vec![],
+            closed_at: None,
+            closed_reason: None,
         }
     }
 

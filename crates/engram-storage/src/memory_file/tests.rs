@@ -41,6 +41,12 @@ fn sample_memory() -> Memory {
         updated_at: "2026-01-15T10:00:00Z".parse().unwrap(),
         accessed_at: "2026-01-15T10:00:00Z".parse().unwrap(),
         expires_at: None,
+        handoff: None,
+        predecessors: vec![],
+        successors: vec![],
+        loaded_by_sessions: vec![],
+        closed_at: None,
+        closed_reason: None,
     }
 }
 
@@ -79,6 +85,12 @@ fn full_memory() -> Memory {
         updated_at: "2026-01-15T10:00:00Z".parse().unwrap(),
         accessed_at: "2026-01-15T10:00:00Z".parse().unwrap(),
         expires_at: None,
+        handoff: None,
+        predecessors: vec![],
+        successors: vec![],
+        loaded_by_sessions: vec![],
+        closed_at: None,
+        closed_reason: None,
     }
 }
 
@@ -669,6 +681,59 @@ fn test_v2_source_sessions_drops_path_shaped_ids() {
     );
 }
 
+/// A handoff's fields survive write→parse, unknown keys in its `handoff`
+/// block included, and a memory that is not a handoff writes none of them.
+#[test]
+fn test_v2_handoff_fields_roundtrip() {
+    let plain = sample_memory();
+    let written = V2Writer.write(&plain).unwrap();
+    for key in [
+        "handoff",
+        "predecessors",
+        "successors",
+        "loaded_by_sessions",
+        "closed_at",
+        "closed_reason",
+    ] {
+        assert!(!written.contains(key), "{key} written for a plain memory");
+    }
+
+    let mut memory = sample_memory();
+    memory.type_ = MemoryType::Handoff;
+    memory.epistemic = MemoryType::Handoff.default_epistemic();
+    let mut meta = engram_types::HandoffMeta::new("fuzzy-sleeping-peach", "agent");
+    meta.branch = Some("feature/x".into());
+    meta.head = Some("abc123".into());
+    meta.commits_since_base = Some(3);
+    meta.session_id = Some("sess-1".into());
+    meta.extra
+        .insert("from_a_newer_binary".into(), serde_json::json!("kept"));
+    memory.handoff = Some(meta);
+    memory.predecessors = vec!["pred-1".into(), "../evil".into()];
+    memory.successors = vec!["succ-1".into()];
+    memory.loaded_by_sessions = vec!["sess-2".into(), "/abs".into()];
+    memory.closed_at = Some(memory.created_at);
+    memory.closed_reason = Some("finished".into());
+
+    let written = V2Writer.write(&memory).unwrap();
+    let back = V2Parser.parse(&written).unwrap();
+    assert_eq!(back.type_, MemoryType::Handoff);
+    assert_eq!(back.handoff, memory.handoff);
+    // Path-hostile ids and session ids are dropped on read.
+    assert_eq!(back.predecessors, vec!["pred-1".to_string()]);
+    assert_eq!(back.successors, vec!["succ-1".to_string()]);
+    assert_eq!(back.loaded_by_sessions, vec!["sess-2".to_string()]);
+    assert_eq!(back.closed_at, memory.closed_at);
+    assert_eq!(back.closed_reason.as_deref(), Some("finished"));
+    // A fixed point once the hostile values are gone.
+    assert_eq!(
+        V2Writer.write(&back).unwrap(),
+        V2Writer
+            .write(&V2Parser.parse(&V2Writer.write(&back).unwrap()).unwrap())
+            .unwrap()
+    );
+}
+
 // ===========================================================================
 // Migration path: V1 → V2
 // ===========================================================================
@@ -916,6 +981,12 @@ fn test_v2_output_format_readable() {
         updated_at: "2026-01-15T10:00:00Z".parse().unwrap(),
         accessed_at: "2026-02-08T14:30:00Z".parse().unwrap(),
         expires_at: None,
+        handoff: None,
+        predecessors: vec![],
+        successors: vec![],
+        loaded_by_sessions: vec![],
+        closed_at: None,
+        closed_reason: None,
     };
 
     let written = V2Writer.write(&memory).unwrap();

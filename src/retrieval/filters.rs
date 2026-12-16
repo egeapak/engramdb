@@ -98,7 +98,7 @@ pub struct SearchFilters {
 /// # Returns
 /// Filtered list of index entries
 #[inline]
-fn memory_type_bit(t: MemoryType) -> u8 {
+fn memory_type_bit(t: MemoryType) -> u16 {
     match t {
         MemoryType::Decision => 1 << 0,
         MemoryType::Convention => 1 << 1,
@@ -108,6 +108,7 @@ fn memory_type_bit(t: MemoryType) -> u8 {
         MemoryType::Relationship => 1 << 5,
         MemoryType::Debug => 1 << 6,
         MemoryType::Preference => 1 << 7,
+        MemoryType::Handoff => 1 << 8,
         // Not in the mask: an unknown type matches only by name
         // (see `apply_index_filters`).
         MemoryType::Other(_) => 0,
@@ -115,13 +116,21 @@ fn memory_type_bit(t: MemoryType) -> u8 {
 }
 
 pub fn apply_index_filters<T: Filterable>(entries: Vec<T>, filters: &SearchFilters) -> Vec<T> {
-    let type_mask: Option<u8> = filters
-        .types
-        .as_ref()
-        .map(|types| types.iter().fold(0u8, |mask, &t| mask | memory_type_bit(t)));
+    let type_mask: Option<u16> = filters.types.as_ref().map(|types| {
+        types
+            .iter()
+            .fold(0u16, |mask, &t| mask | memory_type_bit(t))
+    });
+    // Handoffs are left out unless the filter names their type: they are
+    // notes for the next session, loaded by the handoff commands and the
+    // SessionStart digest, and would otherwise show twice (plan D7).
+    let handoffs_wanted = type_mask.is_some_and(|m| m & memory_type_bit(MemoryType::Handoff) != 0);
     entries
         .into_iter()
         .filter(|entry| {
+            if !handoffs_wanted && entry.type_() == MemoryType::Handoff {
+                return false;
+            }
             // Filter by type
             if let Some(mask) = type_mask {
                 let t = entry.type_();
@@ -215,7 +224,7 @@ pub fn build_filter_predicate(
                     // `type` is persisted as the lowercased Debug name (see
                     // `batch_from_entries` in lance_index.rs). Format from the
                     // enum, then quote it like every other literal.
-                    crate::storage::sql::sql_str(&format!("{:?}", t).to_lowercase())
+                    crate::storage::sql::sql_str(t.as_str())
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -280,10 +289,7 @@ pub fn build_filter_expr(
 
     if let Some(types) = types {
         if !types.is_empty() {
-            let list = types
-                .iter()
-                .map(|t| lit(format!("{:?}", t).to_lowercase()))
-                .collect::<Vec<_>>();
+            let list = types.iter().map(|t| lit(t.as_str())).collect::<Vec<_>>();
             clauses.push(is_in(col("type"), list));
         }
     }
@@ -434,6 +440,43 @@ mod tests {
                  (invalidated_at IS NULL OR invalidated_at > '2026-07-02T00:00:00+00:00')"
                     .to_string()
             )
+        );
+    }
+
+    /// Handoffs are left out of every query unless the types filter names
+    /// them (plan D7).
+    #[test]
+    fn handoffs_are_left_out_unless_named() {
+        let entries = vec![
+            create_test_entry("1", MemoryType::Decision, vec![], vec![], vec![], 0.5),
+            create_test_entry("2", MemoryType::Handoff, vec![], vec![], vec![], 0.5),
+        ];
+        let ids = |filters: &SearchFilters| -> Vec<String> {
+            apply_index_filters(entries.clone(), filters)
+                .into_iter()
+                .map(|e| e.id)
+                .collect()
+        };
+        assert_eq!(ids(&SearchFilters::default()), vec!["1"]);
+        let decisions = SearchFilters {
+            types: Some(vec![MemoryType::Decision]),
+            ..Default::default()
+        };
+        assert_eq!(ids(&decisions), vec!["1"]);
+        let handoffs = SearchFilters {
+            types: Some(vec![MemoryType::Handoff]),
+            ..Default::default()
+        };
+        assert_eq!(ids(&handoffs), vec!["2"]);
+        let both = SearchFilters {
+            types: Some(vec![MemoryType::Decision, MemoryType::Handoff]),
+            ..Default::default()
+        };
+        assert_eq!(ids(&both), vec!["1", "2"]);
+        // The pushdown names the stored spelling.
+        assert_eq!(
+            build_filter_predicate(Some(&[MemoryType::Handoff]), None, None, None, None),
+            Some("type IN ('handoff')".to_string())
         );
     }
 

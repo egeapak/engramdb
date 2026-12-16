@@ -13,6 +13,7 @@ pub mod discover;
 pub mod doctor;
 pub mod gc;
 pub mod get;
+pub mod handoff;
 pub mod harvest;
 pub mod harvest_archive;
 pub mod harvest_index;

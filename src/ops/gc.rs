@@ -16,7 +16,7 @@
 
 use crate::scoring::{composite_score, ScoringContext};
 use crate::storage::MemoryStore;
-use crate::types::EngramConfig;
+use crate::types::{EngramConfig, MemoryType};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
@@ -29,6 +29,10 @@ pub enum GcReason {
     /// Validity window closed longer ago than
     /// `[epistemic] invalidated_retention_days` (§2.4 retention).
     InvalidatedRetention,
+    /// A handoff continued or closed longer ago than `[handoff]
+    /// keep_closed_days`, with no open successor (plan D5). Handoffs are
+    /// judged by this rule only.
+    HandoffRetention,
 }
 
 /// A GC deletion candidate identified during the planning phase.
@@ -134,8 +138,28 @@ pub async fn plan_gc(
         .then(|| super::parsing::days_before(now, retention_days))
         .flatten();
 
+    let handoff_cutoff = handoff_cutoff(config, now);
+    let handoff_view = super::handoff::view_of(
+        loaded
+            .iter()
+            .map(|(_, m)| m)
+            .filter(|m| m.type_ == MemoryType::Handoff),
+    );
+
     let mut candidates = Vec::new();
     for (_, memory) in &loaded {
+        // Handoffs have one rule: a score or a closed validity window says
+        // nothing about whether the next session still needs one.
+        if memory.type_ == MemoryType::Handoff {
+            if handoff_cutoff.is_some_and(|c| super::handoff::gc_due(memory, &handoff_view, c)) {
+                candidates.push(GcCandidate {
+                    id: memory.id.clone(),
+                    updated_at: memory.updated_at,
+                    reason: GcReason::HandoffRetention,
+                });
+            }
+            continue;
+        }
         if let Some(cutoff) = retention_cutoff {
             if memory.invalidated_at.is_some_and(|t| t < cutoff) {
                 candidates.push(GcCandidate {
@@ -212,11 +236,23 @@ pub async fn execute_gc_plan(
     let by_id: std::collections::HashMap<&str, &GcCandidate> =
         plan.candidates.iter().map(|c| (c.id.as_str(), c)).collect();
     let context = ScoringContext::scope_only(None, &[]);
+    let handoff_cutoff = handoff_cutoff(config, now);
     let (deleted, not_deleted) = store
-        .delete_batch_if(&candidate_ids, |memory| {
+        .delete_batch_if_with_successors(&candidate_ids, |memory, view| {
             let Some(candidate) = by_id.get(memory.id.as_str()) else {
                 return false;
             };
+            // A handoff is judged again by its own rule against its
+            // successors as they are now, not by `updated_at`: a recorded
+            // load changes `updated_at` and must not cancel the delete, while
+            // a successor saved since planning must.
+            if candidate.reason == GcReason::HandoffRetention {
+                return memory.type_ == MemoryType::Handoff
+                    && handoff_cutoff.is_some_and(|c| super::handoff::gc_due(memory, view, c));
+            }
+            if memory.type_ == MemoryType::Handoff {
+                return false;
+            }
             if memory.updated_at != candidate.updated_at {
                 return false; // modified since planning — stale decision
             }
@@ -233,6 +269,7 @@ pub async fn execute_gc_plan(
                 // anyway — deletion is irreversible).
                 GcReason::InvalidatedRetention => retention_cutoff
                     .is_some_and(|cutoff| memory.invalidated_at.is_some_and(|t| t < cutoff)),
+                GcReason::HandoffRetention => false,
             }
         })
         .await?;
@@ -264,6 +301,15 @@ pub async fn execute_gc_plan(
         unparseable: plan.unparseable,
         maintenance: None,
     })
+}
+
+/// The instant before which a continued or closed handoff is due, `None`
+/// when `[handoff] keep_closed_days` is 0 (keep forever).
+fn handoff_cutoff(config: &EngramConfig, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let days = config.handoff.keep_closed_days;
+    (days > 0)
+        .then(|| super::parsing::days_before(now, u64::from(days)))
+        .flatten()
 }
 
 /// Post-deletion maintenance: compact + version-prune the LanceDB index and
@@ -917,5 +963,140 @@ mod invalidated_retention_tests {
         assert!(result.removed.is_empty());
         assert_eq!(result.skipped, vec!["gc-reopened".to_string()]);
         assert!(store.get("gc-reopened").await.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod handoff_retention_tests {
+    use super::*;
+    use crate::storage::InMemoryRegistry;
+    use crate::types::{HandoffMeta, Memory, MemoryType, Provenance};
+    use chrono::Duration;
+    use tempfile::TempDir;
+
+    async fn setup() -> (TempDir, MemoryStore) {
+        let tmp = TempDir::new().unwrap();
+        let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        (tmp, store)
+    }
+
+    /// A handoff saved `age` ago; low criticality and an old validity window
+    /// would make any other memory a gc candidate.
+    fn handoff(id: &str, age: Duration, predecessors: &[&str]) -> Memory {
+        let mut m = Memory::new(MemoryType::Handoff, id, "content", Provenance::human());
+        m.id = id.to_string();
+        m.criticality = 0.0;
+        m.confidence = 0.0;
+        m.created_at = Utc::now() - age;
+        m.updated_at = m.created_at;
+        m.invalidated_at = Some(Utc::now() - Duration::days(400));
+        m.handoff = Some(HandoffMeta::new(id, HandoffMeta::ORIGIN_AGENT));
+        m.predecessors = predecessors.iter().map(|s| s.to_string()).collect();
+        m
+    }
+
+    async fn save(store: &MemoryStore, m: &Memory) {
+        let id = m.id.clone();
+        store
+            .create_with_updates(m, &m.predecessors.clone(), |p| {
+                p.successors.push(id.clone());
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    fn reasons(plan: &GcPlan) -> Vec<(String, GcReason)> {
+        let mut v: Vec<_> = plan
+            .candidates
+            .iter()
+            .map(|c| (c.id.clone(), c.reason))
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    #[tokio::test]
+    async fn only_the_handoff_rule_deletes_a_handoff() {
+        let (_t, store) = setup().await;
+        let config = EngramConfig::default();
+        let old = Duration::days(200);
+        // a ← b ← c: a and b continued long ago, c open.
+        save(&store, &handoff("a", old, &[])).await;
+        save(&store, &handoff("b", old, &["a"])).await;
+        save(&store, &handoff("c", old, &["b"])).await;
+        // d closed long ago; e open and old: kept (it is still the next step).
+        let mut d = handoff("d", old, &[]);
+        d.closed_at = Some(Utc::now() - old);
+        save(&store, &d).await;
+        save(&store, &handoff("e", old, &[])).await;
+
+        let plan = plan_gc(&store, &config, Some(0.99)).await.unwrap();
+        // b's successor c is open, so b is kept; a's successor b is not open.
+        assert_eq!(
+            reasons(&plan),
+            vec![
+                ("a".to_string(), GcReason::HandoffRetention),
+                ("d".to_string(), GcReason::HandoffRetention),
+            ]
+        );
+
+        // A load recorded since planning (a change to `updated_at`) does not
+        // cancel the delete…
+        store
+            .update_with("a", |m| {
+                m.loaded_by_sessions.push("sess-1".into());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // …but reopening d (a successor-like change to its own rule) does.
+        store
+            .update_with("d", |m| {
+                m.closed_at = None;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let result = execute_gc_plan(&store, &config, plan).await.unwrap();
+        assert_eq!(result.removed, vec!["a".to_string()]);
+        assert_eq!(result.skipped, vec!["d".to_string()]);
+        // a's delete took nothing else with it; b reads as continued by c.
+        assert!(store.get("b").await.is_ok());
+        assert!(store.get("c").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_successor_saved_since_planning_keeps_the_handoff() {
+        let (_t, store) = setup().await;
+        let config = EngramConfig::default();
+        let old = Duration::days(200);
+        save(&store, &handoff("a", old, &[])).await;
+        let mut b = handoff("b", old, &["a"]);
+        b.closed_at = Some(Utc::now() - old);
+        save(&store, &b).await;
+
+        let plan = plan_gc(&store, &config, None).await.unwrap();
+        assert!(plan.candidates.iter().any(|c| c.id == "a"));
+
+        // A new open successor of a arrives before execution.
+        save(&store, &handoff("c", Duration::zero(), &["a"])).await;
+        let result = execute_gc_plan(&store, &config, plan).await.unwrap();
+        assert!(!result.removed.contains(&"a".to_string()));
+        assert!(store.get("a").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn keep_closed_days_zero_keeps_every_handoff() {
+        let (_t, store) = setup().await;
+        let mut config = EngramConfig::default();
+        config.handoff.keep_closed_days = 0;
+        let mut d = handoff("d", Duration::days(400), &[]);
+        d.closed_at = Some(Utc::now() - Duration::days(400));
+        save(&store, &d).await;
+        let plan = plan_gc(&store, &config, Some(0.99)).await.unwrap();
+        assert!(plan.candidates.is_empty());
     }
 }

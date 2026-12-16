@@ -3007,7 +3007,10 @@ async fn ingest_findings_with(
     query: Vec<f32>,
 ) -> IngestFindings {
     let want_similar = links_config.similar_enabled();
-    if nli.is_none() && !want_similar {
+    // Handoffs are neither proposed from nor to (plan D7): successive
+    // handoffs are near-duplicates and would fill the edges table and use up
+    // `max_proposals_per_memory` on real memories.
+    if (nli.is_none() && !want_similar) || memory.type_ == MemoryType::Handoff {
         return IngestFindings::default();
     }
     // Neighbours are filtered after the search (the memory itself, then
@@ -3062,7 +3065,7 @@ async fn ingest_findings_with(
             .await
             .map(|v| {
                 v.into_iter()
-                    .filter(|(_, m)| !m.is_invalidated_at(now))
+                    .filter(|(_, m)| !m.is_invalidated_at(now) && m.type_ != MemoryType::Handoff)
                     .map(|(id, _)| id)
                     .collect()
             })
@@ -3122,6 +3125,10 @@ async fn classify_among(
     memory: &Memory,
     matches: Vec<crate::storage::lance_index::VectorMatch>,
 ) -> anyhow::Result<Vec<(String, NliResult)>> {
+    // A handoff is never challenged by NLI and never challenges (plan D7).
+    if memory.type_ == MemoryType::Handoff {
+        return Ok(vec![]);
+    }
     let candidates: Vec<_> = matches
         .into_iter()
         .filter(|m| m.score >= nli_config.similarity_threshold && m.id != memory.id)
@@ -3148,7 +3155,7 @@ async fn classify_among(
             loaded
                 .into_iter()
                 .map(|(_, m)| m)
-                .filter(|m| !m.is_invalidated_at(ingest_now))
+                .filter(|m| !m.is_invalidated_at(ingest_now) && m.type_ != MemoryType::Handoff)
                 .collect()
         })
         .unwrap_or_default();

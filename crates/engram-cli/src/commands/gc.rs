@@ -215,6 +215,12 @@ mod tests {
             updated_at: chrono::Utc::now(),
             accessed_at: chrono::Utc::now(),
             expires_at: None,
+            handoff: None,
+            predecessors: vec![],
+            successors: vec![],
+            loaded_by_sessions: vec![],
+            closed_at: None,
+            closed_reason: None,
         }
     }
 

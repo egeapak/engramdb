@@ -55,6 +55,14 @@ fn full_memory(id: &str) -> Memory {
     m.links = vec![confirmed, proposed, far];
     m.verified_at = Some(now);
     m.expires_at = Some(now + chrono::Duration::days(3));
+    let mut meta = engram_types::HandoffMeta::new("fuzzy-sleeping-peach", "agent");
+    meta.branch = Some("main".into());
+    m.handoff = Some(meta);
+    m.predecessors = vec!["pred-1".into()];
+    m.successors = vec!["succ-1".into(), "succ-2".into()];
+    m.loaded_by_sessions = vec!["s-2".into()];
+    m.closed_at = Some(now);
+    m.closed_reason = Some("finished".into());
     m
 }
 
@@ -64,6 +72,8 @@ fn normalized(mut m: Memory) -> Value {
     m.links.sort_by_key(crate::oplog::convert::link_key);
     m.supersedes.sort();
     m.source_sessions.sort();
+    m.successors.sort();
+    m.loaded_by_sessions.sort();
     m.challenges.sort_by_key(challenge_id);
     serde_json::to_value(m).unwrap()
 }
@@ -370,6 +380,10 @@ async fn each_store_write_produces_its_ops() {
         "link_put",
         "link_propose",
         "link_put",
+        // supersedes ×2, source_sessions, successors ×2, loaded_by_sessions
+        "elem_add",
+        "elem_add",
+        "elem_add",
         "elem_add",
         "elem_add",
         "elem_add",

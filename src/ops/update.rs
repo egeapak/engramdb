@@ -110,6 +110,16 @@ async fn update_memory_unrecorded(
         super::validate_summary(summary, summary_max_chars)?;
     }
 
+    // A handoff's type is fixed: no update makes a memory a handoff (only
+    // `handoff save` creates one) or turns a handoff into another type (its
+    // links and markers would then name a memory that is not a handoff).
+    if let Some(t) = params.type_ {
+        super::create::refuse_handoff_type(t)?;
+        if store.get(id).await?.type_ == crate::types::MemoryType::Handoff {
+            anyhow::bail!("a handoff's type cannot be changed");
+        }
+    }
+
     // Parse the decay strategy up front (it doesn't depend on the stored
     // memory) so invalid input fails before taking the write lock.
     let parsed_decay_strategy = match params.decay_strategy.as_deref() {

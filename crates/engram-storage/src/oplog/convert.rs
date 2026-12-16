@@ -55,7 +55,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The memory fields this binary writes, as `create`/`set` field names.
 /// Every top-level key of a memory's JSON form is either here or in
 /// [`engram_types::sync::STRUCTURED_FIELDS`] (pinned by a test).
-pub const KNOWN_FIELDS: [&str; 25] = [
+pub const KNOWN_FIELDS: [&str; 29] = [
     "type",
     "epistemic",
     "valid_while",
@@ -81,10 +81,23 @@ pub const KNOWN_FIELDS: [&str; 25] = [
     "updated_at",
     "accessed_at",
     "expires_at",
+    "handoff",
+    "predecessors",
+    "closed_at",
+    "closed_reason",
 ];
+
+/// Fields a memory's `create` sets once and nothing changes after: once the
+/// fold holds the memory, a `set` is never sent for one. A handoff's `handoff` and
+/// `predecessors` are fixed at save (no cycle can form, and no two devices
+/// can race on them); a file edited by hand, or a binary that dropped a key
+/// it did not know, cannot change them on every replica.
+pub const WRITE_ONCE_FIELDS: [&str; 2] = ["handoff", "predecessors"];
 
 const SET_SUPERSEDES: &str = "supersedes";
 const SET_SOURCE_SESSIONS: &str = "source_sessions";
+const SET_SUCCESSORS: &str = "successors";
+const SET_LOADED_BY_SESSIONS: &str = "loaded_by_sessions";
 
 /// The id of a challenge: hex SHA-256 over its timestamp, agent and
 /// evidence, each length-prefixed so no two different challenges share a
@@ -176,6 +189,9 @@ pub fn diff_ops(state: Option<&MemoryState>, post: &Memory) -> Result<Vec<OpBody
             for f in KNOWN_FIELDS {
                 let new = fields.get(f).unwrap_or(&Value::Null);
                 let old = st.fields.get(f).map(|l| &l.val).unwrap_or(&Value::Null);
+                if WRITE_ONCE_FIELDS.contains(&f) {
+                    continue;
+                }
                 if new != old {
                     out.push(OpBody::Set {
                         mem: mem.clone(),
@@ -254,6 +270,8 @@ pub fn diff_ops(state: Option<&MemoryState>, post: &Memory) -> Result<Vec<OpBody
     for (set, elems) in [
         (SET_SUPERSEDES, &post.supersedes),
         (SET_SOURCE_SESSIONS, &post.source_sessions),
+        (SET_SUCCESSORS, &post.successors),
+        (SET_LOADED_BY_SESSIONS, &post.loaded_by_sessions),
     ] {
         let want: BTreeSet<&str> = elems.iter().map(String::as_str).collect();
         let have = state.and_then(|s| s.sets.get(set));
@@ -349,7 +367,12 @@ pub fn memory_from_state(id: &str, st: &MemoryState) -> Result<Memory> {
         .map(|(key, attrs)| link_value(key, attrs))
         .collect();
     obj.insert("links".into(), Value::Array(links));
-    for set in [SET_SUPERSEDES, SET_SOURCE_SESSIONS] {
+    for set in [
+        SET_SUPERSEDES,
+        SET_SOURCE_SESSIONS,
+        SET_SUCCESSORS,
+        SET_LOADED_BY_SESSIONS,
+    ] {
         let elems = st
             .set_elems(set)
             .into_iter()
@@ -631,7 +654,8 @@ pub fn suppressed(state: &super::StoreState) -> Vec<(String, String)> {
 
 /// Apply the edit `base → new` onto `onto`: every known field that differs
 /// between `base` and `new` takes `new`'s value, and the element sets
-/// (links by key, `supersedes`, `source_sessions`, challenges by id) gain
+/// (links by key, `supersedes`, `source_sessions`, `successors`,
+/// `loaded_by_sessions`, challenges by id) gain
 /// what `new` added and lose what it removed. Everything else stays as
 /// `onto` has it. With no `base`, the whole of `new` is the edit.
 ///
@@ -670,6 +694,15 @@ pub fn rebase_edit(base: Option<&Memory>, new: &Memory, onto: &Memory) -> Result
         &base.source_sessions,
         &new.source_sessions,
         &onto.source_sessions,
+        |s| s.clone(),
+    );
+    out.successors = merge_elems(&base.successors, &new.successors, &onto.successors, |s| {
+        s.clone()
+    });
+    out.loaded_by_sessions = merge_elems(
+        &base.loaded_by_sessions,
+        &new.loaded_by_sessions,
+        &onto.loaded_by_sessions,
         |s| s.clone(),
     );
     out.challenges = merge_elems(&base.challenges, &new.challenges, &onto.challenges, |c| {
