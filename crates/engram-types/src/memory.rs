@@ -829,12 +829,12 @@ impl MemoryUpdate {
 mod tests {
     #[test]
     fn an_unknown_type_round_trips_verbatim() {
-        let t = MemoryType::from_stored("handoff").unwrap();
+        let t = MemoryType::from_stored("ritual").unwrap();
         assert!(!t.is_known());
-        assert_eq!(t.as_str(), "handoff");
-        assert_eq!(MemoryType::from_stored("handoff"), Some(t), "interned once");
+        assert_eq!(t.as_str(), "ritual");
+        assert_eq!(MemoryType::from_stored("ritual"), Some(t), "interned once");
         let json = serde_json::to_string(&t).unwrap();
-        assert_eq!(json, "\"handoff\"");
+        assert_eq!(json, "\"ritual\"");
         assert_eq!(serde_json::from_str::<MemoryType>(&json).unwrap(), t);
         let decay = t.default_decay().unwrap();
         assert_eq!(decay.strategy, Decay::none().strategy);
@@ -855,7 +855,7 @@ mod tests {
                 format!("\"{}\"", t.as_str())
             );
         }
-        assert_eq!(MemoryType::known("handoff"), None);
+        assert_eq!(MemoryType::known("ritual"), None);
         assert!(
             UnknownType::intern("decision").is_none(),
             "a known name is not Other"
