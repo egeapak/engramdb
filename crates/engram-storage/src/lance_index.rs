@@ -3735,7 +3735,11 @@ pub(crate) fn project_columns(names: Vec<String>) -> Select {
 fn parse_memory_type(s: &str) -> Result<MemoryType> {
     // Tolerant: a newer binary's type reads as `MemoryType::Other`, or every
     // list and filter on a store holding one would fail.
-    MemoryType::from_stored(s).ok_or_else(|| anyhow::anyhow!("Unknown memory type: {}", s))
+    // A name that cannot be interned degrades to a placeholder rather than
+    // failing every list and query of the store (the row is derived and
+    // never written back).
+    Ok(MemoryType::from_stored(s)
+        .unwrap_or(MemoryType::Other(engram_types::UnknownType::UNREADABLE)))
 }
 
 fn parse_status(s: &str) -> Result<Status> {

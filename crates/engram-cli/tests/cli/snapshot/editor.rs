@@ -412,3 +412,21 @@ fn update_editor_with_tags_continues_to_update() {
     );
     insta::assert_snapshot!("update_editor_with_tags__get", f.run(&["get", &id]));
 }
+
+/// The file parser keeps a type it does not know (a newer binary's memory),
+/// so a typo in the type would parse. A hand edit is user input: `update -e`
+/// refuses a new unknown type and puts the file back as it was.
+#[test]
+fn update_editor_refuses_an_unknown_type() {
+    let f = Fixture::new();
+    f.init();
+    let id = add_one(&f);
+    let editor = substituting_editor(&f, "typo-type.sh", "^type: convention$", "type: conventoin");
+    let out = f.run_with_editor(&["update", &id, "-e"], &editor_arg(&editor));
+    assert!(out.contains("Invalid memory type: conventoin"), "{out}");
+    let get = f.run(&["get", &id]);
+    assert!(
+        get.contains("convention") && !get.contains("conventoin"),
+        "{get}"
+    );
+}

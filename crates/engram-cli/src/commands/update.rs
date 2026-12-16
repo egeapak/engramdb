@@ -116,7 +116,33 @@ pub async fn run_update(
 
         formatter.print_success(&format!("Edited memory {} with {}", params.id, editor_cmd));
 
-        let file_changed = tokio::fs::read(&memory_file_path).await.ok() != before;
+        let after = tokio::fs::read(&memory_file_path).await.ok();
+        let file_changed = after != before;
+
+        // The file parser keeps a type it does not know (a newer binary's),
+        // so a typo such as `type = "hazrd"` would parse. A hand edit is user
+        // input: refuse a new unknown type and put the file back.
+        if file_changed {
+            let type_of = |bytes: &Option<Vec<u8>>| {
+                bytes
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .and_then(|t| engramdb::storage::memory_file::parse_memory_file(t).ok())
+                    .map(|m| m.type_)
+            };
+            if let Some(t) = type_of(&after) {
+                if !t.is_known() && type_of(&before) != Some(t) {
+                    if let Some(original) = &before {
+                        tokio::fs::write(&memory_file_path, original).await?;
+                    }
+                    anyhow::bail!(
+                        "Invalid memory type: {}. Valid types: decision, convention, hazard, \
+                         context, intent, relationship, debug, preference. The edit was not kept.",
+                        t.as_str()
+                    );
+                }
+            }
+        }
 
         // Return early only when there is genuinely nothing left to do: no
         // other field was given AND the editor left the file byte-identical.

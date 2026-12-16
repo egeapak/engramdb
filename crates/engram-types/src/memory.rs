@@ -63,7 +63,14 @@ impl UnknownType {
     /// The longest name accepted.
     pub const MAX_LEN: usize = 32;
     /// The most distinct names one process interns.
-    pub const MAX_NAMES: usize = 64;
+    pub const MAX_NAMES: usize = 256;
+
+    /// The name the index row decoder gives a row whose type cannot be
+    /// interned (past [`Self::MAX_NAMES`], or not a type name). Index rows
+    /// are derived and never written back to a file, so this keeps one odd
+    /// row from failing every read of its store. Files and the op log never
+    /// use it: they keep failing the parse for such a name.
+    pub const UNREADABLE: UnknownType = UnknownType("unreadable-type");
 
     /// Intern `name`, or `None` when it does not look like a type name, is
     /// a known type, or the process already holds [`Self::MAX_NAMES`].

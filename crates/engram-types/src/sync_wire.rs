@@ -42,16 +42,21 @@ pub const SNAPSHOT_REQUIRED: &str = "snapshot_required";
 /// [`HelloReply::features`]; a peer built before it names nothing.
 pub const FEATURE_UNKNOWN_TYPES: &str = "unknown-memory-types";
 
-/// The features this binary has, which it requires of its peer too.
+/// The features this binary has, announced in every hello.
 pub const FEATURES: &[&str] = &[FEATURE_UNKNOWN_TYPES];
+
+/// The features this binary requires of its peer. Kept apart from
+/// [`FEATURES`], so a later feature can be announced without making every
+/// peer built before it refuse to sync.
+pub const REQUIRED_FEATURES: &[&str] = &[FEATURE_UNKNOWN_TYPES];
 
 /// The error code of a hello refused because one side lacks a required
 /// feature (HTTP 409): the older side must be upgraded.
 pub const UPGRADE_REQUIRED: &str = "upgrade_required";
 
-/// The [`FEATURES`] a peer that announced `features` lacks.
+/// The [`REQUIRED_FEATURES`] a peer that announced `features` lacks.
 pub fn missing_features(features: &[String]) -> Vec<&'static str> {
-    FEATURES
+    REQUIRED_FEATURES
         .iter()
         .copied()
         .filter(|f| !features.iter().any(|g| g == f))
@@ -208,7 +213,10 @@ pub fn store_path(store: &StoreKey) -> String {
 mod tests {
     #[test]
     fn a_peer_without_features_lacks_every_required_one() {
-        assert_eq!(super::missing_features(&[]), super::FEATURES.to_vec());
+        assert_eq!(
+            super::missing_features(&[]),
+            super::REQUIRED_FEATURES.to_vec()
+        );
         assert!(super::missing_features(&super::own_features()).is_empty());
         // A hello from before features existed parses, with none.
         let old: super::Hello = serde_json::from_str(r#"{"device":null}"#).unwrap();

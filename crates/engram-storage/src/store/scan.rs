@@ -49,8 +49,9 @@ pub struct ScanReport {
     pub git_skipped: Vec<String>,
     /// Memories whose file was removed and a `delete` sent.
     pub deleted: Vec<String>,
-    /// Live memories of the op log with no file that this binary cannot
-    /// materialize (a newer binary's memory): kept, never a delete.
+    /// Live memories of the op log that this binary cannot materialize (a
+    /// newer binary's memory): no op is sent for them, neither a delete for
+    /// a missing file nor an edit from a stale one.
     pub unmaterializable: Vec<String>,
     /// Files that did not parse: nothing was produced for them.
     pub unparseable: Vec<UnparseableMemoryFile>,
@@ -184,6 +185,25 @@ impl MemoryStore {
                 changed.push(id.clone());
             }
         }
+        // A live memory the fold cannot materialize (a newer binary's field
+        // or value) still has this binary's older file: diffing that file
+        // against the fold would send ops that undo the newer change on
+        // every device. Leave it alone, like the delete below.
+        let mut unreadable: HashSet<String> = HashSet::new();
+        if !changed.is_empty() {
+            unreadable = sync.with_fold(|cache| {
+                Ok(changed
+                    .iter()
+                    .filter(|id| {
+                        cache.state().memories.get(*id).is_some_and(|m| m.exists())
+                            && !cache.state().deleted.contains_key(*id)
+                            && crate::oplog::convert::materialize(cache.state(), id).is_err()
+                    })
+                    .cloned()
+                    .collect())
+            })?;
+            changed.retain(|id| !unreadable.contains(id));
+        }
         changed.sort();
         let mut removed: Vec<String> = Vec::new();
         for id in fold.live.keys() {
@@ -200,23 +220,24 @@ impl MemoryStore {
         // not because someone removed it. Never a delete: that would erase
         // the memory on every device (deletes are final).
         if !removed.is_empty() {
-            let unreadable: HashSet<String> = sync.with_fold(|cache| {
+            let gone: HashSet<String> = sync.with_fold(|cache| {
                 Ok(removed
                     .iter()
                     .filter(|id| crate::oplog::convert::materialize(cache.state(), id).is_err())
                     .cloned()
                     .collect())
             })?;
-            for id in &unreadable {
-                tracing::warn!(
-                    "memory {id} is live in the op log but this binary cannot read it \
-                     (written by a newer engramdb?); kept, not deleted"
-                );
-            }
-            removed.retain(|id| !unreadable.contains(id));
-            report.unmaterializable = unreadable.into_iter().collect();
-            report.unmaterializable.sort();
+            removed.retain(|id| !gone.contains(id));
+            unreadable.extend(gone);
         }
+        for id in &unreadable {
+            tracing::warn!(
+                "memory {id} is live in the op log but this binary cannot read it \
+                 (written by a newer engramdb?); its file is left as it is, no op is sent"
+            );
+        }
+        report.unmaterializable = unreadable.into_iter().collect();
+        report.unmaterializable.sort();
         removed.sort();
 
         // 3. The git rule, for committed shared files of a project store.

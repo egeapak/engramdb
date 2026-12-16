@@ -626,3 +626,26 @@ async fn a_store_with_an_unknown_type_still_lists() {
     let after = f.scan().await;
     assert!(after.deleted.is_empty(), "{after:?}");
 }
+
+/// The file of a memory the fold cannot materialize is this binary's older
+/// copy. A full scan must not diff it against the fold, or it would send
+/// ops that undo the newer binary's change on every device.
+#[tokio::test]
+async fn a_stale_file_of_an_unreadable_memory_sends_no_ops() {
+    let f = fixture().await;
+    let m = memory("changed by a newer binary");
+    f.store.create(&m).await.unwrap();
+    f.sync
+        .log()
+        .append_local(vec![OpBody::Set {
+            mem: m.id.clone(),
+            field: "type".into(),
+            val: serde_json::json!("Not A Type!"),
+        }])
+        .unwrap();
+    let before = f.ops().len();
+    let report = f.store.scan_external_full().await.unwrap();
+    assert!(report.replicated.is_empty(), "{report:?}");
+    assert_eq!(report.unmaterializable, vec![m.id.clone()]);
+    assert_eq!(f.ops().len(), before);
+}
