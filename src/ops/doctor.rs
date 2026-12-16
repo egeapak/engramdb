@@ -3657,6 +3657,39 @@ mod tests {
     /// block must neither reset the hidden fields nor let any write rewrite
     /// the file, and doctor must say why the memory vanished.
     #[tokio::test]
+    async fn the_handoff_links_check_reports_and_suggests_a_fix() {
+        let temp_dir = TempDir::new().unwrap();
+        let store = MemoryStore::init(temp_dir.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        assert!(check_handoff_markers(&store).await.is_none(), "no handoffs");
+        let handoff = |pred: Option<&str>| {
+            let mut m = Memory::new(
+                crate::types::MemoryType::Handoff,
+                "h",
+                "body",
+                crate::types::Provenance::human(),
+            );
+            m.handoff = Some(crate::types::HandoffMeta::new(
+                "h",
+                crate::types::HandoffMeta::ORIGIN_AGENT,
+            ));
+            m.predecessors = pred.into_iter().map(str::to_string).collect();
+            m
+        };
+        let a = handoff(None);
+        store.create(&a).await.unwrap();
+        let clean = check_handoff_markers(&store).await.unwrap();
+        assert_eq!(clean.status, None, "{clean:?}");
+        // A successor whose marker was never written.
+        store.create(&handoff(Some(&a.id))).await.unwrap();
+        let warn = check_handoff_markers(&store).await.unwrap();
+        assert_eq!(warn.status, Some(CheckStatus::Warn), "{warn:?}");
+        assert!(warn.message.contains("1 missing"), "{warn:?}");
+        assert!(warn.suggestion.is_some());
+    }
+
+    #[tokio::test]
     async fn test_doctor_names_a_conflicted_hidden_block_and_nothing_is_reset() {
         let temp_dir = TempDir::new().unwrap();
         let store = MemoryStore::init(temp_dir.path(), &InMemoryRegistry::new())

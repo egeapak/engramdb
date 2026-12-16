@@ -177,10 +177,21 @@ async fn update_memory_unrecorded(
         // A handoff shares its visibility with the handoffs it continues and
         // that continue it (both files name the other), so a chained one
         // keeps the visibility it was saved with.
-        if current.type_ == crate::types::MemoryType::Handoff
+        let chained = if current.type_ == crate::types::MemoryType::Handoff
             && visibility != current.visibility
-            && !(current.predecessors.is_empty() && current.successors.is_empty())
         {
+            let others: Vec<&String> = current
+                .predecessors
+                .iter()
+                .chain(&current.successors)
+                .collect();
+            // Only live ones: gc removes old predecessors, and a chain whose
+            // other ends are all gone names nothing any more.
+            !store.batch_exists(&others).await?.is_empty()
+        } else {
+            false
+        };
+        if chained {
             return Err(super::links::LinkRefused(format!(
                 "refusing to make handoff {} {}: it is chained to other handoffs, \
                  which keep the visibility they were saved with",

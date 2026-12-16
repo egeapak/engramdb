@@ -543,7 +543,10 @@ fn collect_fix_actions(result: &EnvironmentDoctorResult) -> Vec<FixAction> {
             "Embedding model cache" if warn => push(FixAction::DownloadEmbedding),
             "Registered projects" if warn => push(FixAction::PruneProjects),
             "Project identity" if warn => push(FixAction::RepairProjectId),
-            "Handoff links" if warn => push(FixAction::RepairHandoffMarkers),
+            // A check that could not run carries no suggestion: no fix.
+            "Handoff links" if warn && check.suggestion.is_some() => {
+                push(FixAction::RepairHandoffMarkers)
+            }
             _ => {}
         }
     }
@@ -1047,9 +1050,12 @@ mod tests {
 
     #[test]
     fn collect_fix_actions_maps_handoff_links() {
-        let result = result_with(vec![check("Handoff links", true, Some(CheckStatus::Warn))]);
+        let mut warn = check("Handoff links", true, Some(CheckStatus::Warn));
+        // A check that could not run has no suggestion and offers no fix.
+        assert!(collect_fix_actions(&result_with(vec![warn.clone()])).is_empty());
+        warn.suggestion = Some("run doctor --fix".into());
         assert_eq!(
-            collect_fix_actions(&result),
+            collect_fix_actions(&result_with(vec![warn])),
             vec![FixAction::RepairHandoffMarkers]
         );
     }

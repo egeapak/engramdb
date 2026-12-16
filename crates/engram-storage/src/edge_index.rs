@@ -189,7 +189,7 @@ pub fn edges_of(memory: &Memory) -> Vec<EdgeRow> {
         {
             continue;
         }
-        if link.kind == LinkKind::Continues && link.store.is_none() {
+        if link.kind == LinkKind::Continues {
             continue;
         }
         push(row_from_link(memory, link, now_invalid), &mut rows);

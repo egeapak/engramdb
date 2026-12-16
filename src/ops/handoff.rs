@@ -131,13 +131,24 @@ impl MarkerHealth {
 /// is never judged: its markers are neither missing nor stale until it reads.
 pub async fn marker_health(store: &MemoryStore) -> Result<MarkerHealth> {
     let rows = store.list_filterable().await?;
-    let live: HashSet<String> = store.list_ids().await?.into_iter().collect();
     let ids: Vec<&str> = rows
         .iter()
         .filter(|r| r.type_ == MemoryType::Handoff)
         .map(|r| r.id.as_str())
         .collect();
     let handoffs: HashMap<String, Memory> = store.get_batch(&ids).await?.into_iter().collect();
+    // Which successors exist, read AFTER the files: a marker is written in
+    // the same lock as its successor's create (create first), so a marker
+    // these files show names a successor that this later read finds. Read
+    // before, a save in between made a valid marker look stale.
+    let named: Vec<&str> = handoffs
+        .values()
+        .flat_map(|h| h.successors.iter().map(String::as_str))
+        .collect();
+    let live: HashSet<String> = store.batch_exists(&named).await?;
+    let types: HashMap<&str, MemoryType> = rows.iter().map(|r| (r.id.as_str(), r.type_)).collect();
+    let mut missing = BTreeSet::new();
+    let mut stale = BTreeSet::new();
     let mut health = MarkerHealth {
         handoffs: ids.len(),
         ..Default::default()
@@ -146,7 +157,7 @@ pub async fn marker_health(store: &MemoryStore) -> Result<MarkerHealth> {
         for p in &h.predecessors {
             if let Some(pred) = handoffs.get(p) {
                 if !pred.successors.contains(&h.id) {
-                    health.missing.push(MarkerProblem {
+                    missing.insert(MarkerProblem {
                         predecessor: p.clone(),
                         successor: h.id.clone(),
                     });
@@ -159,21 +170,23 @@ pub async fn marker_health(store: &MemoryStore) -> Result<MarkerHealth> {
             } else if let Some(succ) = handoffs.get(s) {
                 !succ.predecessors.contains(&h.id)
             } else {
-                // Live but unread: an unparseable file, or (in a hand-edited
-                // store) a memory that is not a handoff.
-                rows.iter()
-                    .any(|r| r.id == *s && r.type_ != MemoryType::Handoff)
+                // Live but unread: an unparseable file (never judged), or
+                // (in a hand-edited store) a memory that is not a handoff.
+                types
+                    .get(s.as_str())
+                    .is_some_and(|t| *t != MemoryType::Handoff)
             };
             if wrong {
-                health.stale.push(MarkerProblem {
+                stale.insert(MarkerProblem {
                     predecessor: h.id.clone(),
                     successor: s.clone(),
                 });
             }
         }
     }
-    health.missing.sort();
-    health.stale.sort();
+    // Sets: an id listed twice is one problem.
+    health.missing = missing.into_iter().collect();
+    health.stale = stale.into_iter().collect();
     Ok(health)
 }
 
@@ -199,7 +212,9 @@ pub async fn repair_markers(store: &MemoryStore) -> Result<MarkerHealth> {
     for (pred, (add, drop)) in changes {
         store
             .update_with(pred, |m| {
-                m.successors.retain(|s| !drop.contains(s.as_str()));
+                let mut seen = HashSet::new();
+                m.successors
+                    .retain(|s| !drop.contains(s.as_str()) && seen.insert(s.clone()));
                 for s in &add {
                     if !m.successors.iter().any(|x| x == s) {
                         m.successors.push((*s).to_string());
@@ -353,17 +368,19 @@ mod store_tests {
             })
             .await
             .unwrap();
-        // A predecessor that is gone is expected (gc), never reported.
+        // A predecessor that is gone is expected (gc), never reported. One
+        // listed twice is one problem.
         store.create(&handoff("f", &["gone"])).await.unwrap();
+        store.create(&handoff("g", &["a", "a"])).await.unwrap();
 
         let found = repair_markers(&store).await.unwrap();
-        assert_eq!(found.missing, vec![problem("a", "c")]);
+        assert_eq!(found.missing, vec![problem("a", "c"), problem("a", "g")]);
         assert_eq!(found.stale, vec![problem("a", "d"), problem("a", "e")]);
         let after = marker_health(&store).await.unwrap();
         assert!(after.is_clean(), "{after:?}");
         let mut succ = store.get(&id("a")).await.unwrap().successors;
         succ.sort();
-        assert_eq!(succ, vec![id("b"), id("c")]);
+        assert_eq!(succ, vec![id("b"), id("c"), id("g")]);
     }
 
     /// The chain is drawn as `continues` edges from both files, so the edge
@@ -445,6 +462,32 @@ mod store_tests {
         assert!(health.dangling.is_empty(), "{health:?}");
     }
 
+    /// The mirrored rows keep the edges table in step through a save and a
+    /// delete, and a shared handoff naming a personal predecessor is a leak
+    /// doctor reports.
+    #[tokio::test]
+    async fn the_chain_rows_stay_in_step_and_leaks_are_reported() {
+        let (_dir, store) = store().await;
+        store.create(&handoff("a", &[])).await.unwrap();
+        let mut b = handoff("b", &["a"]);
+        b.visibility = Visibility::Shared;
+        store
+            .create_with_updates(&b, &[id("a")], |m| {
+                m.successors.push(id("b"));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let health = crate::ops::links::edge_health(&store).await.unwrap();
+        assert_eq!(health.table_drift, 0, "{health:?}");
+        assert_eq!(health.personal_leaks.len(), 1, "{health:?}");
+        assert_eq!(health.personal_leaks[0].kind, LinkKind::Continues);
+        store.delete(&id("b")).await.unwrap();
+        let health = crate::ops::links::edge_health(&store).await.unwrap();
+        assert_eq!(health.table_drift, 0, "{health:?}");
+        assert_eq!(health.total, 0, "{health:?}");
+    }
+
     /// A chained handoff keeps its visibility: the other handoffs' files
     /// name it.
     #[tokio::test]
@@ -466,6 +509,13 @@ mod store_tests {
                 .unwrap_err();
             assert!(err.to_string().contains("chained"), "{err}");
         }
+        // Once every other end is gone, nothing names it any more.
+        store.delete(&id("a")).await.unwrap();
+        let mut params = crate::ops::update::tests::empty_update_params();
+        params.visibility = Some(Visibility::Shared);
+        crate::ops::update_memory(&store, &id("b"), params, None, Surface::Cli)
+            .await
+            .unwrap();
         store.create(&handoff("c", &[])).await.unwrap();
         let mut params = crate::ops::update::tests::empty_update_params();
         params.visibility = Some(Visibility::Shared);

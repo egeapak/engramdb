@@ -330,7 +330,7 @@ function warmStep(deadline) {
     const p = new Path2D();
     for (let j = 0; j < 60 && warmed < WARM_CALLS; j++, warmed++) {
       const i = warmed;
-      relationShape(placedSink(p, r, 1), KINDS[i % 6], statuses[(i >> 1) % 4], 24 + ((i * 37) % 160), 1, { end: i % 23 === 0 ? 'bar' : null, chevron: i % 7 === 0 });
+      relationShape(placedSink(p, r, 1), KINDS[i % KINDS.length], statuses[(i >> 1) % 4], 24 + ((i * 37) % 160), 1, { end: i % 23 === 0 ? 'bar' : null, chevron: i % 7 === 0 });
     }
   }
   if (warmed < WARM_CALLS) requestIdleCallback(warmStep, { timeout: 1000 });
