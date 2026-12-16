@@ -17,6 +17,7 @@ pub mod config;
 mod decay;
 pub mod env;
 mod epistemic;
+pub mod handoff;
 pub mod hex;
 mod link;
 mod memory;
@@ -30,7 +31,9 @@ mod title_strategy;
 
 // Re-export all public types
 pub use challenge::Challenge;
-pub use config::{embedding_provider_dimensions, EMBEDDINGS_OFF, EMBEDDING_PROVIDERS};
+pub use config::{
+    embedding_provider_dimensions, HandoffConfig, EMBEDDINGS_OFF, EMBEDDING_PROVIDERS,
+};
 pub use config::{
     ChallengePenalty, CliConfig, ContentConfig, DaemonConfig, EmbeddingBackend, EmbeddingsConfig,
     EngramConfig, EpistemicConfig, GlobalConfig, HarvestConfig, HooksConfig, LinksConfig,
@@ -43,6 +46,7 @@ pub use config::{
 pub use decay::{CompactDecay, Decay, DecayStrategy};
 pub use env::in_process_override;
 pub use epistemic::{Epistemic, Generality, Situation, Validity};
+pub use handoff::HandoffMeta;
 pub use link::{Link, LinkKind, LinkOrigin, LinkStatus};
 pub use memory::{
     default_decay, Memory, MemoryType, MemoryUpdate, Status, UnknownType, Visibility,

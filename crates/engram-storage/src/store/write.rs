@@ -82,7 +82,71 @@ impl MemoryStore {
             .await?
             .and_then(|v| v.into_iter().next());
         let memory = canonical.as_ref().unwrap_or(memory);
+        self.write_created_locked(memory, chunks).await
+    }
 
+    /// Create `memory` and change each memory in `ids` with `f`, under **one**
+    /// write lock and one op-log append, in which the `create` comes first.
+    ///
+    /// This is how a handoff is saved: the new handoff, then a successor
+    /// marker on each predecessor. Because the `create` op has the lower
+    /// HLC, a partial push or a `sync restore --until` cut can never show a
+    /// predecessor as continued while its successor is missing.
+    ///
+    /// Every id in `ids` is read and changed before anything is written: a
+    /// missing id or a failing `f` fails the whole call and writes nothing.
+    /// Returns the memories as written, the new one first.
+    pub async fn create_with_updates<F>(
+        &self,
+        memory: &Memory,
+        ids: &[String],
+        mut f: F,
+    ) -> Result<Vec<Memory>>
+    where
+        F: FnMut(&mut Memory) -> anyhow::Result<()>,
+    {
+        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+
+        let mut posts = vec![memory.clone()];
+        let mut old_visibility = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
+            let mut m = self.get(id).await?;
+            if m.id == memory.id {
+                return Err(StorageError::Validation(format!(
+                    "memory {id} cannot be created and updated in one write"
+                )));
+            }
+            old_visibility.push(m.visibility);
+            f(&mut m).map_err(|e| StorageError::Validation(format!("{:#}", e)))?;
+            m.mark_updated();
+            posts.push(m);
+        }
+        let posts = self.record_writes_locked(&posts).await?.unwrap_or(posts);
+        let mut posts = posts.into_iter();
+        let Some(created) = posts.next() else {
+            return Err(StorageError::Validation("nothing to create".into()));
+        };
+        self.write_created_locked(&created, None).await?;
+        let mut out = vec![created];
+        for (m, old) in posts.zip(old_visibility) {
+            let digest = self.write_updated_file_locked(&m.id, &m, old).await?;
+            self.sync_index_row_locked(&m, &digest).await?;
+            out.push(m);
+        }
+        Ok(out)
+    }
+
+    /// The file and index half of a create, after its ops were recorded.
+    /// Callers MUST hold the per-project write lock.
+    async fn write_created_locked(
+        &self,
+        memory: &Memory,
+        chunks: Option<(Vec<Vec<f32>>, Option<String>)>,
+    ) -> Result<String> {
         let memories_dir = self.get_memories_dir(&memory.visibility)?;
         async_fs::create_dir_all(&memories_dir).await?;
 
@@ -772,6 +836,24 @@ impl MemoryStore {
     where
         F: FnMut(&Memory) -> bool,
     {
+        self.delete_batch_if_with_successors(ids, |m, _| predicate(m))
+            .await
+    }
+
+    /// [`Self::delete_batch_if`] whose predicate also sees, read under the
+    /// same lock, the memories that each candidate's `successors` name and
+    /// which ids those name in turn still exist ([`SuccessorView`]). gc
+    /// judges a handoff by its successors (an open successor keeps it), and
+    /// a successor saved or closed since planning must change that verdict.
+    /// A memory with no successors costs no extra read.
+    pub async fn delete_batch_if_with_successors<F>(
+        &self,
+        ids: &[String],
+        mut predicate: F,
+    ) -> Result<(Vec<String>, Vec<String>)>
+    where
+        F: FnMut(&Memory, &SuccessorView) -> bool,
+    {
         if ids.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -781,6 +863,7 @@ impl MemoryStore {
         let current: HashMap<String, Memory> =
             self.get_batch(&id_refs).await?.into_iter().collect();
 
+        let view = self.successor_view(current.values()).await?;
         let mut to_delete: Vec<String> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
         for id in ids {
@@ -788,7 +871,7 @@ impl MemoryStore {
                 // A memory whose file vanished (stale index entry) is a skip,
                 // matching `delete_if`'s NotFound handling.
                 None => skipped.push(id.clone()),
-                Some(memory) if predicate(memory) => to_delete.push(id.clone()),
+                Some(memory) if predicate(memory, &view) => to_delete.push(id.clone()),
                 Some(_) => skipped.push(id.clone()),
             }
         }
@@ -796,6 +879,12 @@ impl MemoryStore {
             return Ok((Vec::new(), skipped));
         }
 
+        let handoffs: Vec<Memory> = to_delete
+            .iter()
+            .filter_map(|id| current.get(id))
+            .filter(|m| !m.predecessors.is_empty())
+            .cloned()
+            .collect();
         self.record_deletes_locked(&to_delete).await?;
 
         // Files first: the index row is the recovery hint if we crash midway
@@ -817,6 +906,7 @@ impl MemoryStore {
 
         // One refresh for the whole sweep instead of one per deletion.
         self.update_manifest_stats().await?;
+        self.drop_successor_markers_locked(&handoffs).await;
 
         Ok((to_delete, skipped))
     }
@@ -826,6 +916,13 @@ impl MemoryStore {
     /// not (re-)acquire the lock (`flock(2)` on a second fd in the same
     /// process would deadlock).
     async fn delete_locked(&self, full_id: &str) -> Result<()> {
+        // A handoff's predecessors name it as a successor: read it first so
+        // the markers can be taken out after the delete. A file that does not
+        // parse names nothing this binary can see.
+        let handoff = match self.get(full_id).await {
+            Ok(m) if !m.predecessors.is_empty() => Some(m),
+            _ => None,
+        };
         self.record_deletes_locked(&[full_id.to_string()]).await?;
         // Try to delete file from shared. Only a NotFound falls through to
         // the personal dir — a real I/O error must propagate as-is, not be
@@ -845,8 +942,84 @@ impl MemoryStore {
 
         // Update manifest stats
         self.update_manifest_stats().await?;
+        if let Some(m) = handoff {
+            self.drop_successor_markers_locked(std::slice::from_ref(&m))
+                .await;
+        }
 
         Ok(())
+    }
+
+    /// The successors `memories` name, and which ids those name exist.
+    async fn successor_view<'a>(
+        &self,
+        memories: impl Iterator<Item = &'a Memory>,
+    ) -> Result<SuccessorView> {
+        let mut view = SuccessorView::default();
+        let first: std::collections::BTreeSet<&str> = memories
+            .flat_map(|m| m.successors.iter().map(String::as_str))
+            .collect();
+        if first.is_empty() {
+            return Ok(view);
+        }
+        let refs: Vec<&str> = first.into_iter().collect();
+        view.memories = self.get_batch(&refs).await?.into_iter().collect();
+        // Liveness comes from the files on disk, not from what parsed: a
+        // successor whose file does not parse is live and absent from
+        // `memories`, which the predicate must read as "cannot judge".
+        let mut ids: std::collections::BTreeSet<String> =
+            refs.iter().map(|s| s.to_string()).collect();
+        ids.extend(
+            view.memories
+                .values()
+                .flat_map(|m| m.successors.iter().cloned()),
+        );
+        let ids: Vec<String> = ids.into_iter().collect();
+        view.live = self.batch_exists(&ids).await?;
+        view.live.extend(view.memories.keys().cloned());
+        Ok(view)
+    }
+
+    /// After `deleted` handoffs are gone, take each one's id out of its
+    /// predecessors' `successors` sets (an `elem_del` in the op log), so a
+    /// predecessor whose only successor was deleted reads as open again.
+    /// Callers MUST hold the per-project write lock.
+    ///
+    /// Runs after the delete, so a crash in between leaves a marker that
+    /// names a gone handoff, never a missing marker for a live one; whether
+    /// a handoff is open is checked against live ids on read either way, and
+    /// `doctor --fix` removes the marker. A failure here is warned and does
+    /// not fail the delete, which already happened.
+    async fn drop_successor_markers_locked(&self, deleted: &[Memory]) {
+        let gone: std::collections::BTreeSet<&str> =
+            deleted.iter().map(|m| m.id.as_str()).collect();
+        let mut preds: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for m in deleted {
+            preds.extend(m.predecessors.iter().map(String::as_str));
+        }
+        for pred in preds {
+            if gone.contains(pred) {
+                continue;
+            }
+            let mut m = match self.get(pred).await {
+                Ok(m) => m,
+                Err(StorageError::NotFound(_)) => continue,
+                Err(e) => {
+                    tracing::warn!("handoff {pred}: successor marker not removed: {e}");
+                    continue;
+                }
+            };
+            let before = m.successors.len();
+            m.successors.retain(|s| !gone.contains(s.as_str()));
+            if m.successors.len() == before {
+                continue;
+            }
+            m.mark_updated();
+            let old = m.visibility;
+            if let Err(e) = self.write_updated_locked(pred, &m, old).await {
+                tracing::warn!("handoff {pred}: successor marker not removed: {e}");
+            }
+        }
     }
 }
 
@@ -860,4 +1033,15 @@ async fn find_listed(
         Some(l) => l.find(dir, id).await,
         None => find_memory_files(dir, id).await,
     }
+}
+
+/// What [`MemoryStore::delete_batch_if_with_successors`] reads for its
+/// predicate: the memories the candidates' `successors` name, and which of
+/// those and of their own successors still exist.
+#[derive(Debug, Default)]
+pub struct SuccessorView {
+    /// The successors of the candidates that still exist, by id.
+    pub memories: HashMap<String, Memory>,
+    /// Ids that exist among the successors and their successors.
+    pub live: std::collections::HashSet<String>,
 }

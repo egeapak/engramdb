@@ -590,18 +590,18 @@ async fn a_memory_this_binary_cannot_read_is_never_deleted() {
 #[tokio::test]
 async fn an_unknown_type_from_the_fold_round_trips() {
     let f = fixture().await;
-    let m = memory("a handoff, written by a newer binary");
+    let m = memory("a ritual, written by a newer binary");
     f.store.create(&m).await.unwrap();
     f.sync
         .log()
         .append_local(vec![OpBody::Set {
             mem: m.id.clone(),
             field: "type".into(),
-            val: serde_json::json!("handoff"),
+            val: serde_json::json!("ritual"),
         }])
         .unwrap();
     let folded = f.folded(&m.id);
-    assert_eq!(folded.type_.as_str(), "handoff");
+    assert_eq!(folded.type_.as_str(), "ritual");
     assert!(!folded.type_.is_known());
     let text = memory_file::write_memory_file(&folded).unwrap();
     let back = memory_file::parse_memory_file(&text).unwrap();
@@ -613,7 +613,7 @@ async fn an_unknown_type_from_the_fold_round_trips() {
 #[tokio::test]
 async fn a_store_with_an_unknown_type_still_lists() {
     let f = fixture().await;
-    let other = MemoryType::from_stored("handoff").unwrap();
+    let other = MemoryType::from_stored("ritual").unwrap();
     let mut m = memory("newer type");
     m.type_ = other;
     f.store.create(&m).await.unwrap();

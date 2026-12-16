@@ -46,6 +46,7 @@ pub mod scan;
 mod staleness;
 pub mod sync;
 mod write;
+pub use write::SuccessorView;
 
 /// How many memory-file reads may be in flight at once.
 ///
@@ -1331,6 +1332,8 @@ async fn collect_stems(dir: &Path, stems: &mut HashSet<String>) {
 
 #[cfg(test)]
 mod apply_tests;
+#[cfg(test)]
+mod handoff_tests;
 #[cfg(test)]
 mod scan_tests;
 #[cfg(test)]

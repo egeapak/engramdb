@@ -64,9 +64,13 @@ pub async fn compress_candidates(
             }
         })
         .filter(|e| e.criticality <= threshold)
+        // A handoff is a note for the next session with its own life cycle
+        // (open, continued, closed); compressing it would leave it open and
+        // invalidated, which nothing ever clears.
+        .filter(|e| e.type_ != MemoryType::Handoff)
         .map(|e| CompressCandidate {
             id: e.id.clone(),
-            type_: format!("{:?}", e.type_).to_lowercase(),
+            type_: e.type_.as_str().to_string(),
             summary: e.summary.clone(),
             criticality: e.criticality,
         })
@@ -165,6 +169,14 @@ pub async fn compress_apply(
         if !existing.contains(id.as_str()) {
             bail!("Source memory not found: {}", id);
         }
+    }
+    if let Some((id, _)) = store
+        .get_batch(&source_ids)
+        .await?
+        .into_iter()
+        .find(|(_, m)| m.type_ == MemoryType::Handoff)
+    {
+        bail!("{id} is a handoff: handoffs are closed with `handoff close`, not compressed");
     }
 
     let superseded_count = source_ids.len();
@@ -1636,6 +1648,7 @@ pub async fn consolidation_pass(
         .iter()
         .filter(|(id, m)| {
             m.epistemic == Epistemic::Observation
+                && m.type_ != MemoryType::Handoff
                 && m.status == Status::Active
                 && !m.is_invalidated_at(now)
                 && !already_derived.contains(id.as_str())
@@ -1803,6 +1816,9 @@ pub async fn consolidate_cluster_apply(
         );
     }
 
+    if let Some(h) = sources.iter().find(|m| m.type_ == MemoryType::Handoff) {
+        bail!("{} is a handoff: handoffs are never consolidated", h.id);
+    }
     let all_same_type = sources.windows(2).all(|w| w[0].type_ == w[1].type_);
     let common_type = if all_same_type {
         sources[0].type_

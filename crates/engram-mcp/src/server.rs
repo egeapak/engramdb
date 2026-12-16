@@ -2523,7 +2523,7 @@ impl EngramDbServer {
             .map(|e| {
                 let mut obj = serde_json::json!({
                     "id": e.id,
-                    "type": format!("{:?}", e.type_).to_lowercase(),
+                    "type": e.type_.as_str().to_string(),
                     // §5.4: epistemic is always present in MCP list output.
                     "epistemic": e.epistemic.as_str(),
                     "summary": e.summary,
@@ -3686,7 +3686,7 @@ impl ServerHandler for EngramDbServer {
                         .map(|e| {
                             serde_json::json!({
                                 "id": e.id,
-                                "type": format!("{:?}", e.type_).to_lowercase(),
+                                "type": e.type_.as_str().to_string(),
                                 "summary": e.summary,
                                 "tags": e.tags,
                                 "logical": e.logical,
@@ -3742,7 +3742,7 @@ impl ServerHandler for EngramDbServer {
                         .map(|sm| {
                             serde_json::json!({
                                 "id": sm.memory.id,
-                                "type": format!("{:?}", sm.memory.type_).to_lowercase(),
+                                "type": sm.memory.type_.as_str().to_string(),
                                 "summary": sm.memory.summary,
                                 "content": sm.memory.content,
                                 "score": sm.score,

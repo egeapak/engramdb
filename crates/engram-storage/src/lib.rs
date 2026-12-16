@@ -71,7 +71,7 @@ pub use registry::{
     InMemoryRegistry, Registry, RegistryBackend, RegistryEntry,
 };
 pub use store::{
-    CrossDirDuplicate, CrossDirWinner, MemoryStore, ReindexCounts, SchemaState,
+    CrossDirDuplicate, CrossDirWinner, MemoryStore, ReindexCounts, SchemaState, SuccessorView,
     UnparseableMemoryFile,
 };
 pub use store_target::{OpenMode, StoreSpec, StoreTarget};

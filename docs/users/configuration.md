@@ -128,6 +128,21 @@ duplicate_threshold = 0.92     # at or above, and NLI found no contradiction →
 similar_candidates = 5         # neighbours considered per memory (max 50)
 max_proposals_per_memory = 3   # unreviewed automatic proposals a memory may carry (max 32; 0 = off)
 
+[handoff]                      # handoff memories: notes one session leaves for the next
+visibility = "personal"        # or "shared" to commit them with the repository
+max_age_days = 30              # an open handoff older than this is not loaded at session start (0 = no limit)
+keep_closed_days = 90          # gc deletes a continued or closed handoff after this many days (0 = keep)
+max_loaded = 3                 # handoffs loaded at session start
+digest_chars = 800             # characters the session-start digest may take
+soft_max_lines = 300           # a longer handoff is warned
+max_lines = 800                # a longer handoff is refused
+nudge = true                   # the Stop hook asks for a handoff once per session…
+nudge_min_edits = 5            # …after this many file edits
+nudge_min_minutes = 30         # …or this many minutes
+auto_draft = true              # draft one from the transcript of a session that ended without one
+# sections, required and never_trim list the `##` sections (default: the 12 sections
+# of the handoff template, "What Was Worked On" required).
+
 [rerank]
 enabled = true
 model = "jina-turbo-q"  # the only reranker since 0.11; any other name falls back to it with a warning

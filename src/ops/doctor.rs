@@ -6287,6 +6287,7 @@ pub async fn doctor_epistemic(
 
         // §10.2 stale-observation (report-only, never flips).
         if memory.epistemic == Epistemic::Observation
+            && memory.type_ != crate::types::MemoryType::Handoff
             && review_days > 0
             && super::parsing::config_days(review_days).is_some_and(|d| now - anchor > d)
         {

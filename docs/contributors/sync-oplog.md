@@ -901,7 +901,7 @@ One op is one JSON line:
 | `set` | `field`, `val` |
 | `link_put`, `link_propose` | `key` (`to`, `kind`, optional `store`), `attrs` |
 | `link_del` | `key` |
-| `elem_add` | `set` (`supersedes` or `source_sessions`), `elem` |
+| `elem_add` | `set` (`supersedes`, `source_sessions`, or a handoff's `successors` or `loaded_by_sessions`), `elem` |
 | `elem_del` | `set`, `elem`, `tags`: the add op ids the writer had seen |
 | `challenge_add` | `cid`, `challenge` |
 | `challenge_clear` | `cids`: the challenge ids the writer had seen |
@@ -935,7 +935,17 @@ Forward compatibility:
 `OpBody::validate` checks an op made on this device before it is written:
 ids are 1 to 256 bytes with no control characters, and `create`/`set` never
 name a field that has its own ops (`links`, `supersedes`, `source_sessions`,
-`challenges`, `id`). Ops received from another replica are not checked.
+`successors`, `loaded_by_sessions`, `challenges`, `id`). Ops received from
+another replica are not checked.
+
+A handoff's `handoff` and `predecessors` fields are **write-once**
+(`convert::WRITE_ONCE_FIELDS`): they ride the memory's `create`, and once the
+fold holds the memory no `set` is ever sent for either. A save writes the new
+handoff and a `successors` marker on each predecessor in one locked write
+(`MemoryStore::create_with_updates`), the `create` first, so a partial push or
+a `restore --until` cut never shows a predecessor continued while its
+successor is missing. Deleting a handoff sends an `elem_del` of its id on each
+predecessor's `successors`.
 
 ## The fold
 
@@ -952,7 +962,7 @@ can stand in for the ops it folded. `StoreState::merge` joins two states.
 | Link presence | The latest of `link_put` and `link_del`. |
 | Link attributes | Last writer wins per attribute. Only attributes written after the latest delete count. |
 | `link_propose` | Counts only while the key has no put and no delete at all. The latest proposal wins. A rejected edge is never proposed again. |
-| `supersedes`, `source_sessions` | Observed-remove sets. A remove takes only the add tags it saw, so a concurrent add survives. Removed tags are kept, so a re-sent add stays removed. |
+| `supersedes`, `source_sessions`, `successors`, `loaded_by_sessions` | Observed-remove sets. A remove takes only the add tags it saw, so a concurrent add survives. Removed tags are kept, so a re-sent add stays removed. |
 | Challenges | Observed-remove by content id. A cleared id stays cleared; a new challenge has a new id. |
 | Unknown kinds, and ops with unknown keys | Kept verbatim by op id in `carried` (a known op is folded as well). Two different ops with one id keep the larger by `cmp_values`. |
 | JSON lines that are not ops | Kept verbatim in `raw`. |

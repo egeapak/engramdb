@@ -10,6 +10,7 @@
 //!
 //! All structs provide sensible defaults and can be loaded from TOML files.
 
+use crate::Visibility;
 use serde::{Deserialize, Serialize};
 
 pub use super::project_list_grouping::ProjectListGrouping;
@@ -1470,6 +1471,137 @@ pub struct EngramConfig {
     /// Automatic edge proposals (NLI contradictions, embedding neighbours)
     #[serde(default)]
     pub links: LinksConfig,
+
+    /// Handoff memories (`[handoff]`): their sections, when they stop
+    /// loading, when gc deletes them, and the save reminder.
+    #[serde(default)]
+    pub handoff: HandoffConfig,
+}
+
+/// Handoff memories (`[handoff]` section): notes one agent session writes
+/// for the next one. A project setting, since the sections and the save
+/// reminder are a matter of how a project works.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HandoffConfig {
+    /// The `##` sections of a handoff, in order. A change is config, not a
+    /// schema change: a handoff that lacks a section reads it as unknown.
+    pub sections: Vec<String>,
+    /// Sections a save must fill.
+    pub required: Vec<String>,
+    /// Sections never cut when a handoff must be shortened (the digest, a
+    /// save over the line limit).
+    pub never_trim: Vec<String>,
+    /// Lines a handoff should stay under; a longer save is warned.
+    pub soft_max_lines: usize,
+    /// Lines a handoff may never exceed; a longer save is refused.
+    pub max_lines: usize,
+    /// `personal` (default: kept on this machine and its synced devices) or
+    /// `shared` (committed with the repository).
+    pub visibility: Visibility,
+    /// An open handoff older than this many days is no longer loaded at
+    /// session start (it stays in `handoff list`). `0` turns the limit off.
+    pub max_age_days: u32,
+    /// gc deletes a continued or closed handoff this many days after it was
+    /// continued or closed, never one whose successor is still open. `0`
+    /// keeps them forever.
+    pub keep_closed_days: u32,
+    /// Most handoffs session start loads.
+    pub max_loaded: usize,
+    /// Characters the session-start digest may take.
+    pub digest_chars: usize,
+    /// The save reminder: file edits in a session before the Stop hook asks
+    /// for a handoff.
+    pub nudge_min_edits: u32,
+    /// The save reminder: minutes a session ran before the Stop hook asks.
+    pub nudge_min_minutes: u32,
+    /// The save reminder on or off.
+    pub nudge: bool,
+    /// Build a draft handoff from the transcript of a session that ended
+    /// without one.
+    pub auto_draft: bool,
+}
+
+impl Default for HandoffConfig {
+    fn default() -> Self {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        Self {
+            sections: s(&[
+                "What Was Worked On",
+                "Key Decisions",
+                "Lessons Learned",
+                "Open Task List",
+                "In Progress",
+                "Current State",
+                "Important Files",
+                "Pending Items",
+                "Restore Commands",
+                "Context & Snippets",
+                "User Preferences",
+                "Notes",
+            ]),
+            required: s(&["What Was Worked On"]),
+            never_trim: s(&["Lessons Learned", "Open Task List", "In Progress"]),
+            soft_max_lines: 300,
+            max_lines: 800,
+            visibility: Visibility::Personal,
+            max_age_days: 30,
+            keep_closed_days: 90,
+            max_loaded: 3,
+            digest_chars: 800,
+            nudge_min_edits: 5,
+            nudge_min_minutes: 30,
+            nudge: true,
+            auto_draft: true,
+        }
+    }
+}
+
+impl HandoffConfig {
+    /// Section names unique and non-empty, every required or never-trimmed
+    /// section one of them, sane limits.
+    pub fn validate(&self) -> Result<(), anyhow::Error> {
+        if self.sections.is_empty() {
+            anyhow::bail!("handoff.sections must name at least one section");
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for name in &self.sections {
+            let t = name.trim();
+            if t.is_empty() || t.contains('\n') || t != name {
+                anyhow::bail!("handoff.sections: {name:?} must be one line with no outer spaces");
+            }
+            if !seen.insert(t.to_lowercase()) {
+                anyhow::bail!("handoff.sections names {name:?} twice");
+            }
+        }
+        for (list, names) in [
+            ("handoff.required", &self.required),
+            ("handoff.never_trim", &self.never_trim),
+        ] {
+            for name in names {
+                if !seen.contains(&name.to_lowercase()) {
+                    anyhow::bail!("{list}: {name:?} is not one of handoff.sections");
+                }
+            }
+        }
+        if self.max_lines == 0 || self.soft_max_lines > self.max_lines {
+            anyhow::bail!(
+                "handoff.soft_max_lines ({}) must be at most handoff.max_lines ({}), which must be above 0",
+                self.soft_max_lines,
+                self.max_lines
+            );
+        }
+        if !(1..=20).contains(&self.max_loaded) {
+            anyhow::bail!("handoff.max_loaded ({}) must be in 1..=20", self.max_loaded);
+        }
+        if !(200..=4000).contains(&self.digest_chars) {
+            anyhow::bail!(
+                "handoff.digest_chars ({}) must be in 200..=4000",
+                self.digest_chars
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Automatic proposal of typed memory edges (`[links]` section).
@@ -2595,6 +2727,7 @@ impl EngramConfig {
         self.harvest.validate()?;
         self.index.validate()?;
         self.links.validate()?;
+        self.handoff.validate()?;
 
         if !(0.0..=1.0).contains(&self.retrieval.scoring.scope_multiplier_floor) {
             anyhow::bail!("scoring.scope_multiplier_floor must be in [0.0, 1.0]");

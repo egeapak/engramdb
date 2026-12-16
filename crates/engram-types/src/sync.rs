@@ -421,12 +421,26 @@ pub struct LinkKey {
     pub store: Option<String>,
 }
 
-/// The two observed-remove sets a memory has.
-pub const OR_SETS: [&str; 2] = ["supersedes", "source_sessions"];
+/// The observed-remove sets a memory has. `successors` and
+/// `loaded_by_sessions` belong to handoffs. An older binary folds an op on a
+/// set it does not know by name and never removes it.
+pub const OR_SETS: [&str; 4] = [
+    "supersedes",
+    "source_sessions",
+    "successors",
+    "loaded_by_sessions",
+];
 
 /// Fields that are carried by their own ops and so never by `create`/`set`.
-pub const STRUCTURED_FIELDS: [&str; 5] =
-    ["id", "links", "supersedes", "source_sessions", "challenges"];
+pub const STRUCTURED_FIELDS: [&str; 7] = [
+    "id",
+    "links",
+    "supersedes",
+    "source_sessions",
+    "successors",
+    "loaded_by_sessions",
+    "challenges",
+];
 
 /// What an op does. See §6.2 and §6.8 of the server plan for the merge rule
 /// of each kind; the fold is `engram_storage::oplog::StoreState`.

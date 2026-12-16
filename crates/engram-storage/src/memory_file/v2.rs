@@ -55,7 +55,8 @@ use super::helpers::{
 use super::{yaml, MemoryParser, MemoryWriter, CURRENT_FORMAT_VERSION};
 use crate::error::{Result, StorageError};
 use engram_types::{
-    Challenge, Decay, Epistemic, Link, Memory, MemoryType, Status, Validity, Visibility,
+    Challenge, Decay, Epistemic, HandoffMeta, Link, Memory, MemoryType, Status, Validity,
+    Visibility,
 };
 
 // ---------------------------------------------------------------------------
@@ -120,6 +121,20 @@ struct HiddenMeta {
     /// with them only grows at the end of the block.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     links: Vec<Link>,
+    /// Handoffs only (see `Memory::handoff`). After `links`, so a file that
+    /// is not a handoff is byte-identical to one written before they existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff: Option<HandoffMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    predecessors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    successors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    loaded_by_sessions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed_reason: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -260,7 +275,26 @@ pub(super) fn parse_v2(
         updated_at,
         accessed_at: hidden.accessed_at.unwrap_or(updated_at),
         expires_at: hidden.expires_at,
+        handoff: hidden.handoff,
+        // Ids and session ids from a hand-editable file: a path-hostile one
+        // is dropped, as `source_sessions` does.
+        predecessors: keep_ids(hidden.predecessors),
+        successors: keep_ids(hidden.successors),
+        loaded_by_sessions: hidden
+            .loaded_by_sessions
+            .into_iter()
+            .filter(|s| crate::transcripts::is_valid_session_id(s))
+            .collect(),
+        closed_at: hidden.closed_at,
+        closed_reason: hidden.closed_reason,
     })
+}
+
+/// The memory ids of a list read from a file, without a path-hostile one.
+fn keep_ids(ids: Vec<String>) -> Vec<String> {
+    ids.into_iter()
+        .filter(|id| super::validate_id_shape(id).is_ok())
+        .collect()
 }
 
 /// [`MinimalFrontmatter`] by reference, for the writer: the same fields under
@@ -311,6 +345,18 @@ struct HiddenMetaRef<'a> {
     challenges: &'a [Challenge],
     #[serde(skip_serializing_if = "<[Link]>::is_empty")]
     links: &'a [Link],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handoff: Option<&'a HandoffMeta>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    predecessors: &'a [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    successors: &'a [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    loaded_by_sessions: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closed_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closed_reason: Option<&'a str>,
 }
 
 /// Compile-time guard that keeps the borrowed writer structs in step with the
@@ -359,6 +405,12 @@ impl HiddenMeta {
             source_sessions,
             challenges,
             links,
+            handoff,
+            predecessors,
+            successors,
+            loaded_by_sessions,
+            closed_at,
+            closed_reason,
         } = self;
         HiddenMetaRef {
             visibility: *visibility,
@@ -375,6 +427,12 @@ impl HiddenMeta {
             source_sessions,
             challenges,
             links,
+            handoff: handoff.as_ref(),
+            predecessors,
+            successors,
+            loaded_by_sessions,
+            closed_at: *closed_at,
+            closed_reason: closed_reason.as_deref(),
         }
     }
 }
@@ -518,6 +576,12 @@ fn write_v2(memory: &Memory) -> Result<String> {
         source_sessions: &memory.source_sessions,
         challenges: &memory.challenges,
         links: &memory.links,
+        handoff: memory.handoff.as_ref(),
+        predecessors: &memory.predecessors,
+        successors: &memory.successors,
+        loaded_by_sessions: &memory.loaded_by_sessions,
+        closed_at: memory.closed_at,
+        closed_reason: memory.closed_reason.as_deref(),
     };
     out.push_str("\n<!-- engramdb\n");
     out.push_str(&yaml::to_string(&hidden)?);
@@ -817,6 +881,12 @@ mod visibility_tests {
                 engram_types::LinkKind::RelatedTo,
                 engram_types::LinkOrigin::Human,
             )],
+            handoff: Some(HandoffMeta::new("fuzzy-sleeping-peach", "agent")),
+            predecessors: vec!["older-handoff".to_string()],
+            successors: vec!["newer-handoff".to_string()],
+            loaded_by_sessions: vec!["sess-2".to_string()],
+            closed_at: Some(t),
+            closed_reason: Some("finished".to_string()),
         };
         for hidden in [full, HiddenMeta::default()] {
             assert_eq!(
