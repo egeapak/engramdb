@@ -846,3 +846,131 @@ pub(super) struct HarvestLedgerInput {
     )]
     pub(super) project: Option<String>,
 }
+
+/// One `learned` item of `handoff_save`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct HandoffLearnedInput {
+    #[schemars(
+        description = "The fact, in full. Saved as its own shared memory and linked from the handoff."
+    )]
+    pub(super) content: String,
+    #[schemars(description = "One-line summary. Default: the first line of content.")]
+    pub(super) summary: Option<String>,
+    #[serde(rename = "type")]
+    #[schemars(
+        description = "Memory type: hazard (default), decision, convention, pattern, preference, fact or the like. Not handoff."
+    )]
+    pub(super) type_: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct HandoffSaveInput {
+    #[schemars(
+        description = "The handoff in markdown, one `## ` section per part. Required: `## What Was Worked On`. Also used: Key Decisions, Lessons Learned, Open Task List (`- [x]` done, `- [ ]` open, `- [~]` started), In Progress, Important Files, Pending Items, Restore Commands, Context & Snippets, User Preferences, Notes. Leave out Current State: branch, HEAD and git status are recorded for you."
+    )]
+    pub(super) content: String,
+
+    #[schemars(description = "One-line title. Default: the first line of What Was Worked On.")]
+    pub(super) title: Option<String>,
+
+    #[schemars(
+        description = "Names or id prefixes of the handoffs this one continues: pass the handoff you loaded in this conversation. Omit (with no_predecessor) to continue this session's last handoff, else the handoffs it loaded; that needs a known session, and the save is refused without one."
+    )]
+    pub(super) predecessors: Option<Vec<String>>,
+
+    #[schemars(description = "True: this handoff continues no earlier one.")]
+    pub(super) no_predecessor: Option<bool>,
+
+    #[schemars(
+        description = "Hard-learned facts that should outlive the handoff (a hazard, a decision, a convention). Each becomes a shared memory linked from the handoff, so other sessions' queries find it."
+    )]
+    pub(super) learned: Option<Vec<HandoffLearnedInput>>,
+
+    #[schemars(description = "The task or feature this work belongs to.")]
+    pub(super) task: Option<String>,
+
+    #[schemars(description = "personal (default from [handoff] visibility) or shared.")]
+    pub(super) visibility: Option<String>,
+
+    #[schemars(
+        description = "The current git branch (`git branch --show-current`). Always pass it: a network server cannot see your checkout and records what you send; a local server reads git itself."
+    )]
+    pub(super) branch: Option<String>,
+
+    #[schemars(
+        description = "The current HEAD commit id (`git rev-parse HEAD`). Pass it like branch."
+    )]
+    pub(super) head: Option<String>,
+
+    #[schemars(
+        description = "The session saving this handoff. Set by EngramDB's hook when it is installed; leave it out."
+    )]
+    pub(super) session_id: Option<String>,
+
+    #[schemars(
+        description = "Target project: absolute path, 16-char project ID or project name. Handoffs belong to a project, not a group or the global store. Omit for current project."
+    )]
+    pub(super) project: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct HandoffLoadInput {
+    #[schemars(
+        description = "A handoff name or id prefix. Omit to load the open handoff of the current branch (several are listed so you can ask the user which), else the project's newest open one."
+    )]
+    pub(super) target: Option<String>,
+
+    #[schemars(
+        description = "The branch to load for (`git branch --show-current`). Default: the current branch, which a network server cannot see: pass it."
+    )]
+    pub(super) branch: Option<String>,
+
+    #[schemars(description = "True: consider open handoffs of every branch.")]
+    pub(super) all_branches: Option<bool>,
+
+    #[schemars(
+        description = "Also return the Pending Items and Lessons Learned of up to this many earlier handoffs in the chain. Default 0."
+    )]
+    pub(super) ancestry: Option<usize>,
+
+    #[schemars(
+        description = "The session loading the handoff. Set by EngramDB's hook when it is installed; leave it out."
+    )]
+    pub(super) session_id: Option<String>,
+
+    #[schemars(
+        description = "Target project: absolute path, 16-char project ID or project name. Omit for current project."
+    )]
+    pub(super) project: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct HandoffListInput {
+    #[schemars(description = "Only handoffs saved on this branch.")]
+    pub(super) branch: Option<String>,
+
+    #[schemars(description = "True: only open handoffs (not continued, not closed).")]
+    pub(super) open: Option<bool>,
+
+    #[schemars(
+        description = "Target project: absolute path, 16-char project ID or project name. Omit for current project."
+    )]
+    pub(super) project: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct HandoffCloseInput {
+    #[schemars(description = "The handoff's name or id prefix.")]
+    pub(super) target: String,
+
+    #[schemars(description = "finished (default), merged, superseded or abandoned.")]
+    pub(super) reason: Option<String>,
+
+    #[schemars(description = "True: also complete the handoff's task, as task_complete does.")]
+    pub(super) complete_task: Option<bool>,
+
+    #[schemars(
+        description = "Target project: absolute path, 16-char project ID or project name. Omit for current project."
+    )]
+    pub(super) project: Option<String>,
+}

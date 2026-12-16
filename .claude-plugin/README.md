@@ -42,7 +42,7 @@ engramdb --version
 
 A full MCP server (`engramdb serve`) starts automatically, providing these tools for memory and project management:
 
-`query`, `create`, `get`, `list`, `update`, `delete`, `challenge`, `review`, `resolve`, `verify`, `link`, `unlink`, `link_status`, `task_current`, `task_complete`, `stats`, `config`, `doctor`, `gc`, `reindex`, `compress_candidates`, `compress_apply`, `projects_list`, `projects_info`, `harvest_list`, `harvest_show`, `harvest_search`, `harvest_mark`, `harvest_ledger`
+`query`, `create`, `get`, `list`, `update`, `delete`, `challenge`, `review`, `resolve`, `verify`, `link`, `unlink`, `link_status`, `task_current`, `task_complete`, `stats`, `config`, `doctor`, `gc`, `reindex`, `compress_candidates`, `compress_apply`, `projects_list`, `projects_info`, `harvest_list`, `harvest_show`, `harvest_search`, `harvest_mark`, `harvest_ledger`, `handoff_save`, `handoff_load`, `handoff_list`, `handoff_close`
 
 ### Shared embedding daemon
 
@@ -101,6 +101,11 @@ project's `.engramdb/config.toml`, where `[daemon]` is ignored.
   your approval, and saves only what you accept. Covers the root of this
   project's hierarchy and everything registered under it by default — from a
   worktree, that includes the main checkout and its siblings.
+- **`/engram:handoff`** — save a handoff for the next session: reflect, then
+  write what was done, what is open and what is next, and save it with
+  `handoff_save`.
+- **`/engram:resume`** — load the open handoff of this branch with
+  `handoff_load`, report what changed since, and ask before continuing.
 - **`/engram:train`** — run local, offline LoRA fine-tuning over your indexed
   projects via `engramdb train` (requires the optional `engram-train` binary).
 

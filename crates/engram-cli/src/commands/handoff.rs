@@ -146,6 +146,7 @@ pub async fn run_handoff(
                 ancestry,
                 session_id: session_id(sid),
                 git_dir: Some(checkout.to_path_buf()),
+                no_git: false,
             };
             let result = handoff::load(&store, &config, &query, Surface::Cli).await?;
             formatter.print_handoff_loaded(&result);

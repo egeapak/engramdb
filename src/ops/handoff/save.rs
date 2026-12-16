@@ -61,6 +61,9 @@ pub struct SaveInput {
     pub visibility: Option<Visibility>,
     /// Embed in the background (MCP) instead of before returning (CLI).
     pub embed_async: bool,
+    /// Record this machine's sync device id. Off on the network server,
+    /// whose device is not the client's.
+    pub record_device: bool,
 }
 
 impl SaveInput {
@@ -77,6 +80,7 @@ impl SaveInput {
             git: None,
             visibility: None,
             embed_async: false,
+            record_device: true,
         }
     }
 }
@@ -168,7 +172,11 @@ pub async fn save(
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(str::to_string);
-    meta.device = device_id();
+    meta.device = if input.record_device {
+        device_id()
+    } else {
+        None
+    };
 
     let summary_max = engine
         .map(RetrievalEngine::summary_max_chars)

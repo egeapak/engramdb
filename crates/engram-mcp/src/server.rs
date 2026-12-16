@@ -1074,6 +1074,9 @@ enum ModelUse {
     All,
     /// The embedding model and the reranker only ([`ops::read_model_config`]).
     Read,
+    /// The embedding model only ([`ops::embed_model_config`]): a handoff
+    /// save with no learned memories.
+    Embed,
 }
 
 impl ModelUse {
@@ -1085,8 +1088,39 @@ impl ModelUse {
         match self {
             Self::All => std::borrow::Cow::Borrowed(config),
             Self::Read => std::borrow::Cow::Owned(ops::read_model_config(config)),
+            Self::Embed => std::borrow::Cow::Owned(ops::embed_model_config(config)),
         }
     }
+}
+
+/// Handoffs belong to a project: refuse a group or the global store (the
+/// default of `/mcp` with no `project`) with a message that names the fix.
+fn check_handoff_store(store: &engramdb::storage::MemoryStore) -> Result<(), String> {
+    if store.is_global() || store.is_group() {
+        return Err(handoff_store_refused());
+    }
+    Ok(())
+}
+
+fn handoff_store_refused() -> String {
+    error_response(
+        ErrorCode::ValidationError,
+        "handoffs belong to a project: name it with `project`",
+    )
+}
+
+/// An error from the handoff ops: it can quote names and headings read from
+/// files, so it is defanged like stored text.
+fn handoff_error(code: ErrorCode, e: &anyhow::Error) -> String {
+    error_response(code, &ops::harvest::defang_memory_text(&format!("{e:#}")))
+}
+
+/// A branch or commit a client sent: trimmed, empty as none, and at most
+/// 255 bytes on one line (it is stored and shown).
+fn clean_ref(value: Option<String>) -> Option<String> {
+    let v = value?;
+    let v = v.trim();
+    (!v.is_empty() && v.len() <= 255 && !v.chars().any(char::is_control)).then(|| v.to_string())
 }
 
 /// Resolve the session ID for a freshly-constructed server.
@@ -2040,6 +2074,224 @@ impl EngramDbServer {
             "task": result.task,
         }))
         .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        _scope.mark_success();
+        Ok(r)
+    }
+
+    #[tool(
+        name = "handoff_save",
+        description = "Save a handoff: a note for the next session on what was done, what is in progress, what is next and what was learned. Save one before you stop, before /clear or a compaction, when the user says wrap up, pause, stop for today or hand off, and when another session will continue the work. Write it yourself: only you know what mattered. Put hard-won facts that should outlive the handoff in `learned`; they become shared memories. Handoffs are personal by default and are left out of `query`."
+    )]
+    async fn memory_handoff_save(
+        &self,
+        Parameters(input): Parameters<HandoffSaveInput>,
+    ) -> Result<String, String> {
+        let _scope = self.scope("handoff_save", input.project.as_deref());
+        self.refuse_shared_handoff_store(input.project.as_deref())?;
+        self.check_cross_project_write(input.project.as_deref())
+            .await?;
+        // Learned memories run the usual create checks (NLI, titles); the
+        // handoff alone needs only its embedding.
+        let has_learned = input
+            .learned
+            .as_ref()
+            .is_some_and(|l| l.iter().any(|i| !i.content.trim().is_empty()));
+        let models = if has_learned {
+            ModelUse::All
+        } else {
+            ModelUse::Embed
+        };
+        let engine = self
+            .build_engine_with(input.project.as_deref(), models)
+            .await?;
+        let store = engine.store();
+        check_handoff_store(store)?;
+        let config = self.load_config_for(input.project.as_deref()).await?;
+        let invalid = |e: anyhow::Error| handoff_error(ErrorCode::ValidationError, &e);
+
+        let mut save = ops::handoff::SaveInput::new(input.content);
+        save.title = input.title;
+        let named: Vec<String> = input
+            .predecessors
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !p.trim().is_empty())
+            .collect();
+        save.predecessors = if input.no_predecessor.unwrap_or(false) {
+            if !named.is_empty() {
+                return Err(error_response(
+                    ErrorCode::ValidationError,
+                    "pass predecessors or no_predecessor, not both",
+                ));
+            }
+            ops::handoff::Predecessors::None
+        } else if named.is_empty() {
+            ops::handoff::Predecessors::Default
+        } else {
+            ops::handoff::Predecessors::Named(named)
+        };
+        save.session_id = self.handoff_session(input.session_id);
+        save.task = input.task;
+        // The server's device id names the server, not the client.
+        save.record_device = self.network.is_none();
+        save.visibility = input
+            .visibility
+            .as_deref()
+            .map(ops::parse_visibility)
+            .transpose()
+            .map_err(invalid)?;
+        for item in input.learned.unwrap_or_default() {
+            if item.content.trim().is_empty() {
+                continue;
+            }
+            let type_ = item
+                .type_
+                .as_deref()
+                .map(ops::parse_memory_type)
+                .transpose()
+                .map_err(invalid)?;
+            if type_ == Some(engramdb::types::MemoryType::Handoff) {
+                return Err(error_response(
+                    ErrorCode::ValidationError,
+                    "a learned memory cannot be a handoff",
+                ));
+            }
+            save.learned.push(ops::handoff::LearnedInput {
+                content: item.content,
+                summary: item.summary,
+                type_,
+            });
+        }
+        // The Current State. The network server cannot see the client's
+        // checkout: it records what the client sent. A local server reads
+        // the directory it serves (a worktree's own, not its main
+        // checkout's) or the named project's.
+        save.git = if self.network.is_some() {
+            Some(ops::handoff::git::GitState {
+                branch: clean_ref(input.branch),
+                head: clean_ref(input.head),
+                ..Default::default()
+            })
+        } else {
+            match self.handoff_checkout(input.project.as_deref()).await {
+                Some(dir) => Some(ops::handoff::git::probe(&dir).await),
+                None => None,
+            }
+        };
+        save.embed_async = true;
+
+        let result = ops::handoff::save(store, Some(&engine), &config, save, ops::Surface::Mcp)
+            .await
+            .map_err(invalid)?;
+        if let Some(net) = &self.network {
+            net.remember_store(&result.id, store).await;
+            for id in &result.learned {
+                net.remember_store(id, store).await;
+            }
+        }
+        let body = serde_json::to_value(&result)
+            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        let r = trusted_payload(body)?;
+        _scope.mark_success();
+        Ok(r)
+    }
+
+    #[tool(
+        name = "handoff_load",
+        description = "Load the handoff an earlier session left: at the start of a session that continues earlier work, when the user says resume, continue or pick up where we left off, and after /clear. With no target it loads the open handoff of the current branch; when several are open it lists them, so ask the user which and load that one by name. Read the drift report (what changed since the save), give the user a short briefing, and ask before you continue the work."
+    )]
+    async fn memory_handoff_load(
+        &self,
+        Parameters(input): Parameters<HandoffLoadInput>,
+    ) -> Result<String, String> {
+        let _scope = self.scope("handoff_load", input.project.as_deref());
+        self.refuse_shared_handoff_store(input.project.as_deref())?;
+        let store = self.open_store_for(input.project.as_deref()).await?;
+        check_handoff_store(&store)?;
+        let config = self.load_config_for(input.project.as_deref()).await?;
+        // Recording the load writes the handoff's file: where this session
+        // may not write, it loads without recording.
+        let may_record = self
+            .check_cross_project_write(input.project.as_deref())
+            .await
+            .is_ok();
+        let query = ops::handoff::LoadQuery {
+            target: input.target.filter(|t| !t.trim().is_empty()),
+            branch: clean_ref(input.branch),
+            all_branches: input.all_branches.unwrap_or(false),
+            ancestry: input.ancestry.unwrap_or(0).min(20),
+            session_id: if may_record {
+                self.handoff_session(input.session_id)
+            } else {
+                None
+            },
+            git_dir: self.handoff_checkout(input.project.as_deref()).await,
+            no_git: self.network.is_some(),
+        };
+        let result = ops::handoff::load(&store, &config, &query, ops::Surface::Mcp)
+            .await
+            .map_err(|e| handoff_error(ErrorCode::ValidationError, &e))?;
+        let body = serde_json::to_value(&result)
+            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        let r = trusted_payload(body)?;
+        _scope.mark_success();
+        Ok(r)
+    }
+
+    #[tool(
+        name = "handoff_list",
+        description = "List the project's handoffs, newest first: name, title, branch, status (open, continued or closed), open task count and predecessors. Use it to see what work is in flight before you load or close one."
+    )]
+    async fn memory_handoff_list(
+        &self,
+        Parameters(input): Parameters<HandoffListInput>,
+    ) -> Result<String, String> {
+        let _scope = self.scope("handoff_list", input.project.as_deref());
+        self.refuse_shared_handoff_store(input.project.as_deref())?;
+        let store = self.open_store_for(input.project.as_deref()).await?;
+        check_handoff_store(&store)?;
+        let filter = ops::handoff::ListFilter {
+            branch: clean_ref(input.branch),
+            open_only: input.open.unwrap_or(false),
+        };
+        let handoffs = ops::handoff::list(&store, &filter)
+            .await
+            .map_err(|e| handoff_error(ErrorCode::InternalError, &e))?;
+        let r = trusted_payload(serde_json::json!({
+            "total": handoffs.len(),
+            "handoffs": handoffs,
+        }))?;
+        _scope.mark_success();
+        Ok(r)
+    }
+
+    #[tool(
+        name = "handoff_close",
+        description = "Close a handoff whose work is finished, merged, superseded or abandoned, so it is no longer loaded or listed as open. Do not close one that a new handoff will continue: saving the new one marks it continued. Nothing is deleted; closed handoffs are removed later by gc."
+    )]
+    async fn memory_handoff_close(
+        &self,
+        Parameters(input): Parameters<HandoffCloseInput>,
+    ) -> Result<String, String> {
+        let _scope = self.scope("handoff_close", input.project.as_deref());
+        self.refuse_shared_handoff_store(input.project.as_deref())?;
+        self.check_cross_project_write(input.project.as_deref())
+            .await?;
+        let store = self.open_store_for(input.project.as_deref()).await?;
+        check_handoff_store(&store)?;
+        let config = self.load_config_for(input.project.as_deref()).await?;
+        let result = ops::handoff::close(
+            &store,
+            &config,
+            &input.target,
+            input.reason.as_deref().unwrap_or("finished"),
+            input.complete_task.unwrap_or(false),
+        )
+        .await
+        .map_err(|e| handoff_error(ErrorCode::ValidationError, &e))?;
+        let body = serde_json::to_value(&result)
+            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        let r = trusted_payload(body)?;
         _scope.mark_success();
         Ok(r)
     }
@@ -3620,14 +3872,18 @@ impl ServerHandler for EngramDbServer {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListResourcesResult, rmcp::ErrorData>> + Send + '_
     {
-        let mut result = ListResourcesResult::with_all_items(vec![Resource::new(
-            "memory://index",
-            "EngramDB Store Index",
-        )
-        .with_description(
-            "Lightweight index of all memories with summaries, scopes, tags, and scores.",
-        )
-        .with_mime_type("application/json")]);
+        let mut result = ListResourcesResult::with_all_items(vec![
+            Resource::new("memory://index", "EngramDB Store Index")
+                .with_description(
+                    "Lightweight index of all memories with summaries, scopes, tags, and scores.",
+                )
+                .with_mime_type("application/json"),
+            Resource::new("memory://handoff", "Open Handoffs")
+                .with_description(
+                    "The project's open handoffs (notes earlier sessions left for the next), newest first. Load one with handoff_load.",
+                )
+                .with_mime_type("application/json"),
+        ]);
         (result.ttl_ms, result.cache_scope) = cache_hints(&context, CacheScope::Public);
         std::future::ready(Ok(result))
     }
@@ -3705,6 +3961,34 @@ impl ServerHandler for EngramDbServer {
 
                     Ok(with_hints(ReadResourceResult::new(vec![
                         ResourceContents::text(json, "memory://index"),
+                    ])))
+                } else if uri == "memory://handoff" {
+                    let store = self
+                        .open_store()
+                        .await
+                        .map_err(|e| rmcp::ErrorData::internal_error(e, None))?;
+                    // A group or the global store holds no handoffs: an
+                    // empty list, not an error.
+                    let handoffs = if store.is_global() || store.is_group() {
+                        Vec::new()
+                    } else {
+                        let filter = ops::handoff::ListFilter {
+                            branch: None,
+                            open_only: true,
+                        };
+                        ops::handoff::list(&store, &filter)
+                            .await
+                            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?
+                    };
+                    // An array, like the other resources; every string is
+                    // defanged.
+                    let mut list = serde_json::to_value(&handoffs)
+                        .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+                    defang_json(&mut list);
+                    let json = serde_json::to_string(&list)
+                        .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+                    Ok(with_hints(ReadResourceResult::new(vec![
+                        ResourceContents::text(json, "memory://handoff"),
                     ])))
                 } else if let Some(path) = uri.strip_prefix("memory://context/") {
                     let engine = self
@@ -3790,6 +4074,13 @@ impl ServerHandler for EngramDbServer {
             Prompt::new(
                 "memory-session-end",
                 Some::<&str>("End-of-session prompt to review and persist learnings."),
+                None,
+            ),
+            Prompt::new(
+                "handoff",
+                Some::<&str>(
+                    "Write a handoff for the next session, with this project's sections, and save it.",
+                ),
                 None,
             ),
         ]);
@@ -3892,6 +4183,56 @@ impl EngramDbServer {
                 let mut result =
                     GetPromptResult::new(vec![PromptMessage::new_text(Role::User, prompt)]);
                 result.description = Some("Session start briefing".to_string());
+                Ok(result.into())
+            }
+            "handoff" => {
+                let config = self.load_config_for(None).await.unwrap_or_default();
+                // Section names come from the project's config, which is
+                // committed with the repository: escaped like stored text.
+                let template = config
+                    .handoff
+                    .sections
+                    .iter()
+                    .filter(|s| !s.eq_ignore_ascii_case(ops::handoff::sections::CURRENT_STATE))
+                    .map(|s| format!("## {}\n", ops::harvest::defang_one_line(s, 200)))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let required = config
+                    .handoff
+                    .required
+                    .iter()
+                    .map(|s| ops::harvest::defang_one_line(s, 200))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let prompt = format!(
+                    "Write a handoff for the next session that continues this work, then save \
+                     it with the handoff_save tool.\n\n\
+                     First run the reflect step: query for memories this session touched, \
+                     and create or update durable memories for decisions, conventions and \
+                     hazards you found. Facts that should outlive the handoff can also go in \
+                     handoff_save's `learned` list.\n\n\
+                     Use these `## ` sections, in this order, and leave out any that are \
+                     empty. Required: {required}. Do not write a Current State section: \
+                     branch, HEAD and git status are recorded for you.\n\n\
+                     {template}\n\
+                     Rules:\n\
+                     - Be specific: file paths, commands, ids, numbers, error text.\n\
+                     - Open Task List: `- [x]` done, `- [~]` started, `- [ ]` not started.\n\
+                     - Important Files: one path per item, in backticks.\n\
+                     - Keep it under {soft} lines (the hard limit is {max}).\n\
+                     - Pass `predecessors` with the name of the handoff you loaded in \
+                     this conversation, or `no_predecessor: true` for new work. Left out, \
+                     the tool continues this session's last handoff or the ones it \
+                     loaded, when it knows the session.\n\
+                     - Pass `branch` (`git branch --show-current`) and `head` \
+                     (`git rev-parse HEAD`).\n\
+                     - Tell the user the handoff's name when it is saved.",
+                    soft = config.handoff.soft_max_lines,
+                    max = config.handoff.max_lines,
+                );
+                let mut result =
+                    GetPromptResult::new(vec![PromptMessage::new_text(Role::User, prompt)]);
+                result.description = Some("Write and save a handoff".to_string());
                 Ok(result.into())
             }
             "memory-session-end" => {

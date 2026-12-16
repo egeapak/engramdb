@@ -587,6 +587,51 @@ async fn task_current_needs_a_session_on_the_network_server() {
     assert_eq!(read["task"], "phase-2", "{read}");
 }
 
+/// The handoff tools on the network server: `/mcp` with no project is
+/// refused (a handoff belongs to a project), the git fields come from the
+/// client, and without a session a save must name its predecessors.
+#[tokio::test]
+async fn handoffs_on_the_network_server() {
+    let f = fixture().await;
+    let body = "## What Was Worked On\nthe parser\n";
+    let c = client(f.port, "/mcp", legacy()).await;
+    let refused = call(&c, "handoff_save", json!({ "content": body })).await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("belong to a project")),
+        "{refused:?}"
+    );
+
+    let c = client(f.port, "/mcp/p/alpha", discover()).await;
+    let no_session = call(&c, "handoff_save", json!({ "content": body })).await;
+    assert!(
+        no_session.as_ref().is_err_and(|e| e.contains("no session")),
+        "{no_session:?}"
+    );
+    let saved = call(
+        &c,
+        "handoff_save",
+        json!({
+            "content": body,
+            "no_predecessor": true,
+            "branch": "feat/parser",
+            "head": "0123456789abcdef0123456789abcdef01234567",
+        }),
+    )
+    .await
+    .expect("handoff_save");
+    assert_eq!(saved["branch"], "feat/parser", "{saved}");
+    let loaded = call(&c, "handoff_load", json!({ "branch": "feat/parser" }))
+        .await
+        .expect("handoff_load");
+    assert_eq!(loaded["loaded"]["id"], saved["id"], "{loaded}");
+    // The server reads no git: nothing about a checkout in the drift.
+    assert_eq!(loaded["loaded"]["drift"], json!([]), "{loaded}");
+    let listed = call(&c, "handoff_list", json!({})).await.unwrap();
+    assert_eq!(listed["total"], 1, "{listed}");
+}
+
 /// A link's `store` takes the same project names as `project`: a directory
 /// name resolves, a path is refused before anything is written.
 #[tokio::test]

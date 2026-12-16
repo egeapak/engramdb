@@ -735,6 +735,67 @@ impl EngramDbServer {
         self.network.is_none().then(|| self.session_id.clone())
     }
 
+    /// The session a handoff tool acts for (plan D19): the `session_id`
+    /// argument EngramDB's PreToolUse hook fills in, else
+    /// [`call_session`](Self::call_session). On stdio that falls back to this
+    /// server's own id, which is one Claude Code session for the process's
+    /// life, so its own saves and loads still chain.
+    pub(super) fn handoff_session(&self, given: Option<String>) -> Option<String> {
+        if let Some(given) = given
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            // An explicit id that is malformed is refused by the save.
+            return Some(given);
+        }
+        let fallback = match RequestScope::current().and_then(|r| r.session_id.clone()) {
+            Some(id) => Some(id),
+            // Only a session id the environment names: the server's own
+            // generated id outlives `/clear` and would chain unrelated work.
+            None if self.network.is_none() => engramdb::ops::usage::session_id_from_env(),
+            None => None,
+        };
+        // A header or variable that is not a usable id counts as none, so
+        // it cannot make every save and load fail.
+        fallback.filter(|s| engramdb::storage::transcripts::is_valid_session_id(s))
+    }
+
+    /// Refuse a handoff call whose store is a group or the global store
+    /// before anything is opened (`/mcp` with no project defaults to the
+    /// global store).
+    pub(super) fn refuse_shared_handoff_store(&self, project: Option<&str>) -> Result<(), String> {
+        if engramdb::storage::StoreSpec::parse(self.targeted(project).as_deref()).is_shared() {
+            return Err(super::handoff_store_refused());
+        }
+        Ok(())
+    }
+
+    /// Where a local handoff call reads git: the directory this server
+    /// serves (a worktree's own, not its main checkout) when the call names
+    /// no project or names this server's own one, else the named project.
+    /// `None` on the network server, which cannot see the client's checkout.
+    pub(super) async fn handoff_checkout(&self, project: Option<&str>) -> Option<PathBuf> {
+        if self.network.is_some() {
+            return None;
+        }
+        let Some(project) = project else {
+            return Some(self.dir.clone());
+        };
+        let dir = self.resolve_dir(Some(project)).await.ok()?;
+        let same = |a: &std::path::Path, b: &std::path::Path| match (
+            std::fs::canonicalize(a),
+            std::fs::canonicalize(b),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        Some(if same(&dir, &self.effective_dir) {
+            self.dir.clone()
+        } else {
+            dir
+        })
+    }
+
     /// [`call_session`](Self::call_session) for tool-call statistics, which
     /// need some id: a sessionless network call counts under
     /// [`NETWORK_SESSION`].

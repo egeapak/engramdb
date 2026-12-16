@@ -192,6 +192,10 @@ When running as an MCP server (`engramdb serve`), the following tools are availa
 | `harvest_mark` | Record what was decided about a session, so it is not offered again |
 | `harvest_search` | Search past conversations by meaning |
 | `harvest_ledger` | Read the review record of past sessions |
+| `handoff_save` | Save a handoff: what this session did and what the next one does |
+| `handoff_load` | Load the handoff an earlier session left, with what changed since |
+| `handoff_list` | List the project's handoffs and their status |
+| `handoff_close` | Close a handoff whose work is finished |
 
 ## Configuration
 

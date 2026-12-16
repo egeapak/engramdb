@@ -35,3 +35,7 @@ invent memories. This is a reflection, not a quota.
 
 You can also pull the `memory-session-end` MCP prompt for a
 stats-augmented version of this checklist.
+
+If another session will continue this work, offer to save a handoff with
+`/engram:handoff`. This reflection is its first step, so it can go straight
+to writing the handoff.

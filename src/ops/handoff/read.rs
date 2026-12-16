@@ -243,6 +243,10 @@ pub struct LoadQuery {
     pub session_id: Option<String>,
     /// The checkout the drift report reads; `None` = the store's project.
     pub git_dir: Option<std::path::PathBuf>,
+    /// Read no git at all (the network server: its checkout, if any, is not
+    /// the client's). The branch then comes only from `branch`, and the
+    /// drift report keeps only the age.
+    pub no_git: bool,
 }
 
 /// One loaded handoff: its full note, with Current State rendered.
@@ -298,7 +302,11 @@ pub async fn load(
     }
     let hs = Handoffs::read(store).await?;
     let dir = query.git_dir.as_deref().unwrap_or(&store.project_dir);
-    let current = git::current_branch(dir).await;
+    let current = if query.no_git {
+        None
+    } else {
+        git::current_branch(dir).await
+    };
     let branch = query.branch.clone().or_else(|| current.clone());
     let mut result = LoadResult {
         branch: branch.clone(),
@@ -360,7 +368,14 @@ pub async fn load(
         meta
     });
     let content = sections::with_current_state(&chosen.content, &meta, &config.handoff.sections);
-    let drift = drift(dir, chosen, &meta, current.as_deref(), Utc::now()).await;
+    let drift = drift(
+        (!query.no_git).then_some(dir),
+        chosen,
+        &meta,
+        current.as_deref(),
+        Utc::now(),
+    )
+    .await;
     let ancestry = ancestry(&hs, chosen, query.ancestry);
 
     let mut recorded = false;
@@ -389,9 +404,10 @@ pub async fn load(
     Ok(result)
 }
 
-/// The drift report: what changed in the checkout since the save.
+/// The drift report: what changed in the checkout since the save. With no
+/// checkout (`dir` is `None`), only the age.
 async fn drift(
-    dir: &Path,
+    dir: Option<&Path>,
     m: &Memory,
     meta: &crate::types::HandoffMeta,
     current: Option<&str>,
@@ -407,6 +423,9 @@ async fn drift(
             format!("saved {} hours ago", age.num_hours())
         });
     }
+    let Some(dir) = dir else {
+        return out;
+    };
     match (meta.branch.as_deref(), current) {
         (Some(saved), Some(now)) if saved != now => out.push(format!(
             "saved on branch {saved}; this checkout is on {now}"

@@ -293,6 +293,26 @@ transcript reading and digesting; see
 for the flags, including `--since`, `--all-projects`, and the `--max-chars`
 budget.
 
+## Handoffs: `/engram:handoff` and `/engram:resume`
+
+A handoff is a note one session leaves for the next: what was worked on,
+the open tasks, what is pending, and what was learned. EngramDB records the
+branch, HEAD and git status with it.
+
+- `/engram:handoff` asks the agent to reflect (as `/engram:reflect` does),
+  write the handoff and save it with the `handoff_save` tool. A second save
+  in the same session continues the first; a save in a session that loaded
+  a handoff continues that one.
+- `/engram:resume` loads the open handoff of the current branch with
+  `handoff_load`, shows what changed since it was saved, and asks you
+  before it continues the work.
+
+The MCP server also offers `handoff_list` and `handoff_close`, the
+`memory://handoff` resource (the open handoffs) and the `handoff` prompt.
+Handoffs are personal by default and are left out of `query`. The same
+operations are on the command line: see
+[cli-reference.md](./cli-reference.md#handoff--notes-one-session-leaves-for-the-next).
+
 ## Troubleshooting
 
 See [troubleshooting.md](./troubleshooting.md#claude-code).
