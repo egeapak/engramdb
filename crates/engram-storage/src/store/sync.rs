@@ -289,7 +289,7 @@ impl StoreSync {
                 // before anything else reads the files against the fold.
                 self.mark_pending(&Pending {
                     ids: about.clone(),
-                    replaced: BTreeSet::new(),
+                    ..Default::default()
                 })?;
                 // A duplicate of an op already in the log is appended again
                 // and folds to nothing (the fold is idempotent); reads drop
@@ -475,8 +475,8 @@ impl StoreSync {
                 .collect();
             // Every file may change (SS-1): see `apply_received`.
             self.mark_pending(&Pending {
-                ids: BTreeSet::new(),
                 replaced: before_ids.clone(),
+                ..Default::default()
             })?;
             let outcome = change(&self.log)?;
             cache.invalidate();
@@ -531,7 +531,50 @@ impl StoreSync {
         let mut p = self.pending()?.unwrap_or_default();
         p.ids.extend(add.ids.iter().cloned());
         p.replaced.extend(add.replaced.iter().cloned());
-        state_file::write_state_file(&self.pending_path(), &serde_json::to_string(&p)?)
+        p.force |= add.force;
+        self.replace_pending(&p)
+    }
+
+    fn pending_era_path(&self) -> PathBuf {
+        self.log.dir().join(PENDING_ERA_FILE)
+    }
+
+    /// Whether this log may predate the pending record (no scan has
+    /// stamped it yet): its first scan writes unwritten memories instead of
+    /// deleting them.
+    pub fn predates_pending_record(&self) -> Result<bool> {
+        Ok(state_file::read_state_bytes(&self.pending_era_path())?.is_none())
+    }
+
+    /// Record that a scan ran with the pending record in place.
+    pub fn stamp_pending_record(&self) -> Result<()> {
+        state_file::write_state_file(&self.pending_era_path(), "1\n")
+    }
+
+    /// Replace the pending record by `p` (what is still to write).
+    pub fn replace_pending(&self, p: &Pending) -> Result<()> {
+        state_file::write_state_file(&self.pending_path(), &serde_json::to_string(p)?)
+    }
+
+    /// Record that every memory of the fold is to be written into this
+    /// store's files, whatever they hold now: a checkout that takes the
+    /// store over from another directory (a hosted copy) has none of its
+    /// files, or older ones from git.
+    pub fn mark_take_over(&self) -> Result<()> {
+        let ids = self.with_fold(|cache| {
+            let st = cache.state();
+            Ok(st
+                .memories
+                .keys()
+                .chain(st.deleted.keys())
+                .cloned()
+                .collect::<BTreeSet<String>>())
+        })?;
+        self.mark_pending(&Pending {
+            ids,
+            replaced: BTreeSet::new(),
+            force: true,
+        })
     }
 
     /// The memories an apply, re-bootstrap or rewind was writing when it
@@ -602,6 +645,10 @@ impl StoreSync {
 /// The pending-materialization record, beside the op log (SS-1).
 const PENDING_FILE: &str = "materialize_pending.json";
 
+/// Written by the first external-change scan of a log under a binary that
+/// keeps the pending record ([`StoreSync::stamp_pending_record`]).
+const PENDING_ERA_FILE: &str = "materialize_pending.since";
+
 /// Memories whose files an apply, re-bootstrap or rewind was about to write
 /// from the fold. Written durably before the ops (or the replaced log) are,
 /// removed once every file is written; one left behind means the process
@@ -615,6 +662,10 @@ pub struct Pending {
     /// Every memory of the fold before a re-bootstrap or rewind replaced it.
     #[serde(default)]
     pub replaced: BTreeSet<String>,
+    /// Write every named file even when it changed outside EngramDB (a
+    /// take-over; see [`StoreSync::mark_take_over`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
 }
 
 /// Two memories with the same JSON form.

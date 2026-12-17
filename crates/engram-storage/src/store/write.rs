@@ -75,7 +75,7 @@ impl MemoryStore {
         memory: &Memory,
         chunks: Option<(Vec<Vec<f32>>, Option<String>)>,
     ) -> Result<String> {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         let canonical = self
             .record_writes_locked(std::slice::from_ref(memory))
@@ -105,7 +105,7 @@ impl MemoryStore {
     where
         F: FnMut(&mut Memory) -> anyhow::Result<()>,
     {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         let mut posts = vec![memory.clone()];
         let mut old_visibility = Vec::with_capacity(ids.len());
@@ -286,7 +286,7 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
 
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         // Probe BEFORE writing anything: after the writes every ID in the
         // batch would trivially "exist".
@@ -385,7 +385,7 @@ impl MemoryStore {
     /// an unlocked read-modify-write — a concurrent update can be lost. Use
     /// [`MemoryStore::update_with`] to make read-modify-write atomic.
     pub async fn update(&self, id: &str, updates: MemoryUpdate) -> Result<()> {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         // Get existing memory (inside the lock)
         let mut memory = self.get(id).await?;
@@ -417,7 +417,7 @@ impl MemoryStore {
     where
         F: FnOnce(&mut Memory) -> anyhow::Result<()>,
     {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         // Re-read inside the lock so `f` sees the latest persisted state.
         let mut memory = self.get(id).await?;
@@ -465,7 +465,7 @@ impl MemoryStore {
         if ids.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         let mut current: HashMap<String, Memory> =
@@ -766,7 +766,7 @@ impl MemoryStore {
 
     /// Delete a memory.
     pub async fn delete(&self, id: &str) -> Result<()> {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         // Resolve full ID first via the index
         let full_id = self.resolve_full_id(id).await?;
@@ -792,7 +792,7 @@ impl MemoryStore {
     where
         F: FnOnce(&Memory) -> bool,
     {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         let full_id = match self.resolve_full_id(id).await {
             Ok(full_id) => full_id,
@@ -857,7 +857,7 @@ impl MemoryStore {
         if ids.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         let current: HashMap<String, Memory> =

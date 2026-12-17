@@ -499,6 +499,109 @@ pub fn conflicting_checkout_path(
     Some(registered_canon)
 }
 
+/// Which checkout replicates a project store ([`claim_sync_owner`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncOwner {
+    /// This checkout (registered here now, or already).
+    Owner,
+    /// This checkout, which just took the entry over from the hosted copy
+    /// at this path.
+    TookOver(PathBuf),
+    /// Another existing checkout, at this path.
+    Other(PathBuf),
+}
+
+enum Claim {
+    Owner,
+    Other(PathBuf),
+    Take { from_hosted: Option<PathBuf> },
+}
+
+fn canon(p: &Path) -> PathBuf {
+    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn decide_claim(registry: &Registry, project_id: &str, checkout: &Path) -> Claim {
+    let Some(entry) = registry
+        .projects
+        .iter()
+        .find(|e| e.project_id == project_id)
+    else {
+        return Claim::Take { from_hosted: None };
+    };
+    let registered = canon(Path::new(&entry.project_path));
+    let here = canon(checkout);
+    if registered == here {
+        return Claim::Owner;
+    }
+    if let Some(main) = crate::project_id::detect_worktree_main(checkout) {
+        if canon(&main) == registered {
+            return Claim::Owner;
+        }
+    }
+    // Received ops go to the registered path only while it holds a store
+    // (`sync::stores::target_for`); one that is gone or is no store any
+    // more is taken over by the first checkout that opens.
+    if !paths::project_dir(&registered).is_dir() {
+        return Claim::Take { from_hosted: None };
+    }
+    let hosted = paths::hosted_project_dir(project_id)
+        .ok()
+        .map(|h| canon(&h));
+    if hosted.as_ref() == Some(&registered) && hosted.as_ref() != Some(&here) {
+        return Claim::Take {
+            from_hosted: Some(registered),
+        };
+    }
+    Claim::Other(registered)
+}
+
+/// Settle which checkout replicates `project_id`'s store, from `checkout`'s
+/// side, under the registry lock: the registered checkout (or a git
+/// worktree of it) owns it; with no entry, or a registered path that is
+/// gone or holds no store, `checkout` registers itself and owns it; a real
+/// checkout takes an entry pointing at the project's hosted copy
+/// (`<data>/hosted/<id>`) over. The same rule `sync::stores::target_for`
+/// reads, so received ops are written where the log is attached. Two
+/// clones racing to take over: the lock lets the first win.
+pub async fn claim_sync_owner(
+    backend: &dyn RegistryBackend,
+    project_id: &str,
+    checkout: &Path,
+) -> Result<SyncOwner> {
+    match decide_claim(&backend.load().await?, project_id, checkout) {
+        Claim::Owner => return Ok(SyncOwner::Owner),
+        Claim::Other(p) => return Ok(SyncOwner::Other(p)),
+        Claim::Take { .. } => {}
+    }
+    let _lock = backend.lock_exclusive().await?;
+    let mut registry = backend.load().await?;
+    let from_hosted = match decide_claim(&registry, project_id, checkout) {
+        Claim::Owner => return Ok(SyncOwner::Owner),
+        Claim::Other(p) => return Ok(SyncOwner::Other(p)),
+        Claim::Take { from_hosted } => from_hosted,
+    };
+    let path = canon(checkout).to_string_lossy().to_string();
+    match registry
+        .projects
+        .iter_mut()
+        .find(|e| e.project_id == project_id)
+    {
+        Some(entry) => entry.project_path = path,
+        None => registry.projects.push(RegistryEntry {
+            project_id: project_id.to_string(),
+            project_path: path,
+            parent_project_id: None,
+            subscriptions: vec![],
+        }),
+    }
+    backend.save(&registry).await?;
+    Ok(match from_hosted {
+        Some(hosted) => SyncOwner::TookOver(hosted),
+        None => SyncOwner::Owner,
+    })
+}
+
 /// The set of project IDs whose data directory under `<data>/projects/` must
 /// never be deleted as unrecognized.
 ///
