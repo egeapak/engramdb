@@ -1094,11 +1094,11 @@ async fn an_upgraded_store_outside_git_sends_its_edits() {
 }
 
 /// A first scan whose write back of a missing file fails records the file
-/// pending and does not write the owner stamp: the next scan runs in the
-/// same mode and leaves the memory alone (never a delete) until the write
-/// succeeds.
+/// pending and still completes (it stamps the owner): the pending record
+/// keeps every later scan from reading the absent file as a delete, and the
+/// repair retries it until it is written.
 #[tokio::test]
-async fn a_failed_write_back_keeps_the_scan_unsettled() {
+async fn a_failed_write_back_keeps_the_memory_pending_not_deleted() {
     use super::apply::test_fail_writes;
     use super::sync::OwnerMode;
     let id = "restore-fails-0193";
@@ -1113,7 +1113,7 @@ async fn a_failed_write_back_keeps_the_scan_unsettled() {
     for _ in 0..2 {
         let report = b.store.scan_external().await.unwrap();
         assert!(report.deleted.is_empty(), "{report:?}");
-        assert_eq!(b.sync.owner_mode(&project).unwrap(), OwnerMode::Upgrade);
+        assert_eq!(b.sync.owner_mode(&project).unwrap(), OwnerMode::Settled);
         assert!(b.sync.pending().unwrap().unwrap().ids.contains(id));
         assert!(!b.sync.log().fold().unwrap().deleted.contains_key(id));
     }
@@ -1122,7 +1122,37 @@ async fn a_failed_write_back_keeps_the_scan_unsettled() {
     assert!(report.deleted.is_empty(), "{report:?}");
     assert!(dir.join(format!("{id}.md")).exists());
     assert!(b.sync.pending().unwrap().is_none());
-    assert_eq!(b.sync.owner_mode(&project).unwrap(), OwnerMode::Settled);
+}
+
+/// A memory whose received file keeps failing stays pending across later
+/// applies of other memories that succeed, so a settled scan never sends
+/// it as a delete.
+#[tokio::test]
+async fn a_failing_file_stays_pending_across_later_applies() {
+    use super::apply::test_fail_writes;
+    let id = "apply-fails-0193";
+    let (a, b) = seeded(&[]).await;
+    test_fail_writes::fail(id);
+    a.store.create(&memory(id)).await.unwrap();
+    b.store
+        .apply_remote(&a.own_ops().split_off(a.sent.get()))
+        .await
+        .unwrap();
+    let sent = a.own_ops().len();
+    a.store.create(&memory("later-0193")).await.unwrap();
+    b.store
+        .apply_remote(&a.own_ops().split_off(sent))
+        .await
+        .unwrap();
+    assert!(b.store.get("later-0193").await.is_ok());
+    assert!(b.sync.pending().unwrap().unwrap().ids.contains(id));
+    let report = b.store.scan_external().await.unwrap();
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert!(!b.sync.log().fold().unwrap().deleted.contains_key(id));
+    test_fail_writes::heal(id);
+    b.store.scan_external().await.unwrap();
+    assert!(b.store.get(id).await.is_ok());
+    assert!(b.sync.pending().unwrap().is_none());
 }
 
 /// The local-write path's cache of the owner stamp is checked against the

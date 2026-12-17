@@ -500,6 +500,22 @@ impl StoreSync {
         remove_if_present(&self.log.dir().join("git_reflog"))
     }
 
+    /// [`Self::forget_checkout_state`] once per take-over: keyed on the
+    /// stamp being replaced (`materialize_pending.forgot` holds the stamp it
+    /// was run for). A take-over whose first scan stops before it stamps
+    /// does not wipe, on its next try, what that scan already recorded for
+    /// this checkout. Returns whether it forgot.
+    pub fn forget_checkout_state_once(&self) -> Result<bool> {
+        let stamp = state_file::read_state_file(&self.pending_era_path())?.unwrap_or_default();
+        let marker = self.log.dir().join(FORGOT_FILE);
+        if state_file::read_state_file(&marker)?.as_deref() == Some(stamp.as_str()) {
+            return Ok(false);
+        }
+        self.forget_checkout_state()?;
+        state_file::write_state_file(&marker, &stamp)?;
+        Ok(true)
+    }
+
     /// Where the HEAD reflog ended at the last scan (its length and last
     /// line; see `git_rule::reflog_check`).
     pub fn reflog_position(&self) -> Result<Option<String>> {
@@ -811,6 +827,10 @@ const PENDING_FILE: &str = "materialize_pending.json";
 /// The checkout the log's last completed external-change scan ran for
 /// ([`StoreSync::stamp_owner`]; `1` from the binary before it named one).
 const PENDING_ERA_FILE: &str = "materialize_pending.since";
+
+/// The owner stamp whose checkout state a take-over already dropped
+/// ([`StoreSync::forget_checkout_state_once`]).
+const FORGOT_FILE: &str = "materialize_pending.forgot";
 
 /// How a checkout's next external-change scan runs ([`StoreSync::owner_mode`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
