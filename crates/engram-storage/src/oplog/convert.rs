@@ -400,6 +400,12 @@ pub fn memory_from_state(id: &str, st: &MemoryState) -> Result<Memory> {
 /// Is `id` a personal memory in `state`? An id the state does not know is
 /// not (its visibility is unknown, and a link to it was checked when it was
 /// written).
+/// A personal memory that is not deleted: the successor markers a shared
+/// file leaves out (a deleted successor's marker goes by its own op).
+fn is_live_personal(state: &super::StoreState, id: &str) -> bool {
+    is_personal(state, id) && !state.deleted.contains_key(id)
+}
+
 fn is_personal(state: &super::StoreState, id: &str) -> bool {
     state
         .memories
@@ -445,10 +451,11 @@ pub fn materialize(state: &super::StoreState, id: &str) -> Result<Memory> {
             {
                 m.superseded_by = None;
             }
-            // A handoff's chain too: a shared file names no personal or
-            // deleted handoff (the fold keeps both fields whole).
+            // A handoff's chain too: a shared file names no personal
+            // handoff, nor a deleted predecessor (the fold keeps both
+            // fields whole; a deleted successor's marker is removed by op).
             m.predecessors.retain(|p| !is_hidden(state, p));
-            m.successors.retain(|s| !is_hidden(state, s));
+            m.successors.retain(|s| !is_live_personal(state, s));
         }
         engram_types::Visibility::Personal => {
             let own: BTreeSet<LinkKey> = m.links.iter().map(link_key).collect();
@@ -551,9 +558,11 @@ pub fn write_ops(state: &super::StoreState, post: &Memory) -> Result<Vec<OpBody>
             }
         }
         // `predecessors` is write-once (never diffed once folded); the
-        // successor markers the file left out are put back, as above.
+        // personal successor markers the file left out are put back, as
+        // above. A deleted successor is not left out (its marker is removed
+        // by an op when it is deleted, `drop_successor_markers_locked`).
         for s in st.set_elems(SET_SUCCESSORS) {
-            if is_hidden(state, s) && !post.successors.iter().any(|p| p == s) {
+            if is_live_personal(state, s) && !post.successors.iter().any(|p| p == s) {
                 post.successors.push(s.to_string());
             }
         }
@@ -773,6 +782,6 @@ pub fn strip_hidden(state: &super::StoreState, mut m: Memory) -> Memory {
         m.superseded_by = None;
     }
     m.predecessors.retain(|p| !is_hidden(state, p));
-    m.successors.retain(|s| !is_hidden(state, s));
+    m.successors.retain(|s| !is_live_personal(state, s));
     m
 }

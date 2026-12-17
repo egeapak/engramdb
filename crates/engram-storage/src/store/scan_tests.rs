@@ -678,3 +678,53 @@ async fn an_unknown_type_is_never_rewritten_or_scanned() {
         .unwrap_err();
     assert!(err.to_string().contains("does not know"), "{err}");
 }
+
+/// A shared handoff's file never names a personal successor, yet the fold
+/// keeps the marker (a full scan does not remove it); a deleted successor's
+/// marker is removed for every device.
+#[tokio::test]
+async fn a_shared_handoff_hides_personal_successors_only() {
+    let f = fixture().await;
+    let handoff = |summary: &str, vis: engram_types::Visibility| {
+        let mut m = Memory::new(
+            MemoryType::Handoff,
+            summary,
+            "## What Was Worked On\nx",
+            Provenance::human(),
+        );
+        m.visibility = vis;
+        m
+    };
+    let p = handoff("p", engram_types::Visibility::Shared);
+    f.store.create(&p).await.unwrap();
+    let mut gone = handoff("gone", engram_types::Visibility::Shared);
+    gone.predecessors = vec![p.id.clone()];
+    f.store.create(&gone).await.unwrap();
+    let mut mine = handoff("mine", engram_types::Visibility::Personal);
+    mine.predecessors = vec![p.id.clone()];
+    f.store.create(&mine).await.unwrap();
+    let (g, m) = (gone.id.clone(), mine.id.clone());
+    f.store
+        .update_with(&p.id, |p| {
+            p.successors = vec![g, m];
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.folded(&p.id).successors, vec![gone.id.clone()]);
+    f.store.delete(&gone.id).await.unwrap();
+    assert!(f.folded(&p.id).successors.is_empty());
+    let report = f.store.scan_external_full().await.unwrap();
+    assert!(report.replicated.is_empty(), "{report:?}");
+    let state = f.sync.log().fold().unwrap();
+    let elems: Vec<String> = state.memories[&p.id]
+        .set_elems("successors")
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        elems,
+        vec![mine.id.clone()],
+        "personal kept, deleted removed"
+    );
+}

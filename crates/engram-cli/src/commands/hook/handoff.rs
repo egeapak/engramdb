@@ -243,8 +243,17 @@ pub(super) async fn session_start_text(
     (!text.is_empty()).then_some(text)
 }
 
-/// Words that make a prompt about loading a handoff, not saving one.
-const LOAD_WORDS: [&str; 4] = ["load", "resume", "continue", "pick up"];
+/// Phrases that make a prompt about loading a handoff, not saving one.
+/// Kept narrow: "wrap up and write a handoff so we can continue tomorrow"
+/// is a save request.
+const LOAD_WORDS: [&str; 6] = [
+    "load the handoff",
+    "load a handoff",
+    "load handoff",
+    "resume the handoff",
+    "resume from the handoff",
+    "continue the handoff",
+];
 
 /// UserPromptSubmit: a save phrase adds the reminder; a load phrase injects
 /// the digest when this session has not been shown it. Whole phrases from

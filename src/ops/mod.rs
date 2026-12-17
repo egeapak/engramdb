@@ -172,12 +172,20 @@ pub(crate) async fn resolve_supersedes(
         }
         // A handoff ends by being continued or closed (`handoff save`,
         // `handoff close`), never by an unrelated memory invalidating it.
-        if !keep.iter().any(|k| k == &full)
-            && matches!(store.get(&full).await, Ok(m) if m.type_ == crate::types::MemoryType::Handoff)
-        {
-            anyhow::bail!(
-                "supersedes: '{id}' is a handoff; continue it with `handoff save` or close it with `handoff close`"
-            );
+        if !keep.iter().any(|k| k == &full) {
+            if let Ok(m) = store.get(&full).await {
+                if m.type_ == crate::types::MemoryType::Handoff {
+                    anyhow::bail!(
+                        "supersedes: '{id}' is a handoff; continue it with `handoff save` or close it with `handoff close`"
+                    );
+                }
+                if !m.type_.is_known() {
+                    anyhow::bail!(
+                        "supersedes: '{id}' has type {}, which this version does not know",
+                        m.type_.as_str()
+                    );
+                }
+            }
         }
         if !out.contains(&full) {
             out.push(full);

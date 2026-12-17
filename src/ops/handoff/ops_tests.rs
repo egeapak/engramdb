@@ -992,6 +992,26 @@ async fn update_keeps_the_handoff_rules() {
     .await
     .unwrap_err();
     assert!(err.to_string().contains("is a handoff"), "{err}");
+    // Nor through `link`, in either direction.
+    for (src, dst) in [("dec-1", a.id.as_str()), (a.id.as_str(), "dec-1")] {
+        let err = crate::ops::links::link(
+            &store,
+            crate::ops::links::LinkParams {
+                src: src.into(),
+                kind: LinkKind::Supersedes,
+                dst: dst.into(),
+                dst_store: None,
+                confidence: None,
+                origin: crate::types::LinkOrigin::Human,
+                status: None,
+                note: None,
+            },
+            Surface::Cli,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("is a handoff"), "{err}");
+    }
     assert!(store.get(&a.id).await.unwrap().invalidated_at.is_none());
 }
 
