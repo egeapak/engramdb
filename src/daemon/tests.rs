@@ -1034,14 +1034,47 @@ async fn poll_until_unconnectable(socket: &std::path::Path) {
 }
 
 /// Poll until a daemon on `socket` starts accepting connections.
+///
+/// Up to 30 s: a cold Windows runner took longer than the old 5 s window.
+/// It returns as soon as a connect succeeds, so a green run pays nothing.
 async fn poll_until_connectable(socket: &std::path::Path) {
-    for _ in 0..200 {
+    for _ in 0..1200 {
         if super::transport::connect(socket).await.is_ok() {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     panic!("daemon on {:?} never became connectable", socket);
+}
+
+/// Start a daemon on `socket` right after another one was shut down there,
+/// and wait until it accepts connections.
+///
+/// The old daemon stops accepting before it persists and exits, so on
+/// Windows its pipe instance can still exist when the new one binds:
+/// `bind_or_yield` then yields (`ERROR_PIPE_BUSY` / `ERROR_ACCESS_DENIED`)
+/// and `run_daemon` returns `Ok(())` with nothing listening. Start it again
+/// whenever the previous attempt ended without becoming connectable, for
+/// up to 30 s.
+async fn restart_daemon_until_connectable(socket: &std::path::Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut task = tokio::spawn(run_daemon(socket.to_path_buf(), Duration::from_secs(3600)));
+    loop {
+        if super::transport::connect(socket).await.is_ok() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no daemon on {socket:?} became connectable within 30 s"
+        );
+        if task.is_finished() {
+            if let Ok(Err(e)) = (&mut task).await {
+                panic!("daemon on {socket:?} failed to start: {e:#}");
+            }
+            task = tokio::spawn(run_daemon(socket.to_path_buf(), Duration::from_secs(3600)));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 /// A daemon that accepts connections but never responds (wedged model mutex,
@@ -1141,8 +1174,7 @@ async fn daemon_cell_respawns_after_handle_lost() {
     assert!(h3.is_none(), "Dead daemon: ConnectOnly should yield None");
 
     // Start a fresh daemon on the same socket (simulates re-spawn).
-    tokio::spawn(run_daemon(socket.clone(), Duration::from_secs(3600)));
-    poll_until_connectable(&socket).await;
+    restart_daemon_until_connectable(&socket).await;
 
     // Cell re-connects to the new daemon without poisoning.
     let h4 = cell.get(&socket, 3600, DaemonPolicy::ConnectOnly).await;
@@ -1538,8 +1570,7 @@ async fn cell_self_heals_after_daemon_killed() {
     );
 
     // Simulate what the heartbeat ConnectOrSpawn would do: a new daemon starts.
-    tokio::spawn(run_daemon(socket.clone(), Duration::from_secs(3600)));
-    poll_until_connectable(&socket).await;
+    restart_daemon_until_connectable(&socket).await;
 
     // Cell must re-connect without poisoning.
     let h3 = cell.get(&socket, 3600, DaemonPolicy::ConnectOnly).await;
