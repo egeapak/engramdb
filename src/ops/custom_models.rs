@@ -357,4 +357,27 @@ mod tests {
         std::fs::rename(&tmp, &path).unwrap();
         assert_eq!(customs(&local_rerank_config()), (None, None));
     }
+
+    /// An activated embedding model that does not load (here a placeholder
+    /// whose digest does not match) falls back to the built-in model for the
+    /// cache key and the expected fingerprint too, so `doctor` and
+    /// cross-store equalization compare against the model that really
+    /// serves; the reranker, never loaded here, stays custom.
+    #[test]
+    fn a_failed_custom_embedding_load_falls_back_everywhere() {
+        let config = local_rerank_config();
+        write_manifest(Some(SHA_A), 384);
+        let (embed, _) = customs(&config);
+        let id = embed.expect("custom before the load");
+        assert!(load_embedding(&id, 128, 384).is_none());
+
+        let (embed, rerank) = customs(&config);
+        assert_eq!(embed, None);
+        assert!(rerank.is_some());
+        let fp = crate::ops::expected_embedding_fingerprint(&config).unwrap();
+        assert_eq!(fp.model, crate::embeddings::DEFAULT_EMBEDDING.model_id());
+
+        write_manifest(Some(SHA_A), 384);
+        assert_eq!(customs(&config).0, Some(id), "a re-activation tries again");
+    }
 }
