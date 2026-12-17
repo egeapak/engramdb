@@ -4840,9 +4840,20 @@ async fn the_writable_open_is_bounded() {
     let loc = crate::projects::locate(&fx.id, Some(&fx.current))
         .await
         .unwrap();
-    // A bound nothing can meet: the open runs on a blocking thread, so the
-    // request answers when the bound passes.
-    let e = crate::writes::open_writable_within(&loc, std::time::Duration::ZERO)
+    // Hold the key's one slot with a hung "open" (as a stuck mount would), so
+    // the real open waits behind it and the request answers when the bound
+    // passes. A zero bound alone raced a fast open on a quick runner.
+    let key = format!("write-open:{}:{}", loc.id, loc.root.display());
+    let (release, hung) = tokio::sync::oneshot::channel::<()>();
+    let holder = tokio::spawn(crate::projects::off_runtime(
+        key,
+        std::time::Duration::from_secs(60),
+        async move {
+            let _ = hung.await;
+        },
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let e = crate::writes::open_writable_within(&loc, std::time::Duration::from_millis(50))
         .await
         .err()
         .expect("times out");
@@ -4856,4 +4867,6 @@ async fn the_writable_open_is_bounded() {
         .expect("refused while the timed-out open may still run");
     let r = axum::response::IntoResponse::into_response(e);
     assert_eq!(r.status(), StatusCode::CONFLICT);
+    let _ = release.send(());
+    let _ = holder.await;
 }
