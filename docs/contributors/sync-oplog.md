@@ -307,7 +307,9 @@ every older file as a revert. Only the owning checkout attaches the log
 - with no entry, **no checkout syncs it** (`SyncOwner::Unregistered`: sync
   off, warned once per process) until `init` or `ensure_registered`
   registers one, because two unregistered clones of one remote would both
-  attach the log; an open never registers a project. The project's hosted
+  attach the log; an open never registers a project. `doctor`'s
+  "Registry" check and `sync status` (for the current directory) say that
+  sync is off there until it is registered. The project's hosted
   copy (`<data>/hosted/<id>`) needs no entry, and the global store and
   groups have no checkout and are not asked;
 - a registered path that is gone or holds no store (a moved checkout) is
@@ -327,7 +329,8 @@ one rule, the **new owner's first scan**. The log records which checkout
 its last completed external-change scan ran for
 (`materialize_pending.since` holds its canonical path), and every scan
 reads that file (`StoreSync::owner_mode`); only the local-write fast path
-caches it, re-checked against the file's size and mtime with one stat. A
+caches it, re-checked with one stat against the file's size and mtime, and
+on Unix its inode and ctime. A
 checkout's first scan under another stamp runs in one of two modes:
 
 - **Upgrade** (no stamp, or the older `1`: a binary from before the stamp,
@@ -347,10 +350,19 @@ checkout's first scan under another stamp runs in one of two modes:
   modified or untracked file is a local edit, and so is every differing
   file outside git or when git cannot answer.
 
-In both, a missing shared file that a checkout removed (the HEAD reflog
-moved since the last scan and git tracked the file before) is git's: it is
-recorded as absent, not written back into the branch (the same rule as a
-removal). A memory the fold does not know is still sent as new, and
+A missing shared file that git removed is not written back into the
+branch: it is recorded as absent (a git baseline of `Absent`). After an
+upgrade that is the usual removal rule (the HEAD reflog moved since the
+last scan and git tracked the file before). A take-over has no reflog
+position of its own (it was the previous checkout's), so there a missing
+file of a memory that any commit on any branch touched
+(`git_rule::memory_ids_in_history`, one `git log --all`) is absent, and
+only one git never saw (made on another machine, or in the hosted copy) is
+written; when git cannot answer, it is written, with a warning. A file
+whose write back fails is recorded pending (every path that writes files
+from the fold records its failures, so the repair retries them and scans
+leave them alone), and the stamp is not written, so the next scan runs in
+the same mode again instead of reading the absent file as a delete. A memory the fold does not know is still sent as new, and
 personal files (one directory for every checkout of the id) follow the
 usual rules. The stamp is written only when the scan completes, so a
 process that stops between the claim and the scan runs it again on its
@@ -370,8 +382,12 @@ between the claim and the first scan,
 `a_checkout_takes_a_project_over_from_its_hosted_copy`,
 `the_sync_owner_claim`, `an_unregistered_checkout_does_not_sync`,
 `a_scan_rereads_the_owner_stamp`,
-`an_upgraded_store_outside_git_sends_its_edits`) and `store/scan_tests.rs`
-(`an_upgrade_scan_does_not_write_back_a_file_a_checkout_removed`).
+`an_upgraded_store_outside_git_sends_its_edits`,
+`a_failed_write_back_keeps_the_scan_unsettled`,
+`the_local_write_cache_rechecks_a_rewritten_stamp`) and
+`store/scan_tests.rs`
+(`an_upgrade_scan_does_not_write_back_a_file_a_checkout_removed`,
+`a_take_over_does_not_write_back_another_branchs_memory`).
 
 ## The server's routes (Phase 3.1)
 

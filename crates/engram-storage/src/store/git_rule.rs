@@ -188,6 +188,42 @@ pub async fn memory_ids_at(
     Some(ids)
 }
 
+/// The ids of every memory file under `<project>/.engramdb/memories` that
+/// any commit reachable from any ref touched: the memories git knows of in
+/// this repository, on any branch. One `git log`. `None` when git cannot
+/// answer.
+pub async fn memory_ids_in_history(
+    probe: &GitProbe,
+    project_dir: &Path,
+) -> Option<HashSet<String>> {
+    let out = run_git(
+        probe,
+        project_dir,
+        &[
+            "log",
+            "--all",
+            "--format=",
+            "--name-only",
+            "-z",
+            "--",
+            ".engramdb/memories",
+        ],
+    )
+    .await?;
+    let mut ids = HashSet::new();
+    for f in out
+        .split(|b| *b == 0 || *b == b'\n')
+        .filter(|f| !f.is_empty())
+    {
+        let f = String::from_utf8_lossy(f);
+        let name = Path::new(f.as_ref()).file_name().and_then(|n| n.to_str());
+        if let Some(stem) = name.and_then(|n| n.strip_suffix(".md")) {
+            ids.insert(memory_file::extract_id_from_stem(stem).to_string());
+        }
+    }
+    Some(ids)
+}
+
 async fn run_git(probe: &GitProbe, dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut cmd = tokio::process::Command::new(&probe.program);
     cmd.arg("-C")

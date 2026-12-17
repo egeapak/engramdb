@@ -989,6 +989,34 @@ pub struct StoreStatus {
     pub error: Option<String>,
 }
 
+/// The id of the project store in `dir` when sync is on for it but the
+/// project is not in the registry: such a checkout does not sync until it
+/// is registered (`init`, or a session start). `None` otherwise, and for
+/// the project's hosted copy, which needs no entry. Reads the registry and
+/// computes the id (which may ask git for the remote); writes nothing.
+pub async fn unregistered_store(
+    registry: &dyn RegistryBackend,
+    dir: &std::path::Path,
+    global: &GlobalConfig,
+) -> Option<String> {
+    use crate::storage::paths;
+    if !paths::project_dir(dir).is_dir() {
+        return None;
+    }
+    let id = crate::storage::project_id::compute_project_id(dir);
+    crate::storage::store::sync::sync_options(&id, global)?;
+    let here = dir.canonicalize().ok();
+    if paths::hosted_project_dir(&id)
+        .ok()
+        .and_then(|h| h.canonicalize().ok())
+        .is_some_and(|h| Some(h) == here)
+    {
+        return None;
+    }
+    let reg = registry.load().await.ok()?;
+    (!reg.projects.iter().any(|e| e.project_id == id)).then_some(id)
+}
+
 /// Every replicated store's sync state, read from the op logs only (no
 /// network, no store opened, no log created).
 pub async fn status(
@@ -1049,6 +1077,41 @@ pub async fn status(
 mod tests {
     use super::*;
     use engram_types::sync::{DeviceId, Hlc, OpBody};
+
+    /// `sync status` names a store in the current directory that sync
+    /// would cover but that is not registered (so does not sync), and says
+    /// nothing once it is registered or when sync is off.
+    #[tokio::test]
+    async fn an_unregistered_store_here_is_named() {
+        use crate::storage::{InMemoryRegistry, MemoryStore, RegistryBackend};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = MemoryStore::init(&dir, &InMemoryRegistry::new())
+            .await
+            .unwrap()
+            .project_id
+            .clone();
+        let mut on = GlobalConfig::default();
+        on.sync.enabled = Some(true);
+        let empty = InMemoryRegistry::new();
+        assert_eq!(
+            unregistered_store(&empty, &dir, &on).await.as_deref(),
+            Some(id.as_str())
+        );
+        assert_eq!(
+            unregistered_store(&empty, &dir, &GlobalConfig::default()).await,
+            None
+        );
+        let registered = InMemoryRegistry::new();
+        registered.update(&dir, &id).await.unwrap();
+        assert_eq!(unregistered_store(&registered, &dir, &on).await, None);
+        assert_eq!(
+            unregistered_store(&empty, tmp.path(), &on).await,
+            None,
+            "no store here"
+        );
+    }
 
     #[test]
     fn the_op_a_refused_push_names_is_read_from_the_message() {

@@ -1093,6 +1093,60 @@ async fn an_upgraded_store_outside_git_sends_its_edits() {
     );
 }
 
+/// A first scan whose write back of a missing file fails records the file
+/// pending and does not write the owner stamp: the next scan runs in the
+/// same mode and leaves the memory alone (never a delete) until the write
+/// succeeds.
+#[tokio::test]
+async fn a_failed_write_back_keeps_the_scan_unsettled() {
+    use super::apply::test_fail_writes;
+    use super::sync::OwnerMode;
+    let id = "restore-fails-0193";
+    let (a, b) = (replica().await, replica().await);
+    a.store.create(&memory(id)).await.unwrap();
+    b.store.apply_remote(&a.own_ops()).await.unwrap();
+    let dir = b.store.get_memories_dir(&Visibility::Shared).unwrap();
+    std::fs::remove_file(dir.join(format!("{id}.md"))).unwrap();
+    let project = b.store.project_dir.clone();
+
+    test_fail_writes::fail(id);
+    for _ in 0..2 {
+        let report = b.store.scan_external().await.unwrap();
+        assert!(report.deleted.is_empty(), "{report:?}");
+        assert_eq!(b.sync.owner_mode(&project).unwrap(), OwnerMode::Upgrade);
+        assert!(b.sync.pending().unwrap().unwrap().ids.contains(id));
+        assert!(!b.sync.log().fold().unwrap().deleted.contains_key(id));
+    }
+    test_fail_writes::heal(id);
+    let report = b.store.scan_external().await.unwrap();
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert!(dir.join(format!("{id}.md")).exists());
+    assert!(b.sync.pending().unwrap().is_none());
+    assert_eq!(b.sync.owner_mode(&project).unwrap(), OwnerMode::Settled);
+}
+
+/// The local-write path's cache of the owner stamp is checked against the
+/// file each time: another process that rewrites the stamp (same length,
+/// through a rename) is seen at once.
+#[tokio::test]
+async fn the_local_write_cache_rechecks_a_rewritten_stamp() {
+    let a = replica().await;
+    a.store.create(&memory("x")).await.unwrap();
+    let project = a.store.project_dir.clone();
+    assert!(a.sync.owner_settled(&project).unwrap());
+    let sibling = project.with_file_name("projecx");
+    std::fs::create_dir_all(&sibling).unwrap();
+    let here = project.canonicalize().unwrap();
+    let there = sibling.canonicalize().unwrap();
+    assert_eq!(here.as_os_str().len(), there.as_os_str().len());
+    crate::state_file::write_state_file(
+        &a.sync.log().dir().join("materialize_pending.since"),
+        &format!("{}\n", there.display()),
+    )
+    .unwrap();
+    assert!(!a.sync.owner_settled(&project).unwrap());
+}
+
 /// A local write after an apply cut short reads the fold's version: it
 /// neither reverts the received edit nor brings back a received delete.
 #[tokio::test]

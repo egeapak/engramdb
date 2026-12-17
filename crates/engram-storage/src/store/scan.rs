@@ -61,9 +61,14 @@
 //!   overwritten. A modified or untracked file is a local edit, and so is
 //!   every differing file outside git or when git cannot answer.
 //!
-//! In both, a missing shared file that a checkout removed (the HEAD reflog
-//! moved and git tracked the file before) is git's: it is recorded as
-//! absent, not written back into the branch. The stamp is written only
+//! A missing shared file that git removed is not written back into the
+//! branch: it is recorded as absent. After an upgrade that is the usual
+//! removal rule (the HEAD reflog moved since the last scan and git tracked
+//! the file before). A take-over has no reflog position of its own, so
+//! there a missing file of a memory that any commit on any branch touched
+//! (`git log --all`, one call) is absent, and only one git never saw (made
+//! on another machine or in the hosted copy) is written; when git cannot
+//! answer, it is written (warned). The stamp is written only
 //! when the scan completes, so a crash runs it again; a local write in a
 //! checkout that has not run it runs it first.
 //!
@@ -435,6 +440,33 @@ impl MemoryStore {
             }
         }
 
+        // A take-over has no reflog position to tell what a checkout
+        // removed (it belonged to the previous checkout). A missing file of
+        // a memory that git knows of (any commit on any branch touched it)
+        // is git's business in this working tree: it stays absent, never
+        // written back as an untracked file. One never committed anywhere
+        // (written on another machine or the hosted copy) is written.
+        if take_over && git_dir.is_some() {
+            let missing: Vec<String> = unwritten
+                .iter()
+                .filter(|id| fold.live.get(*id).copied().unwrap_or(false) && !skip.contains(*id))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                match git_rule::memory_ids_in_history(git, &self.project_dir).await {
+                    Some(known) => {
+                        skip.extend(missing.into_iter().filter(|id| known.contains(id)));
+                    }
+                    None => tracing::warn!(
+                        "{}: git cannot say which of {} missing memory files it knows of; \
+                         they are written from the op log",
+                        self.project_dir.display(),
+                        missing.len()
+                    ),
+                }
+            }
+        }
+
         // 4a. Skipped changes: a baseline, and the index follows the file.
         let mut rows_to_write: Vec<(Memory, crate::digest::FileDigest)> = Vec::new();
         for id in changed.iter().filter(|id| skip.contains(*id)) {
@@ -555,15 +587,21 @@ impl MemoryStore {
                 .map_err(StorageError::index("delete_chunks_batch"))?;
             self.delete_edges_locked(&gone_rows).await?;
         }
+        let mut failed = false;
         if !applied.is_empty() {
             let outcome = self.write_applied_locked(applied).await?;
+            // Recorded pending by the write path: the repair retries them
+            // and later scans leave them alone.
+            failed = !outcome.failed.is_empty();
             report.changed.extend(outcome.written);
         } else if !report.is_empty() {
             self.update_manifest_stats().await?;
         }
         // Only now is this checkout's first scan as owner complete: a crash
-        // before here runs it again in new-owner mode.
-        if new_owner {
+        // before here, or a file it could not write back (now or in the
+        // repair just before), runs it again in new-owner mode (a settled
+        // scan would read that file's absence as a delete).
+        if new_owner && !failed && still_pending.is_empty() {
             let s = sync.clone();
             let dir = self.project_dir.clone();
             tokio::task::spawn_blocking(move || s.stamp_owner(&dir))
