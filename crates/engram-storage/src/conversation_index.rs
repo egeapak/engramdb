@@ -48,6 +48,10 @@ use std::sync::Arc;
 /// Name of the table inside the project's LanceDB directory.
 const TABLE: &str = "conversations";
 
+/// Schema-metadata key holding the embedding model id of the table's vectors
+/// ([`ConversationIndex::record_model`]).
+const MODEL_KEY: &str = "engramdb.embedding_model";
+
 /// Recall knobs mirroring [`crate::lance_index`]: meaningful only once an IVF
 /// index exists, harmless for the exact flat-KNN path a few thousand
 /// conversations will always take.
@@ -344,6 +348,41 @@ impl ConversationIndex {
     /// Embedding width this table was created with.
     pub fn dimensions(&self) -> usize {
         self.dimensions
+    }
+
+    /// The embedding model id recorded on the table ([`Self::record_model`]),
+    /// or `None` for a table that has none: a new one, or one written before
+    /// the model was recorded.
+    ///
+    /// The width check in [`Self::ensure_table`] cannot see a change between
+    /// two models of the same width (`all-minilm-l12` and `all-minilm-l6` are
+    /// both 384), so a query embedded by one would be compared against rows
+    /// embedded by the other, with confident scores and no error. Callers
+    /// compare this with their provider's `model_id()` (policy lives in
+    /// `ops::harvest_index`).
+    pub async fn stored_model(&self) -> Result<Option<String>> {
+        let table = self.table().await?;
+        let schema = table
+            .schema()
+            .await
+            .context("Failed to read the LanceDB conversations table schema")?;
+        Ok(schema.metadata().get(MODEL_KEY).cloned())
+    }
+
+    /// Record `model` as the embedding model of every row in the table, in
+    /// the table's schema metadata. A no-op when it is already recorded.
+    pub async fn record_model(&self, model: &str) -> Result<()> {
+        if self.stored_model().await?.as_deref() == Some(model) {
+            return Ok(());
+        }
+        let table = self.table().await?;
+        let native = table
+            .as_native()
+            .context("the conversations table is not a local LanceDB table")?;
+        native
+            .replace_schema_metadata([(MODEL_KEY.to_string(), model.to_string())])
+            .await
+            .context("Failed to record the conversations table's embedding model")
     }
 
     /// Insert or replace one session's row.
@@ -1052,5 +1091,36 @@ mod tests {
         assert!(idx.delete("a").await.unwrap());
         assert!(!idx.delete("a").await.unwrap());
         assert_eq!(idx.count().await.unwrap(), 0);
+    }
+
+    /// OR-7: the embedding model is recorded on the table, survives row
+    /// writes and a reopen, and goes with a dropped table.
+    #[tokio::test]
+    async fn the_embedding_model_is_recorded_on_the_table() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("lancedb");
+        let idx = ConversationIndex::open_at(&dir, DIM).await.unwrap();
+        assert_eq!(idx.stored_model().await.unwrap(), None);
+        idx.record_model("onnx/model-a").await.unwrap();
+        idx.upsert(&row("a", [1.0, 0.0, 0.0, 0.0])).await.unwrap();
+        idx.upsert(&row("a", [0.0, 1.0, 0.0, 0.0])).await.unwrap();
+        idx.delete("a").await.unwrap();
+        idx.upsert(&row("b", [0.0, 1.0, 0.0, 0.0])).await.unwrap();
+        drop(idx);
+
+        let reopened = ConversationIndex::open_at(&dir, DIM).await.unwrap();
+        assert_eq!(
+            reopened.stored_model().await.unwrap().as_deref(),
+            Some("onnx/model-a")
+        );
+        assert_eq!(reopened.count().await.unwrap(), 1);
+        reopened.record_model("onnx/model-b").await.unwrap();
+        assert_eq!(
+            reopened.stored_model().await.unwrap().as_deref(),
+            Some("onnx/model-b")
+        );
+        reopened.drop_table().await.unwrap();
+        let fresh = ConversationIndex::open_at(&dir, DIM).await.unwrap();
+        assert_eq!(fresh.stored_model().await.unwrap(), None);
     }
 }

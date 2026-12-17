@@ -325,13 +325,21 @@ async fn run_archive_reindex(
     // very `upsert` the mismatch breaks — so the advertised repair was the one
     // thing that could not repair it. Curated summaries are carried across and
     // re-attached below; they are the one thing a rebuild cannot recreate.
-    let (index, carried_summaries) =
-        engramdb::ops::harvest_index::open_index_for_rebuild(&scope, config.embeddings.dimensions)
-            .await?;
-    if !carried_summaries.is_empty() || index.dimensions() != config.embeddings.dimensions {
+    let live_model = engine.embedding_provider().map(|p| p.model_id());
+    let engramdb::ops::harvest_index::RebuildIndex {
+        index,
+        recreated,
+        carried: carried_summaries,
+    } = engramdb::ops::harvest_index::open_index_for_rebuild(
+        &scope,
+        config.embeddings.dimensions,
+        live_model.as_deref(),
+    )
+    .await?;
+    if recreated {
         formatter.print_warning(&format!(
-            "The conversation table stored a different vector width, so it was recreated at {}; \
-             {} curated summar{} carried across.",
+            "The conversation table stored another vector width or another embedding model's \
+             vectors, so it was recreated at {}; {} curated summar{} carried across.",
             config.embeddings.dimensions,
             carried_summaries.len(),
             if carried_summaries.len() == 1 {
