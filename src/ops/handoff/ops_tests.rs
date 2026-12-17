@@ -455,3 +455,120 @@ async fn a_session_carries_what_it_saved_else_what_it_loaded() {
     );
     assert_eq!(session_handoffs(&store, "s-2").await.unwrap(), vec![a.id]);
 }
+
+/// Plan D10: a session that ended without a handoff gets a draft from its
+/// transcript copy; the draft continues nothing, and a save that continues
+/// the draft also continues what the session had loaded.
+#[tokio::test]
+async fn a_session_that_ended_without_a_handoff_gets_a_draft() {
+    let dir = TempDir::new().unwrap();
+    let registry = InMemoryRegistry::new();
+    let store = MemoryStore::init(dir.path(), &registry).await.unwrap();
+    let cfg = EngramConfig::default();
+    let a = save_one(&store, input("the parser", Some("s-0"), Predecessors::None)).await;
+    let q = LoadQuery {
+        target: Some(a.name.clone()),
+        session_id: Some("s-1".into()),
+        no_git: true,
+        ..Default::default()
+    };
+    load(&store, &cfg, &q, Surface::Cli).await.unwrap();
+
+    // Nothing pending: nothing built.
+    let now = chrono::Utc::now();
+    let r = build_drafts(&store, None, &cfg, &registry, now)
+        .await
+        .unwrap();
+    assert!(r.built.is_empty() && r.settled == 0);
+
+    // The session s-1 ended without a save; its transcript copy is here.
+    let root = store.project_dir.clone();
+    let scope = crate::ops::harvest::session_scope(&root, &registry)
+        .await
+        .unwrap();
+    let path = dir.path().join("s-1.jsonl");
+    let lines = [
+        serde_json::json!({
+            "type": "user", "cwd": root.to_string_lossy(), "gitBranch": "feat",
+            "timestamp": "2026-08-01T10:00:00Z",
+            "message": {"role": "user", "content": "finish the lexer"},
+        }),
+        serde_json::json!({
+            "type": "assistant", "timestamp": "2026-08-01T10:01:00Z",
+            "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "the lexer half done, tests red"},
+                {"type": "tool_use", "id": "t1", "name": "Edit", "input": {"file_path": "src/lexer.rs"}},
+                {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "cargo test"}},
+            ]},
+        }),
+        serde_json::json!({
+            "type": "user", "timestamp": "2026-08-01T10:02:00Z",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "is_error": false, "content": "ok"},
+                {"type": "tool_result", "tool_use_id": "t2", "is_error": true, "content": "1 failed"},
+            ]},
+        }),
+    ];
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(&path, text).unwrap();
+    let archive = crate::storage::transcript_archive::archive_transcript(
+        &scope.root_project_id,
+        "s-1",
+        &path,
+    )
+    .unwrap();
+    crate::storage::harvest_state::set_archive(&scope.root_dir, "s-1", archive).unwrap();
+    crate::storage::handoff_state::record_ended_without_handoff(&root, "s-1").unwrap();
+    assert!(drafts_pending(&store, &cfg));
+
+    let r = build_drafts(&store, None, &cfg, &registry, now)
+        .await
+        .unwrap();
+    assert_eq!(r.built.len(), 1, "{r:?}");
+    assert!(!drafts_pending(&store, &cfg), "settled once built");
+    let hs = Handoffs::read(&store).await.unwrap();
+    let draft = hs.resolve(&r.built[0]).unwrap();
+    let meta = draft.handoff.as_ref().unwrap();
+    assert_eq!(meta.origin, crate::types::HandoffMeta::ORIGIN_AUTO);
+    assert_eq!(meta.session_id.as_deref(), Some("s-1"));
+    assert_eq!(meta.branch.as_deref(), Some("feat"));
+    assert_eq!(meta.draft_predecessors, vec![a.id.clone()]);
+    assert!(draft.predecessors.is_empty(), "a draft continues nothing");
+    assert!(
+        draft.content.contains("finish the lexer"),
+        "{}",
+        draft.content
+    );
+    assert!(draft.content.contains("src/lexer.rs"), "{}", draft.content);
+    assert!(
+        draft.content.contains("`cargo test` failed"),
+        "{}",
+        draft.content
+    );
+    assert_eq!(hs.status(hs.resolve(&a.name).unwrap()), HandoffStatus::Open);
+
+    // A later session loads the draft and saves: it continues both.
+    let q = LoadQuery {
+        target: Some(r.built[0].clone()),
+        session_id: Some("s-2".into()),
+        no_git: true,
+        ..Default::default()
+    };
+    load(&store, &cfg, &q, Surface::Cli).await.unwrap();
+    let next = save_one(
+        &store,
+        input("the lexer", Some("s-2"), Predecessors::Default),
+    )
+    .await;
+    let mut continued: Vec<String> = next.continues.iter().map(|c| c.name.clone()).collect();
+    continued.sort();
+    let mut expected = vec![a.name.clone(), r.built[0].clone()];
+    expected.sort();
+    assert_eq!(continued, expected);
+
+    // Disabled: nothing is pending.
+    crate::storage::handoff_state::record_ended_without_handoff(&root, "s-3").unwrap();
+    let mut off = cfg.clone();
+    off.handoff.auto_draft = false;
+    assert!(!drafts_pending(&store, &off));
+}

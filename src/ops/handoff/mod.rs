@@ -13,6 +13,7 @@
 
 mod close;
 mod digest;
+mod draft;
 pub mod git;
 pub mod names;
 mod read;
@@ -24,6 +25,7 @@ pub use digest::{
     digest, prompt_mentions, session_handoffs, Digest, DigestScope, LOAD_HINT, MIN_DIGEST_CHARS,
     SAVE_REMINDER,
 };
+pub use draft::{build_drafts, drafts_pending, DraftReport, MAX_DRAFTS_PER_PASS};
 pub use read::{
     list, load, Ancestor, HandoffSummary, Handoffs, ListFilter, LoadQuery, LoadResult,
     LoadedHandoff, Lookup,

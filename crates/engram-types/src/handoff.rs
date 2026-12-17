@@ -51,6 +51,11 @@ pub struct HandoffMeta {
     /// The op-log device id of the device that saved it, when sync is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// An automatic draft (plan D10) has no predecessors, so it never hides
+    /// a handoff an agent wrote; these are the ones it would have named. A
+    /// save that continues the draft continues these too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draft_predecessors: Vec<String>,
     /// Keys a newer binary wrote that this one does not know, kept verbatim
     /// so a rewrite of the file never drops them.
     #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
@@ -81,6 +86,7 @@ impl HandoffMeta {
             task: None,
             origin: origin.into(),
             device: None,
+            draft_predecessors: Vec::new(),
             extra: Map::new(),
         }
     }

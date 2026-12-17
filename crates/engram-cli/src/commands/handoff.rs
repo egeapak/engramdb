@@ -175,6 +175,39 @@ pub async fn run_handoff(
                 .await
                 .describe()
             };
+            // Plan D10: a session that ended without a handoff gets its
+            // automatic draft before the load, so the load can offer it.
+            if handoff::drafts_pending(&store, &config) {
+                match engramdb::storage::FileRegistry::global() {
+                    Ok(registry) => {
+                        let model_config = engramdb::ops::embed_model_config(&config);
+                        let providers = engramdb::daemon::resolve_providers(
+                            cell,
+                            &model_config,
+                            backend,
+                            policy,
+                        )
+                        .await;
+                        let engine = engramdb::ops::assemble_engine(
+                            store.clone(),
+                            config.clone(),
+                            providers,
+                        );
+                        if let Err(e) = handoff::build_drafts(
+                            &store,
+                            Some(&engine),
+                            &config,
+                            &registry,
+                            chrono::Utc::now(),
+                        )
+                        .await
+                        {
+                            tracing::warn!("handoff drafts not built: {e:#}");
+                        }
+                    }
+                    Err(e) => tracing::warn!("handoff drafts not built: {e}"),
+                }
+            }
             let query = LoadQuery {
                 target,
                 branch,

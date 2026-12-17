@@ -518,6 +518,35 @@ pub async fn maintain_store(
         Err(e) => tracing::warn!("engramdb auto-maintenance: promotion pass failed: {e}"),
     }
 
+    // Automatic handoff drafts for sessions that ended without one (plan
+    // D10): built here, never in SessionEnd, whose budget is 1.5 s. Only
+    // with an engine (a draft without vectors would be reported by doctor),
+    // and never on the network server: it runs no hooks, and an `ended`
+    // file on its host belongs to a device there.
+    let on_server =
+        crate::storage::config::security_profile() == crate::types::SecurityProfile::Server;
+    if let (Some(engine), false) = (engine, on_server) {
+        match crate::ops::handoff::build_drafts(
+            store,
+            Some(engine),
+            &full_config,
+            registry,
+            chrono::Utc::now(),
+        )
+        .await
+        {
+            Ok(r) => {
+                if !r.built.is_empty() {
+                    tracing::info!(
+                        "engramdb auto-maintenance: drafted handoff(s) {} for sessions that ended without one",
+                        r.built.join(", ")
+                    );
+                }
+            }
+            Err(e) => tracing::warn!("engramdb auto-maintenance: handoff drafts failed: {e:#}"),
+        }
+    }
+
     if let Some(engine) = engine {
         let apply = full_config.epistemic.auto_consolidate;
         match crate::ops::compress::consolidation_pass(store, engine, &full_config, apply).await {

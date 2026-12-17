@@ -23,7 +23,11 @@
 //!   (declared).
 //! - `ended`: one `<session> <unix ms>` line per session that really ended
 //!   (not `/clear`, not resume) without saving a handoff; the automatic
-//!   draft (plan D10) reads it. [`prune_stale`] deletes it once nothing was
+//!   draft (plan D10) reads it, and appends `<session> <unix ms> done` once
+//!   the session needs no draft (built, or given up on), so the file is
+//!   never rewritten. A `done` line is final: a session resumed after its
+//!   draft and ended again gets no second draft (declared).
+//! - `draft.lock`: held (non-blocking) by the one process building drafts. [`prune_stale`] deletes it once nothing was
 //!   appended for [`ENDED_KEEP`].
 //!
 //! Declared gaps:
@@ -58,6 +62,7 @@ const MAX_CARRY: usize = 8;
 /// File names in the folder that are not sessions.
 const CARRY_FILE: &str = "carry";
 const ENDED_FILE: &str = "ended";
+const DRAFT_LOCK_FILE: &str = "draft.lock";
 
 /// What one session did, folded from its record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -83,7 +88,10 @@ fn state_dir(project_dir: &Path) -> PathBuf {
 /// `None` for a session id that is not safe to use as a file name, or one
 /// that names a project-level file.
 fn record_path(project_dir: &Path, session_id: &str) -> Option<PathBuf> {
-    (is_valid_session_id(session_id) && session_id != CARRY_FILE && session_id != ENDED_FILE)
+    (is_valid_session_id(session_id)
+        && session_id != CARRY_FILE
+        && session_id != ENDED_FILE
+        && session_id != DRAFT_LOCK_FILE)
         .then(|| state_dir(project_dir).join(session_id))
 }
 
@@ -237,20 +245,60 @@ pub fn record_ended_without_handoff(project_dir: &Path, session_id: &str) -> Res
     )
 }
 
-/// The sessions that ended without a handoff, oldest first, with when.
+/// The lock one draft builder holds, so two processes never draft the same
+/// session twice. Non-blocking: `None` when another process holds it (or it
+/// cannot be opened), and the caller then builds nothing this time. Held
+/// until the returned file is dropped.
+pub fn try_draft_lock(project_dir: &Path) -> Option<std::fs::File> {
+    let lock =
+        crate::state_file::open_lock_file(&state_dir(project_dir).join(DRAFT_LOCK_FILE)).ok()?;
+    lock.try_lock().ok()?;
+    Some(lock)
+}
+
+/// Record that this session needs no automatic draft any more.
+pub fn record_draft_done(project_dir: &Path, session_id: &str) -> Result<()> {
+    if !is_valid_session_id(session_id) {
+        return Ok(());
+    }
+    append_state_file(
+        &state_dir(project_dir).join(ENDED_FILE),
+        &format!("{session_id} {} done\n", now_ms()),
+    )
+}
+
+/// The sessions that ended without a handoff and still wait for their
+/// draft, oldest first, with when they ended.
 pub fn ended_without_handoff(project_dir: &Path) -> Vec<(String, u64)> {
     let Ok(Some(text)) = read_state_file(&state_dir(project_dir).join(ENDED_FILE)) else {
         return Vec::new();
     };
-    text.lines()
-        .filter_map(|l| {
-            let (s, at) = l.split_once(' ')?;
-            if !is_valid_session_id(s) {
-                return None;
+    let mut ended: Vec<(String, u64)> = Vec::new();
+    let mut done: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for l in text.lines() {
+        let mut words = l.split(' ');
+        let (Some(s), Some(at)) = (words.next(), words.next()) else {
+            continue;
+        };
+        if !is_valid_session_id(s) {
+            continue;
+        }
+        match words.next() {
+            Some("done") => {
+                done.insert(s);
             }
-            Some((s.to_string(), at.trim().parse().ok()?))
-        })
-        .collect()
+            Some(_) => {}
+            None => {
+                if let Ok(at) = at.trim().parse() {
+                    if !ended.iter().any(|(e, _)| e == s) {
+                        ended.push((s.to_string(), at));
+                    }
+                }
+            }
+        }
+    }
+    ended.retain(|(s, _)| !done.contains(s.as_str()));
+    ended
 }
 
 /// Delete session records not written to for [`PRUNE_AFTER`], and the
@@ -265,7 +313,7 @@ pub fn prune_stale(project_dir: &Path) -> usize {
     let mut removed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let keep = if name == CARRY_FILE {
+        let keep = if name == CARRY_FILE || name == DRAFT_LOCK_FILE {
             continue;
         } else if name == ENDED_FILE {
             ENDED_KEEP
@@ -289,6 +337,24 @@ pub fn prune_stale(project_dir: &Path) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_done_session_leaves_the_ended_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        record_ended_without_handoff(p, "s-1").unwrap();
+        record_ended_without_handoff(p, "s-2").unwrap();
+        record_ended_without_handoff(p, "s-1").unwrap();
+        let ids = |p: &Path| -> Vec<String> {
+            ended_without_handoff(p)
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect()
+        };
+        assert_eq!(ids(p), vec!["s-1".to_string(), "s-2".to_string()]);
+        record_draft_done(p, "s-1").unwrap();
+        assert_eq!(ids(p), vec!["s-2".to_string()]);
+    }
 
     #[test]
     fn a_record_folds_every_event() {
