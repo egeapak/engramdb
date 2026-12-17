@@ -1,0 +1,97 @@
+name: CodSpeed
+
+# Continuous benchmarks of the pure-Rust inference stack on CodSpeed
+# (https://codspeed.io): the kernels on synthetic data
+# (`crates/engram-kernels/benches/kernels.rs`), every local model end to end
+# (`crates/engram-burn/benches/models.rs`) and the `engw` encoder
+# (`crates/engram-infer/benches/encoder.rs`). What each bench measures and
+# how to run them locally: `docs/contributors/benchmarks.md`.
+#
+# CodSpeed's CPU simulation runs each benchmark under Valgrind and counts
+# instructions and cache misses, so a result does not depend on how busy the
+# runner is. Valgrind offers no AVX-512, VNNI or AMX, so the int8 kernels run
+# their AVX2 versions here; the other levels are covered by CI's
+# `simd-levels` job and measured by hand (`docs/contributors/burn-inference.md`).
+#
+# The CodSpeed GitHub app is installed on this repository; this workflow is
+# what uploads results to it. The repository is public, so the upload needs
+# no token: the action authenticates with OIDC (`id-token: write`).
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: codspeed-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Symbols for CodSpeed's flame graphs: the release profile strips them.
+  CARGO_PROFILE_BENCH_STRIP: "false"
+  CARGO_PROFILE_BENCH_DEBUG: line-tables-only
+
+jobs:
+  inference:
+    name: Inference benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # A missing model fails the run instead of dropping its benchmarks.
+      ENGRAMDB_BENCH_REQUIRE_MODELS: "1"
+      # One thread: the simulation runs threads one after another, and a
+      # spinning team member would only add simulated instructions.
+      ENGRAMDB_BENCH_THREADS: "1"
+      ENGRAMDB_BURN_THREADS: "1"
+      ENGRAMDB_INFER_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        # The version pinned in rust-toolchain.toml.
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: codspeed
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Install cargo-codspeed
+        run: cargo install --locked cargo-codspeed@6.1.0
+
+      - name: Restore the model cache
+        # Saved by CI's `coverage` job; restore-only here.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/engramdb/models
+          key: models-v1-${{ hashFiles('crates/engram-models/src/embeddings/burn.rs', 'crates/engram-models/src/nli/local.rs', 'crates/engram-models/src/title/t5.rs', 'crates/engram-models/src/rerank.rs', 'crates/engram-models/src/integrity.rs') }}
+          restore-keys: |
+            models-v1-
+
+      - name: Stage missing models
+        # Only on a cache miss: the files the benches read, in the model
+        # cache's layout (the restored cache already has them).
+        run: .github/scripts/stage_bench_models.sh
+
+      - name: Build the benchmarks
+        # `engram-burn` without its default `fp32-reference` feature, as
+        # EngramDB builds it (the Burn tensor path is a test reference).
+        # `engram-infer` keeps its default `parallel` feature.
+        run: |
+          cargo codspeed build -m simulation --locked -p engram-kernels -p engram-infer
+          cargo codspeed build -m simulation --locked -p engram-burn --no-default-features
+
+      - name: Run the benchmarks
+        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
+        with:
+          mode: simulation
+          run: cargo codspeed run

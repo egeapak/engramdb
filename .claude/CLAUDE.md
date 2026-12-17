@@ -75,6 +75,12 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 # Benches (Criterion)
 cargo bench
 
+# Inference benches (Criterion; CodSpeed runs them on every PR, see
+# docs/contributors/benchmarks.md). The model benches need the staged models.
+cargo bench -p engram-kernels --bench kernels
+cargo bench -p engram-burn --no-default-features --bench models
+cargo bench -p engram-infer --bench encoder
+
 # Examples (under examples/)
 cargo run --release -p engram-burn --example bench
 
