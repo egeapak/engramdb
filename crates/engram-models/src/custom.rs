@@ -189,11 +189,23 @@ fn safe_subpath(dir: &Path, rel: &str) -> Result<PathBuf> {
     Ok(cur)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A path whose open fails with EIO on this thread (tests: an I/O error
+    /// root's permissions cannot produce).
+    static FAIL_OPEN: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     use std::io::Read;
     let lmeta = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
     if lmeta.file_type().is_symlink() || !lmeta.is_file() {
         bail!("{} is not a regular non-symlink file", path.display());
+    }
+    #[cfg(test)]
+    if FAIL_OPEN.with(|f| f.borrow().as_deref() == Some(path)) {
+        return Err(std::io::Error::from_raw_os_error(5))
+            .context(format!("open {}", path.display()));
     }
     let file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     let meta = file
@@ -331,22 +343,45 @@ fn active_entry<'m>(manifest: &'m CustomManifest, role: &str) -> Option<&'m Vers
     Some(entry)
 }
 
+/// Why an active entry did not resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unresolved {
+    /// Nothing active for the role (or the entry is rejected or missing).
+    Inactive,
+    /// The file system refused (open, stat, read, a symlinked or vanished
+    /// path): may succeed on the next attempt, so it is never recorded.
+    Transient,
+    /// The bytes or the entry are wrong (digest mismatch, unparseable
+    /// adapter, bad adapter fields): the same files fail the same way.
+    Permanent,
+}
+
 /// Reads and verifies the active entry of `role` in `manifest`.
 fn resolve_entry(dir: &Path, role: &str, manifest: &CustomManifest) -> Option<ResolvedCustomModel> {
-    let entry = active_entry(manifest, role)?;
+    resolve_entry_detailed(dir, role, manifest).ok()
+}
+
+fn resolve_entry_detailed(
+    dir: &Path,
+    role: &str,
+    manifest: &CustomManifest,
+) -> std::result::Result<ResolvedCustomModel, Unresolved> {
+    let Some(entry) = active_entry(manifest, role) else {
+        return Err(Unresolved::Inactive);
+    };
 
     let engw_path = match safe_subpath(dir, &entry.engw_file) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(role, error = %e, "Invalid custom .engw path; falling back to stock");
-            return None;
+            return Err(Unresolved::Transient);
         }
     };
     let tokenizer_path = match safe_subpath(dir, &entry.tokenizer_file) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(role, error = %e, "Invalid custom tokenizer path; falling back to stock");
-            return None;
+            return Err(Unresolved::Transient);
         }
     };
     let tokenizer_bytes = match read_regular_file_capped(&tokenizer_path, MAX_TOKENIZER_BYTES) {
@@ -358,7 +393,7 @@ fn resolve_entry(dir: &Path, role: &str, manifest: &CustomManifest) -> Option<Re
                 error = %e,
                 "Failed to read custom tokenizer; falling back to stock"
             );
-            return None;
+            return Err(Unresolved::Transient);
         }
     };
     let engw_bytes = match read_regular_file_capped(&engw_path, MAX_ENGW_BYTES) {
@@ -370,7 +405,7 @@ fn resolve_entry(dir: &Path, role: &str, manifest: &CustomManifest) -> Option<Re
                 error = %e,
                 "Failed to read custom .engw; falling back to stock"
             );
-            return None;
+            return Err(Unresolved::Transient);
         }
     };
     let (base_digest, actual_sha) = sha256_bytes_and_hex(&engw_bytes);
@@ -381,7 +416,7 @@ fn resolve_entry(dir: &Path, role: &str, manifest: &CustomManifest) -> Option<Re
             actual = %actual_sha,
             "Custom .engw SHA-256 mismatch; falling back to stock weights"
         );
-        return None;
+        return Err(Unresolved::Permanent);
     }
 
     let (adapter_bytes, adapter_sha256) = if let Some(ref adapter_rel) = entry.adapter_file {
@@ -391,20 +426,20 @@ fn resolve_entry(dir: &Path, role: &str, manifest: &CustomManifest) -> Option<Re
                 strength = entry.adapter_strength,
                 "Non-finite custom adapter_strength; falling back to stock weights"
             );
-            return None;
+            return Err(Unresolved::Permanent);
         }
         let Some(ref expected_adapter_sha) = entry.adapter_sha256 else {
             tracing::warn!(
                 role,
                 "Custom manifest entry has adapter_file without adapter_sha256; falling back to stock"
             );
-            return None;
+            return Err(Unresolved::Permanent);
         };
         let adapter_path = match safe_subpath(dir, adapter_rel) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(role, error = %e, "Invalid custom .engl path; falling back to stock");
-                return None;
+                return Err(Unresolved::Transient);
             }
         };
         let bytes = match read_regular_file_capped(&adapter_path, MAX_ADAPTER_BYTES) {
@@ -416,7 +451,7 @@ fn resolve_entry(dir: &Path, role: &str, manifest: &CustomManifest) -> Option<Re
                     error = %e,
                     "Failed to read custom .engl; falling back to stock"
                 );
-                return None;
+                return Err(Unresolved::Transient);
             }
         };
         let (_, actual_adapter_sha) = sha256_bytes_and_hex(&bytes);
@@ -427,7 +462,7 @@ fn resolve_entry(dir: &Path, role: &str, manifest: &CustomManifest) -> Option<Re
                 actual = %actual_adapter_sha,
                 "Custom .engl SHA-256 mismatch; falling back to stock weights"
             );
-            return None;
+            return Err(Unresolved::Permanent);
         }
         let parsed_adapter = match engram_infer::LoraAdapter::from_bytes(&bytes) {
             Ok(a) => a,
@@ -437,7 +472,7 @@ fn resolve_entry(dir: &Path, role: &str, manifest: &CustomManifest) -> Option<Re
                     error = %e,
                     "Failed to parse custom .engl adapter; falling back to stock weights"
                 );
-                return None;
+                return Err(Unresolved::Permanent);
             }
         };
         if let Err(e) = parsed_adapter.verify_base_sha256(&base_digest) {
@@ -446,14 +481,14 @@ fn resolve_entry(dir: &Path, role: &str, manifest: &CustomManifest) -> Option<Re
                 error = %e,
                 "Custom .engl base_sha256 mismatch against base .engw; falling back to stock weights"
             );
-            return None;
+            return Err(Unresolved::Permanent);
         }
         (Some(bytes), Some(actual_adapter_sha))
     } else {
         (None, None)
     };
 
-    Some(ResolvedCustomModel {
+    Ok(ResolvedCustomModel {
         version_id: entry.id.clone(),
         base_model: entry.base_model.clone(),
         engw_path,
@@ -491,6 +526,9 @@ pub struct ActiveCustomModel {
     pub model_id: String,
     /// The encoder width the manifest records, when it records one.
     pub hidden_size: Option<usize>,
+    /// The entry's files (weights, tokenizer, adapter): their identity is
+    /// part of a load-failure record, so replacing them retries the load.
+    files: Vec<PathBuf>,
 }
 
 /// The active entry of `role` (`"embed"`, `"rerank"`, `"nli"`) in
@@ -542,6 +580,7 @@ fn active_from_manifest(
     if let Some(adapter) = &entry.adapter_file {
         files.push((adapter, MAX_ADAPTER_BYTES));
     }
+    let mut paths = Vec::with_capacity(files.len());
     for (rel, max) in files {
         let ok = safe_subpath(dir, rel).and_then(|path| {
             let meta = fs::symlink_metadata(&path)?;
@@ -551,8 +590,11 @@ fn active_from_manifest(
                     path.display()
                 );
             }
-            Ok(())
+            Ok(path)
         });
+        if let Ok(path) = &ok {
+            paths.push(path.clone());
+        }
         if let Err(e) = ok {
             tracing::warn!(
                 role,
@@ -575,6 +617,7 @@ fn active_from_manifest(
             entry.adapter_strength,
         ),
         hidden_size: entry.hidden_size,
+        files: paths,
     })
 }
 
@@ -641,7 +684,7 @@ pub fn active_custom_model_cached_in(dir: &Path, role: &str) -> Option<ActiveCus
     let meta = fs::symlink_metadata(dir.join("manifest.toml")).ok()?;
     let stamp = ManifestStamp::of(&meta);
     let found = active_for_stamp(dir, role, stamp)?;
-    if load_failed(dir, role, &found.model_id, stamp) {
+    if load_failed(dir, role, &found, stamp) {
         return None;
     }
     Some(found)
@@ -669,23 +712,43 @@ fn active_for_stamp(dir: &Path, role: &str, stamp: ManifestStamp) -> Option<Acti
 
 // --- Load failures -------------------------------------------------------
 //
-// A model the manifest names active but that does not load (digest
-// mismatch, unparseable weights, a failed smoke check, a version activated
-// with `--force-activate` that produces NaN) must stop being "active" for
-// every reader, not only for the loader: otherwise the cache key and the
-// expected store fingerprint keep naming the custom model while the built-in
-// one serves, `doctor` asks for a reindex that cannot help, and cross-store
-// equalization stays on. So a failed load is recorded, in this process and
-// in `<dir>/load-failed/<role>` for other processes (the daemon loads, the
-// CLI's `doctor` reads), keyed by the model id and the manifest stamp it was
-// active under. Any rewrite of the manifest (`engram-train activate`,
-// `rollback`) gives a new stamp and clears it; after repairing the files,
-// activate the version again.
+// A model the manifest names active but that does not load because of what
+// it *is* (digest mismatch, unparseable weights or adapter, a failed smoke
+// check, a version activated with `--force-activate` that produces NaN) must
+// stop being "active" for every reader, not only for the loader: otherwise
+// the cache key and the expected store fingerprint keep naming the custom
+// model while the built-in one serves, `doctor` asks for a reindex that
+// cannot help, and cross-store equalization stays on. So such a failure is
+// recorded, in this process and in `<dir>/load-failed/<role>` for other
+// processes (the daemon loads, the CLI's `doctor` reads).
+//
+// The record names the model id, the manifest's identity and each of the
+// entry's files' identities (size, mtime, inode), all read **before** the
+// load: a manifest rewrite (`engram-train activate`, `rollback`) or a
+// replaced file makes it stale, and the next lookup tries again. A
+// re-activation racing the failed load therefore leaves a record under the
+// old manifest identity, which the new one does not match. File-system
+// errors (EMFILE, EIO, a vanished or symlinked path) are never recorded:
+// they may not repeat. A file read mid-copy fails its digest and is
+// recorded, but under the identity it had then, which the finished copy
+// changes.
 
 const FAILED_DIR: &str = "load-failed";
 
-fn failure_record(model_id: &str, stamp: ManifestStamp) -> String {
-    format!("{model_id}\n{}\n", stamp.token())
+/// The identity of everything a load read: the manifest and the entry's
+/// files. `None` when one of them cannot be `stat`ed.
+fn load_identity(stamp: ManifestStamp, files: &[PathBuf]) -> Option<String> {
+    let mut out = stamp.token();
+    for path in files {
+        let meta = fs::symlink_metadata(path).ok()?;
+        out.push(' ');
+        out.push_str(&ManifestStamp::of(&meta).token());
+    }
+    Some(out)
+}
+
+fn failure_record(model_id: &str, identity: &str) -> String {
+    format!("{model_id}\n{identity}\n")
 }
 
 /// Records made by this process: `(dir, role, record)`. Kept even when the
@@ -698,34 +761,42 @@ fn local_failures(
     FAILED.get_or_init(Default::default)
 }
 
-/// Whether loading `model_id` for `role` failed while the manifest had
-/// `stamp`, here or in another process. Costs one `stat` of the record (and
-/// a read of a few bytes when it exists).
-fn load_failed(dir: &Path, role: &str, model_id: &str, stamp: ManifestStamp) -> bool {
-    let record = failure_record(model_id, stamp);
-    let key = (dir.to_path_buf(), role.to_string(), record);
-    if local_failures()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&key)
+/// Whether loading `active` for `role` failed, here or in another process,
+/// with the manifest at `stamp` and the entry's files as they are now. Costs
+/// one `stat` of the record while there is none; otherwise the files are
+/// `stat`ed and a few bytes read.
+fn load_failed(dir: &Path, role: &str, active: &ActiveCustomModel, stamp: ManifestStamp) -> bool {
+    let path = dir.join(FAILED_DIR).join(role);
+    let shared = fs::symlink_metadata(&path).is_ok();
+    let local = {
+        let failures = local_failures().lock().unwrap_or_else(|e| e.into_inner());
+        failures
+            .iter()
+            .any(|(d, r, _)| d.as_path() == dir && r == role)
+    };
+    if !shared && !local {
+        return false;
+    }
+    let Some(identity) = load_identity(stamp, &active.files) else {
+        return false;
+    };
+    let record = failure_record(&active.model_id, &identity);
+    if local
+        && local_failures()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(dir.to_path_buf(), role.to_string(), record.clone()))
     {
         return true;
     }
-    let path = dir.join(FAILED_DIR).join(role);
-    if fs::symlink_metadata(&path).is_err() {
-        return false;
-    }
-    read_regular_file_capped(&path, 4096).is_ok_and(|bytes| bytes == key.2.as_bytes())
+    shared && read_regular_file_capped(&path, 4096).is_ok_and(|bytes| bytes == record.as_bytes())
 }
 
-/// Records that `model_id` failed to load for `role` under the current
-/// manifest, so every reader falls back to the built-in model until the
-/// manifest changes. Writing the shared record is best effort (warned).
-fn mark_load_failed(dir: &Path, role: &str, model_id: &str) {
-    let Ok(meta) = fs::symlink_metadata(dir.join("manifest.toml")) else {
-        return;
-    };
-    let record = failure_record(model_id, ManifestStamp::of(&meta));
+/// Records that `model_id` failed to load for `role` with the manifest and
+/// files at `identity` (read before the load). Writing the shared record is
+/// best effort (warned).
+fn mark_load_failed(dir: &Path, role: &str, model_id: &str, identity: &str) {
+    let record = failure_record(model_id, identity);
     local_failures()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -741,8 +812,8 @@ fn mark_load_failed(dir: &Path, role: &str, model_id: &str) {
         Ok(()) => tracing::warn!(
             role,
             model = model_id,
-            "Custom model failed to load; using the built-in model until the manifest changes \
-             (activate the version again after fixing it)"
+            "Custom model failed to load; using the built-in model until the manifest or its \
+             files change"
         ),
         Err(e) => tracing::warn!(
             role,
@@ -768,14 +839,6 @@ fn safe_subpath_create(dir: &Path, name: &str) -> Result<PathBuf> {
     }
 }
 
-/// Marks `expected_id` failed when the reason it did not resolve is the
-/// model itself (it is still the active one), not a change of manifest.
-fn mark_if_still_active(dir: &Path, role: &str, expected_id: &str) {
-    if active_custom_model_in(dir, role).is_some_and(|m| m.model_id == expected_id) {
-        mark_load_failed(dir, role, expected_id);
-    }
-}
-
 /// Forgets this process's failure records (tests: what another process
 /// sees).
 #[cfg(test)]
@@ -792,26 +855,47 @@ pub fn active_custom_model(role: &str) -> Option<ActiveCustomModel> {
     active_custom_model_cached_in(&dir, role)
 }
 
-/// Resolves and verifies the active model of `role` in `dir` and checks it is
-/// the one `expected_id` names ([`ActiveCustomModel::model_id`]): a manifest
-/// rewritten between the lookup and the load, or files that no longer match
-/// the manifest, give `None` (warned) instead of a model under another id.
-fn resolve_expected(dir: &Path, role: &str, expected_id: &str) -> Option<ResolvedCustomModel> {
-    let Some(resolved) = resolve_active_custom_model_in(dir, role) else {
-        mark_if_still_active(dir, role, expected_id);
-        return None;
-    };
-    let id = resolved.fingerprint_model_id();
-    if id != expected_id {
+/// Loads the active model of `role` in `dir` with `build`, after checking
+/// it is the one `expected_id` names ([`ActiveCustomModel::model_id`]) and
+/// verifying its files. A manifest rewritten between the lookup and the load
+/// gives `None` (warned) instead of a model under another id. A failure the
+/// same files would repeat (digest, parse, `build` returning `None`) is
+/// recorded under the identity read before the load; a file-system error is
+/// not.
+fn load_expected<T>(
+    dir: &Path,
+    role: &str,
+    expected_id: &str,
+    build: impl FnOnce(&ResolvedCustomModel) -> Option<T>,
+) -> Option<T> {
+    let stamp = ManifestStamp::of(&fs::symlink_metadata(dir.join("manifest.toml")).ok()?);
+    let manifest = read_manifest(dir)?;
+    let active = active_from_manifest(dir, role, &manifest)?;
+    if active.model_id != expected_id {
         tracing::warn!(
             role,
             expected = expected_id,
-            found = %id,
+            found = %active.model_id,
             "The active custom model changed while loading; falling back to stock weights"
         );
         return None;
     }
-    Some(resolved)
+    // Read before the files are, so a record never names a later state.
+    let identity = load_identity(stamp, &active.files)?;
+    match resolve_entry_detailed(dir, role, &manifest) {
+        Ok(resolved) => {
+            let built = build(&resolved);
+            if built.is_none() {
+                mark_load_failed(dir, role, expected_id, &identity);
+            }
+            built
+        }
+        Err(Unresolved::Permanent) => {
+            mark_load_failed(dir, role, expected_id, &identity);
+            None
+        }
+        Err(Unresolved::Transient | Unresolved::Inactive) => None,
+    }
 }
 
 /// Loads the custom embedding model `expected_id` names from `dir`
@@ -823,12 +907,9 @@ pub fn load_custom_embedding_provider_expected_in(
     expected_id: &str,
     max_tokens: usize,
 ) -> Option<EngwEmbeddingProvider> {
-    let resolved = resolve_expected(dir, "embed", expected_id)?;
-    let provider = build_custom_embedding(&resolved, max_tokens);
-    if provider.is_none() {
-        mark_load_failed(dir, "embed", expected_id);
-    }
-    provider
+    load_expected(dir, "embed", expected_id, |resolved| {
+        build_custom_embedding(resolved, max_tokens)
+    })
 }
 
 fn build_custom_embedding(
@@ -976,12 +1057,7 @@ impl EngwReranker {
     /// ([`ActiveCustomModel::model_id`]) from `dir`; `None` (warned) when the
     /// active model is another one or does not verify.
     pub fn try_load_custom_expected_in(dir: &Path, expected_id: &str) -> Option<Arc<dyn Reranker>> {
-        let resolved = resolve_expected(dir, "rerank", expected_id)?;
-        let reranker = Self::from_resolved(&resolved);
-        if reranker.is_none() {
-            mark_load_failed(dir, "rerank", expected_id);
-        }
-        reranker
+        load_expected(dir, "rerank", expected_id, Self::from_resolved)
     }
 
     /// [`Self::try_load_custom_expected_in`] from [`custom_models_dir`].
@@ -1142,12 +1218,7 @@ impl EngwNliProvider {
         dir: &Path,
         expected_id: &str,
     ) -> Option<Arc<dyn NliProvider>> {
-        let resolved = resolve_expected(dir, "nli", expected_id)?;
-        let nli = Self::from_resolved(&resolved);
-        if nli.is_none() {
-            mark_load_failed(dir, "nli", expected_id);
-        }
-        nli
+        load_expected(dir, "nli", expected_id, Self::from_resolved)
     }
 
     /// [`Self::try_load_custom_expected_in`] from [`custom_models_dir`].
@@ -1695,6 +1766,102 @@ status = "{embed_status}"
 
         // Re-activating (a manifest rewrite) tries the model again.
         write_manifest();
+        assert_eq!(active_custom_model_cached_in(dir, "embed"), Some(active));
+    }
+
+    /// A manifest naming `m/bad.engw` (bytes that match its digest but are
+    /// no `.engw`) as the active embedding model, written by temp + rename
+    /// like `engram-train` does. Returns the writer, for a re-activation.
+    fn write_unloadable_embed(dir: &Path) -> impl Fn() + '_ {
+        let garbage = b"not an engw file";
+        let sha = sha256_hex(garbage);
+        fs::create_dir_all(dir.join("m")).unwrap();
+        fs::write(dir.join("m/bad.engw"), garbage).unwrap();
+        fs::write(dir.join("m/tokenizer.json"), TINY_TOK_JSON).unwrap();
+        let manifest = format!(
+            "schema_version = 1\n[roles.embed]\nactive = \"e1\"\n[[roles.embed.versions]]\n\
+             id = \"e1\"\nbase_model = \"tiny\"\nengw_file = \"m/bad.engw\"\n\
+             tokenizer_file = \"m/tokenizer.json\"\nsha256 = \"{sha}\"\n"
+        );
+        let write = move || {
+            let t = dir.join("manifest.tmp");
+            fs::write(&t, &manifest).unwrap();
+            fs::rename(&t, dir.join("manifest.toml")).unwrap();
+        };
+        write();
+        write
+    }
+
+    #[test]
+    fn an_io_error_is_not_recorded_but_a_broken_model_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let _write = write_unloadable_embed(dir);
+        let active = active_custom_model_cached_in(dir, "embed").expect("named active");
+
+        // EIO reading the tokenizer: nothing says the next read fails too.
+        FAIL_OPEN.with(|f| *f.borrow_mut() = Some(dir.join("m/tokenizer.json")));
+        assert!(load_custom_embedding_provider_expected_in(dir, &active.model_id, 64).is_none());
+        FAIL_OPEN.with(|f| *f.borrow_mut() = None);
+        assert!(!dir.join(FAILED_DIR).join("embed").exists());
+        assert_eq!(
+            active_custom_model_cached_in(dir, "embed").as_ref(),
+            Some(&active),
+            "an I/O error leaves the model active"
+        );
+
+        // The same files without the I/O error fail for what they are.
+        assert!(load_custom_embedding_provider_expected_in(dir, &active.model_id, 64).is_none());
+        assert!(dir.join(FAILED_DIR).join("embed").exists());
+        assert_eq!(active_custom_model_cached_in(dir, "embed"), None);
+    }
+
+    #[test]
+    fn replacing_the_weights_retries_a_failed_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let _write = write_unloadable_embed(dir);
+        let active = active_custom_model_cached_in(dir, "embed").expect("named active");
+        assert!(load_custom_embedding_provider_expected_in(dir, &active.model_id, 64).is_none());
+        assert_eq!(active_custom_model_cached_in(dir, "embed"), None);
+
+        // A finished copy of the file (new inode, same manifest): tried again,
+        // here and in another process.
+        let bytes = fs::read(dir.join("m/bad.engw")).unwrap();
+        fs::write(dir.join("m/bad.engw.tmp"), &bytes).unwrap();
+        fs::rename(dir.join("m/bad.engw.tmp"), dir.join("m/bad.engw")).unwrap();
+        assert_eq!(
+            active_custom_model_cached_in(dir, "embed").as_ref(),
+            Some(&active)
+        );
+        forget_local_failures();
+        assert_eq!(active_custom_model_cached_in(dir, "embed"), Some(active));
+    }
+
+    #[test]
+    fn a_reactivation_during_a_failed_load_is_not_recorded_against() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let write = write_unloadable_embed(dir);
+        let active = active_custom_model_cached_in(dir, "embed").expect("named active");
+
+        // The manifest is rewritten after the files were read and before the
+        // failure is recorded.
+        let built = load_expected(dir, "embed", &active.model_id, |_| {
+            write();
+            None::<()>
+        });
+        assert!(built.is_none());
+        assert!(
+            dir.join(FAILED_DIR).join("embed").exists(),
+            "the failure is recorded, under the identity read before the load"
+        );
+        assert_eq!(
+            active_custom_model_cached_in(dir, "embed").as_ref(),
+            Some(&active),
+            "which the re-activated manifest does not match"
+        );
+        forget_local_failures();
         assert_eq!(active_custom_model_cached_in(dir, "embed"), Some(active));
     }
 }
