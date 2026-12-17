@@ -476,6 +476,25 @@ jobs:
       - name: Build (full workspace, all features)
         run: cargo nextest run --workspace --all-features --locked --no-run
 
+      - name: Show the kernels this runner can run
+        # `Isa::available()` is what the kernel tests below compare with the
+        # scalar reference, so the log says which kernels a run covered
+        # (macos-latest is Apple silicon: Neon and NeonDot `udot`; an M1
+        # host has no i8mm, so NeonI8mm is covered by `kernels-arm` below).
+        run: cargo run -p engram-kernels --example isa --locked
+
+      - name: Test the integer and float kernels against the scalar reference
+        # The qgemm tests run every kernel `Isa::available()` lists and
+        # compare its integers with the scalar kernel; the burn and infer lib
+        # tests need no model (model tests skip without one, and
+        # ENGRAMDB_TEST_REQUIRE_MODELS is not set here). A filter over the
+        # build above rather than `-p ... --lib`, so nothing is rebuilt
+        # with other features. Before the next test step, whose JUnit report
+        # is the one uploaded (each run overwrites it).
+        run: >-
+          cargo nextest run --workspace --all-features --locked
+          -E 'kind(lib) & (package(engram-kernels) + package(engram-infer) + package(engram-burn))'
+
       - name: Test platform-gated IPC and filesystem code
         # `daemon::transport` exercises the Unix-socket/named-pipe transports
         # (bind/yield/reclaim/permissions), `paths::tests` the platform dir
@@ -761,6 +780,11 @@ jobs:
           # lld and then silently links all three legs with BFD.
           RUSTFLAGS: ${{ matrix.flags }} -C link-arg=-fuse-ld=lld
         run: |
+          # Which integer kernels the qgemm tests below compare with the
+          # scalar one (`Isa::available()`: AVX-512 VNNI, AVX-VNNI and AMX
+          # only when this runner's CPU has them) and the float tier this
+          # leg forced.
+          cargo run -p engram-kernels --example isa --locked
           cargo nextest run -p engramdb --lib --locked \
             -E 'test(ops::compress::tests::dot_unit) + test(ops::compress::tests::similar_pairs)'
           # The Burn engine's float kernels honour the same knobs
@@ -776,6 +800,57 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-simd-${{ matrix.level }}
+          path: target/nextest/ci/junit.xml
+          retention-days: 7
+          if-no-files-found: warn
+
+  # The ARM integer kernels against the scalar reference. `ubuntu-24.04-arm`
+  # is Neoverse N2, which has i8mm, so `Isa::available()` there lists Neon,
+  # NeonDot (`udot`) and NeonI8mm (`ummla`) and the qgemm tests compare each
+  # with the scalar kernel (`check-cross`'s macOS leg covers Apple's Neon and
+  # NeonDot). Without this job those kernels first ran in the release smoke
+  # script, which only checks that `query` finds a memory. The `isa` example
+  # prints what the runner had, so a run on a host without i8mm is visible in
+  # the log. Only the three leaf inference crates are built (no lance, so no
+  # protoc); engram-burn without `fp32-reference`, whose `gemm-f16` does not
+  # build for ARM Linux without the `fp16` target feature, and which EngramDB
+  # does not ship.
+  kernels-arm:
+    name: Kernels (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install lld linker
+        # .cargo/config.toml sets -C link-arg=-fuse-ld=lld for aarch64-unknown-linux-gnu.
+        run: sudo apt-get update && sudo apt-get install -y lld
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Install nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: nextest
+
+      - name: Show the kernels this runner can run
+        run: cargo run -p engram-kernels --example isa --locked
+
+      - name: Test the kernels against the scalar reference
+        run: |
+          cargo nextest run -p engram-kernels -p engram-infer --lib --locked
+          cargo nextest run -p engram-burn --no-default-features --lib --locked
+
+      - name: Upload the JUnit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-kernels-arm
           path: target/nextest/ci/junit.xml
           retention-days: 7
           if-no-files-found: warn
@@ -1062,6 +1137,7 @@ jobs:
       - test-build
       - test
       - simd-levels
+      - kernels-arm
       - coverage
     runs-on: ubuntu-latest
     timeout-minutes: 5

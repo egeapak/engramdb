@@ -160,6 +160,27 @@ pub(crate) fn tier() -> Tier {
     })
 }
 
+/// The float tier [`tier`] picked, by name, for logs (`examples/isa.rs`,
+/// which CI prints so a run shows which kernels it covered).
+pub fn tier_name() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match tier() {
+            Tier::Avx512 => "avx512",
+            Tier::Avx2(_) => "avx2",
+            Tier::Base => "baseline (no FMA)",
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        "neon (FMA)"
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        "baseline (no FMA)"
+    }
+}
+
 /// `a * b + c`, fused (one rounding) when `F` is true.
 #[inline(always)]
 pub(crate) fn fma<const F: bool>(a: f32, b: f32, c: f32) -> f32 {
