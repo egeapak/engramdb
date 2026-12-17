@@ -85,6 +85,10 @@ const MCP_TOOL_SUFFIXES: &[&str] = &[
     "harvest_search",
     "harvest_mark",
     "harvest_ledger",
+    "handoff_save",
+    "handoff_load",
+    "handoff_list",
+    "handoff_close",
 ];
 
 /// MCP tool suffixes that were removed or renamed and must be stripped from

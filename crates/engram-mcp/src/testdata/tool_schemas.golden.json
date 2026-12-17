@@ -537,6 +537,251 @@
     }
   },
   {
+    "name": "handoff_close",
+    "description": "Close a handoff whose work is finished, merged, superseded or abandoned, so it is no longer loaded or listed as open. Do not close one that a new handoff will continue: saving the new one marks it continued. Nothing is deleted; closed handoffs are removed later by gc.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "required": [
+        "target"
+      ],
+      "type": "object",
+      "properties": {
+        "target": {
+          "description": "The handoff's name or id prefix.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "finished (default), merged, superseded or abandoned.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "complete_task": {
+          "description": "True: also complete the handoff's task, as task_complete does.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "project": {
+          "description": "Target project: absolute path, 16-char project ID or project name. Omit for current project.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "handoff_list",
+    "description": "List the project's handoffs, newest first: name, title, branch, status (open, continued or closed), open task count and predecessors. Use it to see what work is in flight before you load or close one.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "branch": {
+          "description": "Only handoffs saved on this branch.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "open": {
+          "description": "True: only open handoffs (not continued, not closed).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "project": {
+          "description": "Target project: absolute path, 16-char project ID or project name. Omit for current project.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "handoff_load",
+    "description": "Load the handoff an earlier session left: at the start of a session that continues earlier work, when the user says resume, continue or pick up where we left off, and after /clear. With no target it loads the open handoff of the current branch; when several are open it lists them, so ask the user which and load that one by name. Read the drift report (what changed since the save), give the user a short briefing, and ask before you continue the work.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "target": {
+          "description": "A handoff name or id prefix. Omit to load the open handoff of the current branch (several are listed so you can ask the user which), else the project's newest open one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "branch": {
+          "description": "The branch to load for (`git branch --show-current`). Default: the current branch, which a network server cannot see: pass it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "all_branches": {
+          "description": "True: consider open handoffs of every branch.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "ancestry": {
+          "description": "Also return the Pending Items and Lessons Learned of up to this many earlier handoffs in the chain. Default 0.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "session_id": {
+          "description": "The session loading the handoff. Set by EngramDB's hook when it is installed; leave it out.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project": {
+          "description": "Target project: absolute path, 16-char project ID or project name. Omit for current project.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "handoff_save",
+    "description": "Save a handoff: a note for the next session on what was done, what is in progress, what is next and what was learned. Save one before you stop, before /clear or a compaction, when the user says wrap up, pause, stop for today or hand off, and when another session will continue the work. Write it yourself: only you know what mattered. Put hard-won facts that should outlive the handoff in `learned`; they become shared memories. Handoffs are personal by default and are left out of `query`.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$defs": {
+        "HandoffLearnedInput": {
+          "description": "One `learned` item of `handoff_save`.",
+          "type": "object",
+          "properties": {
+            "content": {
+              "description": "The fact, in full. Saved as its own shared memory and linked from the handoff.",
+              "type": "string"
+            },
+            "summary": {
+              "description": "One-line summary. Default: the first line of content.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "description": "Memory type: hazard (default), decision, convention, pattern, preference, fact or the like. Not handoff.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "content"
+          ]
+        }
+      },
+      "type": "object",
+      "properties": {
+        "content": {
+          "description": "The handoff in markdown, one `## ` section per part. Required: `## What Was Worked On`. Also used: Key Decisions, Lessons Learned, Open Task List (`- [x]` done, `- [ ]` open, `- [~]` started), In Progress, Important Files, Pending Items, Restore Commands, Context & Snippets, User Preferences, Notes. Leave out Current State: branch, HEAD and git status are recorded for you.",
+          "type": "string"
+        },
+        "title": {
+          "description": "One-line title. Default: the first line of What Was Worked On.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "predecessors": {
+          "description": "Names or id prefixes of the handoffs this one continues: pass the handoff you loaded in this conversation. Omit (with no_predecessor) to continue this session's last handoff, else the handoffs it loaded; that needs a known session, and the save is refused without one.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "no_predecessor": {
+          "description": "True: this handoff continues no earlier one.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "learned": {
+          "description": "Hard-learned facts that should outlive the handoff (a hazard, a decision, a convention). Each becomes a shared memory linked from the handoff, so other sessions' queries find it.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/HandoffLearnedInput"
+          }
+        },
+        "task": {
+          "description": "The task or feature this work belongs to.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "visibility": {
+          "description": "personal (default from [handoff] visibility) or shared.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "branch": {
+          "description": "The current git branch (`git branch --show-current`). Always pass it: a network server cannot see your checkout and records what you send; a local server reads git itself.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "head": {
+          "description": "The current HEAD commit id (`git rev-parse HEAD`). Pass it like branch.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "description": "The session saving this handoff. Set by EngramDB's hook when it is installed; leave it out.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project": {
+          "description": "Target project: absolute path, 16-char project ID or project name. Handoffs belong to a project, not a group or the global store. Omit for current project.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "content"
+      ]
+    }
+  },
+  {
     "name": "harvest_ledger",
     "description": "Read the harvest ledger: which past sessions were reviewed, what was decided, and whether an archived transcript is still held for each. Decisions are harvested, skipped, deferred (a deliberate postponement), or unreviewed (the SessionEnd hook archived the session and nobody has looked at it yet). Each entry also carries an independent stage saying where its bytes are: collected, indexed, or compressed. Rows come back under `entries`, behind a `trust` marker: notes and memory ids are recorded strings, not this tool's own words.",
     "inputSchema": {

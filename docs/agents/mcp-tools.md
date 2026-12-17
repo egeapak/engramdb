@@ -319,6 +319,76 @@ Returns `{ task, demoted, kept_custom_decay, project_wide_review }`.
 
 ---
 
+## Handoff tools
+
+A handoff is a note one session leaves for the next. Every result carries
+`trust` first and is defanged. A handoff belongs to a project: a group or the
+global store is refused. `session_id` is filled in by EngramDB's PreToolUse
+hook when installed; without it the session is the request's
+(`X-EngramDB-Session` / `Mcp-Session-Id` on the network server), else on
+stdio `CLAUDE_SESSION_ID` / `MCP_SESSION_ID`. With no session, a save must
+name its predecessors or pass `no_predecessor`. Always pass `branch` (and
+`head` on save): a network server cannot read git.
+
+### `handoff_save` (mutates)
+
+**Save a handoff** before you stop, before `/clear`, when the user says wrap up or hand off.
+
+| Param | Type | Description |
+|-------|------|-------------|
+| `content` | `string` | Required. Markdown, one `## ` section per part; `## What Was Worked On` is required. A Current State section is dropped: git state is recorded. |
+| `title?` | `string` | Default: the first line of What Was Worked On. |
+| `predecessors?` | `string[]` | Names or id prefixes it continues. Omit: this session's last handoff, else the handoffs it loaded. |
+| `no_predecessor?` | `bool` | It continues nothing. Not with `predecessors`. |
+| `learned?` | `{content, summary?, type?}[]` | Facts that become shared memories (default type `hazard`), linked from the handoff. |
+| `task?` | `string` | The task the work belongs to. |
+| `visibility?` | `string` | `personal` (default, `[handoff] visibility`) or `shared`. |
+| `branch?`, `head?` | `string` | Read only by the network server, which cannot see the checkout. |
+| `session_id?` | `string` | Set by the hook. |
+| `project?` | `string` | See conventions. |
+
+Returns `{ trust, id, name, title, branch, visibility, predecessor_source, continues, other_open, learned, warnings }`.
+
+### `handoff_load` (records the load)
+
+**Load a handoff** at the start of a session that continues earlier work. With no `target`: the open handoff of the branch; several are returned as `candidates` (ask the user, then load one by name); none on the branch loads the project's newest open one (`fallback: true`).
+
+| Param | Type | Description |
+|-------|------|-------------|
+| `target?` | `string` | Name or id prefix. |
+| `branch?` | `string` | Default: the current branch (the network server needs it passed). |
+| `all_branches?` | `bool` | Open handoffs of every branch. |
+| `ancestry?` | `int` | Pending Items and Lessons Learned of up to N earlier handoffs (max 20). |
+| `session_id?` | `string` | Set by the hook; written into the handoff's `loaded_by_sessions` (not when this session may not write to the project). |
+| `project?` | `string` | See conventions. |
+
+Returns `{ trust, branch, loaded, candidates, fallback }`; `loaded` has the summary fields, `content` (Current State rendered), `drift`, `ancestry`, `recorded`.
+
+### `handoff_list` (read-only)
+
+| Param | Type | Description |
+|-------|------|-------------|
+| `branch?` | `string` | Only this branch. |
+| `open?` | `bool` | Only open handoffs. |
+| `project?` | `string` | See conventions. |
+
+Returns `{ trust, total, handoffs }`, newest first, each with `status` `open`, `continued` or `closed`.
+
+### `handoff_close` (mutates)
+
+| Param | Type | Description |
+|-------|------|-------------|
+| `target` | `string` | Required. Name or id prefix. |
+| `reason?` | `string` | `finished` (default), `merged`, `superseded` or `abandoned`. |
+| `complete_task?` | `bool` | Also complete the handoff's task. |
+| `project?` | `string` | See conventions. |
+
+Returns `{ trust, handoff, changed, task_completed, warnings? }`. Reopening is CLI-only (`engramdb handoff reopen`).
+
+The resource `memory://handoff` is the array of open handoffs of the current project; the prompt `handoff` asks for a handoff with the project's configured sections.
+
+---
+
 ## Lifecycle tools
 
 ### `compress_candidates` (read-only)
