@@ -36,6 +36,10 @@ fn init() {
         "ENGRAMDB_DASHBOARD_CACHE_DIR",
         TEST_DASHBOARD_CACHE_DIR.path().join("layouts"),
     );
+    // The trained-model manifest lives under the data dir unless this points
+    // elsewhere: a developer's own value would make tests key and load their
+    // activated models instead of the built-in ones.
+    std::env::remove_var("ENGRAMDB_CUSTOM_MODELS_DIR");
 }
 
 /// Force the test-isolation constructor to be linked into the calling test
