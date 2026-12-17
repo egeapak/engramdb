@@ -187,17 +187,22 @@ jobs:
   build-arm:
     needs: [version-check, test]
     runs-on: macos-15
-    timeout-minutes: 90
+    # The fat-LTO link alone runs over an hour on this runner: the whole
+    # build took 88 and 90+ minutes (arm64) and 75-82 (Intel) in the 0.10.0
+    # dry runs, so 90 left no margin.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Cache Homebrew packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/Library/Caches/Homebrew
-            /opt/homebrew/Cellar/protobuf
-          key: brew-protobuf-macos-15
+          # Downloads only. A cached `Cellar/protobuf` made `brew install`
+          # report "already installed" without linking `protoc`, so every
+          # build after the first that saved the cache failed in lance's
+          # build script. The key changed so that cache is never restored.
+          path: ~/Library/Caches/Homebrew
+          key: brew-downloads-macos-15
 
       - name: Install protobuf compiler
         run: brew install protobuf
@@ -241,17 +246,22 @@ jobs:
   build-intel:
     needs: [version-check, test]
     runs-on: macos-15
-    timeout-minutes: 90
+    # The fat-LTO link alone runs over an hour on this runner: the whole
+    # build took 88 and 90+ minutes (arm64) and 75-82 (Intel) in the 0.10.0
+    # dry runs, so 90 left no margin.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Cache Homebrew packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/Library/Caches/Homebrew
-            /opt/homebrew/Cellar/protobuf
-          key: brew-protobuf-macos-15
+          # Downloads only. A cached `Cellar/protobuf` made `brew install`
+          # report "already installed" without linking `protoc`, so every
+          # build after the first that saved the cache failed in lance's
+          # build script. The key changed so that cache is never restored.
+          path: ~/Library/Caches/Homebrew
+          key: brew-downloads-macos-15
 
       - name: Install protobuf compiler
         run: brew install protobuf
@@ -296,7 +306,10 @@ jobs:
 
   build-linux:
     needs: [version-check, test]
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: the binary needs the glibc of the
+    # runner it was built on, and ubuntu-latest's (2.43) is newer than the
+    # Docker image's Debian trixie (2.41) and the glibc 2.39 that docs/users/installation.md promises.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -350,6 +363,17 @@ jobs:
 
       - name: Install Rust toolchain
         run: rustup toolchain install
+
+      - name: Add swap for the fat-LTO link
+        # Without swap the runner was shut down (exit 143) twice during the
+        # final fat-LTO link of `engramdb`, most likely out of memory (the
+        # runner has 16 GB). Swap can only slow that one step down.
+        run: |
+          sudo fallocate -l 16G /swapfile-release
+          sudo chmod 600 /swapfile-release
+          sudo mkswap /swapfile-release
+          sudo swapon /swapfile-release
+          free -m
 
       - name: Build release binary
         # `--bin engramdb` resolves via workspace `default-members` (see build-arm).
@@ -586,7 +610,10 @@ jobs:
 
   build-train-linux:
     needs: [version-check, test]
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: the binary needs the glibc of the
+    # runner it was built on, and ubuntu-latest's (2.43) is newer than the
+    # Docker image's Debian trixie (2.41) and the glibc 2.39 that docs/users/installation.md promises.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
