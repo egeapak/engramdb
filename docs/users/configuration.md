@@ -360,6 +360,9 @@ staleness_max_bytes = 8388608       # 8 MiB budget for the "content" tier's hash
 | `ENGRAMDB_DISABLE_AUTO_MAINTENANCE` | Truthy: skip the automatic maintenance pass. The same as `--no-maintenance`. |
 | `ENGRAMDB_AUTO_MAINTENANCE_INTERVAL_SECS` | Seconds between automatic maintenance passes. Overrides `[maintenance].interval_secs`. `0` makes a pass due on every command. A value that is not a whole number is ignored. |
 | `ENGRAMDB_BURN_THREADS` | Thread count of a model that runs alone (a single embedding session, the reranker, NLI, T5). Unset uses every CPU. Pooled embedding sessions (daemon / MCP) always get `cores / pool_size` threads each. Does not change any result. |
+| `ENGRAMDB_BURN_ISA` | Forces a lower kernel family than the CPU supports, for example to rule out a CPU-specific crash: `scalar`, or on x86-64 `avx2`, `avxvnni`, `vnni`; on ARM `neon`, `dotprod`, `i8mm`. A family the CPU lacks, or any other value, is ignored. Every family gives the same integer results. |
+| `ENGRAMDB_CUSTOM_MODELS_DIR` | Directory of the models `engramdb train` registers and activates, with their `manifest.toml`. Default `<data dir>/models/custom`. |
+| `ENGRAM_TRAIN_BIN` | Path of the `engram-train` binary that `engramdb train` runs. Default: the `engram-train` beside `engramdb`, then the one on `PATH`. |
 | `ENGRAMDB_DASHBOARD_CACHE_DIR` | Where `engramdb dashboard` keeps its layout cache (default `<cache dir>/engramdb/dashboard/layouts/`; must be yours with mode 0700). See [dashboard.md](./dashboard.md#what-it-reads-and-what-it-never-does). |
 | `ENGRAMDB_DASHBOARD_LAYOUT_CACHE` | `0` turns the dashboard's layout cache off (memory and disk). |
 | `OLLAMA_HOST` | Address of the Ollama server. Default `http://localhost:11434`. |

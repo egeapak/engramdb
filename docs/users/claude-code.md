@@ -139,7 +139,7 @@ Both scopes also:
 }
 ```
 
-If the MCP file already has an `engramdb` entry, `setup` leaves it as it is, even if you changed it. An `engramdb` entry under `mcpServers` in `settings.json` (written by earlier versions; Claude Code never reads it there) is removed if it is unchanged. An existing `PostToolUse` entry for `engramdb hook post-tool-use` whose matcher lacks `Bash` gets `|Bash` added. If the plugin is installed, `setup` writes no hooks and no MCP entry; it only manages permissions.
+If the MCP file already has an `engramdb` entry, `setup` leaves it as it is, even if you changed it. An `engramdb` entry under `mcpServers` in `settings.json` (written by earlier versions; Claude Code never reads it there) is removed if it is unchanged. An existing `PostToolUse` entry for `engramdb hook post-tool-use` whose matcher lacks `Bash` gets `|Bash` added, and the existing `PreToolUse` and `PostToolUse` entries get any of the four handoff tool names (`handoff_save` and `handoff_load`, under the plugin's and the manual server's names) their matcher lacks. If the plugin is installed, `setup` writes no hooks and no MCP entry; it only manages permissions.
 
 ## How the hooks behave
 
