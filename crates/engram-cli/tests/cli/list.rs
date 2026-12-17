@@ -499,3 +499,36 @@ fn a_closed_stdout_exits_quietly() {
         assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
     }
 }
+
+/// DM-3: any other stdout error (here `ENOSPC` from `/dev/full`) must not be
+/// swallowed: the output is truncated, so the command says so and fails.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stdout_write_error_fails_the_command() {
+    let dir = TempDir::new().unwrap();
+    helpers::init_store(dir.path());
+    helpers::seed_store(dir.path());
+    let d = dir.path().to_str().unwrap();
+    for args in [
+        vec!["--dir", d, "--format", "json", "list"],
+        vec!["completions", "bash"],
+    ] {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let out = helpers::std_cmd()
+            .args(&args)
+            .stdout(full)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("error writing to stdout"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+    }
+}
