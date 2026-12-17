@@ -104,7 +104,8 @@ impl MemoryStore {
             }
         }
 
-        let sync = Self::open_sync(&project_id).await?;
+        let reg = registry.load().await.ok();
+        let sync = Self::open_sync(&project_id, dir, reg.as_ref()).await?;
         let store = Self {
             project_dir: dir.to_path_buf(),
             project_id,
@@ -357,7 +358,7 @@ impl MemoryStore {
         let lance_index = LanceIndex::new(lance_path, config.embeddings.dimensions)
             .await
             .map_err(StorageError::index(what))?;
-        let sync = Self::open_sync(&project_id).await?;
+        let sync = Self::open_sync(&project_id, &project_dir, None).await?;
         let store = Self {
             project_dir,
             project_id,
@@ -372,10 +373,50 @@ impl MemoryStore {
     /// The op log of a writable open, when the global settings turn sync on
     /// for this store ([`sync::open_for`]). Blocking file IO, run on the
     /// blocking pool.
-    async fn open_sync(project_id: &str) -> Result<Option<std::sync::Arc<sync::StoreSync>>> {
+    ///
+    /// A project store's log is attached only in the checkout that owns the
+    /// project id in the registry (SS-2): two clones of one remote share
+    /// the id, so they would share one log and one fold while each has its
+    /// own `.engramdb/memories/`. Received ops are written to the owning
+    /// checkout only, so a scan or a write from another clone would read
+    /// every memory it lacks as a delete and every older file as a revert,
+    /// and send them to every replica. The other clone opens with sync off
+    /// (warned once per process; `doctor` names it): its writes are not
+    /// replicated, and its shared files travel by git.
+    async fn open_sync(
+        project_id: &str,
+        checkout: &Path,
+        registry: Option<&super::registry::Registry>,
+    ) -> Result<Option<std::sync::Arc<sync::StoreSync>>> {
         let global = sync_settings().await;
         if sync::sync_options(project_id, &global).is_none() {
             return Ok(None);
+        }
+        if project_id != paths::GLOBAL_PROJECT_ID && !paths::is_group_id(project_id) {
+            let loaded = match registry {
+                Some(_) => None,
+                None => match super::registry::FileRegistry::global() {
+                    Ok(r) => super::registry::RegistryBackend::load(&r).await.ok(),
+                    Err(_) => None,
+                },
+            };
+            if let Some(reg) = registry.or(loaded.as_ref()) {
+                if let Some(owner) =
+                    super::registry::conflicting_checkout_path(reg, project_id, checkout)
+                {
+                    if sync::warn_second_checkout_once(project_id, checkout) {
+                        tracing::warn!(
+                            "sync is off in {}: project {} is synced in the checkout that \
+                             owns its id, {} (two checkouts of one repository share one op \
+                             log); changes made here are not replicated",
+                            checkout.display(),
+                            project_id,
+                            owner.display()
+                        );
+                    }
+                    return Ok(None);
+                }
+            }
         }
         let id = project_id.to_string();
         tokio::task::spawn_blocking(move || sync::open_for(&id, &global))

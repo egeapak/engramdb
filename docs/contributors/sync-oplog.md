@@ -204,9 +204,9 @@ Declared limits:
 
 - Every file is read and parsed on every scan; there is no stat cache yet
   (about 20 ms per 1,000 memories for the parse).
-- The fold can be ahead of a file after a crash between the append and the
-  file write; the scan does not repair that (Phase 3
-  `replay_unmaterialized`).
+- A local write can leave the fold ahead of its file (a crash between the
+  append and the file write); the scan does not repair that. Received ops
+  are different, see "An apply cut short" below.
 - "HEAD moved" covers the whole window since the last scan, so a user edit
   committed in the same window as a checkout, and clean afterwards, is
   skipped with it.
@@ -226,6 +226,59 @@ Tests: `store/scan_tests.rs` (a real git repository: checkout, pull,
 rebase and reset produce no ops; editor edits and quick commits do; git
 missing replicates; a merge conflict produces nothing; baselines in both
 directions) and `store/git_rule.rs` (reflog messages, status parsing).
+
+### An apply cut short
+
+An apply (`MemoryStore::apply_remote`), a re-bootstrap and a rewind make
+their ops (or the replaced log) durable first and write the files after. A
+process that stops in between (killed, its request future dropped, an I/O
+error halfway through a page) used to leave the fold ahead of the files for
+good: applying the same ops again changes nothing, and the next scan read
+the gap as local edits, a missing file as a `delete` and an old file as a
+revert, and sent both to every replica.
+
+So each of them first writes `materialize_pending.json` beside the log
+(durably, merged with one an earlier run left): the memories it is about to
+write. For an apply that is the touched memories and those linked with them
+before the ops (`changed_files` passes that set to its `mutate`); for a
+re-bootstrap or rewind, every memory of the fold before the change. The
+record is removed once every file is written. While one is there,
+`MemoryStore::materialize_pending_locked` runs first in every apply,
+re-bootstrap, rewind and external-change scan, under the store's lock: each
+named memory, and each memory linked with one now, is written as the fold
+materializes it, removed when the fold holds it deleted (or, for a replace,
+when the new state never heard of it). One stat when nothing is pending.
+
+As a second guard, the scan never turns a live memory with neither a file
+nor an index row into a `delete`: EngramDB never wrote it in this store, so
+nobody here removed it. It is written from the fold instead.
+
+Declared: a memory with a git baseline is not rewritten by this repair (its
+file is the branch's version); an external edit made to one of the named
+files between the stop and the repair is overwritten by the fold's view; a
+local write of one of those memories in that window still diffs its stale
+file against the fold.
+
+Tests: `store/apply_tests.rs`
+(`an_apply_cut_short_is_finished_not_turned_into_deletes_or_reverts`,
+`the_next_apply_finishes_one_cut_short`,
+`a_live_memory_with_no_file_and_no_row_is_written_not_deleted`).
+
+### One checkout per project store
+
+Every clone of one git remote has the same project id, so with sync on two
+clones would share one op log and one fold while each has its own
+`.engramdb/memories/`. Received ops are written into the checkout the
+registry says owns the id (`sync::stores::target_for`), so a scan or a
+write in the other clone read every memory it lacked as a `delete` and
+every older file as a revert. Only the owning checkout attaches the log
+(`MemoryStore::open_sync`, `registry::conflicting_checkout_path`); another
+clone opens the store with sync off, warned once per process, and `doctor`'s
+"Checkout identity" check says so. Its writes are not replicated (its
+shared files travel by git; a personal memory it writes is in the shared
+personal directory, where the owner's next full scan picks it up). Test:
+`store/apply_tests.rs`
+(`only_the_checkout_that_owns_the_id_attaches_the_op_log`).
 
 ## The server's routes (Phase 3.1)
 
@@ -936,10 +989,29 @@ Forward compatibility:
   that is a JSON object but not a readable op is kept verbatim in `raw`.
 
 `OpBody::validate` checks an op made on this device before it is written:
-ids are 1 to 256 bytes with no control characters, and `create`/`set` never
-name a field that has its own ops (`links`, `supersedes`, `source_sessions`,
-`successors`, `loaded_by_sessions`, `challenges`, `id`). Ops received from
-another replica are not checked.
+ids are 1 to 256 bytes with no control characters, a memory id can name a
+file (`is_path_safe_id`: no `/`, `\`, `..`, control character, or on
+Windows `:`), and `create`/`set` never name a field that has its own ops
+(`links`, `supersedes`, `source_sessions`, `successors`,
+`loaded_by_sessions`, `challenges`, `id`).
+
+Ops received from another replica are checked by `Op::validate_received`,
+which is never stricter than `validate`: the memory id must be path-safe
+(it becomes a file name on every replica), and every id, field name, link
+key, set name, record key and the keys a newer binary added are 1 to 256
+bytes with no control characters. Unknown kinds, sets and record kinds stay
+accepted (they are kept verbatim), unless a `mem` they carry is hostile.
+Every entry point checks: the server's push answers 400 `invalid_op` naming
+the op before anything is applied; a device's apply (`apply_remote`, every
+pull) skips such an op with a warning and never folds it; a server
+snapshot's memories and carried ops are filtered the same way before a
+re-bootstrap (`oplog::drop_unsafe_received`); and `append_received`
+refuses one as the last line. Behind them, `write_memory_file` refuses an
+id the parsers would refuse, the apply path writes nothing for an id that
+cannot name a file, and it looks files up by **exact** id
+(`Listings::exact`): the prefix lookup meant for user input let a received
+op whose id was a prefix of a live memory's id remove that memory's file.
+The server also caps a device's `hello` label and version at 256 bytes.
 
 A handoff's `handoff` and `predecessors` fields are **write-once**
 (`convert::WRITE_ONCE_FIELDS`): they ride the memory's `create`, and once the

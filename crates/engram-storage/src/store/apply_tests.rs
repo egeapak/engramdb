@@ -550,3 +550,234 @@ async fn unlinking_a_mirror_from_the_personal_side_removes_the_edge() {
     assert_converged(&a, &b).await;
     assert!(a.store.get("s").await.unwrap().links.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Received input checked at the boundary (SS-3 / SEC-1 / SEC-4)
+// ---------------------------------------------------------------------------
+
+/// The ops of a create on another device, with the memory id replaced.
+fn foreign_create(id: &str, mem: &str) -> Vec<Op> {
+    let device = DeviceId::random();
+    crate::oplog::convert::diff_ops(None, &memory(id))
+        .unwrap()
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut body)| {
+            if let engram_types::sync::OpBody::Create { mem: m, .. }
+            | engram_types::sync::OpBody::Set { mem: m, .. } = &mut body
+            {
+                *m = mem.to_string();
+            }
+            Op::new(
+                engram_types::sync::Hlc::new(1_765_000_000_000, i as u16, device),
+                "p:shared".parse().unwrap(),
+                body,
+            )
+        })
+        .collect()
+}
+
+/// A received op whose memory id is a path (`../x`, absolute) or unbounded
+/// is skipped: nothing is written outside the memories directory, the fold
+/// never holds it, and the rest of the page is applied. The log refuses it
+/// too, as a last line.
+#[tokio::test]
+async fn a_received_op_with_a_path_hostile_id_is_skipped_and_writes_nothing() {
+    let b = replica().await;
+    let shared = b.store.get_memories_dir(&Visibility::Shared).unwrap();
+    let outside = shared.join("../../escaped.md");
+    let mut ops = foreign_create("x", "../../escaped");
+    ops.extend(foreign_create("x", "/tmp/engramdb-escaped"));
+    ops.extend(foreign_create("x", &"y".repeat(300)));
+    ops.extend(foreign_create("fine", "fine"));
+    let out = b.store.apply_remote(&ops).await.unwrap();
+    assert_eq!(
+        out.written
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["fine"]
+    );
+    assert!(!outside.exists());
+    assert!(!Path::new("/tmp/engramdb-escaped.md").exists());
+    let fold = b.sync.log().fold().unwrap();
+    assert_eq!(fold.memories.keys().collect::<Vec<_>>(), ["fine"]);
+    assert!(b
+        .sync
+        .log()
+        .append_received(&foreign_create("x", "../../escaped"))
+        .is_err());
+    // The file writer refuses such an id whatever the caller.
+    let mut hostile = memory("x");
+    hostile.id = "../../escaped".into();
+    assert!(memory_file::write_memory_file(&hostile).is_err());
+}
+
+/// A received op whose id is a prefix of a live memory's id names another
+/// memory, not that one: its delete removes no file, its create writes its
+/// own file and leaves the other's alone.
+#[tokio::test]
+async fn a_received_prefix_id_never_touches_the_memory_it_prefixes() {
+    let long = "0193ab00-0000-7000-8000-000000000001";
+    let (a, b) = seeded(&[long]).await;
+    let before = b.files().await;
+    let device = DeviceId::random();
+    let delete = Op::new(
+        engram_types::sync::Hlc::new(1_765_000_000_000, 0, device),
+        "p:shared".parse().unwrap(),
+        engram_types::sync::OpBody::Delete {
+            mem: "0193ab".into(),
+        },
+    );
+    b.store.apply_remote(&[delete]).await.unwrap();
+    assert_eq!(b.files().await, before, "the delete removed another file");
+    assert!(b.store.get(long).await.is_ok());
+
+    b.store
+        .apply_remote(&foreign_create("0193ab00", "0193ab00"))
+        .await
+        .unwrap();
+    let files = b.files().await;
+    assert_eq!(files.get(long), before.get(long), "the create replaced it");
+    assert!(files.contains_key("0193ab00"));
+    drop(a);
+}
+
+// ---------------------------------------------------------------------------
+// An apply cut short (SS-1)
+// ---------------------------------------------------------------------------
+
+/// The ops are folded and the pending record written, but no file: what an
+/// apply leaves when its process stops between the two.
+fn cut_short(r: &Replica, ops: &[Op]) {
+    r.sync.apply_received(ops).unwrap();
+    assert!(r.sync.pending().unwrap().is_some());
+}
+
+/// A received create whose file was never written is written by the next
+/// scan, never sent as a delete; a received update is written, never
+/// reverted; a received delete removes the file.
+#[tokio::test]
+async fn an_apply_cut_short_is_finished_not_turned_into_deletes_or_reverts() {
+    let (a, b) = seeded(&["kept", "edited", "gone"]).await;
+    let sent = a.own_ops().len();
+    a.store.create(&memory("new")).await.unwrap();
+    a.store
+        .update_with("edited", |m| {
+            m.summary = "edited on a".into();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    a.store.delete("gone").await.unwrap();
+    let ops = a.own_ops().split_off(sent);
+    let own = b.own_ops().len();
+
+    cut_short(&b, &ops);
+    assert!(b.store.get("new").await.is_err());
+
+    let report = b.store.scan_external_full().await.unwrap();
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert!(report.replicated.is_empty(), "{report:?}");
+    assert_eq!(b.own_ops().len(), own, "the scan sent ops");
+    assert!(b.sync.pending().unwrap().is_none());
+    assert_eq!(b.store.get("new").await.unwrap().summary, "summary of new");
+    assert_eq!(b.store.get("edited").await.unwrap().summary, "edited on a");
+    assert!(b.store.get("gone").await.is_err());
+    assert_converged(&a, &b).await;
+}
+
+/// The next apply finishes the one cut short before its own.
+#[tokio::test]
+async fn the_next_apply_finishes_one_cut_short() {
+    let (a, b) = seeded(&[]).await;
+    a.store.create(&memory("first")).await.unwrap();
+    let first = a.own_ops();
+    cut_short(&b, &first);
+    a.store.create(&memory("second")).await.unwrap();
+    let second = a.own_ops().split_off(first.len());
+    b.store.apply_remote(&second).await.unwrap();
+    assert!(b.sync.pending().unwrap().is_none());
+    assert!(b.store.get("first").await.is_ok());
+    assert!(b.store.get("second").await.is_ok());
+}
+
+/// With no pending record (a log from before it existed), a live memory
+/// with neither a file nor an index row was never written here: the scan
+/// writes it from the fold instead of sending a delete. One removed by hand
+/// (its row is there) is still a delete.
+#[tokio::test]
+async fn a_live_memory_with_no_file_and_no_row_is_written_not_deleted() {
+    let (a, b) = seeded(&["by-hand"]).await;
+    a.store.create(&memory("unwritten")).await.unwrap();
+    let ops = a.own_ops().split_off(a.sent.get());
+    cut_short(&b, &ops);
+    b.sync.clear_pending().unwrap();
+    let dir = b.store.get_memories_dir(&Visibility::Shared).unwrap();
+    std::fs::remove_file(dir.join("by-hand.md")).unwrap();
+    let report = b.store.scan_external().await.unwrap();
+    assert_eq!(report.deleted, ["by-hand"]);
+    assert!(b.store.get("unwritten").await.is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// Two checkouts of one repository (SS-2)
+// ---------------------------------------------------------------------------
+
+/// Two clones of one remote share the project id. Only the clone that owns
+/// the id in the registry attaches the op log: the other opens with sync
+/// off, so a scan there cannot read the memories it lacks as deletes.
+#[tokio::test]
+async fn only_the_checkout_that_owns_the_id_attaches_the_op_log() {
+    if !std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        eprintln!("git is not installed; skipping");
+        return;
+    }
+    std::env::set_var("ENGRAMDB_SYNC_ENABLED", "1");
+    let tmp = TempDir::new().unwrap();
+    let clone = |name: &str| {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.com/team/app.git",
+            ][..],
+        ] {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        dir
+    };
+    let (first, second) = (clone("first"), clone("second"));
+    let registry = crate::registry::FileRegistry::global().unwrap();
+    let owner = MemoryStore::init(&first, &registry).await.unwrap();
+    let other = MemoryStore::init(&second, &registry).await.unwrap();
+    assert_eq!(owner.project_id, other.project_id);
+    assert!(owner.sync().is_some(), "the owning checkout syncs");
+    assert!(other.sync().is_none(), "the second checkout must not");
+    assert!(MemoryStore::open(&second).await.unwrap().sync().is_none());
+    assert!(MemoryStore::open(&first).await.unwrap().sync().is_some());
+
+    // A memory received in the owner is not a delete from the other.
+    owner.create(&memory("only-in-first")).await.unwrap();
+    let report = other.scan_external().await.unwrap();
+    assert!(report.deleted.is_empty());
+    let fold = owner.sync().unwrap().log().fold().unwrap();
+    assert!(fold.deleted.is_empty());
+    assert!(fold.memories.contains_key("only-in-first"));
+}

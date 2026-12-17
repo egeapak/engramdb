@@ -165,6 +165,12 @@ shows what is not sent yet; `engramdb sync verify` compares every store with
 the server's copy. A project that has no checkout on this machine can be
 replicated with `engramdb sync attach-project <id>`.
 
+Two clones of one repository on the same machine share one project id.
+Only the clone registered first (the one `engramdb doctor` does not warn
+about under "Checkout identity") syncs; memories written in the other clone
+are not sent to the server, and changes from other machines are written
+into the first clone only.
+
 ## Connect agents directly
 
 An MCP client connects to:

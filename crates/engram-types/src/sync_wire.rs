@@ -191,7 +191,7 @@ pub struct SnapshotReply<S = Value> {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SyncError {
     /// A stable code (`snapshot_required`, `bad_request`, `store_mismatch`,
-    /// `too_many_ops`, `upgrade_required`, `internal`).
+    /// `too_many_ops`, `invalid_op`, `upgrade_required`, `internal`).
     pub error: String,
     /// Words for people.
     #[serde(default)]

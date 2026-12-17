@@ -246,6 +246,48 @@ async fn bad_pushes_and_unknown_stores_are_answered_plainly() {
     assert_eq!(r.status().as_u16(), 403);
 }
 
+/// SS-3 / SEC-1 / SEC-4: a push whose memory id cannot name a file, or
+/// whose ids are unbounded, is refused with a 400 naming the op, before
+/// anything is applied, written or numbered.
+#[tokio::test]
+async fn a_push_with_a_path_hostile_memory_id_is_refused() {
+    let _models = no_models();
+    let f = fixture().await;
+    let key = StoreKey::project("00000000000000ae").unwrap();
+    let data = engramdb::storage::paths::global_data_dir().unwrap();
+    for hostile in [
+        "../../../../escaped".to_string(),
+        "/tmp/escaped".to_string(),
+        "x".repeat(engramdb::types::sync::MAX_ID_BYTES + 1),
+    ] {
+        let (_, mut ops) = create_ops(&key, "Hostile");
+        for op in &mut ops {
+            if let engramdb::types::sync::OpBody::Create { mem, .. }
+            | engramdb::types::sync::OpBody::Set { mem, .. } = &mut op.body
+            {
+                *mem = hostile.clone();
+            }
+        }
+        let (status, body) = push(&f, &key, &ops).await;
+        assert_eq!(status, 400, "{hostile}");
+        let err: SyncError = serde_json::from_value(body).unwrap();
+        assert_eq!(err.error, "invalid_op");
+        assert!(
+            err.message.contains(&ops[0].id.to_string()),
+            "{}",
+            err.message
+        );
+    }
+    // Nothing was made: no log, no hosted store, no file outside.
+    assert!(!engramdb::storage::oplog::oplog_dir(&key).unwrap().exists());
+    assert!(
+        !engramdb::storage::paths::hosted_project_dir("00000000000000ae")
+            .unwrap()
+            .exists()
+    );
+    assert!(!data.join("escaped.md").exists());
+}
+
 /// A memory written while sync was off (before this was a server) becomes
 /// ops at start, so devices receive it.
 #[tokio::test]

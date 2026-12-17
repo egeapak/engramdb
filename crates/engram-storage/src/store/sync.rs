@@ -236,7 +236,7 @@ impl StoreSync {
                 Vec::new()
             } else {
                 let written: BTreeSet<&str> = posts.iter().map(|p| p.id.as_str()).collect();
-                changed_files(cache, moved, |cache| {
+                changed_files(cache, moved, |cache, _| {
                     self.append_stamped(cache, bodies).map(|_| ())
                 })?
                 .into_iter()
@@ -282,7 +282,15 @@ impl StoreSync {
                 .iter()
                 .filter_map(|o| o.body.mem().map(str::to_string))
                 .collect();
-            changed_files(cache, touched, |cache| {
+            changed_files(cache, touched, |cache, about| {
+                // Before the ops are durable, so is the list of files they
+                // may change (SS-1): an apply cut short after the append is
+                // finished by `MemoryStore::materialize_pending_locked`
+                // before anything else reads the files against the fold.
+                self.mark_pending(&Pending {
+                    ids: about.clone(),
+                    replaced: BTreeSet::new(),
+                })?;
                 // A duplicate of an op already in the log is appended again
                 // and folds to nothing (the fold is idempotent); reads drop
                 // it.
@@ -312,7 +320,7 @@ impl StoreSync {
                 self.clear_baseline(id)?;
             }
             let touched: BTreeSet<String> = ids.iter().cloned().collect();
-            Ok(changed_files(cache, touched.clone(), |cache| {
+            Ok(changed_files(cache, touched.clone(), |cache, _| {
                 self.append(cache, bodies).map(|_| ())
             })?
             .into_iter()
@@ -465,6 +473,11 @@ impl StoreSync {
                 .iter()
                 .map(|id| (id.clone(), view(cache.state(), id)))
                 .collect();
+            // Every file may change (SS-1): see `apply_received`.
+            self.mark_pending(&Pending {
+                ids: BTreeSet::new(),
+                replaced: before_ids.clone(),
+            })?;
             let outcome = change(&self.log)?;
             cache.invalidate();
             self.log.refresh(cache)?;
@@ -508,6 +521,74 @@ impl StoreSync {
         })
     }
 
+    fn pending_path(&self) -> PathBuf {
+        self.log.dir().join(PENDING_FILE)
+    }
+
+    /// Record, durably, that the files of `add`'s memories are about to be
+    /// written from the fold, merged with a record an earlier apply left.
+    fn mark_pending(&self, add: &Pending) -> Result<()> {
+        let mut p = self.pending()?.unwrap_or_default();
+        p.ids.extend(add.ids.iter().cloned());
+        p.replaced.extend(add.replaced.iter().cloned());
+        state_file::write_state_file(&self.pending_path(), &serde_json::to_string(&p)?)
+    }
+
+    /// The memories an apply, re-bootstrap or rewind was writing when it
+    /// stopped, if one did (SS-1).
+    pub fn pending(&self) -> Result<Option<Pending>> {
+        match state_file::read_state_file(&self.pending_path())? {
+            None => Ok(None),
+            Some(text) => serde_json::from_str(&text).map(Some).map_err(|e| {
+                crate::error::StorageError::InvalidFormat(format!(
+                    "{}: {e}",
+                    self.pending_path().display()
+                ))
+            }),
+        }
+    }
+
+    /// Forget the pending record: every file it named was written.
+    pub fn clear_pending(&self) -> Result<()> {
+        remove_if_present(&self.pending_path())
+    }
+
+    /// What finishing `pending` writes: each named memory, and each memory
+    /// linked with one now, as the fold materializes it (removed when the
+    /// fold holds it as deleted, or when a replace named it and the new
+    /// state has never heard of it). A memory with a git baseline is left
+    /// as it is (its file is the branch's; declared), as is one whose id
+    /// cannot name a file.
+    pub fn pending_applied(&self, pending: &Pending) -> Result<Vec<Applied>> {
+        self.with_fold(|cache| {
+            let state = cache.state();
+            let mut ids: BTreeSet<String> = pending.ids.union(&pending.replaced).cloned().collect();
+            ids.extend(neighbours_of(state, &pending.ids));
+            let mut out = Vec::new();
+            for id in ids {
+                if !engram_types::sync::is_path_safe_id(&id) || self.baseline(&id)?.is_some() {
+                    continue;
+                }
+                let memory = match view(state, &id) {
+                    View::Live(m) => Some(*m),
+                    View::Deleted => None,
+                    View::Absent
+                        if pending.replaced.contains(&id) && !state.memories.contains_key(&id) =>
+                    {
+                        None
+                    }
+                    View::Absent => continue,
+                };
+                out.push(Applied {
+                    id,
+                    before: None,
+                    memory,
+                });
+            }
+            Ok(out)
+        })
+    }
+
     fn append(&self, cache: &mut FoldCache, bodies: Vec<OpBody>) -> Result<Vec<Op>> {
         if bodies.is_empty() {
             return Ok(Vec::new());
@@ -516,6 +597,24 @@ impl StoreSync {
         cache.apply_all(&ops);
         Ok(ops)
     }
+}
+
+/// The pending-materialization record, beside the op log (SS-1).
+const PENDING_FILE: &str = "materialize_pending.json";
+
+/// Memories whose files an apply, re-bootstrap or rewind was about to write
+/// from the fold. Written durably before the ops (or the replaced log) are,
+/// removed once every file is written; one left behind means the process
+/// stopped in between, and the files are finished from the fold before any
+/// scan or apply compares them with it.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Pending {
+    /// Memories an apply touched, and those linked with them before it.
+    #[serde(default)]
+    pub ids: BTreeSet<String>,
+    /// Every memory of the fold before a re-bootstrap or rewind replaced it.
+    #[serde(default)]
+    pub replaced: BTreeSet<String>,
 }
 
 /// Two memories with the same JSON form.
@@ -571,16 +670,17 @@ pub struct Recorded {
 fn changed_files(
     cache: &mut FoldCache,
     mut touched: BTreeSet<String>,
-    mutate: impl FnOnce(&mut FoldCache) -> Result<()>,
+    mutate: impl FnOnce(&mut FoldCache, &BTreeSet<String>) -> Result<()>,
 ) -> Result<Vec<Applied>> {
     // Neighbours before the change (a link the change removes is no longer
     // visible after it).
     let mut neighbours = neighbours_of(cache.state(), &touched);
-    let mut views: BTreeMap<String, View> = touched
-        .union(&neighbours)
+    let about: BTreeSet<String> = touched.union(&neighbours).cloned().collect();
+    let mut views: BTreeMap<String, View> = about
+        .iter()
         .map(|id| (id.clone(), view(cache.state(), id)))
         .collect();
-    mutate(cache)?;
+    mutate(cache, &about)?;
     // Neighbours after the change too: the target of a link the change
     // added (a mirror appears there), and every memory linked with one
     // whose visibility changed. A neighbour found only now has no "before"
@@ -774,6 +874,17 @@ pub fn sync_options(project_id: &str, global: &engram_types::GlobalConfig) -> Op
         // otherwise fold them into the snapshot, where nothing sends them).
         keep_unacked_local: !server,
     })
+}
+
+/// Whether the "sync is off in this second checkout" warning has not been
+/// given for this project and checkout in this process yet.
+pub(crate) fn warn_second_checkout_once(project_id: &str, checkout: &Path) -> bool {
+    static WARNED: OnceLock<Mutex<std::collections::HashSet<(String, PathBuf)>>> = OnceLock::new();
+    WARNED
+        .get_or_init(Default::default)
+        .lock()
+        .map(|mut seen| seen.insert((project_id.to_string(), checkout.to_path_buf())))
+        .unwrap_or(false)
 }
 
 /// Open the op log of the store with this id, as this device, when the
