@@ -25,9 +25,19 @@ impl MemoryStore {
                 CrossDirWinner::Shared => vec![s, p],
                 CrossDirWinner::Personal => vec![p, s],
             },
-            // A prefix naming different ids in the two directories: shared
-            // first, as before.
-            (Some(s), Some(p)) => vec![s, p],
+            // A prefix naming different ids in the two directories. An exact
+            // id wins; anything else is ambiguous, as it is within one
+            // directory and for `delete` (which resolves through the index):
+            // picking the shared one silently let `update <prefix>` overwrite
+            // the memory the user did not mean.
+            (Some(s), Some(_)) if stem_id(s) == Some(id) => vec![s],
+            (Some(_), Some(p)) if stem_id(p) == Some(id) => vec![p],
+            (Some(_), Some(_)) => {
+                return Err(StorageError::AmbiguousId {
+                    prefix: id.to_string(),
+                    matches: 2,
+                })
+            }
             (Some(s), None) => vec![s],
             (None, Some(p)) => vec![p],
             (None, None) => Vec::new(),

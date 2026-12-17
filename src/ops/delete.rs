@@ -13,13 +13,34 @@ pub async fn delete_memory(
     surface: super::usage::Surface,
 ) -> Result<bool> {
     let recording = super::usage::usage_enabled(store).await;
-    let full = if recording {
-        store.resolve_id(id).await.ok()
-    } else {
-        None
+    // What the memory supersedes, read before it is gone: deleting the
+    // superseding memory must reopen those targets the way `update` and
+    // `unlink` do, or they stay invalidated (hidden from every default
+    // query) naming a memory that no longer exists, and gc purges them once
+    // `invalidated_retention_days` pass.
+    let deleted = store.get(id).await.ok();
+    let full = match &deleted {
+        Some(m) => Some(m.id.clone()),
+        None if recording => store.resolve_id(id).await.ok(),
+        None => None,
     };
     store.delete(id).await?;
-    if let Some(full) = full {
+    if let (Some(memory), Some(full)) = (&deleted, &full) {
+        for target in &memory.supersedes {
+            match super::links::release_superseded(store, full, target).await {
+                Ok(_) => {}
+                // A target that is already gone has nothing to reopen.
+                Err(e) if store.get(target).await.is_err() => {
+                    tracing::debug!("supersession target {target} of deleted {full}: {e}");
+                }
+                Err(e) => tracing::warn!(
+                    "deleted {full}, but could not reopen {target}, which it superseded: {e} \
+                     (run `engramdb update {target} --clear-invalidated`)"
+                ),
+            }
+        }
+    }
+    if let Some(full) = full.filter(|_| recording) {
         super::usage::record_resolved(
             store,
             &full,
@@ -64,5 +85,77 @@ mod tests {
             .await
             .unwrap());
         assert!(store.get(&id).await.is_err());
+    }
+
+    /// OR-5: deleting a superseding memory reopens what it superseded,
+    /// unless another live memory still supersedes it.
+    #[tokio::test]
+    async fn deleting_a_superseding_memory_reopens_its_targets() {
+        let tmp = TempDir::new().unwrap();
+        let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        let old = Memory::new(MemoryType::Decision, "old", "C", Provenance::human());
+        let kept = Memory::new(MemoryType::Decision, "kept", "C", Provenance::human());
+        let (old_id, kept_id) = (old.id.clone(), kept.id.clone());
+        store.create(&old).await.unwrap();
+        store.create(&kept).await.unwrap();
+
+        let summary = |s: &str, targets: Vec<String>| crate::ops::CreateParams {
+            type_: MemoryType::Decision,
+            content: s.to_string(),
+            summary: s.to_string(),
+            title: None,
+            physical: vec![],
+            logical: vec![],
+            tags: vec![],
+            criticality: 0.5,
+            confidence: 0.8,
+            details: None,
+            visibility: crate::types::Visibility::Shared,
+            provenance: Provenance::human(),
+            supersedes: targets,
+            audience: None,
+            epistemic: None,
+            premise: None,
+            invalidated_by: vec![],
+            origin_task: None,
+            generality: None,
+            valid_from: None,
+            decay_strategy: None,
+            decay_half_life: None,
+            decay_ttl: None,
+            decay_floor: None,
+            title_strategy: crate::title::TitleStrategy::None,
+            embed_async: false,
+        };
+        let new = crate::ops::create_memory(
+            &store,
+            summary("new", vec![old_id.clone(), kept_id.clone()]),
+            None,
+            crate::ops::Surface::Cli,
+        )
+        .await
+        .unwrap();
+        let other = crate::ops::create_memory(
+            &store,
+            summary("other", vec![kept_id.clone()]),
+            None,
+            crate::ops::Surface::Cli,
+        )
+        .await
+        .unwrap();
+        assert!(store.get(&old_id).await.unwrap().is_invalidated());
+        assert!(store.get(&kept_id).await.unwrap().is_invalidated());
+
+        delete_memory(&store, &new.id, crate::ops::Surface::Cli)
+            .await
+            .unwrap();
+        let old = store.get(&old_id).await.unwrap();
+        assert!(!old.is_invalidated(), "the target was left invalidated");
+        assert_eq!(old.superseded_by, None);
+        let kept = store.get(&kept_id).await.unwrap();
+        assert!(kept.is_invalidated(), "another memory still supersedes it");
+        assert_eq!(kept.superseded_by.as_deref(), Some(other.id.as_str()));
     }
 }

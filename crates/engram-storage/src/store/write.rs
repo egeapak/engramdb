@@ -191,7 +191,8 @@ impl MemoryStore {
                 self.get_memories_dir(&Visibility::Personal)?,
             ] {
                 for old in find_memory_files(&dir, &memory.id).await? {
-                    if old != file_path {
+                    // Exact id only: the lookup also matches a prefix.
+                    if old != file_path && stem_id(&old) == Some(memory.id.as_str()) {
                         match async_fs::remove_file(&old).await {
                             Ok(()) => {}
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -329,7 +330,8 @@ impl MemoryStore {
                     self.get_memories_dir(&Visibility::Personal)?,
                 ] {
                     for old in find_memory_files(&dir, &memory.id).await? {
-                        if old != file_path {
+                        // Exact id only: the lookup also matches a prefix.
+                        if old != file_path && stem_id(&old) == Some(memory.id.as_str()) {
                             match async_fs::remove_file(&old).await {
                                 Ok(()) => {}
                                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -715,8 +717,18 @@ impl MemoryStore {
             if dir == old_dir {
                 continue;
             }
-            for other in find_listed(&mut listings, &dir, &memory.id).await? {
-                if other == file_path {
+            // `find_listed` matches a prefix (it serves user input): only a
+            // file of exactly this id is a copy of it. A legacy short id
+            // (`abc`) must not sweep away another memory (`abcd`) that
+            // merely starts with it, and two such memories are no reason to
+            // fail an update whose file is already written.
+            let others = match find_listed(&mut listings, &dir, &memory.id).await {
+                Ok(found) => found,
+                Err(StorageError::AmbiguousId { .. }) => Vec::new(),
+                Err(e) => return Err(e),
+            };
+            for other in others {
+                if other == file_path || stem_id(&other) != Some(memory.id.as_str()) {
                     continue;
                 }
                 if let Some(l) = listings.as_deref_mut() {

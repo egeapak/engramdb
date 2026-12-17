@@ -65,18 +65,36 @@ fn default_schema_version() -> String {
 /// column set would rebuild the table without the newer columns and stamp the
 /// version backwards, silently dropping data. When ahead, we leave it untouched.
 pub fn schema_version_is_current(stored: &str) -> bool {
-    fn parse(v: &str) -> Option<(u64, u64, u64)> {
-        let mut it = v.split('.').map(|p| p.parse::<u64>().ok());
-        let major = it.next()??;
-        let minor = it.next().unwrap_or(Some(0))?;
-        let patch = it.next().unwrap_or(Some(0))?;
-        Some((major, minor, patch))
-    }
-    match (parse(stored), parse(CURRENT_SCHEMA_VERSION)) {
+    match (
+        parse_schema_version(stored),
+        parse_schema_version(CURRENT_SCHEMA_VERSION),
+    ) {
         (Some(s), Some(c)) => s >= c,
         // Unparseable stored version → treat as needing migration.
         _ => false,
     }
+}
+
+/// Whether `stored` is strictly newer than [`CURRENT_SCHEMA_VERSION`]: the
+/// store was last migrated by a newer binary. Such a store is never rebuilt
+/// for a normalizer difference and never stamped back down, or an older and
+/// a newer binary sharing it rebuild it in turn on every open.
+pub fn schema_version_is_ahead(stored: &str) -> bool {
+    match (
+        parse_schema_version(stored),
+        parse_schema_version(CURRENT_SCHEMA_VERSION),
+    ) {
+        (Some(s), Some(c)) => s > c,
+        _ => false,
+    }
+}
+
+fn parse_schema_version(v: &str) -> Option<(u64, u64, u64)> {
+    let mut it = v.split('.').map(|p| p.parse::<u64>().ok());
+    let major = it.next()??;
+    let minor = it.next().unwrap_or(Some(0))?;
+    let patch = it.next().unwrap_or(Some(0))?;
+    Some((major, minor, patch))
 }
 
 /// Project manifest stored in manifest.toml.
