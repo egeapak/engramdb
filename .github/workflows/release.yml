@@ -187,7 +187,10 @@ jobs:
   build-arm:
     needs: [version-check, test]
     runs-on: macos-15
-    timeout-minutes: 90
+    # The fat-LTO link alone runs over an hour on this runner: the whole
+    # build took 88 and 90+ minutes (arm64) and 75-82 (Intel) in the 0.10.0
+    # dry runs, so 90 left no margin.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -243,7 +246,10 @@ jobs:
   build-intel:
     needs: [version-check, test]
     runs-on: macos-15
-    timeout-minutes: 90
+    # The fat-LTO link alone runs over an hour on this runner: the whole
+    # build took 88 and 90+ minutes (arm64) and 75-82 (Intel) in the 0.10.0
+    # dry runs, so 90 left no margin.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
