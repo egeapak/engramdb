@@ -443,6 +443,12 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository_owner }}/engramdb
+          # The same tags as `docker-publish`, so the version label reads
+          # `0.10.0`, not `v0.10.0`.
+          flavor: latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
 
       # Built once, into an OCI layout (one image index, both platforms).
       # The checks below run images copied out of this file, and

@@ -751,8 +751,9 @@ fn existing_destinations(src: &Path, dst: &Path, out: &mut Vec<PathBuf>) -> Resu
     Ok(())
 }
 
+/// `*.lock`, and the op log's and feed's lock files, which are named `lock`.
 fn is_lock_file(rel: &Path) -> bool {
-    rel.extension().is_some_and(|e| e == "lock")
+    rel.extension().is_some_and(|e| e == "lock") || rel.file_name().is_some_and(|n| n == "lock")
 }
 
 fn merge(into: &mut CopyStats, s: CopyStats) {

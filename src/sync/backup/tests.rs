@@ -117,7 +117,12 @@ async fn a_backup_restores_into_an_empty_machine() {
     std::fs::remove_dir_all(paths::project_dir(&project)).unwrap();
 
     let restored = restore(&registry, &out, None, None).await.unwrap();
-    assert_eq!(restored.checkouts_restored, vec![project.clone()]);
+    // The registry keeps the canonical path (`/private/var/…` on macOS,
+    // `\\?\C:\…` on Windows), not the spelling `TempDir` gave.
+    assert_eq!(
+        restored.checkouts_restored,
+        vec![std::fs::canonicalize(&project).unwrap()]
+    );
     assert!(restored.checkouts_skipped.is_empty(), "{restored:?}");
     let mut reindexed = restored.reindexed.clone();
     reindexed.sort();
