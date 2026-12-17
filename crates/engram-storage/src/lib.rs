@@ -26,6 +26,7 @@ pub mod paths;
 pub mod project_id;
 pub mod registry;
 pub mod registry_sync;
+pub mod replace_file;
 pub mod row_cache;
 pub mod sql;
 pub mod staleness;

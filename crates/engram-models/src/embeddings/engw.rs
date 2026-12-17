@@ -372,7 +372,9 @@ impl EngwEmbeddingProvider {
                             "failed to write temp .engw cache in {}: {e}",
                             parent.display()
                         );
-                    } else if let Err(e) = tmp.persist(engw_path) {
+                    } else if let Err(e) =
+                        engram_storage::replace_file::persist_replacing(tmp, engw_path)
+                    {
                         tracing::debug!(
                             "failed to persist .engw cache to {}: {}",
                             engw_path.display(),

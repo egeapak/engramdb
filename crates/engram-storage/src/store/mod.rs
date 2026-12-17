@@ -766,7 +766,7 @@ pub async fn atomic_write(path: &Path, content: &str) -> Result<()> {
         // fsync BEFORE rename: otherwise the rename can be persisted without
         // the file contents.
         tmp.as_file().sync_all()?;
-        tmp.persist(&path)?;
+        crate::replace_file::persist_replacing(tmp, &path)?;
         // fsync the directory so the rename (the file's existence under its
         // final name) is durable. Directories can't be opened for writing on
         // Windows, so this is Unix-only; the data itself is already synced.
