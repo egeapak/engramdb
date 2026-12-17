@@ -1,0 +1,280 @@
+//! The state of this machine's index of a store: `index_state.toml`, beside
+//! the store's `lancedb/` in its data directory
+//! ([`crate::paths::index_state_path`]).
+//!
+//! It records what the index on *this* machine was built with: the schema
+//! version of the memories table, the normalizer that produced the stored
+//! `keyword_stems`, the embedding model the stored vectors came from, and
+//! the memory count and logical scopes (personal memories included).
+//!
+//! These used to be fields of `.engramdb/manifest.toml`, which is committed
+//! with the shared memories while the index is per machine (ST-2). A pulled
+//! manifest then described a teammate's index: it could skip this machine's
+//! schema migration, made two developers on different embedding backends see
+//! "model changed, reindex" after every pull, put the count of a developer's
+//! personal memories into git (a merge conflict on every other write), and a
+//! conflicted manifest was replaced by a default one that dropped the
+//! fingerprint. The committed manifest now holds the project's identity
+//! only ([`crate::manifest::Manifest`]).
+//!
+//! **Migration.** The first writable open of a store with no state file
+//! seeds one ([`seed`]): from the old fields of the committed manifest when
+//! this machine's memories table already existed (so an upgrade causes no
+//! reindex), as a new store's state when the open created the table (a fresh
+//! clone: the committed values describe another machine). From then on the
+//! committed manifest's old fields are ignored, also when an older binary
+//! writes them back, and the seeding open removes them from the committed
+//! file once.
+//!
+//! **Reads create nothing.** [`read`] answers for read-only consumers (the
+//! dashboard, `doctor`, the fan-in's fingerprint comparison): the state file
+//! when there is one, else the old fields of the committed manifest (a store
+//! this binary has not opened for writing yet), else nothing.
+//!
+//! Every open goes through [`crate::state_file`] (no symlink followed, no
+//! FIFO read, a uniquely named temp renamed into place) and the directory is
+//! owner-only ([`crate::paths::ensure_private_dir`]).
+
+use crate::error::{Result, StorageError};
+use crate::manifest::{self, EmbeddingFingerprint, Manifest, ManifestStats};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// What this machine's index of a store was built with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexState {
+    /// Schema version of the memories table (see
+    /// [`manifest::CURRENT_SCHEMA_VERSION`]). A missing key reads as the
+    /// pre-migration baseline, so it migrates.
+    #[serde(default = "manifest::default_schema_version")]
+    pub schema_version: String,
+    /// The normalizer that produced the stored `keyword_stems` (see
+    /// `engram_types::NORMALIZER_STAMP`); `None` reads as stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalizer: Option<String>,
+    /// The embedding model the stored vectors were produced with; `None` is
+    /// an untracked store (the first embed or a reindex stamps it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<EmbeddingFingerprint>,
+    /// Memory count (shared + personal) and logical scopes, kept by every
+    /// write.
+    #[serde(default)]
+    pub stats: ManifestStats,
+}
+
+impl IndexState {
+    /// The state of a table this open just created: born at the current
+    /// schema and normalizer, with no vectors.
+    pub fn born_current() -> Self {
+        Self {
+            schema_version: manifest::CURRENT_SCHEMA_VERSION.to_string(),
+            normalizer: Some(engram_types::NORMALIZER_STAMP.to_string()),
+            embedding: None,
+            stats: ManifestStats::default(),
+        }
+    }
+
+    /// The state of an existing table nothing describes (the state file was
+    /// lost and the committed manifest has no old fields): treated as
+    /// pre-migration, so the open rebuilds it (seconds, no re-embed), and
+    /// untracked.
+    pub fn unknown() -> Self {
+        Self {
+            schema_version: manifest::default_schema_version(),
+            normalizer: None,
+            embedding: None,
+            stats: ManifestStats::default(),
+        }
+    }
+
+    /// The state the old fields of a committed manifest describe, `None`
+    /// when it has none (a manifest this binary wrote, or a new store's).
+    pub fn from_legacy(m: &Manifest) -> Option<Self> {
+        if !m.has_legacy_index_fields() {
+            return None;
+        }
+        Some(Self {
+            schema_version: m
+                .legacy_schema_version
+                .clone()
+                .unwrap_or_else(manifest::default_schema_version),
+            normalizer: m.legacy_normalizer.clone(),
+            embedding: m.legacy_embedding.clone(),
+            stats: m.legacy_stats.clone().unwrap_or_default(),
+        })
+    }
+}
+
+/// Read the state file at `path`: `Ok(None)` when there is none, an error
+/// when it cannot be read or parsed. Creates nothing.
+pub async fn load(path: &Path) -> Result<Option<IndexState>> {
+    let path = path.to_path_buf();
+    let text = tokio::task::spawn_blocking(move || crate::state_file::read_state_file(&path))
+        .await
+        .map_err(|e| StorageError::Validation(format!("reading the index state: {e}")))??;
+    match text {
+        Some(text) => Ok(Some(toml::from_str(&text)?)),
+        None => Ok(None),
+    }
+}
+
+/// Write the state file at `path` atomically, creating its directory
+/// owner-only. Callers hold the store's write lock (it is a
+/// load-modify-save racing every write's stats refresh).
+pub async fn save(path: &Path, state: &IndexState) -> Result<()> {
+    let content = serialize(state)?;
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        if let Some(parent) = path.parent() {
+            crate::paths::ensure_private_dir(parent)?;
+        }
+        crate::state_file::write_state_file(&path, &content)
+    })
+    .await
+    .map_err(|e| StorageError::Validation(format!("writing the index state: {e}")))?
+}
+
+/// Create the state file at `path` unless one exists. `Ok(true)` when this
+/// call created it; `Ok(false)` when another process got there first.
+async fn create(path: &Path, state: &IndexState) -> Result<bool> {
+    let content = serialize(state)?;
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<bool> {
+        if let Some(parent) = path.parent() {
+            crate::paths::ensure_private_dir(parent)?;
+        }
+        crate::state_file::create_state_file_exclusive(&path, &content)
+    })
+    .await
+    .map_err(|e| StorageError::Validation(format!("writing the index state: {e}")))?
+}
+
+fn serialize(state: &IndexState) -> Result<String> {
+    let body =
+        toml::to_string_pretty(state).map_err(|e| StorageError::Validation(e.to_string()))?;
+    Ok(format!(
+        "# State of this machine's EngramDB index of one store. Written by engramdb;\n\
+         # not shared, not committed. Deleting it makes the next open rebuild the index.\n\
+         {body}"
+    ))
+}
+
+/// The committed manifest of the store rooted at `project_dir`, if readable.
+async fn committed_manifest(project_dir: &Path) -> Option<Manifest> {
+    manifest::load_manifest(&crate::paths::project_dir(project_dir).join("manifest.toml"))
+        .await
+        .ok()
+}
+
+/// The state a reader should go by, without writing anything: the state
+/// file at `path`, else the old fields of the committed manifest of the
+/// store rooted at `project_dir` (a store no writable open of this binary
+/// has seeded yet), else `None`.
+pub async fn read(path: &Path, project_dir: &Path) -> Option<IndexState> {
+    match load(path).await {
+        Ok(Some(state)) => return Some(state),
+        Ok(None) => {}
+        Err(e) => tracing::debug!("{} unreadable: {e}", path.display()),
+    }
+    committed_manifest(project_dir)
+        .await
+        .as_ref()
+        .and_then(IndexState::from_legacy)
+}
+
+/// The state a writer should modify, under the store's write lock: the
+/// state file, else what [`seed`] would have seeded for an existing table.
+/// Never fails: a writer refreshing stats after its write must not report
+/// the write as failed (the file is rewritten by the caller's save).
+pub async fn load_for_update(path: &Path, project_dir: &Path) -> IndexState {
+    match load(path).await {
+        Ok(Some(state)) => return state,
+        Ok(None) => {}
+        Err(e) => tracing::warn!(
+            "{} is unreadable ({e}); rewriting it (the next open rebuilds the index)",
+            path.display()
+        ),
+    }
+    committed_manifest(project_dir)
+        .await
+        .as_ref()
+        .and_then(IndexState::from_legacy)
+        .unwrap_or_else(IndexState::unknown)
+}
+
+/// What [`seed`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Seeded {
+    /// The state file was already there.
+    Present,
+    /// Seeded from the committed manifest's old fields.
+    FromManifest,
+    /// Seeded as a new table's state (the open created the table).
+    New,
+    /// Seeded as unknown (an existing table nothing describes).
+    Unknown,
+}
+
+/// On a writable open: make sure the store's state file exists, and return
+/// the state with what was done.
+///
+/// `table_existed` is whether this machine's memories table existed before
+/// the open (the open creates it otherwise). A missing file is seeded from
+/// the committed manifest's old fields when the table existed (an upgrade:
+/// the values describe this machine's table as well as the committed file
+/// ever could, so no reindex), as a new table's state when it did not (the
+/// committed values describe another machine's index), and as unknown when
+/// the manifest has none (the next step rebuilds the table). The file is
+/// created exclusively, so concurrent opens seed it once. An unreadable file
+/// is replaced under the store's write lock.
+///
+/// When it seeded, the committed manifest's old fields are then removed
+/// (best effort, warned): this binary no longer reads them there.
+pub async fn seed(
+    path: &Path,
+    project_dir: &Path,
+    store_id: &str,
+    table_existed: bool,
+) -> Result<(IndexState, Seeded)> {
+    let unreadable = match load(path).await {
+        Ok(Some(state)) => return Ok((state, Seeded::Present)),
+        Ok(None) => false,
+        Err(e) => {
+            tracing::warn!(
+                "{} is unreadable ({e}); recreating it from the store",
+                path.display()
+            );
+            true
+        }
+    };
+    let committed = committed_manifest(project_dir).await;
+    let legacy = committed.as_ref().and_then(IndexState::from_legacy);
+    let (state, how) = match (table_existed, legacy) {
+        (false, _) => (IndexState::born_current(), Seeded::New),
+        (true, Some(legacy)) => (legacy, Seeded::FromManifest),
+        (true, None) => (IndexState::unknown(), Seeded::Unknown),
+    };
+    let state = if unreadable {
+        let _lock = crate::write_lock::acquire_write_lock(store_id).await?;
+        save(path, &state).await?;
+        state
+    } else if !create(path, &state).await? {
+        // Another open seeded it first: go by that one.
+        match load(path).await? {
+            Some(theirs) => return Ok((theirs, Seeded::Present)),
+            None => state,
+        }
+    } else {
+        state
+    };
+    if let Some(m) = committed.filter(Manifest::has_legacy_index_fields) {
+        let manifest_path = crate::paths::project_dir(project_dir).join("manifest.toml");
+        if let Err(e) = manifest::save_manifest(&manifest_path, &m).await {
+            tracing::warn!(
+                "could not remove this machine's index state from {} ({e}); it is ignored",
+                manifest_path.display()
+            );
+        }
+    }
+    Ok((state, how))
+}
