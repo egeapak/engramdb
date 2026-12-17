@@ -394,8 +394,11 @@ fn type_filter(name: &str, all: &[IndexFilterable]) -> Result<String, ApiError> 
     match parse_memory_type(name) {
         Ok(t) => Ok(wire(&t)),
         Err(e) => {
+            // Stored names of unknown types are lowercase (`UnknownType`), so
+            // match case-insensitively like the known ones.
+            let name = name.to_ascii_lowercase();
             if all.iter().any(|row| wire(&row.type_) == name) {
-                Ok(name.to_string())
+                Ok(name)
             } else {
                 Err(ApiError::bad_request(e.to_string()))
             }

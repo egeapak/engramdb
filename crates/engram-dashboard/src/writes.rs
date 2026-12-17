@@ -144,7 +144,7 @@ pub(crate) async fn open_writable_within(
             Err(ApiError::internal("opening the store for writing failed"))
         }
         Err(e) => Err(ApiError::unavailable(format!(
-            "opening the store in {} for writing {e} (an unreachable mount?)",
+            "opening the store in {} for writing {e} (a slow schema migration, or an unreachable mount?)",
             location.root.display()
         ))),
     }
