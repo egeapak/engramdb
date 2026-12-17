@@ -1196,13 +1196,13 @@ whole subsection is omitted for a project that has never harvested.
 
 ```bash
 engramdb train <subcommand> [args...]
-engramdb train prepare [--all-projects] [--output <dir>]
-engramdb train embed --base <model.engw> --data <train.jsonl> [--rank <N>] [--config <train.toml>]
-engramdb train rerank --base <model.engw> --data <rerank.jsonl> [--rank <N>] [--config <train.toml>]
-engramdb train nli --base <model.engw> --data <nli.jsonl> [--rank <N>] [--config <train.toml>]
-engramdb train status
-engramdb train activate <embed|rerank|nli> <run-dir>
-engramdb train rollback <embed|rerank|nli>
+engramdb train prepare --out <dir> [--all-projects|--project <path-or-id>...|--source <path>] [--include-personal] [--include-groups] [--val-ratio <r>]
+engramdb train embed  --base <model.engw> --tokenizer <tokenizer.json> --train <train.jsonl> --out <adapter.engl|model.engw> [--val <val.jsonl>] [--activate [--force-activate]] [--rank <N>] [--config <train.toml>]
+engramdb train rerank --base <model.engw> --tokenizer <tokenizer.json> --train <train.jsonl> --out <adapter.engl|model.engw> [--val <val.jsonl>] [--activate [--force-activate]] [--rank <N>] [--config <train.toml>]
+engramdb train nli    --base <model.engw> --tokenizer <tokenizer.json> --train <train.jsonl> --out <adapter.engl|model.engw> [--activate] [--rank <N>] [--config <train.toml>]
+engramdb train status [--json]
+engramdb train activate <embed|rerank|nli> <version>
+engramdb train rollback <embed|rerank|nli> [--to-stock|--version <version>]
 ```
 
 Delegates verbatim to the optional standalone `engram-train` binary so `engramdb` stays lightweight and Burn-free while exposing local LoRA fine-tuning under a single CLI. All training runs locally on CPU and writes standalone `.engl` LoRA adapter files (applied at load time on top of a deduplicated base `.engw` model) outside the repository so adapters can be reverted or scaled cleanly.
