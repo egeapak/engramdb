@@ -895,10 +895,11 @@ async fn a_store_with_a_genuinely_old_table_answers_409_not_400() {
     let (s, v) = get_json(&app, &format!("{base}/memories")).await;
     assert_eq!(s, StatusCode::CONFLICT, "listing needs the columns: {v}");
     // Still not migrated.
-    let m =
-        engramdb::storage::manifest::load_manifest(&fx.dir.join(".engramdb").join("manifest.toml"))
-            .await
-            .unwrap();
+    let state_path = engramdb::storage::paths::index_state_path(&fx.id).unwrap();
+    let m = engramdb::storage::index_state::load(&state_path)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(m.schema_version, "0.2.0");
 }
 
@@ -1051,12 +1052,13 @@ async fn doctor_reports_a_healthy_store() {
 #[tokio::test]
 async fn stores_are_cached_and_a_stale_schema_is_reported_not_fixed() {
     let fx = fixture().await;
-    let manifest_path = fx.dir.join(".engramdb").join("manifest.toml");
-    let mut m = engramdb::storage::manifest::load_manifest(&manifest_path)
+    let state_path = engramdb::storage::paths::index_state_path(&fx.id).unwrap();
+    let mut m = engramdb::storage::index_state::load(&state_path)
         .await
+        .unwrap()
         .unwrap();
     m.schema_version = "0.1.0".into();
-    engramdb::storage::manifest::save_manifest(&manifest_path, &m)
+    engramdb::storage::index_state::save(&state_path, &m)
         .await
         .unwrap();
 
@@ -1069,8 +1071,9 @@ async fn stores_are_cached_and_a_stale_schema_is_reported_not_fixed() {
         assert_eq!(v["schema"]["stored"], "0.1.0");
     }
     assert_eq!(state.stores.open_count().await, 1);
-    let m = engramdb::storage::manifest::load_manifest(&manifest_path)
+    let m = engramdb::storage::index_state::load(&state_path)
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(m.schema_version, "0.1.0", "the dashboard never migrates");
 }

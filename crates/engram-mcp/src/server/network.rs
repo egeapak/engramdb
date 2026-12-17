@@ -1027,9 +1027,12 @@ async fn equalization_needed(config: &engramdb::types::EngramConfig, stores: &[S
     };
     for key in stores {
         let Some(dir) = key.dir() else { continue };
-        let manifest = engramdb::storage::paths::project_dir(&dir).join("manifest.toml");
-        if let Ok(m) = engramdb::storage::manifest::load_manifest(&manifest).await {
-            if m.embedding.is_some_and(|fp| fp != primary) {
+        // This machine's index state, never the committed manifest (ST-2).
+        let Ok(path) = engramdb::storage::paths::index_state_path(&store_id(key)) else {
+            continue;
+        };
+        if let Some(state) = engramdb::storage::index_state::read(&path, &dir).await {
+            if state.embedding.is_some_and(|fp| fp != primary) {
                 return true;
             }
         }

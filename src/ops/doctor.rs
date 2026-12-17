@@ -1729,11 +1729,14 @@ async fn check_embedding_model_identity(dir: &Path) -> EnvironmentCheck {
     let name = "Embedding model identity".to_string();
     let config_path = dir.join(".engramdb").join("config.toml");
     let config = crate::storage::config::load_config_or_default(&config_path).await;
-    let manifest_path = dir.join(".engramdb").join("manifest.toml");
-    let stored = crate::storage::manifest::load_manifest(&manifest_path)
-        .await
-        .ok()
-        .and_then(|m| m.embedding);
+    // This machine's index state, never the committed manifest (ST-2).
+    let project_id = crate::storage::project_id::compute_project_id(dir);
+    let stored = match crate::storage::paths::index_state_path(&project_id) {
+        Ok(path) => crate::storage::index_state::read(&path, dir)
+            .await
+            .and_then(|s| s.embedding),
+        Err(_) => None,
+    };
 
     let Some(expected) = super::expected_embedding_fingerprint(&config) else {
         return EnvironmentCheck {
@@ -1939,11 +1942,12 @@ async fn check_one_group(
         };
     };
 
-    let group_manifest = engramdb_dir.join("manifest.toml");
-    let group_fp = crate::storage::manifest::load_manifest(&group_manifest)
-        .await
-        .ok()
-        .and_then(|m| m.embedding);
+    let group_fp = match crate::storage::paths::index_state_path(gid) {
+        Ok(path) => crate::storage::index_state::read(&path, &store_dir)
+            .await
+            .and_then(|s| s.embedding),
+        Err(_) => None,
+    };
 
     let realign = "reindex the group (or the project) onto a shared embedding model, or rely on \
                    the post-merge rerank pass to equalize scores";
@@ -2676,22 +2680,26 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Check manifest stats against actual store count.
+/// Check the recorded stats against the actual store count. The stats are
+/// this machine's index state ([`crate::storage::index_state`]); the
+/// committed manifest is still loaded so an unparseable one (a merge
+/// conflict) is reported here.
 async fn check_manifest_stats(dir: &Path, store: &MemoryStore) -> EnvironmentCheck {
     let manifest_path = dir.join(".engramdb").join("manifest.toml");
-    let manifest = match crate::storage::manifest::load_manifest(&manifest_path).await {
-        Ok(m) => m,
-        Err(e) => {
-            return EnvironmentCheck {
-                name: "Manifest stats".to_string(),
-                passed: false,
-                message: format!("failed to load manifest: {}", e),
-                suggestion: Some("Run `engramdb reindex` to regenerate manifest".to_string()),
-                details: vec![],
-                status: None,
-            };
-        }
-    };
+    if let Err(e) = crate::storage::manifest::load_manifest(&manifest_path).await {
+        return EnvironmentCheck {
+            name: "Manifest stats".to_string(),
+            passed: false,
+            message: format!("failed to load manifest: {}", e),
+            suggestion: Some(
+                "Fix .engramdb/manifest.toml (a merge conflict?), or delete it and run \
+                 `engramdb init` to recreate it"
+                    .to_string(),
+            ),
+            details: vec![],
+            status: None,
+        };
+    }
 
     let actual_count = match store.count().await {
         Ok(c) => c,
@@ -2707,12 +2715,12 @@ async fn check_manifest_stats(dir: &Path, store: &MemoryStore) -> EnvironmentChe
         }
     };
 
-    let manifest_count = manifest.stats.memory_count;
-    if manifest_count == actual_count {
+    let recorded = store.index_state().await.map(|s| s.stats.memory_count);
+    if recorded == Some(actual_count) {
         EnvironmentCheck {
             name: "Manifest stats".to_string(),
             passed: true,
-            message: format!("memory_count {} matches index", manifest_count),
+            message: format!("memory_count {} matches index", actual_count),
             suggestion: None,
             details: vec![],
             status: None,
@@ -2721,10 +2729,13 @@ async fn check_manifest_stats(dir: &Path, store: &MemoryStore) -> EnvironmentChe
         EnvironmentCheck {
             name: "Manifest stats".to_string(),
             passed: true,
-            message: format!(
-                "manifest says {} memories, index has {}",
-                manifest_count, actual_count
-            ),
+            message: match recorded {
+                Some(n) => format!(
+                    "index state says {} memories, index has {}",
+                    n, actual_count
+                ),
+                None => format!("no index state recorded; index has {}", actual_count),
+            },
             suggestion: Some("Run `engramdb reindex` to fix".to_string()),
             details: vec![],
             status: Some(CheckStatus::Warn),
@@ -4409,7 +4420,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_subscribed_groups_warns_on_model_drift() {
-        use crate::storage::manifest::{load_manifest, save_manifest, EmbeddingFingerprint};
+        use crate::storage::manifest::EmbeddingFingerprint;
         use crate::storage::RegistryBackend;
         use crate::types::{Memory, MemoryType, Provenance};
 
@@ -4442,17 +4453,19 @@ mod tests {
             return;
         };
 
-        let group_manifest = crate::storage::paths::project_dir(
-            &crate::storage::paths::group_store_dir(&gid).unwrap(),
-        )
-        .join("manifest.toml");
-        let mut m = load_manifest(&group_manifest).await.unwrap();
+        let group_state = crate::storage::paths::index_state_path(&gid).unwrap();
+        let mut m = crate::storage::index_state::load(&group_state)
+            .await
+            .unwrap()
+            .unwrap();
         m.embedding = Some(EmbeddingFingerprint {
             model: format!("{}-DIFFERENT", project_fp.model),
             dimensions: project_fp.dimensions,
             composition: project_fp.composition.clone(),
         });
-        save_manifest(&group_manifest, &m).await.unwrap();
+        crate::storage::index_state::save(&group_state, &m)
+            .await
+            .unwrap();
 
         let checks = check_subscribed_groups(temp_dir.path()).await;
         assert_eq!(checks.len(), 1);
@@ -5760,13 +5773,14 @@ mod tests {
         let mem = Memory::new(MemoryType::Decision, "Test", "Content", Provenance::human());
         store.create(&mem).await.unwrap();
 
-        // Corrupt manifest stats
-        let manifest_path = temp_dir.path().join(".engramdb").join("manifest.toml");
-        let mut manifest = crate::storage::manifest::load_manifest(&manifest_path)
+        // Corrupt the recorded stats
+        let state_path = store.index_state_path().unwrap();
+        let mut state = crate::storage::index_state::load(&state_path)
             .await
+            .unwrap()
             .unwrap();
-        manifest.stats.memory_count = 99;
-        crate::storage::manifest::save_manifest(&manifest_path, &manifest)
+        state.stats.memory_count = 99;
+        crate::storage::index_state::save(&state_path, &state)
             .await
             .unwrap();
 
