@@ -28,8 +28,25 @@ static TEST_CONFIG_DIR: LazyLock<tempfile::TempDir> =
 static TEST_DASHBOARD_CACHE_DIR: LazyLock<tempfile::TempDir> =
     LazyLock::new(|| tempfile::TempDir::new().expect("failed to create test dashboard cache dir"));
 
+/// Prefixes of the environment variables a test process must not inherit:
+/// the global `[remote]` and `[sync]` settings. With a developer's
+/// `ENGRAMDB_REMOTE_URL` in the environment every test store has sync on,
+/// and a write (a `handoff save` pushes at once) would send a temp project
+/// to a real server.
+pub const CLEARED_ENV_PREFIXES: &[&str] = &["ENGRAMDB_REMOTE_", "ENGRAMDB_SYNC_"];
+
 #[ctor::ctor(unsafe)]
 fn init() {
+    let inherited: Vec<std::ffi::OsString> = std::env::vars_os()
+        .map(|(k, _)| k)
+        .filter(|k| {
+            k.to_str()
+                .is_some_and(|k| CLEARED_ENV_PREFIXES.iter().any(|p| k.starts_with(p)))
+        })
+        .collect();
+    for k in inherited {
+        std::env::remove_var(k);
+    }
     std::env::set_var("ENGRAMDB_DATA_DIR", TEST_DATA_DIR.path());
     std::env::set_var("ENGRAMDB_CONFIG_DIR", TEST_CONFIG_DIR.path());
     std::env::set_var(
@@ -63,8 +80,19 @@ pub fn arm() {
 ///
 /// Paths are compared canonicalized, never as text: `/tmp` is a symlink on
 /// macOS, and the temp dir may be spelled relatively.
+///
+/// Also asserts that no `[remote]` / `[sync]` variable
+/// ([`CLEARED_ENV_PREFIXES`]) is visible.
 #[track_caller]
 pub fn assert_isolated(data_dir: &std::path::Path, config_dir: &std::path::Path) {
+    let leaked: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| CLEARED_ENV_PREFIXES.iter().any(|p| k.starts_with(p)))
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "sync/remote variables reached a test process: {leaked:?}"
+    );
     for (var, resolved) in [
         ("ENGRAMDB_DATA_DIR", data_dir),
         ("ENGRAMDB_CONFIG_DIR", config_dir),
@@ -169,6 +197,17 @@ macro_rules! require_model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run with `ENGRAMDB_REMOTE_URL=… cargo nextest run -p
+    /// engram-test-support` to see the constructor clear it.
+    #[test]
+    fn no_remote_or_sync_variable_reaches_a_test() {
+        let leaked: Vec<String> = std::env::vars()
+            .map(|(k, _)| k)
+            .filter(|k| CLEARED_ENV_PREFIXES.iter().any(|p| k.starts_with(p)))
+            .collect();
+        assert!(leaked.is_empty(), "{leaked:?}");
+    }
 
     #[test]
     fn model_or_skip_returns_the_model() {
