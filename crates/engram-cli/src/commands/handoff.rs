@@ -31,7 +31,12 @@ const EMBED_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 fn session_id(flag: Option<String>) -> Option<String> {
     flag.map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(engramdb::ops::usage::session_id_from_env)
+        // An id from the environment that is not a valid session id counts
+        // as none, as on MCP; one passed as a flag is checked by the command.
+        .or_else(|| {
+            engramdb::ops::usage::session_id_from_env()
+                .filter(|s| engramdb::storage::transcripts::is_valid_session_id(s))
+        })
 }
 
 async fn config_of(store: &MemoryStore) -> EngramConfig {
@@ -106,6 +111,9 @@ pub async fn run_handoff(
                 );
             }
             let content = read_body(&source, &config.handoff)?;
+            // A save refused after the editor closed (a missing section, a
+            // wrong --predecessor) must not cost the user what they typed.
+            let draft = matches!(source, BodySource::Editor).then(|| content.clone());
             let mut input = SaveInput::new(content);
             input.title = title;
             input.predecessors = predecessors;
@@ -132,8 +140,9 @@ pub async fn run_handoff(
             let providers =
                 engramdb::daemon::resolve_providers(cell, &model_config, backend, policy).await;
             let engine = engramdb::ops::assemble_engine(store.clone(), config.clone(), providers);
-            let mut result =
-                handoff::save(&store, Some(&engine), &config, input, Surface::Cli).await?;
+            let mut result = handoff::save(&store, Some(&engine), &config, input, Surface::Cli)
+                .await
+                .map_err(|e| keep_draft(draft.as_deref(), e))?;
             // Plan D11: push this store now, so another device sees the
             // handoff; a busy or slow sync is left to the daemon.
             result.sync =
@@ -377,6 +386,29 @@ pub fn sections_body(items: &[String], cfg: &HandoffConfig) -> Result<String> {
 }
 
 /// Write `template` in `$EDITOR` and return what was saved.
+/// Keep an editor draft whose save failed in a private file, and name it
+/// in the error. With no draft, or when it cannot be kept, the error as is.
+fn keep_draft(draft: Option<&str>, err: anyhow::Error) -> anyhow::Error {
+    use std::io::Write as _;
+    let Some(text) = draft else { return err };
+    let kept = tempfile::Builder::new()
+        .prefix("engramdb-handoff-draft-")
+        .suffix(".md")
+        .tempfile()
+        .and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            f.flush()?;
+            f.keep().map_err(|e| e.error)
+        });
+    match kept {
+        Ok((_, path)) => err.context(format!(
+            "nothing was saved; your text is kept in {} (save it again with --file)",
+            path.display()
+        )),
+        Err(_) => err,
+    }
+}
+
 fn edit(template: &str) -> Result<String> {
     use std::io::Write as _;
     // Private (0600, O_EXCL) and deleted on every exit path, as `add -e`.

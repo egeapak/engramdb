@@ -67,7 +67,7 @@ pub async fn compress_candidates(
         // A handoff is a note for the next session with its own life cycle
         // (open, continued, closed); compressing it would leave it open and
         // invalidated, which nothing ever clears.
-        .filter(|e| e.type_ != MemoryType::Handoff)
+        .filter(|e| !e.type_.keeps_own_lifecycle())
         .map(|e| CompressCandidate {
             id: e.id.clone(),
             type_: e.type_.as_str().to_string(),
@@ -170,13 +170,19 @@ pub async fn compress_apply(
             bail!("Source memory not found: {}", id);
         }
     }
-    if let Some((id, _)) = store
+    if let Some((id, m)) = store
         .get_batch(&source_ids)
         .await?
         .into_iter()
-        .find(|(_, m)| m.type_ == MemoryType::Handoff)
+        .find(|(_, m)| m.type_.keeps_own_lifecycle())
     {
-        bail!("{id} is a handoff: handoffs are closed with `handoff close`, not compressed");
+        if m.type_.is_known() {
+            bail!("{id} is a handoff: handoffs are closed with `handoff close`, not compressed");
+        }
+        bail!(
+            "{id} has type {}, which this version does not know: it is not compressed",
+            m.type_.as_str()
+        );
     }
 
     let superseded_count = source_ids.len();
@@ -1648,7 +1654,7 @@ pub async fn consolidation_pass(
         .iter()
         .filter(|(id, m)| {
             m.epistemic == Epistemic::Observation
-                && m.type_ != MemoryType::Handoff
+                && !m.type_.keeps_own_lifecycle()
                 && m.status == Status::Active
                 && !m.is_invalidated_at(now)
                 && !already_derived.contains(id.as_str())
@@ -1816,8 +1822,12 @@ pub async fn consolidate_cluster_apply(
         );
     }
 
-    if let Some(h) = sources.iter().find(|m| m.type_ == MemoryType::Handoff) {
-        bail!("{} is a handoff: handoffs are never consolidated", h.id);
+    if let Some(h) = sources.iter().find(|m| m.type_.keeps_own_lifecycle()) {
+        bail!(
+            "{} has type {}: it is never consolidated",
+            h.id,
+            h.type_.as_str()
+        );
     }
     let all_same_type = sources.windows(2).all(|w| w[0].type_ == w[1].type_);
     let common_type = if all_same_type {

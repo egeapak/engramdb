@@ -120,6 +120,32 @@ async fn update_memory_unrecorded(
         }
     }
 
+    // A handoff's text follows the save rules on every write path, not only
+    // `handoff save`: the required sections, the line limit and the Current
+    // State section that load renders from the recorded values. A handoff
+    // never supersedes anything either; it continues other handoffs.
+    if params.content.is_some() || params.supersedes.is_some() {
+        let current = store.get(id).await?;
+        if current.type_ == crate::types::MemoryType::Handoff {
+            if params.supersedes.is_some() {
+                anyhow::bail!(
+                    "a handoff cannot supersede memories; save a new handoff that continues it instead"
+                );
+            }
+            if let Some(content) = params.content.take() {
+                let config = crate::storage::config::load_config_or_default(
+                    &store.project_dir.join(".engramdb").join("config.toml"),
+                )
+                .await;
+                let content = super::handoff::sections::strip_current_state(&content);
+                for warning in super::handoff::sections::check(&content, &config.handoff)? {
+                    tracing::warn!("{warning}");
+                }
+                params.content = Some(content);
+            }
+        }
+    }
+
     // Parse the decay strategy up front (it doesn't depend on the stored
     // memory) so invalid input fails before taking the write lock.
     let parsed_decay_strategy = match params.decay_strategy.as_deref() {
@@ -188,6 +214,23 @@ async fn update_memory_unrecorded(
             // Only live ones: gc removes old predecessors, and a chain whose
             // other ends are all gone names nothing any more.
             !store.batch_exists(&others).await?.is_empty()
+                // A successor whose marker never reached this file (a crash
+                // between the two writes) still names this handoff.
+                || {
+                    let rows = store
+                        .list_filterable_of_type(crate::types::MemoryType::Handoff)
+                        .await?;
+                    let ids: Vec<&str> = rows
+                        .iter()
+                        .map(|r| r.id.as_str())
+                        .filter(|r| *r != current.id)
+                        .collect();
+                    store
+                        .get_batch(&ids)
+                        .await?
+                        .iter()
+                        .any(|(_, h)| h.predecessors.contains(&current.id))
+                }
         } else {
             false
         };

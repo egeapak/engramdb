@@ -894,3 +894,129 @@ async fn all_projects_lists_each_store_with_flags() {
     assert_eq!(flags(&old.id), ["stale", "superseded"]);
     assert!(flags(&fresh.id).is_empty());
 }
+
+/// A fallback load (another branch's handoff) is shown but not recorded, so
+/// it never becomes the session's default predecessor.
+#[tokio::test]
+async fn a_fallback_load_records_nothing() {
+    let (d, store) = store().await;
+    let cfg = EngramConfig::default();
+    let a = save_one(&store, input("a", None, Predecessors::None)).await;
+    let q = LoadQuery {
+        branch: Some("other".into()),
+        session_id: Some("s-fallback".into()),
+        git_dir: Some(d.path().to_path_buf()),
+        ..Default::default()
+    };
+    let r = load(&store, &cfg, &q, Surface::Cli).await.unwrap();
+    assert!(r.fallback);
+    assert!(!r.loaded.unwrap().recorded);
+    assert!(store
+        .get(&a.id)
+        .await
+        .unwrap()
+        .loaded_by_sessions
+        .is_empty());
+    // Named by the caller, the same load is recorded.
+    let named = LoadQuery {
+        target: Some(a.name.clone()),
+        ..q
+    };
+    let r = load(&store, &cfg, &named, Surface::Cli).await.unwrap();
+    assert!(r.loaded.unwrap().recorded);
+}
+
+/// `update` keeps a handoff's save rules: required sections and the line
+/// limit, Current State stripped, and no `supersedes`.
+#[tokio::test]
+async fn update_keeps_the_handoff_rules() {
+    let (_d, store) = store().await;
+    let a = save_one(&store, input("a", None, Predecessors::None)).await;
+    let upd = |content: Option<&str>, supersedes: Option<Vec<String>>| {
+        let mut p = crate::ops::update::tests::empty_update_params();
+        p.content = content.map(str::to_string);
+        p.supersedes = supersedes;
+        p
+    };
+    let err = crate::ops::update_memory(
+        &store,
+        &a.id,
+        upd(Some("## Notes\nonly"), None),
+        None,
+        Surface::Cli,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("must fill"), "{err}");
+    crate::ops::update_memory(
+        &store,
+        &a.id,
+        upd(Some(&body("edited")), None),
+        None,
+        Surface::Cli,
+    )
+    .await
+    .unwrap();
+    let m = store.get(&a.id).await.unwrap();
+    assert!(m.content.contains("edited"));
+    assert!(
+        !m.content.contains("typed by hand"),
+        "Current State stripped"
+    );
+    let b = save_one(&store, input("b", None, Predecessors::None)).await;
+    assert!(crate::ops::update_memory(
+        &store,
+        &a.id,
+        upd(None, Some(vec![b.id.clone()])),
+        None,
+        Surface::Cli
+    )
+    .await
+    .is_err());
+    // Nor does another memory supersede a handoff.
+    let mut other = Memory::new(
+        crate::types::MemoryType::Decision,
+        "s",
+        "a decision",
+        crate::types::Provenance::human(),
+    );
+    other.id = "dec-1".into();
+    store.create(&other).await.unwrap();
+    let err = crate::ops::update_memory(
+        &store,
+        "dec-1",
+        upd(None, Some(vec![a.id.clone()])),
+        None,
+        Surface::Cli,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("is a handoff"), "{err}");
+    assert!(store.get(&a.id).await.unwrap().invalidated_at.is_none());
+}
+
+/// `doctor --fix` never adds a marker across visibilities: a shared file
+/// must not name a personal handoff.
+#[tokio::test]
+async fn marker_repair_skips_a_pair_of_different_visibility() {
+    let (_d, store) = store().await;
+    let p = save_one(&store, input("p", None, Predecessors::None)).await;
+    let s = save_one(
+        &store,
+        input("s", None, Predecessors::Named(vec![p.name.clone()])),
+    )
+    .await;
+    // Lose the marker, then make the predecessor shared behind the rules'
+    // back (a crash between the two writes, then a hand edit).
+    store
+        .update_with(&p.id, |m| {
+            m.successors.clear();
+            m.visibility = Visibility::Shared;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let health = repair_markers(&store).await.unwrap();
+    assert_eq!(health.missing.len(), 1);
+    assert!(!store.get(&p.id).await.unwrap().successors.contains(&s.id));
+}

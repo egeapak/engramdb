@@ -452,7 +452,12 @@ fn write_v2(memory: &Memory) -> Result<String> {
         id: &memory.id,
         type_: memory.type_,
         status: memory.status,
-        epistemic: (memory.epistemic != memory.type_.default_epistemic())
+        // Omitted at the default only for the types from before handoffs.
+        // Handoffs and every later type always write it, so a binary that
+        // does not know a type never has to guess that type's default.
+        epistemic: (memory.epistemic != memory.type_.default_epistemic()
+            || !memory.type_.is_known()
+            || memory.type_ == MemoryType::Handoff)
             .then_some(memory.epistemic),
         title: memory.title.as_deref(),
     };

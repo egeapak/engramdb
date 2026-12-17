@@ -175,7 +175,22 @@ pub async fn marker_health(store: &MemoryStore) -> Result<MarkerHealth> {
         .values()
         .flat_map(|h| h.successors.iter().map(String::as_str))
         .collect();
-    let live: HashSet<String> = store.batch_exists(&named).await?;
+    let mut live: HashSet<String> = store.batch_exists(&named).await?;
+    // With sync on, a successor live in the fold but with no file here (a
+    // newer binary's memory this one cannot write) is live, not stale: a
+    // repair that dropped its marker would reopen the predecessor on every
+    // device.
+    if let Some(sync) = store.sync().cloned() {
+        let fold = tokio::task::spawn_blocking(move || sync.fold_summary()).await;
+        if let Ok(Ok(fold)) = fold {
+            live.extend(
+                named
+                    .iter()
+                    .filter(|id| fold.live.contains_key(**id))
+                    .map(|id| id.to_string()),
+            );
+        }
+    }
     let types: HashMap<&str, MemoryType> = rows.iter().map(|r| (r.id.as_str(), r.type_)).collect();
     let mut missing = BTreeSet::new();
     let mut stale = BTreeSet::new();
@@ -239,7 +254,37 @@ pub async fn repair_markers(store: &MemoryStore) -> Result<MarkerHealth> {
             .1
             .insert(&m.successor);
     }
+    // Same-visibility rule: a marker is never added across visibilities,
+    // or a shared (committed) file could come to name a personal handoff.
+    // Such a pair stays reported; it needs a person, not a repair.
+    let ends: Vec<&str> = health
+        .missing
+        .iter()
+        .flat_map(|m| [m.predecessor.as_str(), m.successor.as_str()])
+        .collect();
+    let visibility: HashMap<String, crate::types::Visibility> = store
+        .get_batch(&ends)
+        .await?
+        .into_iter()
+        .map(|(id, m)| (id, m.visibility))
+        .collect();
+    for m in &health.missing {
+        let (p, s) = (visibility.get(&m.predecessor), visibility.get(&m.successor));
+        if p.is_none() || p != s {
+            tracing::warn!(
+                "not adding the marker for handoff {} on {}: they differ in visibility",
+                m.successor,
+                m.predecessor
+            );
+            if let Some((add, _)) = changes.get_mut(m.predecessor.as_str()) {
+                add.remove(m.successor.as_str());
+            }
+        }
+    }
     for (pred, (add, drop)) in changes {
+        if add.is_empty() && drop.is_empty() {
+            continue;
+        }
         store
             .update_with(pred, |m| {
                 let mut seen = HashSet::new();

@@ -445,6 +445,10 @@ pub fn materialize(state: &super::StoreState, id: &str) -> Result<Memory> {
             {
                 m.superseded_by = None;
             }
+            // A handoff's chain too: a shared file names no personal or
+            // deleted handoff (the fold keeps both fields whole).
+            m.predecessors.retain(|p| !is_hidden(state, p));
+            m.successors.retain(|s| !is_hidden(state, s));
         }
         engram_types::Visibility::Personal => {
             let own: BTreeSet<LinkKey> = m.links.iter().map(link_key).collect();
@@ -544,6 +548,13 @@ pub fn write_ops(state: &super::StoreState, post: &Memory) -> Result<Vec<OpBody>
         for s in st.set_elems(SET_SUPERSEDES) {
             if is_hidden(state, s) && !post.supersedes.iter().any(|p| p == s) {
                 post.supersedes.push(s.to_string());
+            }
+        }
+        // `predecessors` is write-once (never diffed once folded); the
+        // successor markers the file left out are put back, as above.
+        for s in st.set_elems(SET_SUCCESSORS) {
+            if is_hidden(state, s) && !post.successors.iter().any(|p| p == s) {
+                post.successors.push(s.to_string());
             }
         }
         if post.superseded_by.is_none() {
@@ -761,5 +772,7 @@ pub fn strip_hidden(state: &super::StoreState, mut m: Memory) -> Memory {
     {
         m.superseded_by = None;
     }
+    m.predecessors.retain(|p| !is_hidden(state, p));
+    m.successors.retain(|s| !is_hidden(state, s));
     m
 }

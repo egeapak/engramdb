@@ -649,3 +649,32 @@ async fn a_stale_file_of_an_unreadable_memory_sends_no_ops() {
     assert_eq!(report.unmaterializable, vec![m.id.clone()]);
     assert_eq!(f.ops().len(), before);
 }
+
+/// A memory of a newer binary's type is never rewritten here (its file
+/// holds fields this binary cannot read), and the scan sends no ops for it.
+#[tokio::test]
+async fn an_unknown_type_is_never_rewritten_or_scanned() {
+    let f = fixture().await;
+    let other = MemoryType::from_stored("ritual").unwrap();
+    let mut m = memory("newer type, not in the fold");
+    m.type_ = other;
+    // Written behind the op log's back, like a file git brought.
+    let text = memory_file::write_memory_file(&m).unwrap();
+    let dir = paths::memories_dir(&f.project());
+    std::fs::write(dir.join(format!("ritual_{}.md", m.id)), text).unwrap();
+    let report = f.scan().await;
+    assert!(
+        !f.sync.log().fold().unwrap().memories.contains_key(&m.id),
+        "no ops for an unknown type: {report:?}"
+    );
+    f.store.reindex().await.unwrap();
+    let err = f
+        .store
+        .update_with(&m.id, |m| {
+            m.content.push_str(" edited");
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("does not know"), "{err}");
+}

@@ -139,3 +139,32 @@ one memory set, and no local file moves. An alias cannot be removed.
 of `--listen 127.0.0.1:<N>`, and prints a deprecation warning. The alias keeps
 its old behaviour: the local security profile, loopback only, and no
 network-server flags (giving one is an error).
+
+## Handoff memories
+
+A new memory type, `handoff`: a note one session writes for the next (what
+was done, what is open, what was learned). `engramdb handoff save | load |
+list | close | reopen | tidy | import`, the MCP tools `handoff_save`,
+`handoff_load`, `handoff_list` and `handoff_close`, and the slash commands
+`/engram:handoff` and `/engram:resume`. Hooks remind the agent to save one
+and show the open ones at session start; a session that ends without one
+gets an automatic draft. `engramdb handoff import` brings in the files of
+the handoff plugin once. Guide: `docs/users/cli-reference.md` (`handoff`)
+and `docs/users/claude-code.md`.
+
+**Upgrade every copy of EngramDB before the first handoff is saved.**
+
+- **Sync:** upgrade the server and every device first. A device and a
+  server on different sides of this release refuse to sync (`409
+  upgrade_required`) instead of losing data.
+- **Restart open sessions.** An `engramdb serve` started by a session before
+  the upgrade keeps running the old code, and the old code fails every
+  `query` and `list` on a store that holds a handoff, until that session is
+  restarted.
+- **No downgrade.** Once a store holds a handoff, an older EngramDB cannot
+  read the store. Delete the handoffs first if you must go back.
+
+From this release on, a memory of a type this version does not know (one a
+newer EngramDB wrote) is kept as it is: it is read and listed, never deleted
+by `gc`, compressed, consolidated, challenged or linked automatically, and
+never rewritten here (`update` and the other write commands refuse it).
