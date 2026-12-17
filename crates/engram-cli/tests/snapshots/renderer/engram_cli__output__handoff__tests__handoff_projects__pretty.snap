@@ -1,0 +1,12 @@
+---
+source: crates/engram-cli/src/output/handoff.rs
+expression: cap.transcript()
+---
+--- stdout ---
+/work/parser (0123456789abc)
+  tidy-mapping-owl (01900004-0000)  open  2026-12-04 10:00  [feat/parser]  4 open task(s)  Work item 4  (stale, merged)
+  fuzzy-sleeping-peach (01900001-0000)  continued  2026-12-01 10:00  [feat/parser]  1 open task(s)  Work item 1
+
+/work/broken (fedcba9876543)
+  cannot read: schema behind
+--- stderr ---

@@ -1,0 +1,10 @@
+---
+source: crates/engram-cli/src/output/handoff.rs
+expression: cap.transcript()
+---
+--- stdout ---
+Imported fuzzy-sleeping-peach (01900001-0000)  from /work/.claude/handoffs/fuzzy-sleeping-peach.md
+Imported brave-diving-otter (01900002-0000) closed  from /work/.claude/handoffs/archive/old.md
+✓ 2 handoff(s) imported, 1 already imported, 1 skipped.
+--- stderr ---
+Warning: skipped /work/.claude/handoffs/link.md: not a plain file (a symlink is not followed)

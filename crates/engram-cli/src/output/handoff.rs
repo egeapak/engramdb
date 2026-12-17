@@ -5,7 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use engramdb::ops::handoff::{CloseResult, HandoffSummary, LoadResult, SaveResult};
+use engramdb::ops::handoff::{
+    CloseResult, HandoffSummary, ImportReport, LoadResult, ProjectHandoffs, SaveResult, TidyReport,
+};
 use engramdb::storage::transcripts::{sanitize_for_terminal, sanitize_one_line};
 use owo_colors::{OwoColorize, Stream};
 
@@ -255,6 +257,144 @@ impl OutputFormatter {
             self.print_warning(&sanitize_one_line(w));
         }
     }
+    /// `handoff list --all-projects`.
+    pub fn print_handoff_projects(&self, projects: &[ProjectHandoffs]) {
+        if self.silent {
+            return;
+        }
+        if self.is_json() {
+            self.print_json(&serde_json::json!({ "projects": projects }));
+            return;
+        }
+        if projects.is_empty() {
+            outln!(self, "No handoffs in any registered project.");
+            return;
+        }
+        for (i, p) in projects.iter().enumerate() {
+            if i > 0 {
+                outln!(self);
+            }
+            outln!(
+                self,
+                "{} ({})",
+                sanitize_one_line(&p.path.display().to_string()),
+                short_id(&p.project_id)
+            );
+            if let Some(e) = &p.error {
+                outln!(self, "  cannot read: {}", sanitize_one_line(e));
+                continue;
+            }
+            for h in &p.handoffs {
+                let mut line = format!("  {}", self.handoff_line(&h.summary));
+                if !h.flags.is_empty() {
+                    line.push_str(&format!("  ({})", h.flags.join(", ")));
+                }
+                outln!(self, "{line}");
+            }
+        }
+    }
+
+    /// `handoff tidy` without `--apply`.
+    pub fn print_handoff_tidy(&self, r: &TidyReport) {
+        if self.silent {
+            return;
+        }
+        if self.is_json() {
+            self.print_json(r);
+            return;
+        }
+        if let Some(note) = &r.git_note {
+            self.print_message(&format!("Note: {note}."));
+        }
+        if r.candidates.is_empty() {
+            outln!(self, "No open handoff looks done ({} checked).", r.checked);
+            return;
+        }
+        outln!(
+            self,
+            "{} of {} open handoff(s) look done:",
+            r.candidates.len(),
+            r.checked
+        );
+        for c in &r.candidates {
+            outln!(self);
+            outln!(
+                self,
+                "{}  {} day(s) old  suggested: {}",
+                self.handoff_line(&c.handoff),
+                c.age_days,
+                c.suggested_reason
+            );
+            for s in &c.signals {
+                outln!(self, "  - {}: {}", s.name, sanitize_one_line(&s.reason));
+            }
+            if !c.learnable.is_empty() {
+                outln!(self, "  Worth keeping as memories before the close?");
+                for l in &c.learnable {
+                    outln!(
+                        self,
+                        "    [{}] {}",
+                        sanitize_one_line(&l.section),
+                        sanitize_one_line(&l.text)
+                    );
+                }
+            }
+        }
+        outln!(self);
+        outln!(
+            self,
+            "Close the ones you choose with `engramdb handoff tidy --apply <name>...`."
+        );
+    }
+
+    /// `handoff import`.
+    pub fn print_handoff_import(&self, r: &ImportReport) {
+        if self.silent {
+            return;
+        }
+        if self.is_json() {
+            self.print_json(r);
+            return;
+        }
+        let verb = if r.dry_run {
+            "Would import"
+        } else {
+            "Imported"
+        };
+        for f in &r.imported {
+            let id = if f.id.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", short_id(&f.id))
+            };
+            outln!(
+                self,
+                "{verb} {}{id}{}  from {}",
+                self.handoff_name(&f.name),
+                if f.closed { " closed" } else { "" },
+                sanitize_one_line(&f.path.display().to_string())
+            );
+        }
+        for f in &r.skipped {
+            self.print_warning(&format!(
+                "skipped {}: {}",
+                sanitize_one_line(&f.path.display().to_string()),
+                sanitize_one_line(&f.reason)
+            ));
+        }
+        let summary = format!(
+            "{} handoff(s) {}, {} already imported, {} skipped.",
+            r.imported.len(),
+            if r.dry_run { "to import" } else { "imported" },
+            r.already,
+            r.skipped.len()
+        );
+        if r.imported.is_empty() {
+            self.print_message(&summary);
+        } else {
+            self.print_success(&summary);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -262,7 +402,10 @@ mod tests {
     use super::*;
     use crate::app::OutputFormat;
     use chrono::TimeZone as _;
-    use engramdb::ops::handoff::{Ancestor, LoadedHandoff};
+    use engramdb::ops::handoff::{
+        Ancestor, DiscoveredHandoff, ImportedFile, Learnable, LoadedHandoff, Signal, SkippedFile,
+        TidyCandidate,
+    };
 
     fn snap_formats(case: &str, body: impl Fn(&OutputFormatter)) {
         for (format, suffix) in [
@@ -373,5 +516,86 @@ mod tests {
             sync: None,
         };
         snap_formats("handoff_load_choose", |f| f.print_handoff_loaded(&several));
+    }
+
+    #[test]
+    fn handoff_projects_render() {
+        let list = chain();
+        let projects = vec![
+            ProjectHandoffs {
+                project_id: "0123456789abcdef".into(),
+                path: "/work/parser".into(),
+                handoffs: vec![
+                    DiscoveredHandoff {
+                        summary: list[0].clone(),
+                        flags: vec!["stale", "merged"],
+                        age_days: 40,
+                    },
+                    DiscoveredHandoff {
+                        summary: list[3].clone(),
+                        flags: vec![],
+                        age_days: 43,
+                    },
+                ],
+                error: None,
+            },
+            ProjectHandoffs {
+                project_id: "fedcba9876543210".into(),
+                path: "/work/broken".into(),
+                handoffs: vec![],
+                error: Some("schema behind".into()),
+            },
+        ];
+        snap_formats("handoff_projects", |f| f.print_handoff_projects(&projects));
+    }
+
+    #[test]
+    fn handoff_tidy_renders() {
+        let list = chain();
+        let report = TidyReport {
+            checked: 3,
+            candidates: vec![TidyCandidate {
+                handoff: list[1].clone(),
+                signals: vec![Signal {
+                    name: "merged",
+                    reason: "the saved HEAD 0123456 is in main".into(),
+                }],
+                suggested_reason: "merged",
+                age_days: 14,
+                learnable: vec![Learnable {
+                    section: "Key Decisions".into(),
+                    text: "Keep the parser small".into(),
+                }],
+            }],
+            git_note: None,
+        };
+        snap_formats("handoff_tidy", |f| f.print_handoff_tidy(&report));
+    }
+
+    #[test]
+    fn handoff_import_renders() {
+        let report = ImportReport {
+            imported: vec![
+                ImportedFile {
+                    path: "/work/.claude/handoffs/fuzzy-sleeping-peach.md".into(),
+                    id: "01900001-0000-7000-8000-000000000000".into(),
+                    name: "fuzzy-sleeping-peach".into(),
+                    closed: false,
+                },
+                ImportedFile {
+                    path: "/work/.claude/handoffs/archive/old.md".into(),
+                    id: "01900002-0000-7000-8000-000000000000".into(),
+                    name: "brave-diving-otter".into(),
+                    closed: true,
+                },
+            ],
+            already: 1,
+            skipped: vec![SkippedFile {
+                path: "/work/.claude/handoffs/link.md".into(),
+                reason: "not a plain file (a symlink is not followed)".into(),
+            }],
+            dry_run: false,
+        };
+        snap_formats("handoff_import", |f| f.print_handoff_import(&report));
     }
 }

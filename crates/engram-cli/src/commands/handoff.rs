@@ -227,13 +227,65 @@ pub async fn run_handoff(
                 engramdb::retrieval::drain_ingests(EMBED_WAIT).await;
             }
         }
-        HandoffCommand::List { branch, open, tree } => {
+        HandoffCommand::List {
+            branch,
+            open,
+            tree,
+            all_projects,
+        } => {
             let filter = ListFilter {
                 branch,
                 open_only: open,
             };
-            let list = handoff::list(&store, &filter).await?;
-            formatter.print_handoff_list(&list, tree);
+            if all_projects {
+                let registry = engramdb::storage::FileRegistry::global()?;
+                let list =
+                    handoff::list_all_projects(&registry, &filter, chrono::Utc::now()).await?;
+                formatter.print_handoff_projects(&list);
+            } else {
+                let list = handoff::list(&store, &filter).await?;
+                formatter.print_handoff_list(&list, tree);
+            }
+        }
+        HandoffCommand::Tidy { apply, reason } => {
+            if apply.is_empty() {
+                let report = handoff::tidy(&store, Some(checkout), chrono::Utc::now()).await?;
+                formatter.print_handoff_tidy(&report);
+            } else {
+                let results =
+                    handoff::tidy_apply(&store, &config, Some(checkout), &apply, reason.as_deref())
+                        .await?;
+                let mut failed = 0;
+                for (target, result) in results {
+                    match result {
+                        Ok(r) => formatter.print_handoff_closed(&r, false),
+                        Err(e) => {
+                            failed += 1;
+                            formatter.print_error(&format!("{target}: {e:#}"));
+                        }
+                    }
+                }
+                if failed > 0 {
+                    bail!("{failed} handoff(s) not closed");
+                }
+            }
+        }
+        HandoffCommand::Import { dir: from, dry_run } => {
+            let from = from.unwrap_or_else(|| checkout.to_path_buf());
+            let engine = if dry_run {
+                None
+            } else {
+                let model_config = engramdb::ops::embed_model_config(&config);
+                let providers =
+                    engramdb::daemon::resolve_providers(cell, &model_config, backend, policy).await;
+                Some(engramdb::ops::assemble_engine(
+                    store.clone(),
+                    config.clone(),
+                    providers,
+                ))
+            };
+            let report = handoff::import(&store, engine.as_ref(), &config, &from, dry_run).await?;
+            formatter.print_handoff_import(&report);
         }
         HandoffCommand::Close {
             target,
@@ -495,11 +547,13 @@ mod tests {
                 branch: None,
                 open: false,
                 tree: false,
+                all_projects: false,
             },
             HandoffCommand::List {
                 branch: None,
                 open: false,
                 tree: true,
+                all_projects: false,
             },
             HandoffCommand::Load {
                 target: None,
@@ -546,6 +600,7 @@ mod tests {
                 branch: None,
                 open: true,
                 tree: false,
+                all_projects: false,
             },
         )
         .await

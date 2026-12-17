@@ -1,0 +1,14 @@
+---
+source: crates/engram-cli/src/output/handoff.rs
+expression: cap.transcript()
+---
+--- stdout ---
+1 of 3 open handoff(s) look done:
+
+calm-reading-fern (01900003-0000)  open  2026-12-03 10:00  [feat/parser]  3 open task(s)  Work item 3  14 day(s) old  suggested: merged
+  - merged: the saved HEAD 0123456 is in main
+  Worth keeping as memories before the close?
+    [Key Decisions] Keep the parser small
+
+Close the ones you choose with `engramdb handoff tidy --apply <name>...`.
+--- stderr ---

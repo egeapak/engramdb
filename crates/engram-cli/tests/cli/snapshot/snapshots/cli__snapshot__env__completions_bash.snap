@@ -221,6 +221,9 @@ _engramdb() {
             engramdb__subcmd__handoff,help)
                 cmd="engramdb__subcmd__handoff__subcmd__help"
                 ;;
+            engramdb__subcmd__handoff,import)
+                cmd="engramdb__subcmd__handoff__subcmd__import"
+                ;;
             engramdb__subcmd__handoff,list)
                 cmd="engramdb__subcmd__handoff__subcmd__list"
                 ;;
@@ -233,11 +236,17 @@ _engramdb() {
             engramdb__subcmd__handoff,save)
                 cmd="engramdb__subcmd__handoff__subcmd__save"
                 ;;
+            engramdb__subcmd__handoff,tidy)
+                cmd="engramdb__subcmd__handoff__subcmd__tidy"
+                ;;
             engramdb__subcmd__handoff__subcmd__help,close)
                 cmd="engramdb__subcmd__handoff__subcmd__help__subcmd__close"
                 ;;
             engramdb__subcmd__handoff__subcmd__help,help)
                 cmd="engramdb__subcmd__handoff__subcmd__help__subcmd__help"
+                ;;
+            engramdb__subcmd__handoff__subcmd__help,import)
+                cmd="engramdb__subcmd__handoff__subcmd__help__subcmd__import"
                 ;;
             engramdb__subcmd__handoff__subcmd__help,list)
                 cmd="engramdb__subcmd__handoff__subcmd__help__subcmd__list"
@@ -250,6 +259,9 @@ _engramdb() {
                 ;;
             engramdb__subcmd__handoff__subcmd__help,save)
                 cmd="engramdb__subcmd__handoff__subcmd__help__subcmd__save"
+                ;;
+            engramdb__subcmd__handoff__subcmd__help,tidy)
+                cmd="engramdb__subcmd__handoff__subcmd__help__subcmd__tidy"
                 ;;
             engramdb__subcmd__harvest,help)
                 cmd="engramdb__subcmd__harvest__subcmd__help"
@@ -500,6 +512,9 @@ _engramdb() {
             engramdb__subcmd__help__subcmd__handoff,close)
                 cmd="engramdb__subcmd__help__subcmd__handoff__subcmd__close"
                 ;;
+            engramdb__subcmd__help__subcmd__handoff,import)
+                cmd="engramdb__subcmd__help__subcmd__handoff__subcmd__import"
+                ;;
             engramdb__subcmd__help__subcmd__handoff,list)
                 cmd="engramdb__subcmd__help__subcmd__handoff__subcmd__list"
                 ;;
@@ -511,6 +526,9 @@ _engramdb() {
                 ;;
             engramdb__subcmd__help__subcmd__handoff,save)
                 cmd="engramdb__subcmd__help__subcmd__handoff__subcmd__save"
+                ;;
+            engramdb__subcmd__help__subcmd__handoff,tidy)
+                cmd="engramdb__subcmd__help__subcmd__handoff__subcmd__tidy"
                 ;;
             engramdb__subcmd__help__subcmd__harvest,index)
                 cmd="engramdb__subcmd__help__subcmd__harvest__subcmd__index"
@@ -1928,7 +1946,7 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__handoff)
-            opts="-q -v -h --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help save load list close reopen help"
+            opts="-q -v -h --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help save load list tidy import close reopen help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1984,7 +2002,7 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__handoff__subcmd__help)
-            opts="save load list close reopen help"
+            opts="save load list tidy import close reopen help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -2012,6 +2030,20 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__handoff__subcmd__help__subcmd__help)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__handoff__subcmd__help__subcmd__import)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -2081,8 +2113,44 @@ _engramdb() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        engramdb__subcmd__handoff__subcmd__help__subcmd__tidy)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__handoff__subcmd__import)
+            opts="-q -v -h --dry-run --format --json --quiet --verbose --no-color --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --format)
+                    COMPREPLY=($(compgen -W "pretty json plain" -- "${cur}"))
+                    return 0
+                    ;;
+                --embedding-backend)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         engramdb__subcmd__handoff__subcmd__list)
-            opts="-q -v -h --branch --open --tree --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
+            opts="-q -v -h --branch --open --tree --all-projects --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -2219,6 +2287,40 @@ _engramdb() {
                     return 0
                     ;;
                 --session-id)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "pretty json plain" -- "${cur}"))
+                    return 0
+                    ;;
+                --dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --embedding-backend)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__handoff__subcmd__tidy)
+            opts="-q -v -h --apply --reason --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --apply)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --reason)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -3322,7 +3424,7 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__help__subcmd__handoff)
-            opts="save load list close reopen"
+            opts="save load list tidy import close reopen"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3336,6 +3438,20 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__help__subcmd__handoff__subcmd__close)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__help__subcmd__handoff__subcmd__import)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -3392,6 +3508,20 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__help__subcmd__handoff__subcmd__save)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__help__subcmd__handoff__subcmd__tidy)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )

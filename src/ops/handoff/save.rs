@@ -17,6 +17,9 @@ use crate::types::{
     EngramConfig, HandoffMeta, LinkKind, LinkOrigin, Memory, MemoryType, Provenance, Visibility,
 };
 
+/// The `HandoffMeta::extra` key holding an imported file's SHA-256.
+pub const IMPORT_SHA256: &str = "import_sha256";
+
 /// Which handoffs the new one continues.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Predecessors {
@@ -67,6 +70,26 @@ pub struct SaveInput {
     /// For an automatic draft: the handoffs it would have continued
     /// ([`HandoffMeta::draft_predecessors`]).
     pub draft_predecessors: Vec<String>,
+    /// For `handoff import`: what the file recorded, kept instead of what a
+    /// new save would make up.
+    pub imported: Option<Imported>,
+}
+
+/// What an imported handoff file recorded (`handoff import`).
+#[derive(Debug, Clone)]
+pub struct Imported {
+    /// The file's name, when it is free; `None` = a new name.
+    pub name: Option<String>,
+    /// The file's Saved at; also the memory's `created_at`, so an old note
+    /// reads as old.
+    pub saved_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The sessions that loaded it (`loaded-by-sessions`).
+    pub loaded_by_sessions: Vec<String>,
+    /// A close reason for an archived file; `None` = open.
+    pub closed_reason: Option<String>,
+    /// The file's SHA-256, kept in `HandoffMeta::extra` so a second import
+    /// skips it.
+    pub sha256: String,
 }
 
 impl SaveInput {
@@ -85,6 +108,7 @@ impl SaveInput {
             embed_async: false,
             record_device: true,
             draft_predecessors: Vec::new(),
+            imported: None,
         }
     }
 }
@@ -186,7 +210,16 @@ pub async fn save(
         Some(s) => s,
         None => git::probe(&store.project_dir).await,
     };
-    let mut meta = HandoffMeta::new(names::new_name(&hs.names()), input.origin.clone());
+    let taken = hs.names();
+    let name = match input.imported.as_ref().and_then(|i| i.name.as_deref()) {
+        Some(n) if !taken.contains(n) => n.to_string(),
+        Some(n) => (2..)
+            .map(|k| format!("{n}-{k}"))
+            .find(|c| !taken.contains(c))
+            .expect("an unbounded range always finds a free name"),
+        None => names::new_name(&taken),
+    };
+    let mut meta = HandoffMeta::new(name, input.origin.clone());
     meta.branch = state.branch.clone();
     meta.base_branch = state.base_branch;
     meta.head = state.head;
@@ -200,6 +233,15 @@ pub async fn save(
         .filter(|t| !t.is_empty())
         .map(str::to_string);
     meta.draft_predecessors = input.draft_predecessors.clone();
+    if let Some(imp) = &input.imported {
+        if let Some(t) = imp.saved_at {
+            meta.saved_at = t;
+        }
+        meta.extra.insert(
+            IMPORT_SHA256.to_string(),
+            serde_json::Value::String(imp.sha256.clone()),
+        );
+    }
     meta.device = if input.record_device {
         device_id()
     } else {
@@ -223,6 +265,16 @@ pub async fn save(
     memory.visibility = visibility;
     memory.handoff = Some(meta.clone());
     memory.predecessors = predecessors.iter().map(|p| p.id.clone()).collect();
+    if let Some(imp) = &input.imported {
+        if let Some(t) = imp.saved_at {
+            memory.created_at = t;
+        }
+        memory.loaded_by_sessions = imp.loaded_by_sessions.clone();
+        if let Some(r) = &imp.closed_reason {
+            memory.closed_at = Some(imp.saved_at.unwrap_or_else(chrono::Utc::now));
+            memory.closed_reason = Some(r.clone());
+        }
+    }
     let new_id = memory.id.clone();
 
     store

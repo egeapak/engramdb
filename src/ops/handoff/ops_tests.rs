@@ -572,3 +572,242 @@ async fn a_session_that_ended_without_a_handoff_gets_a_draft() {
     off.handoff.auto_draft = false;
     assert!(!drafts_pending(&store, &off));
 }
+
+const PLUGIN_FILE: &str = "---\nsaved-by-session: 11111111-2222-3333-4444-555555555555\nloaded-by-sessions:\n  - 66666666-7777-8888-9999-000000000000\n---\n# Session Handoff\n\n## What Was Worked On\nThe parser.\n\n## Lessons Learned\nNone\n\n## Open Task List\n- [ ] write tests\n\n## In Progress\nNone\n\n## Current State\n- **Branch**: feat/parser\n- **HEAD**: 0123456789abcdef0123456789abcdef01234567\n- **Saved at**: 2026-11-30T10:00:00Z\n\n## Pending Items\nNone\n";
+
+/// Plan D17: the plugin's files become handoffs once; a second run adds
+/// nothing, archived files come in closed, names and sessions are kept.
+#[tokio::test]
+async fn import_brings_plugin_files_in_once() {
+    let (_d, store) = store().await;
+    let cfg = EngramConfig::default();
+    let src = TempDir::new().unwrap();
+    let dir = src.path().join(".claude/handoffs");
+    std::fs::create_dir_all(dir.join("archive")).unwrap();
+    std::fs::write(dir.join("fuzzy-sleeping-peach.md"), PLUGIN_FILE).unwrap();
+    std::fs::write(
+        dir.join("archive/old-notes.md"),
+        "## What Was Worked On\nOld work.\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("notes.txt"), "ignored").unwrap();
+    std::fs::write(
+        src.path().join(".claude/handoff.md"),
+        "## What Was Worked On\nLegacy.\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/etc/hostname", dir.join("link.md")).unwrap();
+
+    let dry = import(&store, None, &cfg, src.path(), true).await.unwrap();
+    assert_eq!(dry.imported.len(), 3, "{dry:?}");
+    assert!(list(&store, &ListFilter::default())
+        .await
+        .unwrap()
+        .is_empty());
+
+    let r = import(&store, None, &cfg, src.path(), false).await.unwrap();
+    assert_eq!(r.imported.len(), 3, "{r:?}");
+    #[cfg(unix)]
+    assert!(
+        r.skipped.iter().any(|s| s.path.ends_with("link.md")),
+        "{r:?}"
+    );
+    let all = list(&store, &ListFilter::default()).await.unwrap();
+    let peach = all
+        .iter()
+        .find(|h| h.name == "fuzzy-sleeping-peach")
+        .unwrap();
+    assert_eq!(peach.origin.as_deref(), Some("import"));
+    assert_eq!(peach.branch.as_deref(), Some("feat/parser"));
+    assert_eq!(peach.status, "open");
+    assert_eq!(peach.saved_at.to_rfc3339(), "2026-11-30T10:00:00+00:00");
+    assert_eq!(
+        peach.session_id.as_deref(),
+        Some("11111111-2222-3333-4444-555555555555")
+    );
+    let m = store.get(&peach.id).await.unwrap();
+    assert_eq!(
+        m.loaded_by_sessions,
+        ["66666666-7777-8888-9999-000000000000"]
+    );
+    assert!(m.content.contains("- [ ] write tests"));
+    let archived = all.iter().find(|h| h.title == "Old work.").unwrap();
+    assert_eq!(archived.status, "closed");
+    assert_eq!(archived.closed_reason.as_deref(), Some("archived"));
+    assert!(all
+        .iter()
+        .any(|h| h.title == "Legacy." && h.status == "open"));
+
+    let again = import(&store, None, &cfg, src.path(), false).await.unwrap();
+    assert!(again.imported.is_empty(), "{again:?}");
+    assert_eq!(again.already, 3);
+    assert_eq!(list(&store, &ListFilter::default()).await.unwrap().len(), 3);
+
+    // A changed file is a new handoff; its taken name gets a number.
+    std::fs::write(
+        dir.join("fuzzy-sleeping-peach.md"),
+        PLUGIN_FILE.replace("The parser.", "The parser, again."),
+    )
+    .unwrap();
+    let third = import(&store, None, &cfg, src.path(), false).await.unwrap();
+    assert_eq!(third.imported.len(), 1);
+    assert_eq!(third.imported[0].name, "fuzzy-sleeping-peach-2");
+}
+
+fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// Each tidy signal on a real repository, and `--apply` closing with the
+/// suggested reason.
+#[tokio::test]
+async fn tidy_finds_finished_merged_gone_and_superseded_handoffs() {
+    let (d, store) = store().await;
+    let cfg = EngramConfig::default();
+    let repo = d.path();
+    git_in(repo, &["init", "-q", "-b", "main"]);
+    git_in(repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    git_in(repo, &["checkout", "-q", "-b", "feat/done"]);
+    git_in(repo, &["commit", "-q", "--allow-empty", "-m", "work"]);
+    let merged_head = git_in(repo, &["rev-parse", "HEAD"]);
+    git_in(repo, &["checkout", "-q", "main"]);
+    git_in(repo, &["merge", "-q", "--ff-only", "feat/done"]);
+
+    let state = |branch: &str, head: Option<&str>| git::GitState {
+        branch: Some(branch.into()),
+        head: head.map(str::to_string),
+        commits_since_base: Some(1),
+        ..Default::default()
+    };
+    let mut merged = input("merged work", None, Predecessors::None);
+    merged.git = Some(state("feat/done", Some(&merged_head)));
+    let merged = save_one(&store, merged).await;
+    let mut gone = input("gone work", None, Predecessors::None);
+    gone.git = Some(state("feat/deleted", None));
+    let gone = save_one(&store, gone).await;
+    let mut finished_input = input("finished work", None, Predecessors::None);
+    finished_input.content = "## What Was Worked On\nfinished work\n\n## Key Decisions\n- Keep the parser small\n\n## Lessons Learned\nNone\n\n## Open Task List\n- [x] a\n\n## In Progress\nNone\n\n## Pending Items\nNone\n".into();
+    finished_input.git = Some(state("main", None));
+    let finished = save_one(&store, finished_input).await;
+    let mut old = input("old main work", None, Predecessors::None);
+    old.git = Some(state("feat/x", None));
+    let old = save_one(&store, old).await;
+    git_in(repo, &["branch", "feat/x"]);
+    let mut newer = input("new main work", None, Predecessors::None);
+    newer.git = Some(state("feat/x", None));
+    let newer = save_one(&store, newer).await;
+
+    let report = tidy(&store, Some(repo), chrono::Utc::now()).await.unwrap();
+    assert_eq!(report.checked, 5);
+    let signals = |id: &str| -> Vec<&str> {
+        report
+            .candidates
+            .iter()
+            .find(|c| c.handoff.id == id)
+            .map(|c| c.signals.iter().map(|s| s.name).collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(signals(&merged.id), ["merged"]);
+    assert_eq!(signals(&gone.id), ["branch-gone"]);
+    assert_eq!(signals(&finished.id), ["finished"]);
+    assert_eq!(signals(&old.id), ["superseded"]);
+    assert!(signals(&newer.id).is_empty());
+    let f = report
+        .candidates
+        .iter()
+        .find(|c| c.handoff.id == finished.id)
+        .unwrap();
+    assert_eq!(f.learnable[0].text, "Keep the parser small");
+
+    // No checkout: only the signals that need no git.
+    let no_git = tidy(&store, None, chrono::Utc::now()).await.unwrap();
+    assert!(no_git.git_note.is_some());
+    let mut ids: Vec<&str> = no_git
+        .candidates
+        .iter()
+        .map(|c| c.handoff.id.as_str())
+        .collect();
+    ids.sort();
+    let mut want = vec![finished.id.as_str(), old.id.as_str()];
+    want.sort();
+    assert_eq!(ids, want);
+
+    let closed = tidy_apply(
+        &store,
+        &cfg,
+        Some(repo),
+        &[merged.name.clone(), "no-such-handoff".into()],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        closed[0]
+            .1
+            .as_ref()
+            .unwrap()
+            .handoff
+            .closed_reason
+            .as_deref(),
+        Some("merged")
+    );
+    assert!(closed[1].1.is_err());
+}
+
+/// `list --all-projects` reads every registered root project read-only and
+/// marks a handoff older than `max_age_days` stale.
+#[tokio::test]
+async fn all_projects_lists_each_store_with_flags() {
+    let registry = InMemoryRegistry::new();
+    let a_dir = TempDir::new().unwrap();
+    let a = MemoryStore::init(a_dir.path(), &registry).await.unwrap();
+    let empty_dir = TempDir::new().unwrap();
+    MemoryStore::init(empty_dir.path(), &registry)
+        .await
+        .unwrap();
+    let mut old = input("old", None, Predecessors::None);
+    old.imported = Some(Imported {
+        name: None,
+        saved_at: Some(chrono::Utc::now() - chrono::Duration::days(90)),
+        loaded_by_sessions: Vec::new(),
+        closed_reason: None,
+        sha256: "x".into(),
+    });
+    let old = save_one(&a, old).await;
+    let fresh = save_one(&a, input("fresh", None, Predecessors::None)).await;
+
+    let list = list_all_projects(&registry, &ListFilter::default(), chrono::Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(list.len(), 1, "a project with no handoff is left out");
+    assert!(list[0].error.is_none());
+    let flags = |id: &str| {
+        list[0]
+            .handoffs
+            .iter()
+            .find(|h| h.summary.id == id)
+            .unwrap()
+            .flags
+            .clone()
+    };
+    assert_eq!(flags(&old.id), ["stale", "superseded"]);
+    assert!(flags(&fresh.id).is_empty());
+}

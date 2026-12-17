@@ -242,8 +242,46 @@ pub enum HandoffCommand {
         open: bool,
 
         /// Show how the handoffs continue each other
-        #[arg(long)]
+        #[arg(long, conflicts_with = "all_projects")]
         tree: bool,
+
+        /// Every registered project on this machine, with each handoff's
+        /// tidy signals and `stale` (older than `[handoff] max_age_days`)
+        #[arg(long)]
+        all_projects: bool,
+    },
+    /// Find open handoffs that look done, and close the chosen ones
+    ///
+    /// Signals: finished (no open task, In Progress and Pending Items
+    /// empty), merged (the saved HEAD is in the base branch), branch-gone,
+    /// superseded and superseded-base (a newer handoff on the same branch;
+    /// confirm it continues the same work). Age is shown, never a signal.
+    /// Each candidate lists its Key Decisions, Lessons Learned and User
+    /// Preferences items: save the ones worth keeping as memories before
+    /// you close it. Nothing is deleted: gc removes closed handoffs later.
+    Tidy {
+        /// Close these handoffs (names or id prefixes)
+        #[arg(long = "apply", value_name = "NAME_OR_ID", num_args = 1..)]
+        apply: Vec<String>,
+
+        /// The close reason for --apply (default: what the first signal
+        /// suggests, else finished)
+        #[arg(long, requires = "apply")]
+        reason: Option<String>,
+    },
+    /// Import the handoff plugin's files: .claude/handoffs/*.md, archived
+    /// subfolders (imported closed) and the legacy .claude/handoff.md
+    ///
+    /// Names, sections, saved-by and loaded-by sessions and Current State
+    /// are kept. A file imported before is skipped, so a second run adds
+    /// nothing. The files stay in place.
+    Import {
+        /// The folder that holds .claude/ (default: the project)
+        dir: Option<PathBuf>,
+
+        /// Show what would be imported, write nothing
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Close a handoff: the work is finished, with nothing next
     Close {
