@@ -2383,13 +2383,13 @@ impl EngramDbServer {
                 })
             })
             .collect();
-        let r = serde_json::to_string(&serde_json::json!({
+        // The review list quotes stored summaries: trust-marked and defanged.
+        let r = trusted_payload(serde_json::json!({
             "task": input.task,
             "demoted": result.demoted,
             "kept_custom_decay": result.kept_custom_decay,
             "project_wide_review": notices,
-        }))
-        .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        }))?;
         _scope.mark_success();
         Ok(r)
     }
@@ -2511,10 +2511,17 @@ impl EngramDbServer {
             })
             .collect();
 
+        // Scope names are stored text used as keys, which `defang_json`
+        // leaves alone: defang them here.
         let by_scope: serde_json::Map<String, serde_json::Value> = stats
             .by_scope
             .iter()
-            .map(|(s, c)| (s.clone(), serde_json::Value::Number((*c).into())))
+            .map(|(s, c)| {
+                (
+                    ops::harvest::defang_memory_text(s),
+                    serde_json::Value::Number((*c).into()),
+                )
+            })
             .collect();
 
         // Runtime telemetry overlay: per-project counters, hit-rate, response
@@ -2606,8 +2613,8 @@ impl EngramDbServer {
             });
         }
 
-        let r = serde_json::to_string(&payload)
-            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        // Scope names, `memory_usage` and `top_used` carry stored text.
+        let r = trusted_payload(payload)?;
         _scope.mark_success();
         Ok(r)
     }
@@ -2640,8 +2647,8 @@ impl EngramDbServer {
             );
         }
 
-        let r = serde_json::to_string(&payload)
-            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        // `top_tags` are stored text.
+        let r = trusted_payload(payload)?;
         _scope.mark_success();
         Ok(r)
     }

@@ -8502,6 +8502,47 @@ async fn no_mcp_read_surface_returns_a_raw_harness_tag() {
         }))
         .await;
     assert_defanged("compress_candidates", candidates.as_ref().unwrap());
+    // `config` (top tags), `stats` (scope names, one memory's usage, the
+    // most-used list) and `task_complete` (the project-wide review list).
+    let config = server
+        .memory_config(Parameters(ConfigInput {
+            project: None,
+            top_tags: None,
+        }))
+        .await;
+    assert_defanged("config", config.as_ref().unwrap());
+    let stats = server
+        .memory_stats(Parameters(StatsInput {
+            project: None,
+            all_projects: None,
+            memory_id: Some(id.clone()),
+            top: Some(5),
+            by: None,
+        }))
+        .await;
+    assert_defanged("stats", stats.as_ref().unwrap());
+    parse_ok(
+        &server
+            .memory_create(Parameters(CreateInput {
+                origin_task: Some("forged-task".into()),
+                generality: Some("project".into()),
+                ..create_input(
+                    "decision",
+                    &format!("task summary {FORGED}"),
+                    "task content",
+                )
+            }))
+            .await,
+    );
+    let completed = server
+        .memory_task_complete(Parameters(TaskCompleteInput {
+            task: "forged-task".into(),
+            project: None,
+        }))
+        .await;
+    let completed = completed.as_ref().unwrap();
+    assert_defanged("task_complete", completed);
+    assert!(completed.starts_with("{\"trust\""), "{completed}");
 
     // A handoff whose title, sections and name of a task all carry the tag.
     let saved = server
