@@ -1908,6 +1908,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "engram-infer"
+version = "0.10.0"
+dependencies = [
+ "engram-kernels",
+ "fearless_simd",
+ "rayon",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "engram-kernels"
 version = "0.10.0"
 dependencies = [
@@ -1924,6 +1936,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "engram-burn",
+ "engram-infer",
  "engram-storage",
  "engram-types",
  "futures-util",
@@ -1933,7 +1946,9 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "thiserror",
+ "tokenizers",
  "tokio",
+ "toml",
  "tracing",
 ]
 
