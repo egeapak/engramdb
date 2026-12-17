@@ -631,26 +631,20 @@ jobs:
       # the generator of the deterministic dashboard stores (an example of the
       # core crate; model-free). Built here, with the same features as the
       # archive, because this job already has every dependency compiled in
-      # this profile. The three steps are
-      # `continue-on-error`: `frontend-browser` is not a required job yet, so
-      # nothing it needs may fail this one, which is required. If they fail,
-      # `frontend-browser` fails at its download step and says why.
+      # this profile.
       - name: Build the dashboard store generator
-        continue-on-error: true
         run: >-
           cargo build --locked --all-features
           -p engram-cli --bin engramdb
           -p engramdb --example dashboard_bench_store
 
       - name: Pack the binary and the generator for the browser checks
-        continue-on-error: true
         # A tarball, because upload-artifact drops the executable bit.
         run: >-
           tar -C target/debug -cf dashboard-browser-bins.tar
           engramdb examples/dashboard_bench_store
 
       - name: Upload them
-        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dashboard-browser-bins
@@ -867,22 +861,22 @@ jobs:
   # both drawing surfaces (Plain on canvas, Grid on SVG). Nothing else in CI
   # runs the frontend; the Rust tests read it as text.
   #
-  # NOT REQUIRED YET, on purpose: this job is not in `ci-result.needs`, so a
-  # failure here shows as a failed check but does not fail `CI result`. The
-  # pixel comparisons have only been run on developer machines (they pass
-  # there with a debug binary and Chrome); whether they hold under this
-  # runner's software rasteriser and Chrome version is what the first runs
-  # will show. After ten consecutive green master runs, add `frontend-browser`
-  # to `ci-result.needs` (one line) and delete this paragraph. If a pixel
-  # check is unstable here, fix its tolerance in checks.mjs with the
-  # measurement recorded in bench/browser/README.md; do not delete the check.
+  # Required (in `ci-result.needs`). Its one recurring failure, the Grid
+  # relation pin on `s60`, was not the runner: `/graph` answered edges in
+  # the index's row order, which a fresh store's reindex writes in a
+  # different order run to run, so the stacking of two relations sharing a
+  # segment (and the relations table's first row) changed. `/graph` now
+  # sorts its edges. If a pixel check is unstable here, fix its tolerance in
+  # checks.mjs with the measurement recorded in bench/browser/README.md; do
+  # not delete the check. A check that waits must wait for a signal the page
+  # gives (a focus, `graphDebug.idle()`), not a fixed time.
   #
   # No browser download: the runner image ships Google Chrome, and the driver
   # is `playwright-core`, pinned with a lockfile in bench/browser. Stores are
   # generated in this job (not shipped from the build job) because a store's
   # id is derived from its absolute path.
   frontend-browser:
-    name: Frontend (headless browser checks, not required yet)
+    name: Frontend (headless browser checks)
     needs: test-build
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -1123,10 +1117,8 @@ jobs:
   # check as passing. Anything other than success (failure, cancelled, or a
   # shard skipped because its build failed) fails it.
   #
-  # Every job in this file is listed below, with one declared exception:
-  # `frontend-browser`, which is informational until it has proven stable on
-  # this runner (see its comment). A new job belongs in this list unless it
-  # says, like that one, why not.
+  # Every job in this file is listed below. A new job belongs in this list
+  # unless it says why not.
   ci-result:
     name: CI result
     if: always()
@@ -1136,6 +1128,7 @@ jobs:
       - fuzz-check
       - formatter-output
       - frontend
+      - frontend-browser
       - deny
       - check
       - check-cross
