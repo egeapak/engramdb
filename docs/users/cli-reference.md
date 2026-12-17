@@ -888,7 +888,7 @@ engramdb sync status
 engramdb sync attach-project <id>
 engramdb sync verify
 engramdb sync backup --out <dir>
-engramdb sync restore --from <dir>
+engramdb sync restore --from <dir> [--until <time>]
 ```
 
 A device replicates its memories with a server that runs
@@ -903,7 +903,7 @@ A device replicates its memories with a server that runs
 | `sync attach-project <id>` | Replicates a project that has no checkout on this machine. The project's memories go to `hosted/<id>` in the data directory, and `engramdb --dir <data dir>/hosted/<id> …` opens them. Fails when the server does not hold the project. |
 | `sync verify` | Syncs, then compares each store with the server's copy, memory by memory. Exits 1 when a store differs; the output names the memories. A store whose server copy changed during the check is reported as "not compared": run it again. |
 | `sync backup --out <dir>` | Copies every store on this machine into a new directory: memory files, op logs, harvest ledgers, transcript copies, uploaded blobs, the usage, hook and conversation tables, the registry, the global config and each checkout's `.engramdb/`. Each store is copied under its write lock, so it can run while the server runs. The search index, a server's numbered feed and lock files are left out. The backup holds the device id: restore it only onto the machine it came from or a replacement. Fails when the directory is not empty. |
-| `sync restore --from <dir>` | Restores a backup into an empty data and config directory (it refuses a machine that already has stores, a registry or any file of the backup, before it writes anything; a `config.toml` that exists is kept). A checkout's `.engramdb/` is written back only into a checkout that is there and has none. A restore that stops partway leaves a partial copy: empty the data directory and delete the registry, then run it again. Then rebuilds every store's index, which embeds every memory again. A restored server starts a new feed, so every device takes a full copy from it on its next sync; a change the server received after the backup is lost on the devices too. |
+| `sync restore --from <dir>` | Restores a backup into an empty data and config directory (it refuses a machine that already has stores, a registry or any file of the backup, before it writes anything; a `config.toml` that exists is kept). A checkout's `.engramdb/` is written back only into a checkout that is there and has none. A restore that stops partway leaves a partial copy: empty the data directory and delete the registry, then run it again. Then rebuilds every store's index, which embeds every memory again. A restored server starts a new feed, so every device takes a full copy from it on its next sync and pushes back the changes the restored server lacks; a change only the server had is lost. `--until <time>` (RFC 3339) rewinds each store's memories to that time: the time must not be after the backup was taken nor before the last compaction of the backup's op logs, or the restore refuses before writing anything. Only memories are rewound, and devices then follow the server's rewound state instead of pushing back. See [server.md](./server.md#back-up). |
 
 The stores a device replicates are the global store, every group in its
 registry, and every registered project whose store is on this machine. A
