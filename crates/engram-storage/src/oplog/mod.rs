@@ -259,14 +259,21 @@ pub fn load_or_create_device_id(path: &Path) -> Result<DeviceId> {
         paths::ensure_private_dir(parent)?;
     }
     let id = DeviceId::random();
-    state_file::write_state_file(path, &format!("{id}\n"))?;
-    // Two processes can race to create it; whichever rename landed last is
-    // the id, so read it back.
+    // Two processes can race to create it. The file is created only when
+    // absent (never replaced), so the first id written is the one every
+    // process uses: replacing it would leave the loser's process writing
+    // ops under an id no later process pushes.
+    if state_file::create_state_file_exclusive(path, &format!("{id}\n"))? {
+        return Ok(id);
+    }
     match state_file::read_state_file(path)? {
         Some(text) => text.trim().parse().map_err(|e| {
             StorageError::Validation(format!("{} is not a device id: {e}", path.display()))
         }),
-        None => Ok(id),
+        None => Err(StorageError::Validation(format!(
+            "{} was created by another process and is gone",
+            path.display()
+        ))),
     }
 }
 

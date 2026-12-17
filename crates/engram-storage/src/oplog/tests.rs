@@ -771,6 +771,33 @@ fn device_ids_persist_and_a_bad_file_is_an_error() {
 }
 
 #[test]
+fn concurrent_creators_of_the_device_id_all_get_the_first_one() {
+    // Every thread that returns must return the id that is on disk at the
+    // end: an id replaced after a caller read it would leave that caller's
+    // ops under an id no later process pushes.
+    for _ in 0..20 {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("sync").join("device_id");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let ids: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    load_or_create_device_id(&path).unwrap()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        let on_disk = load_or_create_device_id(&path).unwrap();
+        assert!(ids.iter().all(|id| *id == on_disk), "{ids:?} vs {on_disk}");
+    }
+}
+
+#[test]
 fn rebootstrap_keeps_unsent_edits_and_never_drops_a_memory() {
     let tmp = TempDir::new().unwrap();
     let server = open(&tmp.path().join("server"), 9, small());

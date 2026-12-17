@@ -991,7 +991,12 @@ Re-bootstrap uses it.
 
 - `oplog_dir(&StoreKey)` gives the directory. `<data>/sync/device_id` holds
   the device id (`load_or_create_device_id`). An unreadable or malformed id
-  file is an error, never replaced.
+  file is an error, never replaced. It is created only when absent (a
+  synced temp hard-linked into place), so two processes creating it at once
+  both use the first id: a replaced id left the loser writing ops no later
+  process pushed.
+- `materialize_pending.json` beside the log: the memories an interrupted
+  apply, re-bootstrap or rewind was writing (see "An apply cut short").
 - Writers (append, rotation, compaction, re-bootstrap) hold `lock`
   exclusively. Readers (`fold`, `read_family`, `cursors`, `unacked_local`,
   `snapshot`) hold it shared: without it a reader could list a segment that
