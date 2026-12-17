@@ -24,10 +24,11 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use super::read::Handoffs;
-use super::save::{save, Imported, Predecessors, SaveInput, IMPORT_SHA256};
+use super::save::{free_name, save, Imported, Predecessors, SaveInput, IMPORT_SHA256};
 use super::{git, names, sections};
 use crate::ops::usage::Surface;
 use crate::retrieval::RetrievalEngine;
+use crate::storage::handoff_state;
 use crate::storage::transcripts::is_valid_session_id;
 use crate::storage::MemoryStore;
 use crate::types::{EngramConfig, HandoffMeta};
@@ -41,8 +42,7 @@ const MAX_DEPTH: usize = 3;
 /// At most this many files are read in one run.
 const MAX_FILES: usize = 2000;
 
-/// The close reason of an archived file.
-pub const ARCHIVED: &str = "archived";
+use crate::types::handoff::close_reason::ARCHIVED;
 
 /// One file brought in.
 #[derive(Debug, Clone, Serialize)]
@@ -68,6 +68,9 @@ pub struct ImportReport {
     /// Files a handoff already holds.
     pub already: usize,
     pub skipped: Vec<SkippedFile>,
+    /// What went wrong after a file was imported (it stands).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub dry_run: bool,
 }
 
@@ -89,17 +92,22 @@ pub async fn import(
         imported: Vec::new(),
         already: 0,
         skipped: Vec::new(),
+        warnings: Vec::new(),
         dry_run,
     };
     let found = find_files(dir, &mut report.skipped);
     let hs = Handoffs::read(store).await?;
-    let mut known: HashSet<String> = hs
-        .all
-        .iter()
-        .filter_map(|m| m.handoff.as_ref())
-        .filter_map(|h| h.extra.get(IMPORT_SHA256))
-        .filter_map(|v| v.as_str().map(str::to_string))
-        .collect();
+    // The ledger outlives gc, which deletes old closed handoffs; the live
+    // handoffs' own record covers a ledger lost with `.engramdb/state/`.
+    let mut known: HashSet<String> = handoff_state::imported_hashes(&store.project_dir)
+        .map_err(|e| anyhow::anyhow!("cannot read the import record: {e}"))?;
+    known.extend(
+        hs.all
+            .iter()
+            .filter_map(|m| m.handoff.as_ref())
+            .filter_map(|h| h.extra.get(IMPORT_SHA256))
+            .filter_map(|v| v.as_str().map(str::to_string)),
+    );
     let mut taken = hs.names();
     for f in found {
         let bytes = match read_capped(&f.path) {
@@ -112,12 +120,14 @@ pub async fn import(
                 continue;
             }
         };
-        let sha = sha256_hex(&bytes);
+        let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+        // The body only: the plugin rewrites the frontmatter on every load,
+        // which must not make the file new.
+        let sha = sha256_hex(split_frontmatter(&text).1.as_bytes());
         if !known.insert(sha.clone()) {
             report.already += 1;
             continue;
         }
-        let text = String::from_utf8_lossy(&bytes);
         let parsed = parse_file(&text, &config.handoff);
         let stem = f
             .path
@@ -134,7 +144,7 @@ pub async fn import(
             saved_at: parsed.saved_at,
             loaded_by_sessions: parsed.loaded_by,
             closed_reason: f.archived.then(|| ARCHIVED.to_string()),
-            sha256: sha,
+            sha256: sha.clone(),
         });
         if dry_run {
             if let Err(e) = sections::check(
@@ -147,10 +157,7 @@ pub async fn import(
                 });
                 continue;
             }
-            let name = match stem {
-                Some(n) if !taken.contains(&n) => n,
-                _ => names::new_name(&taken),
-            };
+            let name = free_name(stem.as_deref(), &taken);
             taken.insert(name.clone());
             report.imported.push(ImportedFile {
                 path: f.path,
@@ -161,12 +168,23 @@ pub async fn import(
             continue;
         }
         match save(store, engine, config, input, Surface::Cli).await {
-            Ok(r) => report.imported.push(ImportedFile {
-                path: f.path,
-                id: r.id,
-                name: r.name,
-                closed: f.archived,
-            }),
+            Ok(r) => {
+                let shown = f.path.display().to_string();
+                if let Err(e) = handoff_state::record_imported(&store.project_dir, &sha) {
+                    report.warnings.push(format!(
+                        "{shown}: imported, but not recorded as imported ({e}); a later import skips it only while its handoff exists"
+                    ));
+                }
+                report
+                    .warnings
+                    .extend(r.warnings.iter().map(|w| format!("{shown}: {w}")));
+                report.imported.push(ImportedFile {
+                    path: f.path,
+                    id: r.id,
+                    name: r.name,
+                    closed: f.archived,
+                });
+            }
             Err(e) => report.skipped.push(SkippedFile {
                 path: f.path,
                 reason: format!("{e:#}"),
@@ -181,6 +199,19 @@ pub async fn import(
 fn find_files(dir: &Path, skipped: &mut Vec<SkippedFile>) -> Vec<Found> {
     let claude = dir.join(".claude");
     let mut out = Vec::new();
+    // `.claude` itself must be a plain folder: a symlink there would lead
+    // the reads out of the checkout.
+    match std::fs::symlink_metadata(&claude) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            skipped.push(SkippedFile {
+                path: claude,
+                reason: "not a plain folder (a symlink is not followed)".into(),
+            });
+            return out;
+        }
+        Err(_) => return out,
+    }
     let legacy = claude.join("handoff.md");
     if is_plain_file(&legacy, skipped) {
         out.push(Found {
@@ -191,7 +222,15 @@ fn find_files(dir: &Path, skipped: &mut Vec<SkippedFile>) -> Vec<Found> {
     let root = claude.join("handoffs");
     walk(&root, 0, &mut out, skipped);
     out.sort_by(|a, b| a.archived.cmp(&b.archived).then(a.path.cmp(&b.path)));
-    out.truncate(MAX_FILES);
+    if out.len() > MAX_FILES {
+        skipped.push(SkippedFile {
+            path: root,
+            reason: format!(
+                "more than {MAX_FILES} files: only the first {MAX_FILES} were read; run import again for the rest"
+            ),
+        });
+        out.truncate(MAX_FILES);
+    }
     out
 }
 
@@ -219,6 +258,11 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<Found>, skipped: &mut Vec<Skippe
         if ft.is_dir() {
             if depth < MAX_DEPTH {
                 walk(&path, depth + 1, out, skipped);
+            } else {
+                skipped.push(SkippedFile {
+                    path,
+                    reason: format!("folder deeper than {MAX_DEPTH} levels: not read"),
+                });
             }
         } else if path.extension().is_some_and(|x| x == "md") {
             if ft.is_file() {
@@ -233,6 +277,7 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<Found>, skipped: &mut Vec<Skippe
                 });
             }
         }
+        // One past the cap, so `find_files` can tell that some were left.
         if out.len() > MAX_FILES {
             return;
         }
@@ -302,8 +347,7 @@ struct ParsedFile {
 }
 
 fn parse_file(text: &str, cfg: &crate::types::HandoffConfig) -> ParsedFile {
-    let text = text.replace("\r\n", "\n");
-    let (front, body) = split_frontmatter(&text);
+    let (front, body) = split_frontmatter(text);
     let mut out = ParsedFile::default();
     if let Some(front) = front {
         read_frontmatter(front, &mut out);
@@ -422,7 +466,7 @@ fn read_current_state(body: &str, out: &mut ParsedFile) {
             }
             "status" => {
                 let v = value.to_ascii_lowercase();
-                out.state.status = if v.starts_with("clean") {
+                out.state.status = if v.contains("clean") || v.starts_with("no ") {
                     Some("clean".into())
                 } else if v.contains("staged") {
                     Some("staged".into())

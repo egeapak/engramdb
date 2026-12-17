@@ -382,6 +382,9 @@ impl OutputFormatter {
                 sanitize_one_line(&f.reason)
             ));
         }
+        for w in &r.warnings {
+            self.print_warning(&sanitize_one_line(w));
+        }
         let summary = format!(
             "{} handoff(s) {}, {} already imported, {} skipped.",
             r.imported.len(),
@@ -594,6 +597,7 @@ mod tests {
                 path: "/work/.claude/handoffs/link.md".into(),
                 reason: "not a plain file (a symlink is not followed)".into(),
             }],
+            warnings: vec![],
             dry_run: false,
         };
         snap_formats("handoff_import", |f| f.print_handoff_import(&report));

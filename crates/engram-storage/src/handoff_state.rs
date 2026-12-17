@@ -27,6 +27,9 @@
 //!   the session needs no draft (built, or given up on), so the file is
 //!   never rewritten. A `done` line is final: a session resumed after its
 //!   draft and ended again gets no second draft (declared).
+//! - `imported`: one SHA-256 per line, of each file `handoff import`
+//!   brought in, so a file is never imported twice, also after gc deleted
+//!   its handoff. Never pruned.
 //! - `draft.lock`: held (non-blocking) by the one process building drafts. [`prune_stale`] deletes it once nothing was
 //!   appended for [`ENDED_KEEP`].
 //!
@@ -63,6 +66,7 @@ const MAX_CARRY: usize = 8;
 const CARRY_FILE: &str = "carry";
 const ENDED_FILE: &str = "ended";
 const DRAFT_LOCK_FILE: &str = "draft.lock";
+const IMPORTED_FILE: &str = "imported";
 
 /// What one session did, folded from its record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -91,7 +95,8 @@ fn record_path(project_dir: &Path, session_id: &str) -> Option<PathBuf> {
     (is_valid_session_id(session_id)
         && session_id != CARRY_FILE
         && session_id != ENDED_FILE
-        && session_id != DRAFT_LOCK_FILE)
+        && session_id != DRAFT_LOCK_FILE
+        && session_id != IMPORTED_FILE)
         .then(|| state_dir(project_dir).join(session_id))
 }
 
@@ -267,6 +272,31 @@ pub fn record_draft_done(project_dir: &Path, session_id: &str) -> Result<()> {
     )
 }
 
+/// Record that `handoff import` brought in the file with this SHA-256.
+pub fn record_imported(project_dir: &Path, sha256: &str) -> Result<()> {
+    if sha256.is_empty() || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(());
+    }
+    append_state_file(
+        &state_dir(project_dir).join(IMPORTED_FILE),
+        &format!("{sha256}\n"),
+    )
+}
+
+/// The SHA-256 of every file `handoff import` brought in. A read failure
+/// is an error: an import that cannot tell must not import again.
+pub fn imported_hashes(project_dir: &Path) -> Result<std::collections::HashSet<String>> {
+    Ok(
+        read_state_file(&state_dir(project_dir).join(IMPORTED_FILE))?
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
 /// The sessions that ended without a handoff and still wait for their
 /// draft, oldest first, with when they ended.
 pub fn ended_without_handoff(project_dir: &Path) -> Vec<(String, u64)> {
@@ -313,7 +343,7 @@ pub fn prune_stale(project_dir: &Path) -> usize {
     let mut removed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let keep = if name == CARRY_FILE || name == DRAFT_LOCK_FILE {
+        let keep = if name == CARRY_FILE || name == DRAFT_LOCK_FILE || name == IMPORTED_FILE {
             continue;
         } else if name == ENDED_FILE {
             ENDED_KEEP

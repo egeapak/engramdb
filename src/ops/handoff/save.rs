@@ -211,14 +211,10 @@ pub async fn save(
         None => git::probe(&store.project_dir).await,
     };
     let taken = hs.names();
-    let name = match input.imported.as_ref().and_then(|i| i.name.as_deref()) {
-        Some(n) if !taken.contains(n) => n.to_string(),
-        Some(n) => (2..)
-            .map(|k| format!("{n}-{k}"))
-            .find(|c| !taken.contains(c))
-            .expect("an unbounded range always finds a free name"),
-        None => names::new_name(&taken),
-    };
+    let name = free_name(
+        input.imported.as_ref().and_then(|i| i.name.as_deref()),
+        &taken,
+    );
     let mut meta = HandoffMeta::new(name, input.origin.clone());
     meta.branch = state.branch.clone();
     meta.base_branch = state.base_branch;
@@ -271,7 +267,9 @@ pub async fn save(
         }
         memory.loaded_by_sessions = imp.loaded_by_sessions.clone();
         if let Some(r) = &imp.closed_reason {
-            memory.closed_at = Some(imp.saved_at.unwrap_or_else(chrono::Utc::now));
+            // Closed now, not when it was saved: gc counts
+            // `keep_closed_days` from the close.
+            memory.closed_at = Some(chrono::Utc::now());
             memory.closed_reason = Some(r.clone());
         }
     }
@@ -346,6 +344,19 @@ pub async fn save(
         warnings,
         sync: None,
     })
+}
+
+/// `wanted` when it is free, else `wanted-2`, `-3`, …; with no `wanted`, a
+/// new generated name.
+pub(super) fn free_name(wanted: Option<&str>, taken: &HashSet<String>) -> String {
+    match wanted {
+        Some(n) if !taken.contains(n) => n.to_string(),
+        Some(n) => (2..)
+            .map(|k| format!("{n}-{k}"))
+            .find(|c| !taken.contains(c))
+            .expect("an unbounded range always finds a free name"),
+        None => names::new_name(taken),
+    }
 }
 
 /// A session id names files nowhere here, but it is stored and compared, so

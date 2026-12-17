@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::ops::usage::Surface;
-use crate::storage::InMemoryRegistry;
+use crate::storage::{InMemoryRegistry, RegistryBackend as _};
 use crate::types::{EngramConfig, LinkKind, Visibility};
 use tempfile::TempDir;
 
@@ -632,7 +632,9 @@ async fn import_brings_plugin_files_in_once() {
         ["66666666-7777-8888-9999-000000000000"]
     );
     assert!(m.content.contains("- [ ] write tests"));
-    let archived = all.iter().find(|h| h.title == "Old work.").unwrap();
+    let archived = all.iter().find(|h| h.title == "Old work.").unwrap().clone();
+    // Closed at import, so gc keeps it `keep_closed_days` from now.
+    assert!(chrono::Utc::now() - archived.closed_at.unwrap() < chrono::Duration::minutes(5));
     assert_eq!(archived.status, "closed");
     assert_eq!(archived.closed_reason.as_deref(), Some("archived"));
     assert!(all
@@ -642,7 +644,22 @@ async fn import_brings_plugin_files_in_once() {
     let again = import(&store, None, &cfg, src.path(), false).await.unwrap();
     assert!(again.imported.is_empty(), "{again:?}");
     assert_eq!(again.already, 3);
-    assert_eq!(list(&store, &ListFilter::default()).await.unwrap().len(), 3);
+
+    // The plugin rewrites the frontmatter on each load: not a new file.
+    std::fs::write(
+        dir.join("fuzzy-sleeping-peach.md"),
+        PLUGIN_FILE.replace(
+            "  - 66666666-7777-8888-9999-000000000000\n",
+            "  - 66666666-7777-8888-9999-000000000000\n  - 77777777-7777-8888-9999-000000000000\n",
+        ),
+    )
+    .unwrap();
+    // A handoff gc deleted stays imported.
+    store.delete(&archived.id).await.unwrap();
+    let again = import(&store, None, &cfg, src.path(), false).await.unwrap();
+    assert!(again.imported.is_empty(), "{again:?}");
+    assert_eq!(again.already, 3);
+    assert_eq!(list(&store, &ListFilter::default()).await.unwrap().len(), 2);
 
     // A changed file is a new handoff; its taken name gets a number.
     std::fs::write(
@@ -650,6 +667,8 @@ async fn import_brings_plugin_files_in_once() {
         PLUGIN_FILE.replace("The parser.", "The parser, again."),
     )
     .unwrap();
+    let dry = import(&store, None, &cfg, src.path(), true).await.unwrap();
+    assert_eq!(dry.imported[0].name, "fuzzy-sleeping-peach-2");
     let third = import(&store, None, &cfg, src.path(), false).await.unwrap();
     assert_eq!(third.imported.len(), 1);
     assert_eq!(third.imported[0].name, "fuzzy-sleeping-peach-2");
@@ -690,6 +709,14 @@ async fn tidy_finds_finished_merged_gone_and_superseded_handoffs() {
     let merged_head = git_in(repo, &["rev-parse", "HEAD"]);
     git_in(repo, &["checkout", "-q", "main"]);
     git_in(repo, &["merge", "-q", "--ff-only", "feat/done"]);
+    // Merged, then deleted: the usual end of a pull request.
+    git_in(repo, &["checkout", "-q", "-b", "feat/shipped"]);
+    git_in(repo, &["commit", "-q", "--allow-empty", "-m", "shipped"]);
+    let shipped_head = git_in(repo, &["rev-parse", "HEAD"]);
+    git_in(repo, &["checkout", "-q", "main"]);
+    git_in(repo, &["merge", "-q", "--ff-only", "feat/shipped"]);
+    git_in(repo, &["branch", "-q", "-d", "feat/shipped"]);
+    let main_head = git_in(repo, &["rev-parse", "HEAD"]);
 
     let state = |branch: &str, head: Option<&str>| git::GitState {
         branch: Some(branch.into()),
@@ -700,6 +727,20 @@ async fn tidy_finds_finished_merged_gone_and_superseded_handoffs() {
     let mut merged = input("merged work", None, Predecessors::None);
     merged.git = Some(state("feat/done", Some(&merged_head)));
     let merged = save_one(&store, merged).await;
+    let mut shipped = input("shipped work", None, Predecessors::None);
+    shipped.git = Some(state("feat/shipped", Some(&shipped_head)));
+    let shipped = save_one(&store, shipped).await;
+    // Saved before the branch had a commit of its own, count unknown: its
+    // HEAD is the base's tip, which is no sign of a merge.
+    git_in(repo, &["branch", "feat/new"]);
+    let mut fresh = input("fresh branch", None, Predecessors::None);
+    fresh.git = Some(git::GitState {
+        branch: Some("feat/new".into()),
+        head: Some(main_head.clone()),
+        commits_since_base: None,
+        ..Default::default()
+    });
+    let fresh = save_one(&store, fresh).await;
     let mut gone = input("gone work", None, Predecessors::None);
     gone.git = Some(state("feat/deleted", None));
     let gone = save_one(&store, gone).await;
@@ -716,7 +757,7 @@ async fn tidy_finds_finished_merged_gone_and_superseded_handoffs() {
     let newer = save_one(&store, newer).await;
 
     let report = tidy(&store, Some(repo), chrono::Utc::now()).await.unwrap();
-    assert_eq!(report.checked, 5);
+    assert_eq!(report.checked, 7);
     let signals = |id: &str| -> Vec<&str> {
         report
             .candidates
@@ -727,6 +768,15 @@ async fn tidy_finds_finished_merged_gone_and_superseded_handoffs() {
     };
     assert_eq!(signals(&merged.id), ["merged"]);
     assert_eq!(signals(&gone.id), ["branch-gone"]);
+    assert_eq!(signals(&shipped.id), ["merged", "branch-gone"]);
+    assert!(signals(&fresh.id).is_empty());
+    let suggested = report
+        .candidates
+        .iter()
+        .find(|c| c.handoff.id == shipped.id)
+        .unwrap()
+        .suggested_reason;
+    assert_eq!(suggested, "merged");
     assert_eq!(signals(&finished.id), ["finished"]);
     assert_eq!(signals(&old.id), ["superseded"]);
     assert!(signals(&newer.id).is_empty());
@@ -770,6 +820,19 @@ async fn tidy_finds_finished_merged_gone_and_superseded_handoffs() {
         Some("merged")
     );
     assert!(closed[1].1.is_err());
+    // Only open handoffs: a second apply leaves the closed one's reason.
+    let again = tidy_apply(
+        &store,
+        &cfg,
+        Some(repo),
+        std::slice::from_ref(&merged.name),
+        Some("abandoned"),
+    )
+    .await
+    .unwrap();
+    assert!(again[0].1.is_err());
+    let m = store.get(&merged.id).await.unwrap();
+    assert_eq!(m.closed_reason.as_deref(), Some("merged"));
 }
 
 /// `list --all-projects` reads every registered root project read-only and
@@ -783,6 +846,17 @@ async fn all_projects_lists_each_store_with_flags() {
     MemoryStore::init(empty_dir.path(), &registry)
         .await
         .unwrap();
+    // A linked sub-project keeps its own store and handoffs.
+    let sub_dir = TempDir::new().unwrap();
+    let sub = MemoryStore::init(sub_dir.path(), &registry).await.unwrap();
+    let mut reg = registry.load().await.unwrap();
+    let sub_id = sub.project_id.clone();
+    let parent_id = a.project_id.clone();
+    for e in reg.projects.iter_mut().filter(|e| e.project_id == sub_id) {
+        e.parent_project_id = Some(parent_id.clone());
+    }
+    registry.save(&reg).await.unwrap();
+    save_one(&sub, input("sub work", None, Predecessors::None)).await;
     let mut old = input("old", None, Predecessors::None);
     old.imported = Some(Imported {
         name: None,
@@ -797,7 +871,16 @@ async fn all_projects_lists_each_store_with_flags() {
     let list = list_all_projects(&registry, &ListFilter::default(), chrono::Utc::now())
         .await
         .unwrap();
-    assert_eq!(list.len(), 1, "a project with no handoff is left out");
+    assert_eq!(
+        list.len(),
+        2,
+        "a project with no handoff is left out: {list:?}"
+    );
+    assert!(list.iter().any(|p| p.project_id == sub_id));
+    let list: Vec<_> = list
+        .into_iter()
+        .filter(|p| p.project_id == parent_id)
+        .collect();
     assert!(list[0].error.is_none());
     let flags = |id: &str| {
         list[0]

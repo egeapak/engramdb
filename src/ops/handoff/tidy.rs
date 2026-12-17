@@ -9,7 +9,9 @@
 //!   say nothing. A missing section means unknown, never finished.
 //! - `merged`: the saved branch is not the base, the saved HEAD is an
 //!   ancestor of the base, and the recorded commits since base were above 0
-//!   (a branch with no commits of its own is trivially "merged").
+//!   (a branch with no commits of its own is trivially "merged"; an unknown
+//!   count gives no signal). Checked before `branch-gone`, so a merged and
+//!   deleted branch suggests `merged`.
 //! - `branch-gone`: the saved branch is in neither local nor remote refs.
 //! - `superseded`: a newer handoff (open or not) was saved on the same
 //!   non-base branch and does not continue this one; the agent confirms it
@@ -139,14 +141,17 @@ pub async fn candidates(
         let meta = m.handoff.as_ref();
         let branch = meta.and_then(|h| h.branch.as_deref());
         if let Some(repo) = &repo {
+            // Merged first: the usual end is "merge the PR, delete the
+            // branch", and that work is merged, not abandoned.
+            if let Some(s) = repo.merged(m).await {
+                signals.push(s);
+            }
             if let Some(b) = branch {
                 if repo.branch_gone(b).await {
                     signals.push(Signal {
                         name: "branch-gone",
                         reason: format!("branch {b:?} is in no local or remote ref"),
                     });
-                } else if let Some(s) = repo.merged(m).await {
-                    signals.push(s);
                 }
             }
         }
@@ -188,6 +193,14 @@ pub async fn apply(
     for t in targets {
         let result = async {
             let m = hs.resolve(t)?;
+            let status = hs.status(m);
+            if status != HandoffStatus::Open {
+                anyhow::bail!(
+                    "handoff {:?} is {}; tidy closes only open handoffs",
+                    super::read::name_of(m),
+                    status.as_str()
+                );
+            }
             let suggested = report
                 .candidates
                 .iter()
@@ -389,7 +402,9 @@ impl<'a> Repo<'a> {
             }
             _ => (self.base.clone()?, self.base_ref.clone()?),
         };
-        if base == branch || meta.commits_since_base == Some(0) {
+        // An unknown count is not enough: a branch saved before its first
+        // commit has HEAD at the base's tip, trivially "merged".
+        if base == branch || !matches!(meta.commits_since_base, Some(n) if n > 0) {
             return None;
         }
         git::git(self.dir, &["merge-base", "--is-ancestor", head, &base_ref]).await?;

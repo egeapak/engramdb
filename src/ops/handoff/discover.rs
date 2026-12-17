@@ -1,8 +1,9 @@
 //! `handoff list --all-projects`: the handoffs of every registered project
 //! on this machine (the plugin's discover skill).
 //!
-//! Worktrees and linked sub-projects keep their handoffs in their root's
-//! store, so only root projects are read. Each store is opened read-only
+//! Every registered project is read: a git worktree has no store of its
+//! own (its handoffs are in its main checkout's), a linked sub-project
+//! does. Each store is opened read-only
 //! (nothing is created, migrated or recorded). Each handoff carries its
 //! tidy signals (git read from the project's checkout) and `stale` when it
 //! is older than the project's `[handoff] max_age_days`, past which session
@@ -41,7 +42,7 @@ pub struct ProjectHandoffs {
     pub error: Option<String>,
 }
 
-/// Every root project's handoffs that `filter` admits. Projects with none
+/// Every registered project's handoffs that `filter` admits. Projects with none
 /// are left out; a project whose path is gone is left out too (its entry
 /// is `projects prune`'s business).
 pub async fn list_all_projects(
@@ -51,13 +52,15 @@ pub async fn list_all_projects(
 ) -> Result<Vec<ProjectHandoffs>> {
     let reg = registry.load().await?;
     let mut out = Vec::new();
-    let mut roots: Vec<_> = reg
-        .projects
-        .iter()
-        .filter(|e| e.parent_project_id.is_none())
-        .collect();
-    roots.sort_by(|a, b| a.project_path.cmp(&b.project_path));
-    for e in roots {
+    // Every entry: a worktree has no store of its own (`NotInitialized`,
+    // skipped), but a linked sub-project keeps its own handoffs.
+    let mut entries: Vec<_> = reg.projects.iter().collect();
+    entries.sort_by(|a, b| a.project_path.cmp(&b.project_path));
+    let mut seen = std::collections::HashSet::new();
+    for e in entries {
+        if !seen.insert(e.project_id.clone()) {
+            continue;
+        }
         let path = PathBuf::from(&e.project_path);
         if !matches!(path.try_exists(), Ok(true)) {
             continue;
