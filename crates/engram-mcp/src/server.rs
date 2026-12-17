@@ -2057,6 +2057,13 @@ impl EngramDbServer {
         Parameters(input): Parameters<TaskCurrentInput>,
     ) -> Result<String, String> {
         let _scope = self.scope("task_current", input.project.as_deref());
+        // Declaring a task writes the target project's session→task mapping,
+        // which its hooks fall back to for any session without its own: a
+        // write like any other, behind the same gate. Reading is not.
+        if input.task.is_some() {
+            self.check_cross_project_write(input.project.as_deref())
+                .await?;
+        }
         let dir = self.resolve_dir(input.project.as_deref()).await?;
 
         let session = self.call_session().ok_or_else(|| {

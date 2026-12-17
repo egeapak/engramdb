@@ -2289,6 +2289,47 @@ async fn a_project_config_cannot_grant_itself_cross_project_writes() {
     assert!(store_b.list_file_ids().await.unwrap().is_empty());
 }
 
+/// DM-5: declaring a task in another project writes its session→task
+/// mapping, which its hooks fall back to: behind the cross-project write
+/// gate. Reading the declaration is not a write.
+#[tokio::test]
+async fn task_current_in_another_project_needs_the_write_gate() {
+    let (dir_a, dir_b, server) = setup_cross_project().await;
+    write_security_config(dir_a.path(), false).await;
+    let project_b = dir_b.path().to_string_lossy().to_string();
+
+    let err = server
+        .memory_task_current(Parameters(TaskCurrentInput {
+            task: Some("planted".into()),
+            project: Some(project_b.clone()),
+        }))
+        .await
+        .expect_err("a cross-project task declaration must be refused");
+    assert!(err.contains("allow_cross_project_writes"), "{err}");
+    assert!(
+        !dir_b
+            .path()
+            .join(".engramdb/state/session_tasks.json")
+            .exists(),
+        "the refused call wrote B's task state"
+    );
+    // The current project, and a read of another, still work.
+    server
+        .memory_task_current(Parameters(TaskCurrentInput {
+            task: Some("mine".into()),
+            project: None,
+        }))
+        .await
+        .unwrap();
+    server
+        .memory_task_current(Parameters(TaskCurrentInput {
+            task: None,
+            project: Some(project_b),
+        }))
+        .await
+        .unwrap();
+}
+
 /// The user's global config opens each gate, and only the one it names.
 #[tokio::test]
 async fn global_security_opens_both_gates() {
