@@ -17,7 +17,7 @@
 import { h, mount } from '../dom.js';
 import { api } from '../api.js';
 import { shortId } from '../format.js';
-import { kindLabel } from '../relations.js';
+import { KINDS, kindLabel } from '../relations.js';
 
 /** Per edge: {state: 'pending' | 'done', text}. Lives as long as the page. */
 const reviews = new Map();
@@ -163,6 +163,11 @@ function resultText(o, out, edge) {
  */
 export function reviewControls(edge, ctx, { viewer, onDone } = {}) {
   if (edge.kind === 'supersedes') return null;
+  // A kind a newer binary wrote: the server refuses to review it (400), so
+  // no button is offered that can only fail.
+  if (!KINDS.includes(edge.kind)) {
+    return h('p', { class: 'review-note' }, `This relation's kind ("${String(edge.kind)}") is not known to this version of engramdb. Review it with a newer engramdb.`);
+  }
   const pid = ctx.project.id;
   const key = edgeKey(pid, edge);
   const writes = !!(ctx.state.session && ctx.state.session.allow_writes);

@@ -16,8 +16,9 @@ pub fn parse_memory_type(s: &str) -> Result<MemoryType> {
     match MemoryType::known(&s.to_lowercase()) {
         Some(t) => Ok(t),
         None => bail!(
-            "Invalid memory type: {}. Valid types: decision, convention, hazard, context, intent, relationship, debug, preference",
-            s
+            "Invalid memory type: {}. Valid types: {}",
+            s,
+            MemoryType::KNOWN.map(|t| t.as_str()).join(", ")
         ),
     }
 }
@@ -238,6 +239,11 @@ mod tests {
     fn test_parse_memory_type_invalid() {
         assert!(parse_memory_type("invalid").is_err());
         assert!(parse_memory_type("").is_err());
+        // The error lists every type the parse accepts, `handoff` included.
+        let msg = parse_memory_type("invalid").unwrap_err().to_string();
+        for t in MemoryType::KNOWN {
+            assert!(msg.contains(t.as_str()), "{msg}");
+        }
     }
 
     #[test]

@@ -40,6 +40,7 @@
 //! the cached read-only handle is invalidated so the next read reopens.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -115,9 +116,41 @@ fn parse(body: &Bytes) -> Result<(EdgeBody, LinkKind), ApiError> {
     Ok((b, kind))
 }
 
+/// How long the writable open may take before the request is a 409. Longer
+/// than a read open's: a writable open migrates a store whose schema is
+/// behind (a reindex).
+pub(crate) const WRITE_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Open `location` for writing (module docs: the one place the dashboard
-/// does).
+/// does), off the runtime workers and bounded like every read open
+/// ([`crate::projects::off_runtime`]): `MemoryStore::open` stats the
+/// directory and computes the project id with synchronous reads, which on a
+/// hung mount would pin a worker where no timeout could fire. Only the open
+/// is bounded; a write that started is never cut off half-way. An open that
+/// times out is left to finish on its own and its store dropped unused.
 async fn open_writable(location: &Location) -> Result<MemoryStore, ApiError> {
+    open_writable_within(location, WRITE_OPEN_TIMEOUT).await
+}
+
+pub(crate) async fn open_writable_within(
+    location: &Location,
+    limit: Duration,
+) -> Result<MemoryStore, ApiError> {
+    let loc = location.clone();
+    let key = format!("write-open:{}:{}", loc.id, loc.root.display());
+    match crate::projects::off_runtime(key, limit, async move { open_here(&loc).await }).await {
+        Ok(r) => r,
+        Err(crate::projects::Refused::Failed) => {
+            Err(ApiError::internal("opening the store for writing failed"))
+        }
+        Err(e) => Err(ApiError::unavailable(format!(
+            "opening the store in {} for writing {e} (an unreachable mount?)",
+            location.root.display()
+        ))),
+    }
+}
+
+async fn open_here(location: &Location) -> Result<MemoryStore, ApiError> {
     let opened = MemoryStore::open_target(&location.target(), OpenMode::ReadWrite).await;
     opened.map_err(|e| match e {
         StorageError::NotInitialized => {
@@ -171,7 +204,14 @@ where
         return Err(read_only());
     }
     let location = crate::projects::locate(id, state.current.as_ref()).await?;
-    let store = open_writable(&location).await?;
+    let store = match open_writable(&location).await {
+        Ok(store) => store,
+        Err(e) => {
+            // An open that timed out may still migrate the store.
+            state.stores.invalidate(&location).await;
+            return Err(e);
+        }
+    };
     let result = f(store).await;
     // Even a refused write may have opened (and migrated) the store.
     state.stores.invalidate(&location).await;

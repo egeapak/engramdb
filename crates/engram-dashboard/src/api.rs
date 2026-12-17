@@ -388,6 +388,21 @@ struct MemoryPage {
     usage_lines_skipped: u64,
 }
 
+/// One `kind=` value of `/memories` as the stored type name it matches: a
+/// type this binary knows (any case), else a name some row holds verbatim.
+fn type_filter(name: &str, all: &[IndexFilterable]) -> Result<String, ApiError> {
+    match parse_memory_type(name) {
+        Ok(t) => Ok(wire(&t)),
+        Err(e) => {
+            if all.iter().any(|row| wire(&row.type_) == name) {
+                Ok(name.to_string())
+            } else {
+                Err(ApiError::bad_request(e.to_string()))
+            }
+        }
+    }
+}
+
 fn is_zero(v: &u64) -> bool {
     *v == 0
 }
@@ -407,15 +422,18 @@ async fn list_memories(
     let now = Utc::now();
 
     // Validate every filter up front: a typo is a 400, never "no results".
+    // A type is matched by its stored name, so a type this binary does not
+    // know (a newer binary's, kept by storage as `MemoryType::Other`) can
+    // be filtered too: the type facet offers it. A name that is neither
+    // known nor held by any row is the 400.
     let kinds = q
         .get("kind")
         .map(|k| {
             k.split(',')
-                .map(|s| parse_memory_type(s.trim()))
-                .collect::<anyhow::Result<Vec<_>>>()
+                .map(|s| type_filter(s.trim(), &all))
+                .collect::<Result<Vec<_>, _>>()
         })
-        .transpose()
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        .transpose()?;
     let epistemic = q
         .get("epistemic")
         .map(|k| {
@@ -465,7 +483,7 @@ async fn list_memories(
     let matched: Vec<&IndexFilterable> = all
         .iter()
         .filter(admitted)
-        .filter(|e| kinds.as_ref().is_none_or(|k| k.contains(&e.type_)))
+        .filter(|e| kinds.as_ref().is_none_or(|k| k.contains(&wire(&e.type_))))
         .filter(|e| epistemic.as_ref().is_none_or(|k| k.contains(&e.epistemic)))
         .filter(|e| {
             top_scopes.as_ref().is_none_or(|ls| {
@@ -785,6 +803,8 @@ struct StatsPage {
     live: usize,
     invalidated: usize,
     expired: usize,
+    /// `by_type`, `by_status`, `by_epistemic` and `by_scope` count the
+    /// `live` memories only.
     by_type: Vec<Count>,
     by_status: Vec<Count>,
     by_epistemic: Vec<Count>,
@@ -827,7 +847,16 @@ async fn project_stats(State(state): State<Arc<AppState>>, Path(id): Path<String
     let live_ids: std::collections::HashSet<&str> = live.iter().map(|e| e.id.as_str()).collect();
     let mut by_epistemic = BTreeMap::new();
     let mut by_scope = BTreeMap::new();
+    // By type and by status count the live memories, like the headline,
+    // by_scope and by_epistemic: `compute_stats` counts every index row,
+    // superseded and invalidated ones included.
+    let mut by_type = BTreeMap::new();
+    let mut by_status = BTreeMap::new();
     for e in &live {
+        *by_type.entry(wire(&e.type_)).or_insert(0) += 1;
+        *by_status
+            .entry(status_str(e.status).to_string())
+            .or_insert(0) += 1;
         *by_epistemic
             .entry(e.epistemic.as_str().to_string())
             .or_insert(0) += 1;
@@ -1041,14 +1070,8 @@ async fn project_stats(State(state): State<Arc<AppState>>, Path(id): Path<String
         live: live.len(),
         invalidated: all.len() - live.len(),
         expired: stats.expired,
-        by_type: counts(stats.by_type.iter().map(|(t, n)| (wire(t), *n)).collect()),
-        by_status: counts(
-            stats
-                .by_status
-                .iter()
-                .map(|(s, n)| (status_str(*s).to_string(), *n))
-                .collect(),
-        ),
+        by_type: counts(by_type),
+        by_status: counts(by_status),
         by_epistemic: counts(by_epistemic),
         by_scope: scope_counts(by_scope, &slots),
         oldest: stats.oldest,

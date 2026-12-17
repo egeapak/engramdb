@@ -8,7 +8,8 @@
 //! store without an `edges` table lists only the relations its files mirror
 //! in (`supersedes`).
 //!
-//! **Filters.** `kind=` (repeatable, or a comma list), `status=` (repeatable
+//! **Filters.** `kind=` (repeatable, or a comma list; `other` names every
+//! kind this binary does not know, a newer binary's), `status=` (repeatable
 //! or a comma list of `proposed`, `confirmed`, `rejected`, or `all`; by
 //! default every status but `rejected`, which `include_rejected=true` adds —
 //! the `/graph` default, and a status a newer binary wrote is in the default
@@ -75,6 +76,8 @@ use crate::{ApiError, AppState};
 pub const DEFAULT_LIMIT: usize = 100;
 /// The most rows one page carries.
 pub const MAX_LIMIT: usize = 500;
+/// The `kind=` value that names every kind this binary does not know.
+pub const OTHER_KINDS: &str = "other";
 /// The longest `q=` accepted, in characters.
 pub const MAX_QUERY_CHARS: usize = 256;
 
@@ -103,6 +106,9 @@ fn scope_param(q: &HashMap<String, String>, key: &str) -> Result<Option<String>,
 /// The parsed filters. [`Self::canonical`] is what a cursor is bound to.
 struct Filter {
     kinds: Option<Vec<LinkKind>>,
+    /// `kind=other`: every kind this binary does not know (a newer binary's,
+    /// kept by storage as `LinkKind::Other`).
+    other_kinds: bool,
     /// `None`: every status but `rejected` (module docs).
     statuses: Option<Vec<LinkStatus>>,
     include_rejected: bool,
@@ -116,17 +122,20 @@ struct Filter {
 
 impl Filter {
     fn parse(raw: Option<&str>, q: &HashMap<String, String>) -> Result<Self, ApiError> {
-        let kinds = values(raw, "kind")
-            .iter()
-            .map(|s| {
-                LinkKind::parse_known(s).ok_or_else(|| {
-                    ApiError::bad_request(format!(
-                        "unknown relation kind {s:?} (known: {})",
-                        LinkKind::known_list()
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut other_kinds = false;
+        let mut kinds = Vec::new();
+        for s in values(raw, "kind") {
+            if s == OTHER_KINDS {
+                other_kinds = true;
+                continue;
+            }
+            kinds.push(LinkKind::parse_known(&s).ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "unknown relation kind {s:?} (known: {}, {OTHER_KINDS})",
+                    LinkKind::known_list()
+                ))
+            })?);
+        }
         let status = values(raw, "status");
         let statuses = if status.iter().any(|s| s == "all") {
             Some(Vec::new()) // every status; see `admits`
@@ -149,6 +158,7 @@ impl Filter {
         };
         Ok(Self {
             kinds: (!kinds.is_empty()).then_some(kinds),
+            other_kinds,
             statuses,
             include_rejected: flag(q, "include_rejected", false)?,
             include_invalidated: flag(q, "include_invalidated", false)?,
@@ -165,6 +175,24 @@ impl Filter {
             },
             subs: flag(q, "subs", false)?,
         })
+    }
+
+    /// Whether the kind filter admits `k`: no `kind=` admits every kind.
+    fn admits_kind(&self, k: &LinkKind) -> bool {
+        if self.kinds.is_none() && !self.other_kinds {
+            return true;
+        }
+        self.kinds.as_ref().is_some_and(|v| v.contains(k)) || (self.other_kinds && !k.is_known())
+    }
+
+    /// The kinds `load_graph` reads: with `kind=other` it must read every
+    /// kind, and [`Self::admits_kind`] narrows.
+    fn graph_kinds(&self) -> Option<Vec<LinkKind>> {
+        if self.other_kinds {
+            None
+        } else {
+            self.kinds.clone()
+        }
     }
 
     fn admits_status(&self, s: &LinkStatus) -> bool {
@@ -184,6 +212,9 @@ impl Filter {
     /// spelled differently share cursors and two with different ones never do.
     fn canonical(&self) -> String {
         let mut kinds: Vec<&str> = self.kinds.iter().flatten().map(|k| k.as_str()).collect();
+        if self.other_kinds {
+            kinds.push(OTHER_KINDS);
+        }
         kinds.sort_unstable();
         kinds.dedup();
         let statuses: Vec<&str> = [
@@ -411,7 +442,7 @@ pub(crate) async fn project_relations(
         .graph_of(
             &all,
             &GraphFilter {
-                kinds: f.kinds.clone(),
+                kinds: f.graph_kinds(),
                 include_proposed: true,
                 include_rejected: f.wants_rejected(),
                 include_invalidated: f.include_invalidated,
@@ -462,6 +493,7 @@ pub(crate) async fn project_relations(
         .edges
         .iter()
         .chain(graph.dangling_edges.iter())
+        .filter(|e| f.admits_kind(&e.kind))
         .filter(|e| f.admits_status(&e.status))
         .filter(|e| text_ok(e))
         .collect();
