@@ -485,7 +485,15 @@ pub async fn run(cli: Cli) -> Result<()> {
     if let Command::Hook { command: Some(cmd) } = &cli.command {
         if let Some(call) = commands::hook::hook_call(cmd) {
             let input = commands::hook::read_stdin();
-            if !in_process_flag {
+            // Stop fires at the end of every turn in every directory Claude
+            // Code runs in: bail before any registry or config work where
+            // there is no store (a linked worktree routes to its main one).
+            if matches!(call, engramdb::daemon::HookCall::Stop)
+                && !commands::hook::stop_may_apply(&dir)
+            {
+                return Ok(());
+            }
+            if !in_process_flag && call.delegable() {
                 if let commands::hook::Delegated::Done =
                     commands::hook::delegate_to_daemon(&call, &dir, &input).await
                 {

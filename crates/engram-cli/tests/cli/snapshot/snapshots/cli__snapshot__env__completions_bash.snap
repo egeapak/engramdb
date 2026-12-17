@@ -566,6 +566,9 @@ _engramdb() {
             engramdb__subcmd__help__subcmd__hook,session-start)
                 cmd="engramdb__subcmd__help__subcmd__hook__subcmd__session__subcmd__start"
                 ;;
+            engramdb__subcmd__help__subcmd__hook,stop)
+                cmd="engramdb__subcmd__help__subcmd__hook__subcmd__stop"
+                ;;
             engramdb__subcmd__help__subcmd__hook,user-prompt-submit)
                 cmd="engramdb__subcmd__help__subcmd__hook__subcmd__user__subcmd__prompt__subcmd__submit"
                 ;;
@@ -644,6 +647,9 @@ _engramdb() {
             engramdb__subcmd__hook,session-start)
                 cmd="engramdb__subcmd__hook__subcmd__session__subcmd__start"
                 ;;
+            engramdb__subcmd__hook,stop)
+                cmd="engramdb__subcmd__hook__subcmd__stop"
+                ;;
             engramdb__subcmd__hook,user-prompt-submit)
                 cmd="engramdb__subcmd__hook__subcmd__user__subcmd__prompt__subcmd__submit"
                 ;;
@@ -664,6 +670,9 @@ _engramdb() {
                 ;;
             engramdb__subcmd__hook__subcmd__help,session-start)
                 cmd="engramdb__subcmd__hook__subcmd__help__subcmd__session__subcmd__start"
+                ;;
+            engramdb__subcmd__hook__subcmd__help,stop)
+                cmd="engramdb__subcmd__hook__subcmd__help__subcmd__stop"
                 ;;
             engramdb__subcmd__hook__subcmd__help,user-prompt-submit)
                 cmd="engramdb__subcmd__hook__subcmd__help__subcmd__user__subcmd__prompt__subcmd__submit"
@@ -3607,7 +3616,7 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__help__subcmd__hook)
-            opts="pre-tool-use session-start user-prompt-submit post-tool-use session-end pre-compact"
+            opts="pre-tool-use session-start user-prompt-submit post-tool-use session-end pre-compact stop"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3677,6 +3686,20 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__help__subcmd__hook__subcmd__session__subcmd__start)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__help__subcmd__hook__subcmd__stop)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -4251,7 +4274,7 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__hook)
-            opts="-q -v -h --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help pre-tool-use session-start user-prompt-submit post-tool-use session-end pre-compact help"
+            opts="-q -v -h --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help pre-tool-use session-start user-prompt-submit post-tool-use session-end pre-compact stop help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4277,7 +4300,7 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__hook__subcmd__help)
-            opts="pre-tool-use session-start user-prompt-submit post-tool-use session-end pre-compact help"
+            opts="pre-tool-use session-start user-prompt-submit post-tool-use session-end pre-compact stop help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4361,6 +4384,20 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__hook__subcmd__help__subcmd__session__subcmd__start)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__hook__subcmd__help__subcmd__stop)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -4503,6 +4540,32 @@ _engramdb() {
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
+                --format)
+                    COMPREPLY=($(compgen -W "pretty json plain" -- "${cur}"))
+                    return 0
+                    ;;
+                --dir)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --embedding-backend)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        engramdb__subcmd__hook__subcmd__stop)
+            opts="-q -v -h --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
                 --format)
                     COMPREPLY=($(compgen -W "pretty json plain" -- "${cur}"))
                     return 0

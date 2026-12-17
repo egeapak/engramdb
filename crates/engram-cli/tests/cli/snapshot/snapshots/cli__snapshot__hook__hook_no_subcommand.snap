@@ -6,4 +6,4 @@ $ engramdb --no-maintenance --dir [PROJECT] hook
 exit: 0
 --- stdout ---
 --- stderr ---
-engramdb hook: no hook event given. Expected one of: pre-tool-use, session-start, user-prompt-submit, post-tool-use, session-end, pre-compact.
+engramdb hook: no hook event given. Expected one of: pre-tool-use, session-start, user-prompt-submit, post-tool-use, session-end, pre-compact, stop.

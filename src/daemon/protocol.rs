@@ -143,14 +143,25 @@ impl ModelSelection {
 #[serde(tag = "hook", rename_all = "kebab-case")]
 pub enum HookCall {
     PreToolUse,
-    SessionStart { min_criticality: f64 },
+    SessionStart {
+        min_criticality: f64,
+    },
     UserPromptSubmit,
     PostToolUse,
     SessionEnd,
     PreCompact,
+    /// The Stop hook's handoff nudge. Never sent to a daemon: it reads one
+    /// small file, so the round trip would cost more than it saves, and an
+    /// older daemon could not parse it (no protocol bump needed).
+    Stop,
 }
 
 impl HookCall {
+    /// Whether this hook may be offered to a running daemon.
+    pub fn delegable(&self) -> bool {
+        !matches!(self, Self::Stop)
+    }
+
     /// The subcommand name, which is also the name hook stats are kept under.
     pub fn name(&self) -> &'static str {
         match self {
@@ -160,6 +171,7 @@ impl HookCall {
             Self::PostToolUse => "post-tool-use",
             Self::SessionEnd => "session-end",
             Self::PreCompact => "pre-compact",
+            Self::Stop => "stop",
         }
     }
 }

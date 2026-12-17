@@ -2169,6 +2169,7 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             [CompletionResult]::new('post-tool-use', 'post-tool-use', [CompletionResultType]::ParameterValue, 'Handle PostToolUse / PostToolUseFailure hook events (watch-path warnings on edits; the Bash retry prompt)')
             [CompletionResult]::new('session-end', 'session-end', [CompletionResultType]::ParameterValue, 'Handle SessionEnd hook events (housekeeping and the transcript copy; no context output)')
             [CompletionResult]::new('pre-compact', 'pre-compact', [CompletionResultType]::ParameterValue, 'Handle PreCompact hook events (store-your-memories reminder before compaction)')
+            [CompletionResult]::new('stop', 'stop', [CompletionResultType]::ParameterValue, 'Handle Stop hook events (asks once per session to save a handoff; runs in-process only)')
             [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')
             break
         }
@@ -2275,6 +2276,23 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
             break
         }
+        'engramdb;hook;stop' {
+            [CompletionResult]::new('--format', '--format', [CompletionResultType]::ParameterName, 'Output format')
+            [CompletionResult]::new('--dir', '--dir', [CompletionResultType]::ParameterName, 'Working directory (default: current directory)')
+            [CompletionResult]::new('--embedding-backend', '--embedding-backend', [CompletionResultType]::ParameterName, 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)')
+            [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Output as JSON')
+            [CompletionResult]::new('-q', '-q', [CompletionResultType]::ParameterName, 'Suppress non-essential output')
+            [CompletionResult]::new('--quiet', '--quiet', [CompletionResultType]::ParameterName, 'Suppress non-essential output')
+            [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Verbose output')
+            [CompletionResult]::new('--verbose', '--verbose', [CompletionResultType]::ParameterName, 'Verbose output')
+            [CompletionResult]::new('--no-color', '--no-color', [CompletionResultType]::ParameterName, 'No colored output')
+            [CompletionResult]::new('--in-process', '--in-process', [CompletionResultType]::ParameterName, 'Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1')
+            [CompletionResult]::new('--spawn-daemon', '--spawn-daemon', [CompletionResultType]::ParameterName, 'Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)')
+            [CompletionResult]::new('--no-maintenance', '--no-maintenance', [CompletionResultType]::ParameterName, 'Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1')
+            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
+            break
+        }
         'engramdb;hook;help' {
             [CompletionResult]::new('pre-tool-use', 'pre-tool-use', [CompletionResultType]::ParameterValue, 'Handle PreToolUse hook events (reads JSON from stdin, outputs additionalContext)')
             [CompletionResult]::new('session-start', 'session-start', [CompletionResultType]::ParameterValue, 'Handle SessionStart hook events (outputs high-criticality memories)')
@@ -2282,6 +2300,7 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             [CompletionResult]::new('post-tool-use', 'post-tool-use', [CompletionResultType]::ParameterValue, 'Handle PostToolUse / PostToolUseFailure hook events (watch-path warnings on edits; the Bash retry prompt)')
             [CompletionResult]::new('session-end', 'session-end', [CompletionResultType]::ParameterValue, 'Handle SessionEnd hook events (housekeeping and the transcript copy; no context output)')
             [CompletionResult]::new('pre-compact', 'pre-compact', [CompletionResultType]::ParameterValue, 'Handle PreCompact hook events (store-your-memories reminder before compaction)')
+            [CompletionResult]::new('stop', 'stop', [CompletionResultType]::ParameterValue, 'Handle Stop hook events (asks once per session to save a handoff; runs in-process only)')
             [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')
             break
         }
@@ -2301,6 +2320,9 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             break
         }
         'engramdb;hook;help;pre-compact' {
+            break
+        }
+        'engramdb;hook;help;stop' {
             break
         }
         'engramdb;hook;help;help' {
@@ -2699,6 +2721,7 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             [CompletionResult]::new('post-tool-use', 'post-tool-use', [CompletionResultType]::ParameterValue, 'Handle PostToolUse / PostToolUseFailure hook events (watch-path warnings on edits; the Bash retry prompt)')
             [CompletionResult]::new('session-end', 'session-end', [CompletionResultType]::ParameterValue, 'Handle SessionEnd hook events (housekeeping and the transcript copy; no context output)')
             [CompletionResult]::new('pre-compact', 'pre-compact', [CompletionResultType]::ParameterValue, 'Handle PreCompact hook events (store-your-memories reminder before compaction)')
+            [CompletionResult]::new('stop', 'stop', [CompletionResultType]::ParameterValue, 'Handle Stop hook events (asks once per session to save a handoff; runs in-process only)')
             break
         }
         'engramdb;help;hook;pre-tool-use' {
@@ -2717,6 +2740,9 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             break
         }
         'engramdb;help;hook;pre-compact' {
+            break
+        }
+        'engramdb;help;hook;stop' {
             break
         }
         'engramdb;help;setup' {

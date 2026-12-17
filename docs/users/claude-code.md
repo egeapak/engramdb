@@ -8,7 +8,8 @@ Once wired up, EngramDB exposes its MCP tool surface and runs these hooks automa
 - **PostToolUse (Write|Edit|MultiEdit)** warns when an edit touches a path a memory is watching.
 - **PostToolUse / PostToolUseFailure (Bash)** notices a command that failed and later succeeded in the same session, and asks once to save the cause if it is not documented.
 - **SessionEnd** does task housekeeping and keeps a compressed copy of the session transcript (no context output).
-- **PreCompact** reminds the agent to store durable discoveries before context is compacted.
+- **PreCompact** asks the compaction summary to keep durable discoveries and handoff notes.
+- **Stop** asks the agent once per session to save a handoff, after enough work.
 
 Two ways to wire this up: the plugin (recommended) or `engramdb setup`.
 
@@ -113,6 +114,9 @@ Both scopes also:
     ],
     "PreCompact": [
       { "hooks": [{ "type": "command", "command": "engramdb hook pre-compact --dir ." }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "engramdb hook stop --dir ." }] }
     ]
   },
   "permissions": {
@@ -259,7 +263,11 @@ its record, `engramdb harvest ledger rm <session-id>`.
 
 ### `PreCompact`
 
-Injects a short static reminder to store durable discoveries — decisions with their premise, hazards, verified observations — before the context window is compacted away.
+Prints plain instructions for the compaction summary: keep what was done, what is next, what was learned and what is open, the names of the handoffs in play, and durable discoveries (decisions with their premise, hazards, verified observations).
+
+### `Stop`
+
+Asks the agent once per session to save a handoff before it stops. It asks only when the session saved no handoff and made at least `[handoff] nudge_min_edits` file edits (default 5; subagent edits do not count) or started at least `[handoff] nudge_min_minutes` ago (default 30). It never asks while Claude Code is already continuing because of a Stop hook. `[handoff] nudge = false` turns it off. It runs in the hook's own process, never in the daemon, and does nothing in a directory with no store.
 
 ## Declaring tasks: `task_current` / `task_complete`
 
@@ -333,6 +341,8 @@ The hooks steer the agent without writing a handoff for it:
   counts the session's file edits in `.engramdb/state/handoff/`.
 - **Before a compaction**, the summary is asked to keep Done, Next, Learned
   and Open.
+- **Before the agent stops**, the Stop hook asks once per session to save a
+  handoff, after enough work (see `Stop` above).
 - **Session end** writes only small markers: what a `/clear` hands to the
   next session, or that the session ended without a handoff.
 

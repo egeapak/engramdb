@@ -16,6 +16,7 @@ Commands:
   post-tool-use       Handle PostToolUse / PostToolUseFailure hook events (watch-path warnings on edits; the Bash retry prompt)
   session-end         Handle SessionEnd hook events (housekeeping and the transcript copy; no context output)
   pre-compact         Handle PreCompact hook events (store-your-memories reminder before compaction)
+  stop                Handle Stop hook events (asks once per session to save a handoff; runs in-process only)
   help                Print this message or the help of the given subcommand(s)
 
 Options:

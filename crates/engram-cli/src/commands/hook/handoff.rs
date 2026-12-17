@@ -328,6 +328,65 @@ pub(super) async fn session_end(event: &HookEvent<'_>, dir: &Path, store: Option
     handoff_state::prune_stale(dir);
 }
 
+/// The reason the Stop hook gives when it asks for a save (plan D9). Claude
+/// Code shows it to the agent, which then continues instead of stopping.
+pub(super) const STOP_NUDGE: &str = "Before you stop: save a handoff with handoff_save \
+(title, done, next, learned, open). Skip it if this was a quick question.";
+
+/// Stop: ask once per session to save a handoff, when the session saved
+/// none and did enough work (plan D9: `[handoff] nudge_min_edits` file edits
+/// or `nudge_min_minutes` since it started). Never while Claude Code is
+/// already continuing because of a Stop hook (`stop_hook_active`). Runs in
+/// the hook's own process only; reads the project config and one small file.
+///
+/// Declared gap: the plan also skips the nudge while a background task runs,
+/// but the Stop input does not say so; the agent can skip the save, as the
+/// reason text tells it.
+pub(super) async fn stop(input: &str, dir: &Path) -> Option<String> {
+    if !store_initialized(dir) {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(input).ok()?;
+    if v.get("stop_hook_active").and_then(|a| a.as_bool()) == Some(true) {
+        return None;
+    }
+    let session = v
+        .get("session_id")
+        .and_then(|s| s.as_str())
+        .filter(|s| engramdb::storage::transcripts::is_valid_session_id(s))?;
+    let record = handoff_state::read(dir, session);
+    if record.saved || record.nudged {
+        return None;
+    }
+    let config_path = engramdb::storage::paths::project_dir(dir).join("config.toml");
+    let cfg = engramdb::storage::config::load_config_or_default(&config_path)
+        .await
+        .handoff;
+    if !cfg.nudge {
+        return None;
+    }
+    let minutes = record.started_ms.map_or(0, |start| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        now.saturating_sub(start) / 60_000
+    });
+    let enough = (cfg.nudge_min_edits > 0 && record.edits >= cfg.nudge_min_edits)
+        || (cfg.nudge_min_minutes > 0
+            && record.started_ms.is_some()
+            && minutes >= u64::from(cfg.nudge_min_minutes));
+    if !enough {
+        return None;
+    }
+    // Recorded first: a nudge that cannot be recorded is not given, or every
+    // turn of the session would end with it.
+    if let Err(e) = handoff_state::record_nudged(dir, session) {
+        tracing::debug!("handoff record write failed (non-fatal): {e}");
+        return None;
+    }
+    Some(serde_json::json!({"decision": "block", "reason": STOP_NUDGE}).to_string())
+}
+
 /// What PreCompact prints. Its stdout is the compaction summarizer's
 /// instructions, not the agent's context.
 pub(super) const PRE_COMPACT_INSTRUCTIONS: &str = "Keep these in the summary, each under its own \
@@ -649,6 +708,64 @@ mod tests {
             .collect();
         assert_eq!(ended, vec!["s-1".to_string()]);
         assert_eq!(handoff_state::read(d, "s-1"), Default::default());
+    }
+
+    #[tokio::test]
+    async fn stop_asks_once_after_enough_work() {
+        let bare = TempDir::new().unwrap();
+        let stop_in = |s: &str, active: bool| {
+            serde_json::json!({"session_id": s, "stop_hook_active": active}).to_string()
+        };
+        assert_eq!(stop(&stop_in("s-1", false), bare.path()).await, None);
+
+        let (dir, _store) = store().await;
+        let d = dir.path();
+        for _ in 0..4 {
+            handoff_state::record_edit(d, "s-1").unwrap();
+        }
+        assert_eq!(stop(&stop_in("s-1", false), d).await, None, "4 edits");
+        handoff_state::record_edit(d, "s-1").unwrap();
+        assert_eq!(
+            stop(&stop_in("s-1", true), d).await,
+            None,
+            "already continuing"
+        );
+        let out = stop(&stop_in("s-1", false), d)
+            .await
+            .expect("asks at 5 edits");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["decision"], "block");
+        assert_eq!(v["reason"], STOP_NUDGE);
+        assert!(handoff_state::read(d, "s-1").nudged);
+        assert_eq!(stop(&stop_in("s-1", false), d).await, None, "once");
+
+        // A session that saved is never asked.
+        for _ in 0..5 {
+            handoff_state::record_edit(d, "s-2").unwrap();
+        }
+        handoff_state::record_saved(d, "s-2").unwrap();
+        assert_eq!(stop(&stop_in("s-2", false), d).await, None);
+
+        // Long enough without edits: asked.
+        let rec = d.join(".engramdb/state/handoff/s-3");
+        std::fs::create_dir_all(rec.parent().unwrap()).unwrap();
+        std::fs::write(&rec, "T 1000\n").unwrap();
+        assert!(stop(&stop_in("s-3", false), d).await.is_some());
+
+        // Switched off.
+        std::fs::write(
+            d.join(".engramdb/config.toml"),
+            "[handoff]\nnudge = false\n",
+        )
+        .unwrap();
+        for _ in 0..5 {
+            handoff_state::record_edit(d, "s-4").unwrap();
+        }
+        assert_eq!(stop(&stop_in("s-4", false), d).await, None);
+
+        // No session id, or garbage: nothing.
+        assert_eq!(stop("{}", d).await, None);
+        assert_eq!(stop("not json", d).await, None);
     }
 
     #[tokio::test]
