@@ -29,8 +29,10 @@ set to `true` there grants nothing.
 
 `allow_cross_project_writes` now defaults to `false`. An MCP tool called with
 `project` set to another registered project (`create`, `update`, `delete`,
-`challenge`, `resolve`, `verify`, `task_complete`, `compress_apply`, `gc`,
-`reindex`, `harvest_mark`, `doctor` with `fix`) is refused until you set:
+`challenge`, `resolve`, `verify`, `link`, `unlink`, `link_status`,
+`task_complete`, `compress_apply`, `gc`, `reindex`, `harvest_mark`,
+`handoff_save`, `handoff_close`, `handoff_load` (its load record), `doctor`
+with `fix`) is refused until you set:
 
 ```toml
 [security]
