@@ -257,7 +257,18 @@ pub enum DaemonResponse {
         model_id: String,
     },
     /// Reply to [`DaemonOp::Embed`], one vector per input text in order.
-    Embedded { vectors: Vec<Vec<f32>> },
+    Embedded {
+        vectors: Vec<Vec<f32>>,
+        /// `model_id()` of the model that produced `vectors`. The daemon
+        /// picks the model per request (a model activated with `engramdb
+        /// train` can change between a client's `Meta` and its `Embed`), so
+        /// the client checks it against the id it stamps vectors with and
+        /// refuses vectors of another model. `None` from a daemon older than
+        /// this field (no check: the declared residue for old daemons).
+        /// Optional on the wire, so neither side needs a protocol bump.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
+    },
     /// Reply to [`DaemonOp::Classify`], one result per input pair in order.
     Classified { results: Vec<NliWire> },
     /// Reply to [`DaemonOp::Rerank`]: `(original_index, raw_score)` pairs.

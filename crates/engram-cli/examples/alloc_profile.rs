@@ -780,6 +780,7 @@ async fn run_scenario(machine: &Path, name: &str, reps: usize) -> Result<Scenari
                             .collect()
                     })
                     .collect(),
+                model_id: None,
             };
             let (req, resp) = (&req, &resp);
             go!(500, |_i: usize| async move {
