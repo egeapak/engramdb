@@ -1520,6 +1520,13 @@ pub struct HandoffConfig {
     /// Build a draft handoff from the transcript of a session that ended
     /// without one.
     pub auto_draft: bool,
+    /// Prompt phrases that add a reminder to save a handoff (matched case
+    /// ignored, on word boundaries). Whole phrases only: single words like
+    /// "continue" are everyday prompt words.
+    pub save_phrases: Vec<String>,
+    /// Prompt phrases that inject the digest, when this session has not seen
+    /// it yet.
+    pub load_phrases: Vec<String>,
 }
 
 impl Default for HandoffConfig {
@@ -1553,6 +1560,13 @@ impl Default for HandoffConfig {
             nudge_min_minutes: 30,
             nudge: true,
             auto_draft: true,
+            save_phrases: s(&["wrap up", "hand off", "handoff", "end of session"]),
+            load_phrases: s(&[
+                "where were we",
+                "pick up where",
+                "what's next",
+                "what is next",
+            ]),
         }
     }
 }
@@ -1590,6 +1604,16 @@ impl HandoffConfig {
                 self.soft_max_lines,
                 self.max_lines
             );
+        }
+        for (list, phrases) in [
+            ("handoff.save_phrases", &self.save_phrases),
+            ("handoff.load_phrases", &self.load_phrases),
+        ] {
+            for p in phrases {
+                if p.trim().chars().count() < 3 || p.contains('\n') {
+                    anyhow::bail!("{list}: {p:?} must be one line of at least 3 characters");
+                }
+            }
         }
         if !(1..=20).contains(&self.max_loaded) {
             anyhow::bail!("handoff.max_loaded ({}) must be in 1..=20", self.max_loaded);

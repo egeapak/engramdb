@@ -5,10 +5,5 @@ expression: "f.run_with_stdin(& [\"hook\", \"pre-compact\"], & stdin)"
 $ engramdb --no-maintenance --dir [PROJECT] hook pre-compact
 exit: 0
 --- stdout ---
-{
-  "hookSpecificOutput": {
-    "hookEventName": "PreCompact",
-    "additionalContext": "[EngramDB] Context is about to be compacted. Store durable discoveries first: decisions (with their premise), hazards, and verified observations via the memory create tool."
-  }
-}
+Keep these in the summary, each under its own heading: Done (what this session finished), Next (what it was about to do), Learned (what cost effort: failed approaches, surprises, hazards) and Open (unfinished tasks and questions). Keep the names of any EngramDB handoffs the session saved or loaded, and every durable decision (with its reason), hazard and verified observation, so they can still be stored in EngramDB.
 --- stderr ---

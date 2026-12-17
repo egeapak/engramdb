@@ -191,6 +191,14 @@ impl MemoryStore {
     /// List all memories with filterable/displayable columns (12 of 14).
     ///
     /// Omits `provenance_source` and `confidence` which no caller reads.
+    /// The filterable rows of one memory type, filtered in the index.
+    pub async fn list_filterable_of_type(&self, type_: MemoryType) -> Result<Vec<IndexFilterable>> {
+        self.lance_index
+            .list_filterable_of_type(type_)
+            .await
+            .map_err(StorageError::index("list_filterable_of_type"))
+    }
+
     pub async fn list_filterable(&self) -> Result<Vec<IndexFilterable>> {
         self.lance_index
             .list_filterable()

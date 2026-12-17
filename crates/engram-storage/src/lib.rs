@@ -15,6 +15,7 @@ pub mod conversation_index;
 pub mod digest;
 pub mod edge_index;
 pub mod error;
+pub mod handoff_state;
 pub mod harvest_state;
 pub mod hook_seen;
 pub mod lance_index;

@@ -86,7 +86,7 @@ Both scopes also:
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Read|Write|Edit",
+        "matcher": "Read|Write|Edit|mcp__plugin_engram_memory__handoff_save|mcp__plugin_engram_memory__handoff_load|mcp__engramdb__handoff_save|mcp__engramdb__handoff_load",
         "hooks": [{ "type": "command", "command": "engramdb hook pre-tool-use --dir ." }]
       }
     ],
@@ -98,7 +98,7 @@ Both scopes also:
     ],
     "PostToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit|Bash",
+        "matcher": "Write|Edit|MultiEdit|Bash|mcp__plugin_engram_memory__handoff_save|mcp__plugin_engram_memory__handoff_load|mcp__engramdb__handoff_save|mcp__engramdb__handoff_load",
         "hooks": [{ "type": "command", "command": "engramdb hook post-tool-use --dir ." }]
       }
     ],
@@ -312,6 +312,31 @@ The MCP server also offers `handoff_list` and `handoff_close`, the
 Handoffs are personal by default and are left out of `query`. The same
 operations are on the command line: see
 [cli-reference.md](./cli-reference.md#handoff--notes-one-session-leaves-for-the-next).
+
+### What the hooks do for handoffs
+
+The hooks steer the agent without writing a handoff for it:
+
+- **Session start** shows a short digest (at most `[handoff] digest_chars`,
+  800 characters) of the open handoffs of the current branch, and asks the
+  agent to load one and check with you before it continues. After `/clear`,
+  the digest is about the handoff the cleared session saved or loaded.
+  After a compaction it also reminds the agent to save a handoff when this
+  session has not saved one.
+- **Your prompt**: a phrase from `[handoff] save_phrases` ("wrap up", "hand
+  off", "handoff", "end of session") adds a reminder to save one. A phrase
+  from `[handoff] load_phrases` ("where were we", "pick up where", "what's
+  next") shows the digest, once per session.
+- **The handoff tools**: the PreToolUse hook adds this session's id to
+  `handoff_save` and `handoff_load`, so a save continues what the session
+  saved or loaded before. The PostToolUse hook records the save or load and
+  counts the session's file edits in `.engramdb/state/handoff/`.
+- **Before a compaction**, the summary is asked to keep Done, Next, Learned
+  and Open.
+- **Session end** writes only small markers: what a `/clear` hands to the
+  next session, or that the session ended without a handoff.
+
+Every one of these fails open, like the other hooks.
 
 ## Troubleshooting
 

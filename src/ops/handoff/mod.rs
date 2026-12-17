@@ -12,6 +12,7 @@
 //! open ([`gc_due`]).
 
 mod close;
+mod digest;
 pub mod git;
 pub mod names;
 mod read;
@@ -19,6 +20,10 @@ mod save;
 pub mod sections;
 
 pub use close::{close, reopen, CloseResult};
+pub use digest::{
+    digest, prompt_mentions, session_handoffs, Digest, DigestScope, LOAD_HINT, MIN_DIGEST_CHARS,
+    SAVE_REMINDER,
+};
 pub use read::{
     list, load, Ancestor, HandoffSummary, Handoffs, ListFilter, LoadQuery, LoadResult,
     LoadedHandoff, Lookup,
