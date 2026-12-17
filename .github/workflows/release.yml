@@ -194,10 +194,12 @@ jobs:
       - name: Cache Homebrew packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/Library/Caches/Homebrew
-            /opt/homebrew/Cellar/protobuf
-          key: brew-protobuf-macos-15
+          # Downloads only. A cached `Cellar/protobuf` made `brew install`
+          # report "already installed" without linking `protoc`, so every
+          # build after the first that saved the cache failed in lance's
+          # build script. The key changed so that cache is never restored.
+          path: ~/Library/Caches/Homebrew
+          key: brew-downloads-macos-15
 
       - name: Install protobuf compiler
         run: brew install protobuf
@@ -248,10 +250,12 @@ jobs:
       - name: Cache Homebrew packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/Library/Caches/Homebrew
-            /opt/homebrew/Cellar/protobuf
-          key: brew-protobuf-macos-15
+          # Downloads only. A cached `Cellar/protobuf` made `brew install`
+          # report "already installed" without linking `protoc`, so every
+          # build after the first that saved the cache failed in lance's
+          # build script. The key changed so that cache is never restored.
+          path: ~/Library/Caches/Homebrew
+          key: brew-downloads-macos-15
 
       - name: Install protobuf compiler
         run: brew install protobuf
@@ -296,7 +300,10 @@ jobs:
 
   build-linux:
     needs: [version-check, test]
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: the binary needs the glibc of the
+    # runner it was built on, and ubuntu-latest's (2.43) is newer than the
+    # Docker image's Debian trixie (2.41) and the glibc 2.39 that docs/users/installation.md promises.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -597,7 +604,10 @@ jobs:
 
   build-train-linux:
     needs: [version-check, test]
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: the binary needs the glibc of the
+    # runner it was built on, and ubuntu-latest's (2.43) is newer than the
+    # Docker image's Debian trixie (2.41) and the glibc 2.39 that docs/users/installation.md promises.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
