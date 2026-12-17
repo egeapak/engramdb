@@ -211,6 +211,12 @@ async fn update_memory_unrecorded(
             .map(|l| l.to.clone())
             .chain(supersedes.iter().cloned())
             .chain(current.superseded_by.iter().cloned())
+            .chain(
+                current
+                    .valid_while
+                    .iter()
+                    .flat_map(|v| v.derived_from.iter().cloned()),
+            )
             .collect();
         super::links::check_privacy(
             store,

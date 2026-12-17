@@ -409,10 +409,50 @@ pub(crate) async fn check_privacy(
                         m.id
                     );
                 }
+                // The edges table is derived (its write failures only warn)
+                // and does not hold `valid_while.derived_from` at all: read
+                // the shared files themselves. A visibility change is rare,
+                // so one read of the shared memories is affordable here.
+                if let Some(m) = shared_file_naming(store, hid).await? {
+                    refuse!(
+                        "refusing to make {hid} personal: shared memory {}'s committed file \
+                         names it (an edge, a supersession or `derived_from`). Remove that \
+                         reference first",
+                        m.id
+                    );
+                }
             }
         }
     }
     Ok(())
+}
+
+/// A shared memory of `store` whose file names `id`: a same-store link,
+/// `supersedes`, `superseded_by` or `valid_while.derived_from`. Read from the
+/// files, not the derived edges table.
+async fn shared_file_naming(store: &MemoryStore, id: &str) -> Result<Option<Memory>> {
+    let shared: Vec<String> = store
+        .list_filterable()
+        .await?
+        .into_iter()
+        .filter(|e| e.visibility == Visibility::Shared && e.id != id)
+        .map(|e| e.id)
+        .collect();
+    let refs: Vec<&str> = shared.iter().map(String::as_str).collect();
+    Ok(store
+        .get_batch(&refs)
+        .await?
+        .into_iter()
+        .map(|(_, m)| m)
+        .find(|m| {
+            m.visibility == Visibility::Shared
+                && (m.links.iter().any(|l| l.to == id && l.store.is_none())
+                    || m.supersedes.iter().any(|s| s == id)
+                    || m.superseded_by.as_deref() == Some(id)
+                    || m.valid_while
+                        .as_ref()
+                        .is_some_and(|v| v.derived_from.iter().any(|d| d == id)))
+        }))
 }
 
 /// Every check [`link`] makes, and what it would write — computed without
@@ -2623,6 +2663,40 @@ mod tests {
             .unwrap();
         let health = edge_health(&store).await.unwrap();
         assert_eq!(health.personal_leaks.len(), 1, "{health:?}");
+    }
+
+    /// OR-9: making a memory personal reads the shared files themselves,
+    /// not only the derived edges table: a consolidated shared fact names
+    /// its sources in `valid_while.derived_from`, which no edge row holds.
+    #[tokio::test]
+    async fn making_a_memory_personal_checks_the_shared_files() {
+        let (_t, store) = store().await;
+        let source = mem(&store, "source", Visibility::Shared).await;
+        let fact = mem(&store, "fact", Visibility::Shared).await;
+        store
+            .update_with(&fact, |m| {
+                m.valid_while = Some(crate::types::Validity {
+                    derived_from: vec![source.clone()],
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let params = crate::ops::UpdateParams {
+            visibility: Some(Visibility::Personal),
+            ..upd()
+        };
+        let err = crate::ops::update_memory(&store, &source, params, None, Surface::Cli)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&fact), "{err}");
+        assert_eq!(
+            store.get(&source).await.unwrap().visibility,
+            Visibility::Shared
+        );
     }
 
     #[tokio::test]
