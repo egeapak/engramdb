@@ -137,8 +137,8 @@ digest_chars = 800             # characters the session-start digest may take
 soft_max_lines = 300           # a longer handoff is warned
 max_lines = 800                # a longer handoff is refused
 nudge = true                   # the Stop hook asks for a handoff once per session…
-nudge_min_edits = 5            # …after this many file edits
-nudge_min_minutes = 30         # …or this many minutes
+nudge_min_edits = 5            # …after this many file edits (0 = not by edits)
+nudge_min_minutes = 30         # …or this many minutes since the session started (0 = not by time)
 auto_draft = true              # draft one from the transcript of a session that ended without one
 save_phrases = ["wrap up", "hand off", "handoff", "end of session"]   # a prompt with one gets a save reminder
 load_phrases = ["where were we", "pick up where", "what's next", "what is next"]  # …gets the digest once per session

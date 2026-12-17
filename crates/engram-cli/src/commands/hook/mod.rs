@@ -185,11 +185,13 @@ pub async fn run_in_process(
 }
 
 /// Whether the Stop hook can have anything to say in `dir`: an initialized
-/// store there, or a linked worktree (its main checkout holds the store).
+/// store there, or a linked worktree whose main checkout has one.
 /// Checked before any registry or config work, because Stop fires at the end
 /// of every turn in every directory Claude Code runs in.
 pub fn stop_may_apply(dir: &Path) -> bool {
-    handoff::store_initialized(dir) || engramdb::storage::detect_worktree_main(dir).is_some()
+    handoff::store_initialized(dir)
+        || engramdb::storage::detect_worktree_main(dir)
+            .is_some_and(|m| handoff::store_initialized(&m))
 }
 
 /// The session id of a hook event, for hook stats.

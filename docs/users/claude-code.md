@@ -269,6 +269,8 @@ Prints plain instructions for the compaction summary: keep what was done, what i
 
 Asks the agent once per session to save a handoff before it stops. It asks only when the session saved no handoff and made at least `[handoff] nudge_min_edits` file edits (default 5; subagent edits do not count) or started at least `[handoff] nudge_min_minutes` ago (default 30). It never asks while Claude Code is already continuing because of a Stop hook. `[handoff] nudge = false` turns it off. It runs in the hook's own process, never in the daemon, and does nothing in a directory with no store.
 
+The minutes count from the session's first start, so a resumed session counts the time in between. Headless runs (`claude -p`, the Agent SDK) fire Stop too, so a long scripted run gets one extra turn; set `nudge = false` for projects driven that way.
+
 ## Declaring tasks: `task_current` / `task_complete`
 
 Memories created with `generality = task` + an `origin_task` are scoped to a piece of work, not the whole project. Hooks hide them by default so one task's scratch findings don't pollute another session. To surface yours, declare what you're working on — via the MCP `task_current` tool, or `engramdb task current <NAME>` on the CLI. When the work is done, `task_complete` (MCP) or `engramdb task complete <NAME>` demotes the task's memories to fast decay so they age out on their own. The SessionStart hook tells the agent when task-scoped memories were hidden, so in practice the agent drives this flow itself.

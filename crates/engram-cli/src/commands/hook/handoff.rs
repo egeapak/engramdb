@@ -331,7 +331,8 @@ pub(super) async fn session_end(event: &HookEvent<'_>, dir: &Path, store: Option
 /// The reason the Stop hook gives when it asks for a save (plan D9). Claude
 /// Code shows it to the agent, which then continues instead of stopping.
 pub(super) const STOP_NUDGE: &str = "Before you stop: save a handoff with handoff_save \
-(title, done, next, learned, open). Skip it if this was a quick question.";
+(content with ## What Was Worked On, then Open Task List, In Progress and Lessons Learned; \
+a title; learned items). Skip it if this was a quick question.";
 
 /// Stop: ask once per session to save a handoff, when the session saved
 /// none and did enough work (plan D9: `[handoff] nudge_min_edits` file edits
@@ -339,9 +340,13 @@ pub(super) const STOP_NUDGE: &str = "Before you stop: save a handoff with handof
 /// already continuing because of a Stop hook (`stop_hook_active`). Runs in
 /// the hook's own process only; reads the project config and one small file.
 ///
-/// Declared gap: the plan also skips the nudge while a background task runs,
+/// Declared gaps: the plan also skips the nudge while a background task runs,
 /// but the Stop input does not say so; the agent can skip the save, as the
-/// reason text tells it.
+/// reason text tells it. The minutes count from the session's first start,
+/// so a session resumed a day later can be asked at the end of its first
+/// turn (once; records older than two days are pruned). Headless runs
+/// (`claude -p`, the SDK) fire Stop too, so a long scripted run in a project
+/// with a store gets one more turn; `[handoff] nudge = false` turns it off.
 pub(super) async fn stop(input: &str, dir: &Path) -> Option<String> {
     if !store_initialized(dir) {
         return None;

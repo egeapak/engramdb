@@ -591,7 +591,8 @@ engramdb hook session-start [--min-criticality <0..1>] # SessionStart, default 0
 engramdb hook user-prompt-submit                      # UserPromptSubmit: prompt-relevant memories
 engramdb hook post-tool-use                           # PostToolUse for Write/Edit/MultiEdit (watch-path warnings) and Bash; also PostToolUseFailure for Bash (the retry prompt)
 engramdb hook session-end                             # SessionEnd: housekeeping + transcript copy, no output
-engramdb hook pre-compact                             # PreCompact: store-your-memories reminder
+engramdb hook pre-compact                             # PreCompact: instructions for the compaction summary
+engramdb hook stop                                    # Stop: asks once per session to save a handoff (never in the daemon)
 ```
 
 Invoked by Claude Code, not manually. See [claude-code.md](./claude-code.md#how-the-hooks-behave) for what each hook does.
