@@ -857,6 +857,88 @@ fn rebootstrap_keeps_unsent_edits_and_never_drops_a_memory() {
     assert_eq!(server.fold().unwrap(), device.fold().unwrap());
 }
 
+/// A device that pulled a hostile op before received ops were checked
+/// holds it in its fold. A re-bootstrap neither recreates nor merges it
+/// back nor pushes it again: it is dropped from the log.
+#[test]
+fn rebootstrap_drops_a_hostile_op_the_log_already_holds() {
+    let tmp = TempDir::new().unwrap();
+    let server = open(&tmp.path().join("server"), 9, small());
+    let device = open(
+        &tmp.path().join("device"),
+        1,
+        OplogOptions {
+            keep_unacked_local: true,
+            ..small()
+        },
+    );
+    let create = |mem: &str| OpBody::Create {
+        mem: mem.into(),
+        fields: json!({"summary": mem}).as_object().unwrap().clone(),
+    };
+    let fine = Op::new(Hlc::new(T0, 0, dev(3)), store(), create("fine"));
+    let hostile = Op::new(Hlc::new(T0, 1, dev(3)), store(), create("../../escaped"));
+    let own_hostile = Op::new(Hlc::new(T0, 2, dev(1)), store(), create("con"));
+    // As an older binary wrote them: past every check.
+    {
+        let _g = device.lock().unwrap();
+        device
+            .write_ops_locked(&[fine.clone(), hostile.clone(), own_hostile.clone()])
+            .unwrap();
+    }
+    assert!(device
+        .fold()
+        .unwrap()
+        .memories
+        .contains_key("../../escaped"));
+    server.append_received(std::slice::from_ref(&fine)).unwrap();
+
+    let outcome = device
+        .rebootstrap_at(T0 + DAY, server.snapshot().unwrap(), 1)
+        .unwrap();
+    assert!(outcome.recreated.is_empty(), "{:?}", outcome.recreated);
+    let live: Vec<&String> = outcome.state.live().map(|(k, _)| k).collect();
+    assert_eq!(live, ["fine"]);
+    assert!(outcome
+        .unacked
+        .iter()
+        .all(|op| op.validate_received().is_ok()));
+    assert!(device
+        .unacked_local()
+        .unwrap()
+        .iter()
+        .all(|op| op.validate_received().is_ok()));
+    assert!(!device
+        .fold()
+        .unwrap()
+        .memories
+        .contains_key("../../escaped"));
+}
+
+/// The devices file keeps at most `MAX_DEVICES`, dropping the one seen
+/// longest ago.
+#[test]
+fn the_devices_file_is_bounded() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("devices.json");
+    for n in 0..=MAX_DEVICES as u64 {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&n.to_be_bytes());
+        record_device(
+            &path,
+            DeviceId(bytes),
+            DeviceRecord {
+                last_seen_ms: 1000 + n,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let all = load_devices(&path).unwrap();
+    assert_eq!(all.len(), MAX_DEVICES);
+    assert!(!all.contains_key(&DeviceId([0; 8]).to_string()));
+}
+
 // ---------------------------------------------------------------------------
 // Convergence: devices, a server, rotation, compaction and re-bootstrap
 // ---------------------------------------------------------------------------
