@@ -90,7 +90,27 @@ impl HookDelegation {
     pub fn no_daemon_listening(&self) -> bool {
         matches!(self, Self::NotSent(why) if why.starts_with(NOT_LISTENING))
     }
+
+    /// Whether the in-process run of a hook the daemon did not take may still
+    /// ask that daemon for its embedding model (UserPromptSubmit's situation
+    /// classifier). Not when no daemon is listening (nothing to ask), and
+    /// not when the daemon refused because a [`super::hooks::HOOK_ENV_KEYS`]
+    /// variable differs: the daemon would then load or download the model
+    /// with an environment (`ENGRAMDB_OFFLINE`, `ENGRAMDB_MODEL_CACHE_DIR`,
+    /// …) this session did not choose.
+    pub fn daemon_may_serve_models(&self) -> bool {
+        match self {
+            Self::NotSent(why) => {
+                !why.starts_with(NOT_LISTENING) && !why.ends_with(ENV_MISMATCH_SUFFIX)
+            }
+            Self::Served { .. } | Self::Lost(_) => false,
+        }
+    }
 }
+
+/// The end of the daemon's refusal message for a hook whose session
+/// environment differs from the daemon's (`server.rs`).
+pub(crate) const ENV_MISMATCH_SUFFIX: &str = "differs from this session's";
 
 /// Start a detached daemon on `socket` without waiting for it (the sync
 /// loop's start at SessionStart, plan §6.10). Best-effort: a failure is

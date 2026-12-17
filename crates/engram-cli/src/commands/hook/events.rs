@@ -845,7 +845,14 @@ pub(super) async fn prompt_situation(
         SituationModel::Cached { provider, .. } => Some(std::sync::Arc::clone(provider)),
         SituationModel::DaemonOrInProcess => {
             let cell = engramdb::daemon::DaemonCell::new();
-            match engramdb::daemon::resolve_daemon_providers(&cell, config, None)
+            // Ask for the embedding model alone, at a pool of one: the full
+            // project config would make the daemon load the reranker, T5
+            // titles and NLI (and the embedding pool at full size) before it
+            // answered, while the prompt waits. The same demand the daemon's
+            // own hook path makes (`ProviderCache::embedding_for_hook`).
+            let mut models = engramdb::ops::embed_model_config(config);
+            models.embeddings.pool_size = Some(1);
+            match engramdb::daemon::resolve_daemon_providers(&cell, &models, None)
                 .await
                 .and_then(|p| p.embedding)
             {

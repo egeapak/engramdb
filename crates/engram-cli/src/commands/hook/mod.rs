@@ -3605,7 +3605,7 @@ mod delegation_tests {
         configure(&sock_dir.path().join("nobody.sock"), true, true);
         let project = tempfile::TempDir::new().unwrap();
         let out = delegate_to_daemon(&HookCall::PreCompact, project.path(), EVENT).await;
-        assert!(matches!(out, Delegated::RunHere));
+        assert!(matches!(out, Delegated::RunHere { .. }));
     }
 
     #[tokio::test]
@@ -3626,7 +3626,7 @@ mod delegation_tests {
 
         let out = delegate_to_daemon(&HookCall::PreCompact, project.path(), EVENT).await;
 
-        assert!(matches!(out, Delegated::RunHere));
+        assert!(matches!(out, Delegated::RunHere { .. }));
         assert!(
             !sent_hook(&ops(&log)),
             "a hook was sent to an older protocol: {:?}",
@@ -3650,7 +3650,7 @@ mod delegation_tests {
 
         let out = delegate_to_daemon(&HookCall::PreCompact, project.path(), EVENT).await;
 
-        assert!(matches!(out, Delegated::RunHere));
+        assert!(matches!(out, Delegated::RunHere { .. }));
         assert!(
             ops(&log).is_empty(),
             "the daemon was contacted: {:?}",
