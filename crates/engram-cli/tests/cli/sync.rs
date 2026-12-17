@@ -553,6 +553,85 @@ fn two_devices_converge_through_the_server_and_a_lost_cursor_rebootstraps() {
 /// A plain folder synced from two machines has two project ids, so two
 /// stores on the server. `projects alias` on one machine makes the server
 /// merge them, and from then on both machines share one memory set.
+/// Plan D11: a handoff save pushes its store at once, and a load on
+/// another device pulls it first, with no `sync` in between.
+#[test]
+fn a_handoff_save_pushes_and_a_load_on_another_device_pulls() {
+    let server = start_server();
+    let a = Machine::new();
+    let b = Machine::new();
+    let repo_a = checkout(&a);
+    let repo_b = checkout(&b);
+    a.json(&repo_a, &["remote", "attach", &server.url]);
+    b.json(&repo_b, &["remote", "attach", &server.url]);
+
+    let saved = a.json(
+        &repo_a,
+        &[
+            "handoff",
+            "save",
+            "--no-predecessor",
+            "--section",
+            "What Was Worked On=the parser, saved on the first laptop",
+        ],
+    );
+    assert_eq!(saved["sync"], serde_json::json!("synced"), "{saved}");
+    let id = saved["id"].as_str().unwrap().to_string();
+
+    let loaded = b.json(&repo_b, &["handoff", "load", &id[..8]]);
+    assert_eq!(loaded["sync"], serde_json::json!("synced"), "{loaded}");
+    assert_eq!(loaded["loaded"]["id"], serde_json::json!(id), "{loaded}");
+    assert!(loaded["loaded"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("saved on the first laptop"));
+
+    // --no-pull skips the pull: no sync line.
+    let again = b.json(&repo_b, &["handoff", "load", &id[..8], "--no-pull"]);
+    assert!(again.get("sync").is_none(), "{again}");
+    // Nothing new on the server: the pull is a hello and nothing else.
+    let same = b.json(&repo_b, &["handoff", "load", &id[..8]]);
+    assert_eq!(same["sync"], serde_json::json!("synced"), "{same}");
+
+    // A machine with no server prints no sync line at all.
+    let c = Machine::new();
+    let repo_c = checkout(&c);
+    let local = c.json(
+        &repo_c,
+        &[
+            "handoff",
+            "save",
+            "--no-predecessor",
+            "--section",
+            "What Was Worked On=local only",
+        ],
+    );
+    assert!(local.get("sync").is_none(), "{local}");
+
+    // With the server gone, a save still succeeds and says it was not sent,
+    // and a load reads the local copy and says so.
+    drop(server);
+    let offline = a.json(
+        &repo_a,
+        &[
+            "handoff",
+            "save",
+            "--no-predecessor",
+            "--section",
+            "What Was Worked On=saved while the server was down",
+        ],
+    );
+    let note = offline["sync"].as_str().unwrap_or_default();
+    assert!(
+        note.starts_with("not synced") || note.starts_with("queued"),
+        "{offline}"
+    );
+    let read = a.json(&repo_a, &["handoff", "load", &id]);
+    let note = read["sync"].as_str().unwrap_or_default();
+    assert!(note.starts_with("not synced"), "{read}");
+    assert_eq!(read["loaded"]["id"], serde_json::json!(id), "{read}");
+}
+
 #[test]
 fn an_alias_joins_one_folder_with_two_ids() {
     let server = start_server();

@@ -201,7 +201,7 @@ engramdb task complete <NAME> [--global]
 
 ```bash
 engramdb handoff save [--file <path>|-e|--section "NAME=TEXT"...] [--title <t>] [--predecessor <name-or-id>...|--no-predecessor] [--learned <text>... [--learned-type <type>]] [--task <t>] [--visibility personal|shared] [--session-id <id>]
-engramdb handoff load [<name-or-id>] [--branch <b>|--all-branches] [--ancestry <N>] [--session-id <id>]
+engramdb handoff load [<name-or-id>] [--branch <b>|--all-branches] [--ancestry <N>] [--session-id <id>] [--no-pull]
 engramdb handoff list [--branch <b>] [--open] [--tree]
 engramdb handoff close <name-or-id> [--reason finished|merged|superseded|abandoned] [--complete-task]
 engramdb handoff reopen <name-or-id>
@@ -212,6 +212,8 @@ A handoff is a memory of type `handoff`: markdown with one `## <section>` headin
 Handoffs form chains. A new handoff names the handoffs it continues (its predecessors), and each of them gets a successor marker. A handoff is **open** until a live handoff continues it or `close` closes it. Without `--predecessor` or `--no-predecessor`, `save` continues this session's last save, else the handoffs this session loaded; that needs a session id (`--session-id`, or `CLAUDE_SESSION_ID` / `MCP_SESSION_ID`). A predecessor must have the same visibility. Each `--learned` text becomes its own memory (tag `from-handoff`, type `hazard` by default), linked from the handoff with a `learned` link.
 
 `load` with no name loads the open handoff of the current branch; when the branch has several it lists them, and when it has none it loads the project's newest open handoff. It prints what changed since the save (age over 24 hours, another branch, commits since the saved HEAD, uncommitted changes, Important Files that are gone) and, with a session id, records the session in the handoff's `loaded_by_sessions`. `--ancestry N` adds the Pending Items and Lessons Learned of up to N predecessors.
+
+When this machine syncs with a server (`remote attach`), `save` pushes the project's store at once (2 seconds at most) and `load` pulls it first (1 second at most, `--no-pull` to skip), so a handoff saved on one device can be loaded on another right away. Each prints a `Sync:` line: `synced`, `queued (…)` when another sync holds the store or the server is slow (the daemon's sync loop finishes it), or `not synced (…)` when the server cannot be reached. A store the server reset is left to a full `engramdb sync`.
 
 `close` keeps the file; `reopen` undoes it. gc deletes a continued or closed handoff `[handoff] keep_closed_days` after it was continued or closed, never one whose successor is still open. Handoffs are left out of `query` and of what the hooks inject unless `--type handoff` names them.
 

@@ -24,6 +24,9 @@ pub enum BodySource {
     Stdin,
 }
 
+/// How long `load` waits for the embeds its pull started.
+const EMBED_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The session id: the flag, else `$CLAUDE_SESSION_ID` / `$MCP_SESSION_ID`.
 fn session_id(flag: Option<String>) -> Option<String> {
     flag.map(|s| s.trim().to_string())
@@ -129,7 +132,14 @@ pub async fn run_handoff(
             let providers =
                 engramdb::daemon::resolve_providers(cell, &model_config, backend, policy).await;
             let engine = engramdb::ops::assemble_engine(store.clone(), config.clone(), providers);
-            let result = handoff::save(&store, Some(&engine), &config, input, Surface::Cli).await?;
+            let mut result =
+                handoff::save(&store, Some(&engine), &config, input, Surface::Cli).await?;
+            // Plan D11: push this store now, so another device sees the
+            // handoff; a busy or slow sync is left to the daemon.
+            result.sync =
+                engramdb::sync::device::push_store_now(&store, engramdb::sync::device::PUSH_LIMIT)
+                    .await
+                    .describe();
             formatter.print_handoff_saved(&result);
         }
         HandoffCommand::Load {
@@ -138,7 +148,33 @@ pub async fn run_handoff(
             all_branches,
             ancestry,
             session_id: sid,
+            no_pull,
         } => {
+            // Plan D11: pull this store first, so a handoff saved on another
+            // device is here. Only with sync on: the pull's apply embeds
+            // what it writes, which needs the embedding model.
+            let pulled = if no_pull {
+                None
+            } else {
+                let make_engine = || async {
+                    let model_config = engramdb::ops::embed_model_config(&config);
+                    let providers =
+                        engramdb::daemon::resolve_providers(cell, &model_config, backend, policy)
+                            .await;
+                    Ok(engramdb::ops::assemble_engine(
+                        store.clone(),
+                        config.clone(),
+                        providers,
+                    ))
+                };
+                engramdb::sync::device::pull_store_now(
+                    &store,
+                    make_engine,
+                    engramdb::sync::device::PULL_LIMIT,
+                )
+                .await
+                .describe()
+            };
             let query = LoadQuery {
                 target,
                 branch,
@@ -148,8 +184,15 @@ pub async fn run_handoff(
                 git_dir: Some(checkout.to_path_buf()),
                 no_git: false,
             };
-            let result = handoff::load(&store, &config, &query, Surface::Cli).await?;
+            let mut result = handoff::load(&store, &config, &query, Surface::Cli).await?;
+            result.sync = pulled;
             formatter.print_handoff_loaded(&result);
+            if result.sync.is_some() {
+                // The pull's applies embed in the background: let them
+                // finish before the process exits, or the pulled memories
+                // keep no vectors.
+                engramdb::retrieval::drain_ingests(EMBED_WAIT).await;
+            }
         }
         HandoffCommand::List { branch, open, tree } => {
             let filter = ListFilter {
@@ -431,6 +474,7 @@ mod tests {
                 all_branches: false,
                 ancestry: 1,
                 session_id: None,
+                no_pull: false,
             },
             HandoffCommand::Close {
                 target: first.clone(),

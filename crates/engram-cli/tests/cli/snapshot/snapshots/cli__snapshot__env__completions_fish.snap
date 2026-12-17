@@ -372,6 +372,7 @@ plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand handoff; and __fish_seen_subcommand_from load" -l dir -d 'Working directory (default: current directory)' -r -F
 complete -c engramdb -n "__fish_engramdb_using_subcommand handoff; and __fish_seen_subcommand_from load" -l embedding-backend -d 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand handoff; and __fish_seen_subcommand_from load" -l all-branches -d 'Consider open handoffs of every branch'
+complete -c engramdb -n "__fish_engramdb_using_subcommand handoff; and __fish_seen_subcommand_from load" -l no-pull -d 'Do not pull this project\'s store from the sync server first'
 complete -c engramdb -n "__fish_engramdb_using_subcommand handoff; and __fish_seen_subcommand_from load" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand handoff; and __fish_seen_subcommand_from load" -s q -l quiet -d 'Suppress non-essential output'
 complete -c engramdb -n "__fish_engramdb_using_subcommand handoff; and __fish_seen_subcommand_from load" -s v -l verbose -d 'Verbose output'

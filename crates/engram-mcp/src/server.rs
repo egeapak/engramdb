@@ -2180,7 +2180,7 @@ impl EngramDbServer {
         };
         save.embed_async = true;
 
-        let result = ops::handoff::save(store, Some(&engine), &config, save, ops::Surface::Mcp)
+        let mut result = ops::handoff::save(store, Some(&engine), &config, save, ops::Surface::Mcp)
             .await
             .map_err(invalid)?;
         if let Some(net) = &self.network {
@@ -2188,6 +2188,13 @@ impl EngramDbServer {
             for id in &result.learned {
                 net.remember_store(id, store).await;
             }
+        } else {
+            // Plan D11: push this store now, so another device sees the
+            // handoff (the network server is the source: nothing to push).
+            result.sync =
+                engramdb::sync::device::push_store_now(store, engramdb::sync::device::PUSH_LIMIT)
+                    .await
+                    .describe();
         }
         let body = serde_json::to_value(&result)
             .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
@@ -2228,9 +2235,29 @@ impl EngramDbServer {
             git_dir: self.handoff_checkout(input.project.as_deref()).await,
             no_git: self.network.is_some(),
         };
-        let result = ops::handoff::load(&store, &config, &query, ops::Surface::Mcp)
+        // Plan D11: pull this store first, so a handoff saved on another
+        // device is here (a device only; the network server is the source).
+        let pulled = if self.network.is_none() {
+            let project = input.project.as_deref();
+            let make_engine = || async move {
+                self.build_engine_with(project, ModelUse::Embed)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("the engine did not build: {e}"))
+            };
+            engramdb::sync::device::pull_store_now(
+                &store,
+                make_engine,
+                engramdb::sync::device::PULL_LIMIT,
+            )
+            .await
+            .describe()
+        } else {
+            None
+        };
+        let mut result = ops::handoff::load(&store, &config, &query, ops::Surface::Mcp)
             .await
             .map_err(|e| handoff_error(ErrorCode::ValidationError, &e))?;
+        result.sync = pulled;
         let body = serde_json::to_value(&result)
             .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
         let r = trusted_payload(body)?;

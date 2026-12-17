@@ -29,7 +29,7 @@ use crate::retrieval::RetrievalEngine;
 use crate::storage::oplog::OpLog;
 use crate::storage::{MemoryStore, OpenMode, RegistryBackend};
 use engram_types::sync::{Op, OpId, StoreKey};
-use engram_types::sync_wire::{Hello, MAX_PUSH_OPS};
+use engram_types::sync_wire::{Hello, HelloReply, MAX_PUSH_OPS};
 use engram_types::GlobalConfig;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -113,6 +113,114 @@ impl CycleReport {
     pub fn failed(&self) -> bool {
         self.stores.iter().any(|s| s.error.is_some())
     }
+}
+
+/// What a one-store push or pull did (plan D11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum QuickSync {
+    /// Sync is off for this store or this machine.
+    Off,
+    /// Done; `ops` moved.
+    Synced { ops: usize },
+    /// Not done now: the next sync (the daemon's loop, or `engramdb sync`)
+    /// does it.
+    Queued { reason: String },
+    /// The server could not be reached, or refused.
+    Offline { reason: String },
+}
+
+impl QuickSync {
+    fn busy() -> Self {
+        Self::Queued {
+            reason: "another sync of this store is running".into(),
+        }
+    }
+
+    /// One line for a person: `synced`, `queued (…)` or `not synced (…)`;
+    /// `None` when sync is off.
+    pub fn describe(&self) -> Option<String> {
+        match self {
+            Self::Off => None,
+            Self::Synced { .. } => Some("synced".into()),
+            Self::Queued { reason } => Some(format!("queued ({reason})")),
+            Self::Offline { reason } => Some(format!("not synced ({reason})")),
+        }
+    }
+}
+
+/// How long a handoff save waits for its push (plan D11).
+pub const PUSH_LIMIT: Duration = Duration::from_secs(2);
+/// How long a handoff load waits for its pull (plan D11).
+pub const PULL_LIMIT: Duration = Duration::from_secs(1);
+
+/// The device sync for a one-store push or pull, when this machine syncs.
+async fn quick_device() -> Option<DeviceSync> {
+    let global = crate::storage::config::load_global_config_or_default().await;
+    if !super::agent::sync_active(&global) {
+        return None;
+    }
+    let client = match RemoteClient::from_config(&global.remote) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("sync: {e:#}");
+            return None;
+        }
+    };
+    let registry: Arc<dyn RegistryBackend> = match crate::storage::FileRegistry::global() {
+        Ok(r) => Arc::new(r),
+        Err(e) => {
+            tracing::warn!("sync: the registry did not open: {e}");
+            return None;
+        }
+    };
+    // Neither a push nor a pull with the caller's engine loads a model.
+    Some(DeviceSync::new(
+        client,
+        global,
+        registry,
+        ProviderCache::new(),
+    ))
+}
+
+fn timed_out(limit: Duration) -> QuickSync {
+    QuickSync::Queued {
+        reason: format!(
+            "the server did not answer within {} s; the next sync sends it",
+            limit.as_secs()
+        ),
+    }
+}
+
+/// Push `store` now, within `limit` ([`DeviceSync::push_store`]). `Off`
+/// when this machine or this store does not sync.
+pub async fn push_store_now(store: &MemoryStore, limit: Duration) -> QuickSync {
+    if store.sync().is_none() {
+        return QuickSync::Off;
+    }
+    let Some(device) = quick_device().await else {
+        return QuickSync::Off;
+    };
+    tokio::time::timeout(limit, device.push_store(store))
+        .await
+        .unwrap_or_else(|_| timed_out(limit))
+}
+
+/// Pull `store` now ([`DeviceSync::pull_store`]): `limit` bounds the
+/// waits on the server, `engine` is built only when there is something to
+/// apply. `Off` when this machine or this store does not sync.
+pub async fn pull_store_now<F, Fut>(store: &MemoryStore, engine: F, limit: Duration) -> QuickSync
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<RetrievalEngine>>,
+{
+    if store.sync().is_none() {
+        return QuickSync::Off;
+    }
+    let Some(device) = quick_device().await else {
+        return QuickSync::Off;
+    };
+    device.pull_store(store, engine, limit).await
 }
 
 /// A device's sync with one server.
@@ -200,6 +308,29 @@ impl DeviceSync {
         if let Some(only) = only {
             keys.retain(|k| only.contains(k));
         }
+        let hello = self.hello(keys.clone()).await?;
+        let mut report = CycleReport {
+            server: self.client.url().to_string(),
+            server_version: hello.server_version.clone(),
+            stores: Vec::new(),
+        };
+        let global_key = keys.contains(&StoreKey::global());
+        for key in keys {
+            let head = hello.heads.get(&key).copied();
+            let epoch = hello.epochs.get(&key).cloned();
+            let mut r = StoreReport::new(key.clone());
+            if let Err(e) = self.sync_store(&key, head, epoch, &mut r).await {
+                r.error = Some(format!("{e:#}"));
+            }
+            report.stores.push(r);
+        }
+        self.after_cycle(&report, global_key).await;
+        Ok(report)
+    }
+
+    /// Say hello for `keys`, and refuse a server that lacks a required
+    /// feature.
+    async fn hello(&self, keys: Vec<StoreKey>) -> anyhow::Result<HelloReply> {
         let device = crate::storage::oplog::load_or_create_device_id(
             &crate::storage::oplog::device_id_path()?,
         )?;
@@ -209,7 +340,7 @@ impl DeviceSync {
                 device: Some(device),
                 label: self.global.sync.device_label.clone(),
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                stores: keys.clone(),
+                stores: keys,
                 features: crate::types::sync_wire::own_features(),
                 extra: Default::default(),
             })
@@ -226,21 +357,11 @@ impl DeviceSync {
                 missing.join(", ")
             );
         }
-        let mut report = CycleReport {
-            server: self.client.url().to_string(),
-            server_version: hello.server_version.clone(),
-            stores: Vec::new(),
-        };
-        let global_key = keys.contains(&StoreKey::global());
-        for key in keys {
-            let head = hello.heads.get(&key).copied();
-            let epoch = hello.epochs.get(&key).cloned();
-            let mut r = StoreReport::new(key.clone());
-            if let Err(e) = self.sync_store(&key, head, epoch, &mut r).await {
-                r.error = Some(format!("{e:#}"));
-            }
-            report.stores.push(r);
-        }
+        Ok(hello)
+    }
+
+    /// The registry step after a cycle's stores.
+    async fn after_cycle(&self, report: &CycleReport, global_key: bool) {
         // Registry facts (§7.6) ride the global store's log. Local facts the
         // fold has no record for are recorded only after the global store
         // was pulled in this cycle, so a device that joins late cannot undo
@@ -260,7 +381,162 @@ impl DeviceSync {
                 tracing::warn!("sync: registry facts not applied ({e})");
             }
         }
-        Ok(report)
+    }
+
+    /// Push one store's unacknowledged ops: no scan, no pull (plan D11, for
+    /// a handoff save). A store whose sync lock is held (the daemon's loop
+    /// or a `sync` is on it) is left to that sync: `Queued`.
+    pub async fn push_store(&self, store: &MemoryStore) -> QuickSync {
+        match self.push_store_inner(store).await {
+            Ok(q) => q,
+            Err(e) => QuickSync::Offline {
+                reason: format!("{e:#}"),
+            },
+        }
+    }
+
+    async fn push_store_inner(&self, store: &MemoryStore) -> anyhow::Result<QuickSync> {
+        let Some(sync) = store.sync().cloned() else {
+            return Ok(QuickSync::Off);
+        };
+        let key = crate::storage::store::sync::store_key(&store.project_id)?;
+        let log = sync.log().clone();
+        let l = log.clone();
+        let Some(_sync_lock) = tokio::task::spawn_blocking(move || l.try_sync_lock()).await??
+        else {
+            return Ok(QuickSync::busy());
+        };
+        self.hello(vec![key.clone()]).await?;
+        let pushed = self.push_unacked(&key, &log).await?;
+        Ok(QuickSync::Synced { ops: pushed })
+    }
+
+    /// Pull one store's new ops and apply them (plan D11, for a handoff
+    /// load): the cheap external-change scan first, as a cycle does, so a
+    /// local edit is in the log before anything is applied; no push.
+    ///
+    /// `limit` bounds only the waits on the server: once a page has arrived
+    /// it is applied and the cursor moved without a deadline, because an
+    /// apply cut short leaves ops folded whose files were never written,
+    /// and applying them again changes nothing. `engine` is built only
+    /// when there is something to pull. A store never pulled before, or one
+    /// the server reset, is left to a full `sync`.
+    pub async fn pull_store<F, Fut>(
+        &self,
+        store: &MemoryStore,
+        engine: F,
+        limit: Duration,
+    ) -> QuickSync
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<RetrievalEngine>>,
+    {
+        match self.pull_store_inner(store, engine, limit).await {
+            Ok(q) => q,
+            Err(e) => QuickSync::Offline {
+                reason: format!("{e:#}"),
+            },
+        }
+    }
+
+    async fn pull_store_inner<F, Fut>(
+        &self,
+        store: &MemoryStore,
+        engine: F,
+        limit: Duration,
+    ) -> anyhow::Result<QuickSync>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<RetrievalEngine>>,
+    {
+        let deadline = tokio::time::Instant::now() + limit;
+        let slow = || QuickSync::Offline {
+            reason: format!(
+                "the server did not answer within {} s; this is the local copy",
+                limit.as_secs()
+            ),
+        };
+        let Some(sync) = store.sync().cloned() else {
+            return Ok(QuickSync::Off);
+        };
+        let key = crate::storage::store::sync::store_key(&store.project_id)?;
+        let log = sync.log().clone();
+        let l = log.clone();
+        let Some(_sync_lock) = tokio::task::spawn_blocking(move || l.try_sync_lock()).await??
+        else {
+            return Ok(QuickSync::busy());
+        };
+        let cursors = log.cursors()?;
+        // A full cycle first scans every file into the log; before one has
+        // finished, applying over local files could lose an unlogged edit.
+        // (A cycle with nothing to pull records only `last_pull_ms`.)
+        if cursors.pulled_seq.is_none() && cursors.last_pull_ms.is_none() {
+            return Ok(QuickSync::Queued {
+                reason: "this store has not had its first sync; run `engramdb sync`".into(),
+            });
+        }
+        let mut after = cursors.pulled_seq.unwrap_or(0);
+        let Ok(hello) = tokio::time::timeout_at(deadline, self.hello(vec![key.clone()])).await
+        else {
+            return Ok(slow());
+        };
+        let hello = hello?;
+        let reset = || QuickSync::Queued {
+            reason: "the server's copy of this store was reset; run `engramdb sync`".into(),
+        };
+        if let (Some(mine), Some(theirs)) = (&cursors.pulled_epoch, hello.epochs.get(&key)) {
+            if mine != theirs {
+                return Ok(reset());
+            }
+        }
+        if hello.heads.get(&key).copied().unwrap_or(0) == after {
+            log.update_cursors(|c| c.last_pull_ms = Some(now_ms()))?;
+            return Ok(QuickSync::Synced { ops: 0 });
+        }
+        let engine = engine().await?;
+        // Local edits become ops before anything is applied over them.
+        crate::ops::sync_apply::scan_external(&engine).await?;
+        let mut pulled = 0;
+        loop {
+            let page =
+                match tokio::time::timeout_at(deadline, self.client.pull(&key, after, PULL_PAGE))
+                    .await
+                {
+                    Err(_) if pulled == 0 => return Ok(slow()),
+                    // Some pages are in: what is here is applied, the rest
+                    // comes with the next sync.
+                    Err(_) => break,
+                    Ok(Ok(page)) => page,
+                    Ok(Err(CallError::SnapshotRequired { .. })) => return Ok(reset()),
+                    Ok(Err(e)) => return Err(e.into()),
+                };
+            let known = log.cursors()?.pulled_epoch;
+            if let (Some(known), Some(got)) = (&known, &page.epoch) {
+                if known != got && after > 0 {
+                    return Ok(reset());
+                }
+            }
+            if page.more && page.ops.is_empty() {
+                anyhow::bail!("the server said more ops follow {after} but sent none");
+            }
+            let ops: Vec<_> = page.ops.into_iter().map(|s| s.op).collect();
+            pulled += ops.len();
+            self.apply_page(&engine, &ops).await?;
+            let next = page.next.max(after);
+            let page_epoch = page.epoch.clone();
+            log.update_cursors(|c| {
+                c.pulled_seq = Some(next);
+                if page_epoch.is_some() {
+                    c.pulled_epoch = page_epoch;
+                }
+                c.last_pull_ms = Some(now_ms());
+            })?;
+            after = next;
+            if !page.more {
+                break;
+            }
+        }
+        Ok(QuickSync::Synced { ops: pulled })
     }
 
     async fn sync_store(
@@ -357,20 +633,7 @@ impl DeviceSync {
             // ops with this device's id on the server that this log lacks.
             let ops: Vec<_> = page.ops.into_iter().map(|s| s.op).collect();
             r.pulled += ops.len();
-            if !ops.is_empty() {
-                let (outcome, _embeds) =
-                    crate::ops::sync_apply::apply_remote(&engine, &ops).await?;
-                r.changed += outcome.written.len() + outcome.deleted.len();
-                if self
-                    .global
-                    .sync
-                    .transcripts_fetch_for(crate::storage::config::security_profile())
-                    == engram_types::settings::TranscriptsFetch::Eager
-                    && self.global.sync.transcripts
-                {
-                    super::blobs::fetch_announced(&self.client, &store, &ops).await;
-                }
-            }
+            r.changed += self.apply_page(&engine, &ops).await?;
             let next = page.next.max(after);
             let page_epoch = page.epoch.clone();
             log.update_cursors(|c| {
@@ -387,6 +650,25 @@ impl DeviceSync {
         }
         compact_when_due(key, &log).await;
         Ok(())
+    }
+
+    /// Apply one pulled page and, with eager transcript fetching, fetch the
+    /// copies it announces; the number of memories written or removed.
+    async fn apply_page(&self, engine: &RetrievalEngine, ops: &[Op]) -> anyhow::Result<usize> {
+        if ops.is_empty() {
+            return Ok(0);
+        }
+        let (outcome, _embeds) = crate::ops::sync_apply::apply_remote(engine, ops).await?;
+        if self
+            .global
+            .sync
+            .transcripts_fetch_for(crate::storage::config::security_profile())
+            == engram_types::settings::TranscriptsFetch::Eager
+            && self.global.sync.transcripts
+        {
+            super::blobs::fetch_announced(&self.client, engine.store(), ops).await;
+        }
+        Ok(outcome.written.len() + outcome.deleted.len())
     }
 
     /// Push every unacknowledged local op of the store; the count pushed.
