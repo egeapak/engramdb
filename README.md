@@ -201,21 +201,17 @@ When running as an MCP server (`engramdb serve`), the following tools are availa
 
 EngramDB reads configuration from `.engramdb/config.toml`:
 
-Each section is optional, but a section you *do* write must be complete: once a
-section header appears, every field in it that has no built-in default is
-required. In particular, an `[embeddings]` table must set `provider`,
-`dimensions`, and `max_tokens` (no defaults — this keeps a partial embeddings
-config from silently mismatching the index), a `[thresholds]` table must set
-`gc` and `compress`, and a `[search]` table must set `threshold`. The example below parses as-is;
-see [`docs/users/configuration.md`](docs/users/configuration.md) for the
-complete, copy-pasteable schema with every field and its default.
+Every section and every field is optional: a missing one takes its default.
+Write only what you change. Leave `[embeddings].dimensions` out: it then follows
+the provider, while a written value is kept even after you switch to a provider
+of another width. See [`docs/users/configuration.md`](docs/users/configuration.md)
+for the complete, copy-pasteable schema with every field and its default.
 
 ```toml
 [embeddings]
-backend = "auto"   # "auto" (default), "burn", or "ollama"
-provider = "onnx"  # required when [embeddings] is present ("onnx" = the default local model)
-dimensions = 384   # required; must match the provider
-max_tokens = 256   # required
+backend = "auto"         # "auto" (default), "burn", or "ollama"
+provider = "all-minilm"  # the default local model
+max_tokens = 256
 
 ```
 
@@ -236,7 +232,7 @@ idle_timeout_secs = 900   # Daemon reaps this long after the last session discon
 ### Embedding backends
 
 - **auto** (default) — the local model first, falls back to Ollama
-- **burn** — local inference on EngramDB's own engine with all-MiniLM-L12-v2 (uint8). `onnx`, the name before 0.11, still works.
+- **burn** — local inference on EngramDB's own engine with all-MiniLM-L12-v2 (uint8). `onnx`, the backend's name in 0.9 and earlier, still works.
 - **ollama** — uses a local Ollama instance for embeddings (requires `ollama` running)
 
 Models are cached in the system cache directory (`~/Library/Caches/engramdb/models` on macOS).
