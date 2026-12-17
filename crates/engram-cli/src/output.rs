@@ -77,35 +77,51 @@ impl Sink {
 }
 
 /// Write to stdout the way `print!` does (same buffered, locked handle), but
-/// without its panic on a failed write.
+/// without its panic on a failed write ([`stdout_failed`]).
 ///
-/// Rust ignores `SIGPIPE`, so a write to a closed pipe (`engramdb list |
-/// head -1`) returns `EPIPE`, and `print!` panics on it; with the release
-/// profile's `panic = "abort"` that was a `SIGABRT` and a core dump. The
-/// reader is gone, so nothing more can be shown: exit at once with the
-/// shell's code for a `SIGPIPE` death (128 + 13), quietly, the way a C
-/// program dies on the signal. Any other write error is ignored, as there is
-/// nowhere to report it.
+/// Stdout is line-buffered, so a failed line write surfaces here. A trailing
+/// `outraw!` with no newline is flushed by std at exit, where an error is not
+/// reported (declared; every renderer ends its output with a newline).
 fn write_stdout(args: std::fmt::Arguments<'_>) {
     use std::io::Write as _;
     if let Err(e) = io::stdout().lock().write_fmt(args) {
-        if e.kind() == io::ErrorKind::BrokenPipe {
-            std::process::exit(EXIT_BROKEN_PIPE);
-        }
+        stdout_failed(&e);
     }
 }
 
-/// Raw bytes to stdout, with [`write_stdout`]'s handling of a closed pipe
-/// (shell completions, which clap renders into a buffer first).
+/// Raw bytes to stdout, with [`write_stdout`]'s error handling (shell
+/// completions, which clap renders into a buffer first).
 pub(crate) fn write_stdout_bytes(bytes: &[u8]) {
     use std::io::Write as _;
     let mut out = io::stdout().lock();
     if let Err(e) = out.write_all(bytes).and_then(|()| out.flush()) {
-        if e.kind() == io::ErrorKind::BrokenPipe {
-            std::process::exit(EXIT_BROKEN_PIPE);
-        }
+        stdout_failed(&e);
     }
 }
+
+/// A write to stdout failed: end the process, never carry on as if the
+/// output had been written.
+///
+/// - **`EPIPE`** (`engramdb list | head -1`): Rust ignores `SIGPIPE`, so the
+///   write returns an error, and `print!` panicked on it; with the release
+///   profile's `panic = "abort"` that was a `SIGABRT` and a core dump. The
+///   reader is gone and nothing more can be shown: exit quietly with the
+///   shell's code for a `SIGPIPE` death (128 + 13), the way a C program dies
+///   on the signal.
+/// - **Anything else** (`ENOSPC`, `EIO`: `list --format json > out.json` on
+///   a full disk): the output is truncated, so say so on stderr and exit 1.
+///   Exiting 0 would let a script keep a truncated file.
+fn stdout_failed(e: &io::Error) -> ! {
+    if e.kind() == io::ErrorKind::BrokenPipe {
+        std::process::exit(EXIT_BROKEN_PIPE);
+    }
+    write_stderr(format_args!("engramdb: error writing to stdout: {e}\n"));
+    std::process::exit(EXIT_STDOUT_ERROR);
+}
+
+/// The exit code when stdout could not be written for any reason but a
+/// closed pipe.
+pub(crate) const EXIT_STDOUT_ERROR: i32 = 1;
 
 /// [`write_stdout`] for stderr: every error is ignored (a closed stderr has
 /// nowhere to be reported, and must not end the command's work).

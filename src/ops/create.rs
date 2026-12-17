@@ -1364,8 +1364,15 @@ mod epistemic_create_tests {
     /// DM-1: the synchronous (CLI) create path must write the NLI challenges
     /// before it returns. A one-shot CLI drops its runtime right after, so a
     /// spawned challenge task was cancelled and the challenge never written.
-    /// The runtime here is dropped the moment `create_memory` returns, the
-    /// way `#[tokio::main]` drops it at process exit.
+    /// The runtime here is dropped the moment create returns, the way
+    /// `#[tokio::main]` drops it at process exit.
+    ///
+    /// Deterministic: the second create is the last thing the runtime runs,
+    /// and with link proposals and usage recording out of the way nothing
+    /// after the challenge step awaits, so a current-thread runtime never
+    /// polls a spawned challenge task before it is dropped. (With proposals
+    /// on, the old spawned task often finished during their awaits and the
+    /// test passed on the broken code.)
     #[test]
     fn sync_create_writes_nli_challenges_before_returning() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1379,19 +1386,21 @@ mod epistemic_create_tests {
                 .unwrap();
             let mut config = crate::types::EngramConfig::default();
             config.nli.enabled = true;
+            config.links.propose_contradictions = false;
+            config.links.propose_similar = false;
             let engine = RetrievalEngine::new(store.clone(), config)
                 .with_embedding_provider(std::sync::Arc::new(SameVector))
                 .with_nli_provider(std::sync::Arc::new(AlwaysContradicts));
             let mut first = params(MemoryType::Decision);
             first.content = "We use MySQL".into();
             first.summary = "We use MySQL".into();
-            let old = create_memory(&store, first, Some(&engine), crate::ops::Surface::Cli)
+            let old = create_memory_unrecorded(&store, first, Some(&engine))
                 .await
                 .unwrap();
             let mut second = params(MemoryType::Decision);
             second.content = "We use Postgres".into();
             second.summary = "We use Postgres".into();
-            let new = create_memory(&store, second, Some(&engine), crate::ops::Surface::Cli)
+            let new = create_memory_unrecorded(&store, second, Some(&engine))
                 .await
                 .unwrap();
             (old.id, new.id)
