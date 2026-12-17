@@ -162,7 +162,10 @@ Per-process model load. Use the daemon (the global `[daemon].enabled = true`, th
 `.engramdb/manifest.toml` holds only the project's name, description, creation time and parent link (a merge conflict in it is safe to resolve by hand). Or delete it and re-init. Memory files themselves are the source of truth.
 
 **Lost / corrupted index state.**
-`index_state.toml`, beside the store's `lancedb/` in the data directory, records this machine's index: schema version, embedding fingerprint, counts. If it is deleted or unreadable, the next command rebuilds the index from the memory files (seconds, no re-embed) and writes it again; `doctor` may then report the embedding model as untracked until the next `engramdb reindex`.
+`index_state.toml`, beside the store's `lancedb/` in the data directory, records this machine's index: schema version, embedding fingerprint, counts. If it is deleted or unreadable, the next command rebuilds the index from the memory files (seconds, no re-embed) and writes it again; `doctor` may then report the embedding model as untracked until you run `engramdb reindex --embeddings-only`.
+
+**"No recorded embedding model" after upgrading to 0.10.**
+0.10 keeps the embedding fingerprint on each machine instead of in the committed `manifest.toml`, and copies it from the manifest the first time it opens a store. If a teammate on 0.10 committed the new manifest before you upgraded (you pulled it while still on 0.9), there is nothing left to copy: the store holds vectors, but nothing records which model made them. EngramDB does not guess. The store stays untracked (a new memory's embed does not stamp it), and the open warning and `doctor` ask you to run `engramdb reindex --embeddings-only`, which embeds every memory with the current model and records it. Until then search works, but older vectors may come from another model.
 
 **Lost / corrupted LanceDB index.**
 Run `engramdb reindex`. It rebuilds the index rows from the memory files and embeds every memory again, because the vectors were stored in the same place. `--index-only` rebuilds the rows without embedding: use it only when the vectors are intact.

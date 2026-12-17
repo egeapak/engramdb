@@ -60,7 +60,6 @@ impl MemoryStore {
 
         // Create global LanceDB directory
         let lance_path = paths::lancedb_dir(&project_id)?;
-        let table_existed = memories_table_exists(&lance_path);
         paths::ensure_private_parent(&lance_path)?;
         async_fs::create_dir_all(&lance_path).await?;
 
@@ -116,7 +115,7 @@ impl MemoryStore {
         // reindex, which re-acquires the per-project write lock (a second
         // acquire in this process would deadlock).
         drop(_lock);
-        store.migrate_schema_if_needed(table_existed).await?;
+        store.migrate_schema_if_needed().await?;
         Ok(store)
     }
 
@@ -353,7 +352,6 @@ impl MemoryStore {
         what: &'static str,
         lock: Option<write_lock::WriteLockGuard>,
     ) -> Result<Self> {
-        let table_existed = memories_table_exists(lance_path);
         paths::ensure_private_parent(lance_path)?;
         async_fs::create_dir_all(lance_path).await?;
         let lance_index = LanceIndex::new(lance_path, config.embeddings.dimensions)
@@ -367,7 +365,7 @@ impl MemoryStore {
             sync,
         };
         drop(lock);
-        store.migrate_schema_if_needed(table_existed).await?;
+        store.migrate_schema_if_needed().await?;
         Ok(store)
     }
 
@@ -563,47 +561,48 @@ impl MemoryStore {
     /// from this machine's index state without changing anything — what
     /// [`Self::migrate_schema_if_needed`] would act on, for a caller that must
     /// only report it ([`Self::open_read_only`]).
+    ///
+    /// With no index state (none written yet, a stripped committed manifest
+    /// and no state file) the version is unknown and the store is reported
+    /// behind only when its open handle saw the memories table lack a column
+    /// this binary writes, which reads nothing more.
     pub async fn schema_state(&self) -> SchemaState {
-        match self.index_state_path() {
-            Ok(path) => Self::schema_state_at(&self.project_dir, &path).await,
-            Err(_) => schema_state_of(None),
+        let state = match self.index_state_path() {
+            Ok(path) => crate::index_state::read(&path, &self.project_dir).await,
+            Err(_) => None,
+        };
+        match state {
+            Some(state) => schema_state_of(Some(state)),
+            None => SchemaState {
+                needs_migration: self.lance_index.memories_schema_was_behind(),
+                ..SchemaState::unknown()
+            },
         }
     }
 
     /// [`Self::schema_state`] for the store rooted at `project_dir` whose
     /// index state file is `index_state_path`, without opening it: a
     /// listing of every store on the machine reads this per row and must not
-    /// connect to each LanceDB to do so. Creates nothing.
+    /// connect to each LanceDB to do so. Creates nothing. With no index
+    /// state it is [`SchemaState::unknown`]: nothing says the store is behind.
     pub async fn schema_state_at(project_dir: &Path, index_state_path: &Path) -> SchemaState {
         schema_state_of(crate::index_state::read(index_state_path, project_dir).await)
     }
 }
 
 fn schema_state_of(state: Option<crate::index_state::IndexState>) -> SchemaState {
-    let stored = state.as_ref().map(|s| s.schema_version.clone());
-    let schema_stale = stored
-        .as_deref()
-        .is_none_or(|v| !manifest::schema_version_is_current(v));
-    let normalizer_stale =
-        manifest::normalizer_is_stale(state.as_ref().and_then(|s| s.normalizer.as_deref()));
-    let ahead = stored
-        .as_deref()
-        .is_some_and(manifest::schema_version_is_ahead);
+    let Some(state) = state else {
+        return SchemaState::unknown();
+    };
+    let stored = state.schema_version;
+    let schema_stale = !manifest::schema_version_is_current(&stored);
+    let normalizer_stale = manifest::normalizer_is_stale(state.normalizer.as_deref());
+    let ahead = manifest::schema_version_is_ahead(&stored);
     SchemaState {
-        stored,
+        stored: Some(stored),
         current: manifest::CURRENT_SCHEMA_VERSION,
         needs_migration: !ahead && (schema_stale || normalizer_stale),
     }
-}
-
-/// Whether this machine's memories table exists under `lance_path`, read
-/// before a writable open creates it: a table the open creates is born at
-/// the current schema, so its index state is a new one, never the one a
-/// committed manifest describes ([`crate::index_state::seed`]).
-fn memories_table_exists(lance_path: &Path) -> bool {
-    lance_path
-        .join(format!("{}.lance", super::lance_index::MEMORIES_TABLE))
-        .exists()
 }
 
 /// The global settings the op-log attach reads, cached per process and

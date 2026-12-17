@@ -121,6 +121,19 @@ pub struct SchemaState {
     pub needs_migration: bool,
 }
 
+impl SchemaState {
+    /// Nothing records this machine's schema version (no index state, and
+    /// no old fields in the committed manifest): unknown, and not reported
+    /// as behind. A writable open seeds the state and decides then.
+    pub fn unknown() -> Self {
+        Self {
+            stored: None,
+            current: manifest::CURRENT_SCHEMA_VERSION,
+            needs_migration: false,
+        }
+    }
+}
+
 /// Main storage interface for EngramDB operations.
 ///
 /// Manages memory files, a unified LanceDB index, its index state, and coordinates

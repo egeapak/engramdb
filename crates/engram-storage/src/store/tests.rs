@@ -6116,6 +6116,66 @@ async fn a_read_only_open_creates_no_index_state() {
     assert_eq!(before, machine_snapshot(tmp.path()));
 }
 
+/// ST-2 review: a store with a table but no index state, under a stripped
+/// committed manifest, has an unknown schema version, and a read-only
+/// viewer does not report it as behind (nothing says it is).
+#[tokio::test]
+async fn no_index_state_under_a_stripped_manifest_reads_as_unknown() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    {
+        let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+        store
+            .create(&create_test_memory("ro-st2-unknown", Visibility::Shared))
+            .await
+            .unwrap();
+    }
+    let state_path = index_state_of(tmp.path());
+    async_fs::remove_file(&state_path).await.unwrap();
+    let manifest = manifest::load_manifest(&tmp.path().join(".engramdb/manifest.toml"))
+        .await
+        .unwrap();
+    assert!(!manifest.has_legacy_index_fields());
+
+    let store = MemoryStore::open_read_only(tmp.path()).await.unwrap();
+    let schema = store.schema_state().await;
+    assert_eq!(schema.stored, None);
+    assert!(!schema.needs_migration);
+    let listed = MemoryStore::schema_state_at(tmp.path(), &state_path).await;
+    assert_eq!(listed, crate::store::SchemaState::unknown());
+    drop(store);
+    assert!(!state_path.exists());
+}
+
+/// ST-2 review: whether the committed fields describe this machine's table
+/// is decided by its row count, which cannot race. A table another open
+/// created a moment ago (empty, no state file yet) is seeded as new, never
+/// from the teammate's committed fingerprint.
+#[tokio::test]
+async fn an_empty_table_without_state_is_seeded_as_new() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    drop(MemoryStore::init(tmp.path(), &reg).await.unwrap());
+    let state_path = index_state_of(tmp.path());
+    async_fs::remove_file(&state_path).await.unwrap();
+    // What a teammate's 0.9 binary committed, over this machine's empty table.
+    write_old_manifest(
+        tmp.path(),
+        Some(manifest::CURRENT_SCHEMA_VERSION),
+        Some(engram_types::NORMALIZER_STAMP),
+        Some(&fingerprint("teammate-model")),
+        7,
+    )
+    .await;
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    let state = load_state(&state_path).await.unwrap();
+    assert_eq!(state.embedding, None);
+    assert_eq!(state.stats.memory_count, 0);
+    assert_eq!(state.schema_version, manifest::CURRENT_SCHEMA_VERSION);
+    assert_eq!(store.embedding_fingerprint().await.unwrap(), None);
+}
+
 /// ST-3: a store a newer binary migrated (schema stamp ahead, another
 /// normalizer) is neither rebuilt nor stamped back down by this binary.
 #[tokio::test]

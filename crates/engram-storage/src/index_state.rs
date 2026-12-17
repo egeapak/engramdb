@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// What this machine's index of a store was built with.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexState {
     /// Schema version of the memories table (see
     /// [`manifest::CURRENT_SCHEMA_VERSION`]). A missing key reads as the
@@ -60,6 +60,10 @@ pub struct IndexState {
     /// write.
     #[serde(default)]
     pub stats: ManifestStats,
+    /// Keys this binary does not know (a newer binary's), kept verbatim so
+    /// a load-modify-save here does not erase them.
+    #[serde(flatten)]
+    pub extra: toml::Table,
 }
 
 impl IndexState {
@@ -71,6 +75,7 @@ impl IndexState {
             normalizer: Some(engram_types::NORMALIZER_STAMP.to_string()),
             embedding: None,
             stats: ManifestStats::default(),
+            extra: toml::Table::new(),
         }
     }
 
@@ -84,6 +89,7 @@ impl IndexState {
             normalizer: None,
             embedding: None,
             stats: ManifestStats::default(),
+            extra: toml::Table::new(),
         }
     }
 
@@ -101,6 +107,7 @@ impl IndexState {
             normalizer: m.legacy_normalizer.clone(),
             embedding: m.legacy_embedding.clone(),
             stats: m.legacy_stats.clone().unwrap_or_default(),
+            extra: toml::Table::new(),
         })
     }
 }
@@ -209,7 +216,7 @@ pub enum Seeded {
     Present,
     /// Seeded from the committed manifest's old fields.
     FromManifest,
-    /// Seeded as a new table's state (the open created the table).
+    /// Seeded as a new table's state (an empty memories table).
     New,
     /// Seeded as unknown (an existing table nothing describes).
     Unknown,
@@ -218,25 +225,36 @@ pub enum Seeded {
 /// On a writable open: make sure the store's state file exists, and return
 /// the state with what was done.
 ///
-/// `table_existed` is whether this machine's memories table existed before
-/// the open (the open creates it otherwise). A missing file is seeded from
-/// the committed manifest's old fields when the table existed (an upgrade:
-/// the values describe this machine's table as well as the committed file
-/// ever could, so no reindex), as a new table's state when it did not (the
-/// committed values describe another machine's index), and as unknown when
-/// the manifest has none or cannot be read (the next step rebuilds the
-/// table). The file is
-/// created exclusively, so concurrent opens seed it once. An unreadable file
-/// is replaced under the store's write lock.
+/// `table_has_rows` answers whether this machine's memories table holds any
+/// row; it is asked only when there is no state file. A missing file is
+/// seeded from the committed manifest's old fields when the table has rows
+/// (an upgrade: the values describe this machine's table as well as the
+/// committed file ever could, so no reindex), as a new table's state when it
+/// has none (a fresh clone or a restore: the committed values describe
+/// another machine's index, and an empty table has no vectors to describe),
+/// and as unknown when the manifest has none or cannot be read (the next
+/// step rebuilds the table; the fingerprint stays unknown, and the first
+/// embed does not stamp a store whose chunks table already holds vectors).
+///
+/// The row count, not "the table existed before this open", is what
+/// decides, because it cannot race: an open that finds a table another
+/// process created a moment ago finds it empty (that process seeds its
+/// state before it writes a row), so both seed it as new. The file is
+/// created exclusively, so concurrent opens seed it once. An unreadable
+/// file is replaced under the store's write lock.
 ///
 /// When it seeded, the committed manifest's old fields are then removed
 /// (best effort, warned): this binary no longer reads them there.
-pub async fn seed(
+pub async fn seed<F, Fut>(
     path: &Path,
     project_dir: &Path,
     store_id: &str,
-    table_existed: bool,
-) -> Result<(IndexState, Seeded)> {
+    table_has_rows: F,
+) -> Result<(IndexState, Seeded)>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let unreadable = match load(path).await {
         Ok(Some(state)) => return Ok((state, Seeded::Present)),
         Ok(None) => false,
@@ -250,7 +268,8 @@ pub async fn seed(
     };
     let committed = committed_manifest(project_dir).await;
     let legacy = committed.as_ref().and_then(IndexState::from_legacy);
-    let (state, how) = match (table_existed, committed.is_some(), legacy) {
+    let has_rows = table_has_rows().await;
+    let (state, how) = match (has_rows, committed.is_some(), legacy) {
         (true, _, Some(legacy)) => (legacy, Seeded::FromManifest),
         (false, true, _) => (IndexState::born_current(), Seeded::New),
         // No readable manifest (a directory `init` never finished, a
@@ -282,4 +301,40 @@ pub async fn seed(
         }
     }
     Ok((state, how))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A newer binary's keys survive this binary's load → modify → save, so
+    /// a stats refresh here never erases what a later version recorded.
+    #[tokio::test]
+    async fn unknown_keys_survive_a_load_modify_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::paths::INDEX_STATE_FILE);
+        let mut state = IndexState::born_current();
+        state.stats.memory_count = 3;
+        // What a newer binary writes: this binary's keys plus its own.
+        let mut table: toml::Table = toml::from_str(&serialize(&state).unwrap()).unwrap();
+        table.insert("future_stamp".into(), "v7".into());
+        let section: toml::Table = toml::from_str("weight = 2\nnames = [\"a\", \"b\"]").unwrap();
+        table.insert("future_section".into(), toml::Value::Table(section));
+        let text = toml::to_string(&table).unwrap();
+        crate::state_file::write_state_file(&path, &text).unwrap();
+
+        let mut loaded = load(&path).await.unwrap().unwrap();
+        assert_eq!(loaded.stats.memory_count, 3);
+        assert_eq!(loaded.extra["future_stamp"].as_str(), Some("v7"));
+        loaded.stats.memory_count = 4;
+        save(&path, &loaded).await.unwrap();
+
+        let again = load(&path).await.unwrap().unwrap();
+        assert_eq!(again.stats.memory_count, 4);
+        assert_eq!(again.extra["future_stamp"].as_str(), Some("v7"));
+        let section = again.extra["future_section"].as_table().unwrap();
+        assert_eq!(section["weight"].as_integer(), Some(2));
+        assert_eq!(section["names"].as_array().unwrap().len(), 2);
+        assert_eq!(again, loaded);
+    }
 }
