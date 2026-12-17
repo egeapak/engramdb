@@ -57,12 +57,17 @@ name = "engramdb"
 path = "src/lib.rs"
 
 [features]
-default = ["ollama", "burn"]
+default = ["ollama", "burn", "custom-models"]
 ollama = ["engram-models/ollama"]
 # The local models (embeddings, NLI, reranker, T5 titles) on the
 # `engram-burn` engine: Rust kernels, nothing to install. With it off,
 # embeddings use Ollama and NLI, reranking and T5 titling compile out.
 burn = ["engram-models/burn"]
+# Models trained and activated with `engramdb train` (`engram-train`): reads
+# `<data dir>/models/custom/manifest.toml` and runs the active embedding,
+# reranker and NLI models on the pure-Rust `engram-infer` engine in place of
+# the built-in ones. Off, an activated model is ignored.
+custom-models = ["burn", "engram-models/engw"]
 # Re-exports `engram-storage`'s `test_support` (global-store serialization lock)
 # so downstream crates (engram-mcp, engram-cli) can use it in their test builds.
 test-support = ["engram-storage/test-support"]

@@ -34,6 +34,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::custom_models::{self, Role};
 use super::{
     build_embedding_pool, build_nli, build_reranker, build_t5_pool, resolve_backend,
     t5_pool_request, EngineProviders,
@@ -57,16 +58,25 @@ const FAILED_LOAD_RETRY_AFTER: Duration = Duration::from_secs(30);
 pub(crate) enum ModelKey {
     /// The embedding model. `backend` is the *resolved* backend, so an
     /// override and the config default never collide.
+    ///
+    /// `custom` (on this variant and the next two) is the id of the model
+    /// activated with `engramdb train` that replaces the configured one
+    /// ([`custom_models`]), `None` for the built-in model: a re-activation or
+    /// a rollback is another key, so the next request loads the model now
+    /// active and the old one idles out.
     Embedding {
         backend: EmbeddingBackend,
         provider: String,
         dimensions: usize,
+        custom: Option<String>,
     },
     Nli {
         model: String,
+        custom: Option<String>,
     },
     Rerank {
         model: String,
+        custom: Option<String>,
     },
     /// The T5 title model. There is one T5 model, so nothing else to key on.
     Title,
@@ -139,6 +149,7 @@ pub(crate) fn model_demands(
             backend,
             provider: provider.clone(),
             dimensions: *dimensions,
+            custom: custom_models::embedding(provider, backend, *dimensions).map(|(id, _)| id),
         },
         embedding_pool_size.max(1),
     )];
@@ -150,6 +161,7 @@ pub(crate) fn model_demands(
         demands.push((
             ModelKey::Nli {
                 model: model.to_string(),
+                custom: custom_models::active_id(Role::Nli),
             },
             1,
         ));
@@ -158,6 +170,7 @@ pub(crate) fn model_demands(
         demands.push((
             ModelKey::Rerank {
                 model: rerank_model.clone(),
+                custom: custom_models::active_id(Role::Rerank),
             },
             1,
         ));
@@ -262,11 +275,20 @@ impl ModelLoader for OnnxLoader {
                 backend,
                 provider,
                 dimensions,
-            } => build_embedding_pool(provider, *backend, *dimensions, pool_size)
-                .map(|(p, n)| (ModelHandle::Embedding(p), n)),
-            ModelKey::Nli { model } => build_nli(model).map(|p| (ModelHandle::Nli(p), 1)),
-            ModelKey::Rerank { model } => {
-                build_reranker(model).map(|p| (ModelHandle::Rerank(p), 1))
+                custom,
+            } => build_embedding_pool(
+                provider,
+                *backend,
+                *dimensions,
+                pool_size,
+                custom.as_deref(),
+            )
+            .map(|(p, n)| (ModelHandle::Embedding(p), n)),
+            ModelKey::Nli { model, custom } => {
+                build_nli(model, custom.as_deref()).map(|p| (ModelHandle::Nli(p), 1))
+            }
+            ModelKey::Rerank { model, custom } => {
+                build_reranker(model, custom.as_deref()).map(|p| (ModelHandle::Rerank(p), 1))
             }
             ModelKey::Title => build_t5_pool(pool_size).map(|(p, n)| (ModelHandle::Title(p), n)),
         }
@@ -404,9 +426,11 @@ impl ProviderCache {
                 let (handle, size) = st.loaded.as_ref()?;
                 Some(match (handle, &slot.key) {
                     (ModelHandle::Embedding(p), _) => format!("embed={} x{size}", p.model_id()),
-                    (ModelHandle::Nli(_), ModelKey::Nli { model }) => format!("nli={model}"),
-                    (ModelHandle::Rerank(_), ModelKey::Rerank { model }) => {
-                        format!("rerank={model}")
+                    (ModelHandle::Nli(_), ModelKey::Nli { model, custom }) => {
+                        format!("nli={}", custom.as_deref().unwrap_or(model))
+                    }
+                    (ModelHandle::Rerank(_), ModelKey::Rerank { model, custom }) => {
+                        format!("rerank={}", custom.as_deref().unwrap_or(model))
                     }
                     (ModelHandle::Title(_), _) => format!("title=t5 x{size}"),
                     (ModelHandle::Nli(_), _) => "nli=loaded".to_string(),
@@ -1140,7 +1164,9 @@ mod tests {
         cache.get(&config, None).await;
         assert_eq!(
             loader
-                .loads_of(|k| matches!(k, ModelKey::Nli { model } if model == "someone/custom-nli"))
+                .loads_of(
+                    |k| matches!(k, ModelKey::Nli { model, .. } if model == "someone/custom-nli")
+                )
                 .len(),
             1
         );

@@ -1196,13 +1196,13 @@ whole subsection is omitted for a project that has never harvested.
 
 ```bash
 engramdb train <subcommand> [args...]
-engramdb train prepare [--all-projects] [--output <dir>]
-engramdb train embed --base <model.engw> --data <train.jsonl> [--rank <N>] [--config <train.toml>]
-engramdb train rerank --base <model.engw> --data <rerank.jsonl> [--rank <N>] [--config <train.toml>]
-engramdb train nli --base <model.engw> --data <nli.jsonl> [--rank <N>] [--config <train.toml>]
-engramdb train status
-engramdb train activate <embed|rerank|nli> <run-dir>
-engramdb train rollback <embed|rerank|nli>
+engramdb train prepare (--all-projects | --project <dir>… | --source <export>) --out <dir>
+engramdb train embed --base <model.engw> --tokenizer <tokenizer.json> --train <train.jsonl> --out <out> [--val <val.jsonl>] [--activate [--force-activate]]
+engramdb train rerank --base <model.engw> --tokenizer <tokenizer.json> --train <train.jsonl> --out <out> [--val <val.jsonl>] [--activate [--force-activate]]
+engramdb train nli --base <model.engw> --tokenizer <tokenizer.json> --train <nli.jsonl> --out <out> [--activate]
+engramdb train status [--json]
+engramdb train activate <embed|rerank|nli> <version-id>
+engramdb train rollback <embed|rerank|nli> [--to-stock | --version <version-id>]
 ```
 
 Delegates verbatim to the optional standalone `engram-train` binary so `engramdb` stays lightweight and Burn-free while exposing local LoRA fine-tuning under a single CLI. All training runs locally on CPU and writes standalone `.engl` LoRA adapter files (applied at load time on top of a deduplicated base `.engw` model) outside the repository so adapters can be reverted or scaled cleanly.
@@ -1214,6 +1214,14 @@ Delegates verbatim to the optional standalone `engram-train` binary so `engramdb
 3. `engram-train` on `PATH`.
 
 Install `engram-train` from the release assets (`engram-train-*`) or build it from source with `cargo build --release -p engram-train`. Run `engramdb train --help` for the full set of training flags and `--config` options.
+
+**Using an activated model.** `activate` (and `--activate`) records the version in `<data dir>/models/custom/manifest.toml` (`ENGRAMDB_CUSTOM_MODELS_DIR` overrides the directory). `engramdb` reads that manifest on every model lookup and, for each role with an active version that verifies, uses it instead of the built-in model:
+
+- `rerank` replaces `[rerank].model` whenever reranking is enabled.
+- `nli` replaces `[nli].model` whenever NLI is enabled (and the configured model passes the `[security]` model policy).
+- `embed` replaces the local embedding model when the project's embeddings run on the local engine (`backend = "burn"`, or `auto` with a local model) and the trained model's width equals `[embeddings].dimensions`. An Ollama provider is never replaced. The custom model has its own id (`engw/custom/<base>@<first 8 hex digits of the .engw SHA-256>[+<adapter digits>]`), recorded as the store's embedding fingerprint, so after an activation or a rollback `doctor` reports the model change until `engramdb reindex --embeddings-only` re-embeds the store. Vectors of the two models are never compared silently.
+
+A running daemon or MCP session sees an activation or rollback on its next request (the model is cached under the custom id, so the newly active one loads and the old one is unloaded when idle); no restart is needed. A version that does not verify (SHA-256 mismatch, missing or symlinked file, marked `rejected`, wrong width, failed smoke check) is skipped with a warning and the built-in model is used. The custom models run on the pure-Rust `engram-infer` engine; the `custom-models` build feature (on by default) compiles this in.
 
 ## `completions` — shell completions
 
