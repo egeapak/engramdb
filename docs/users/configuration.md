@@ -198,7 +198,7 @@ local_daemon = false           # also bind the daemon socket
 
 [remote]                       # the server this device replicates with
 # url = "https://memory.example.com"   # sync is on when this is set
-# headers_file = "~/.config/engramdb/remote-headers"   # proxy credentials, mode 0600
+# headers_file = "/home/you/.config/engramdb/remote-headers"   # proxy credentials, mode 0600; a full path (`~` is not expanded)
 pull_interval_secs = 60
 push_debounce_ms = 1000
 request_timeout_secs = 30
