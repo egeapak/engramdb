@@ -1,6 +1,6 @@
 ---
 mode: agent
-description: Save an EngramDB handoff for the next session: what was done, what is next, what was learned
+description: Save an EngramDB handoff for the next session (what was done, what is next, what was learned)
 ---
 
 You are stopping work that another session will continue. Save an EngramDB

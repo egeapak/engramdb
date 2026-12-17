@@ -61,6 +61,11 @@ pub async fn list_all_projects(
         if !seen.insert(e.project_id.clone()) {
             continue;
         }
+        // A git worktree's handoffs are its main checkout's, even when the
+        // repository commits `.engramdb/` and the worktree has a copy.
+        if crate::storage::detect_worktree_main(Path::new(&e.project_path)).is_some() {
+            continue;
+        }
         let path = PathBuf::from(&e.project_path);
         if !matches!(path.try_exists(), Ok(true)) {
             continue;

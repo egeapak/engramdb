@@ -466,11 +466,23 @@ fn read_current_state(body: &str, out: &mut ParsedFile) {
             }
             "status" => {
                 let v = value.to_ascii_lowercase();
-                out.state.status = if v.contains("clean") || v.starts_with("no ") {
-                    Some("clean".into())
-                } else if v.contains("staged") {
+                // Negations first: "not clean", "unclean", "no uncommitted
+                // changes".
+                let negated = |w: &str| {
+                    ["not ", "un", "no "]
+                        .iter()
+                        .any(|n| v.contains(&format!("{n}{w}")))
+                };
+                out.state.status = if v.contains("staged") && !negated("staged") {
                     Some("staged".into())
-                } else if v.contains("uncommitted") {
+                } else if v.contains("uncommitted") && !negated("uncommitted") {
+                    Some("uncommitted".into())
+                } else if (v.contains("clean") && !negated("clean"))
+                    || negated("uncommitted")
+                    || v.starts_with("no changes")
+                {
+                    Some("clean".into())
+                } else if negated("clean") {
                     Some("uncommitted".into())
                 } else {
                     None
@@ -528,6 +540,25 @@ mod tests {
                 p.content
             );
         }
+    }
+
+    #[test]
+    fn status_lines_respect_negation() {
+        let status = |line: &str| {
+            let mut p = ParsedFile::default();
+            read_current_state(&format!("- **Status**: {line}"), &mut p);
+            p.state.status
+        };
+        assert_eq!(status("clean").as_deref(), Some("clean"));
+        assert_eq!(status("Working tree clean").as_deref(), Some("clean"));
+        assert_eq!(status("No uncommitted changes").as_deref(), Some("clean"));
+        assert_eq!(status("not clean").as_deref(), Some("uncommitted"));
+        assert_eq!(
+            status("uncommitted changes").as_deref(),
+            Some("uncommitted")
+        );
+        assert_eq!(status("staged changes").as_deref(), Some("staged"));
+        assert_eq!(status("no, 3 files modified"), None);
     }
 
     #[test]

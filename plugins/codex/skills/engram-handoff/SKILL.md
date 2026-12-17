@@ -1,6 +1,6 @@
 ---
 name: engram-handoff
-description: Save an EngramDB handoff for the next session: what was done, what is next, what was learned. Use before you stop, before the context is cleared, or when the user says to wrap up.
+description: Save an EngramDB handoff for the next session (what was done, what is next, what was learned). Use before you stop, before the context is cleared, or when the user says to wrap up.
 ---
 
 You are stopping work that another session will continue. Save an EngramDB

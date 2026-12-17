@@ -1,4 +1,4 @@
-description = "Save an EngramDB handoff for the next session: what was done, what is next, what was learned"
+description = "Save an EngramDB handoff for the next session (what was done, what is next, what was learned)"
 prompt = """
 You are stopping work that another session will continue. Save an EngramDB
 handoff so that session can pick up where you left off.
