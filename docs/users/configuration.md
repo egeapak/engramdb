@@ -140,6 +140,8 @@ nudge = true                   # the Stop hook asks for a handoff once per sessi
 nudge_min_edits = 5            # …after this many file edits
 nudge_min_minutes = 30         # …or this many minutes
 auto_draft = true              # draft one from the transcript of a session that ended without one
+save_phrases = ["wrap up", "hand off", "handoff", "end of session"]   # a prompt with one gets a save reminder
+load_phrases = ["where were we", "pick up where", "what's next", "what is next"]  # …gets the digest once per session
 # sections, required and never_trim list the `##` sections (default: the 12 sections
 # of the handoff template, "What Was Worked On" required).
 

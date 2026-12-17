@@ -34,6 +34,7 @@ mod bash_retry;
 mod daemon_exec;
 mod events;
 mod format;
+mod handoff;
 mod protocol;
 
 use bash_retry::*;
@@ -2981,6 +2982,11 @@ mod tests {
                 // `Ok(None)` (nothing to inject) and `Err` (swallowed by the
                 // caller) are both fail-open; only an output is checked.
                 if let Ok(Some(out)) = execute_hook(call, tmp.path(), &stdin, &env).await {
+                    // PreCompact prints plain instructions for the summarizer.
+                    if matches!(call, HookCall::PreCompact) {
+                        assert_eq!(out, handoff::PRE_COMPACT_INSTRUCTIONS);
+                        continue;
+                    }
                     assert!(
                         serde_json::from_str::<serde_json::Value>(&out).is_ok(),
                         "{} case {case}: output is not JSON: {out}\nstdin: {preview}",

@@ -60,6 +60,60 @@ pub async fn current_branch(dir: &Path) -> Option<String> {
         .filter(|b| !b.is_empty())
 }
 
+/// The current branch, read from the `HEAD` file of the repository that
+/// holds `dir` (its own `.git` directory, or the one a worktree's `.git`
+/// file points to). No `git` process: the hooks call this on every session
+/// start. `None` when detached, outside a repository, or unreadable.
+pub fn branch_from_head(dir: &Path) -> Option<String> {
+    let mut at = Some(dir);
+    while let Some(d) = at {
+        let dot_git = d.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
+            let git_dir = if meta.is_dir() {
+                dot_git
+            } else {
+                let text = read_small(&dot_git)?;
+                let target = text.trim().strip_prefix("gitdir:")?.trim().to_string();
+                let target = Path::new(&target);
+                if target.is_absolute() {
+                    target.to_path_buf()
+                } else {
+                    d.join(target)
+                }
+            };
+            let head = read_small(&git_dir.join("HEAD"))?;
+            return head
+                .trim()
+                .strip_prefix("ref: refs/heads/")
+                .map(str::to_string)
+                .filter(|b| !b.is_empty());
+        }
+        at = d.parent();
+    }
+    None
+}
+
+/// A small file's text: at most 4 KiB, never through a symlink, never a FIFO.
+fn read_small(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // A planted symlink or FIFO at `.git` or `HEAD` must not make a hook
+        // read another file or wait forever.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(4096).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
 /// The full id of HEAD.
 pub async fn head(dir: &Path) -> Option<String> {
     git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"])
@@ -173,6 +227,30 @@ mod tests {
             .unwrap()
             .success();
         assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn the_branch_is_read_from_head_without_git() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let d = dir.path().join("repo");
+        std::fs::create_dir(&d).unwrap();
+        assert_eq!(branch_from_head(&d), None);
+        run(&d, &["init", "-q", "-b", "master"]);
+        run(&d, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        assert_eq!(branch_from_head(&d).as_deref(), Some("master"));
+        let sub = d.join("src/deep");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(branch_from_head(&sub).as_deref(), Some("master"));
+        // A worktree's `.git` is a file pointing at its own HEAD.
+        let wt = dir.path().join("wt");
+        run(
+            &d,
+            &["worktree", "add", "-q", "-b", "side", wt.to_str().unwrap()],
+        );
+        assert_eq!(branch_from_head(&wt).as_deref(), Some("side"));
+        // Detached: no branch.
+        run(&d, &["checkout", "-q", "--detach"]);
+        assert_eq!(branch_from_head(&d), None);
     }
 
     /// A repository on `master` with one commit, then a `feat` branch with

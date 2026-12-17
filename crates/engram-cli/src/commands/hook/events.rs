@@ -154,6 +154,12 @@ pub(super) struct HookEvent<'a> {
     prompt: Option<Cow<'a, str>>,
     #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
     transcript_path: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    source: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    reason: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow")]
+    cwd: Option<Cow<'a, str>>,
     #[serde(default, borrow, deserialize_with = "deserialize_opt_map")]
     tool_input: Option<HookToolInput<'a>>,
     #[serde(default, borrow, deserialize_with = "deserialize_opt_map")]
@@ -175,6 +181,27 @@ impl<'a> HookEvent<'a> {
             Some(agent) => Some(Cow::Owned(format!("{session}_{agent}"))),
             None => Some(Cow::Borrowed(session)),
         }
+    }
+
+    /// SessionStart's `source`: startup, resume, clear, compact or fork.
+    pub(super) fn source(&self) -> Option<&str> {
+        self.source.as_deref()
+    }
+
+    /// SessionEnd's `reason`: clear, resume, logout, prompt_input_exit or
+    /// other.
+    pub(super) fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    /// The session's working directory, when the event names one.
+    pub(super) fn cwd(&self) -> Option<&str> {
+        self.cwd.as_deref().filter(|s| !s.is_empty())
+    }
+
+    /// Whether the event comes from a subagent.
+    pub(super) fn is_subagent(&self) -> bool {
+        self.agent_id.as_deref().is_some_and(|a| !a.is_empty())
     }
 
     pub(super) fn file_path(&self) -> Option<&str> {
@@ -326,6 +353,13 @@ pub(super) async fn process_hook_input_in(
     let Some(event) = HookEvent::parse(input) else {
         return Ok(None);
     };
+    if event
+        .tool_name()
+        .and_then(super::handoff::handoff_tool)
+        .is_some()
+    {
+        return Ok(super::handoff::session_injection(input));
+    }
     let Some(file_path) = event.file_path() else {
         return Ok(None);
     };
@@ -560,9 +594,25 @@ pub(super) async fn process_session_start_in(
             "\n({suppressed} task-scoped memories hidden — declare task_current to surface yours.)"
         )
     });
-    // The registration notice leads, and its length comes out of the same
-    // budget as the hint's.
-    let notice_prefix = notice.map(|n| format!("{n}\n\n"));
+    // The registration notice leads, then the open handoffs (plan D8); their
+    // length comes out of the same budget as the hint's.
+    // The handoffs get what the notice leaves, short of a floor kept for
+    // the memories, and never more than `[handoff] digest_chars`.
+    let room = SESSION_CONTEXT_BUDGET
+        .saturating_sub(notice.as_ref().map_or(0, |n| n.chars().count() + 2))
+        .saturating_sub(SESSION_MEMORY_FLOOR + 2);
+    let handoffs =
+        super::handoff::session_start_text(&engine, event.as_ref(), dir, room, usage).await;
+    let notice_prefix = match (notice, handoffs) {
+        (None, None) => None,
+        (n, h) => Some(
+            [n, h]
+                .into_iter()
+                .flatten()
+                .map(|t| format!("{t}\n\n"))
+                .collect::<String>(),
+        ),
+    };
     let reserved = hint.as_ref().map(|h| h.len()).unwrap_or(0)
         + notice_prefix.as_ref().map(|n| n.len()).unwrap_or(0);
     let body = build_session_start_context_reserving(
@@ -914,6 +964,7 @@ pub(super) async fn process_user_prompt_submit_in(
     let config_path = dir.join(".engramdb").join("config.toml");
     let engine = engramdb::ops::build_engine_without_providers(store, &config_path).await;
 
+    let handoff_lines = super::handoff::prompt_text(&engine, &event, dir, &prompt, usage).await;
     let situation = prompt_situation(&prompt, engine.config(), model).await;
     let previous = previous_message_tail(&event, engine.config().hooks.previous_message_chars);
     let query = RetrievalQuery {
@@ -942,11 +993,16 @@ pub(super) async fn process_user_prompt_submit_in(
             &seen,
         )
     };
+    let handoff_only = |lines: Option<String>| -> Result<Option<String>> {
+        lines
+            .map(|l| build_hook_response("UserPromptSubmit", &l))
+            .transpose()
+    };
     let mut memories = match engramdb::ops::query_memories(&engine, &query).await {
         Ok(r) => visible(r.memories),
         Err(e) => {
             tracing::debug!("Hook retrieval failed (non-fatal): {}", e);
-            return Ok(None);
+            return handoff_only(handoff_lines);
         }
     };
     if let Some(previous) = previous.filter(|_| memories.len() < PROMPT_MAX_RESULTS) {
@@ -970,10 +1026,15 @@ pub(super) async fn process_user_prompt_submit_in(
     }
     memories.truncate(PROMPT_MAX_RESULTS);
     if memories.is_empty() {
-        return Ok(None);
+        return handoff_only(handoff_lines);
     }
 
-    let budget = engine.config().hooks.prompt_context_budget;
+    // The handoff lines come out of the same budget.
+    let budget = engine
+        .config()
+        .hooks
+        .prompt_context_budget
+        .saturating_sub(handoff_lines.as_ref().map_or(0, |l| l.chars().count() + 2));
     let class_order = engine.config().hooks.class_order.clone();
     let context = format_class_context_with_budget(
         "[EngramDB] Memories relevant to this prompt:",
@@ -992,6 +1053,10 @@ pub(super) async fn process_user_prompt_submit_in(
         Surface::HookPrompt,
         usage,
     );
+    let context = match handoff_lines {
+        Some(lines) => format!("{lines}\n\n{context}"),
+        None => context,
+    };
     let json = build_hook_response("UserPromptSubmit", &context)?;
     Ok(Some(json))
 }
@@ -1014,6 +1079,14 @@ pub(super) async fn process_post_tool_use_in(
     let Some(event) = HookEvent::parse(input) else {
         return Ok(None);
     };
+    super::handoff::record_tool_use(&event, input, dir);
+    if event
+        .tool_name()
+        .and_then(super::handoff::handoff_tool)
+        .is_some()
+    {
+        return Ok(None);
+    }
     if event.tool_name() == Some("Bash") {
         return Ok(process_bash_retry_event(&event, dir));
     }
@@ -1158,6 +1231,15 @@ async fn session_end(
         }
     }
 
+    // After the mapping clear, before the archive: the carry-over after
+    // `/clear` reads the store's handoffs.
+    let handoff_store = if event.reason() == Some("clear") {
+        stores.open(dir).await.ok()
+    } else {
+        None
+    };
+    super::handoff::session_end(&event, dir, handoff_store.as_ref()).await;
+
     // Last, deliberately: archiving is the slowest thing on this path
     // (compression is proportional to transcript size), and if the hook is
     // killed by a timeout the task-mapping clear above must already have
@@ -1198,23 +1280,16 @@ fn auto_memory_note_name(event: &HookEvent<'_>, file_path: &str, dir: &Path) -> 
     (file.starts_with(&memory_dir) && name.ends_with(".md") && name != "MEMORY.md").then_some(name)
 }
 
-/// Static PreCompact reminder (§8.5.4): context loss is a memory system's
-/// worst enemy; intercept right before compaction.
-const PRE_COMPACT_REMINDER: &str = "[EngramDB] Context is about to be compacted. Store durable \
-discoveries first: decisions (with their premise), hazards, and verified observations via the \
-memory create tool.";
-
-/// The PreCompact hook (§8.5.4): inject a short static reminder.
-/// Same additionalContext contract as the other hooks; if the runtime
-/// ignores it for PreCompact events, the output is harmlessly dropped.
+/// The PreCompact hook (§8.5.4). Its stdout is plain text: Claude Code
+/// gives it to the compaction summarizer as instructions (it never reaches
+/// the agent), so it asks the summary to keep what a handoff would carry.
+/// The agent's own reminder to save comes after the compaction, from
+/// SessionStart with `source = compact`.
 pub(super) fn pre_compact(input: &str, dir: &Path) -> Result<Option<String>> {
     // Compaction drops the injected memories from the context, so the hooks
     // may show them again.
     forget_shown(input, dir);
-    Ok(Some(build_hook_response(
-        "PreCompact",
-        PRE_COMPACT_REMINDER,
-    )?))
+    Ok(Some(super::handoff::PRE_COMPACT_INSTRUCTIONS.to_string()))
 }
 
 /// Run SessionEnd on its own thread, with its own single-threaded runtime.

@@ -141,6 +141,10 @@ pub(super) fn format_additional_context(header: &str, memories: &[ScoredMemory])
 /// Maximum character budget for the SessionStart additional context.
 pub(super) const SESSION_CONTEXT_BUDGET: usize = 2000;
 
+/// What SessionStart keeps for the memories when the handoff digest and the
+/// notice take their share of [`SESSION_CONTEXT_BUDGET`].
+pub(super) const SESSION_MEMORY_FLOOR: usize = 800;
+
 /// Standing reflection nudge appended to SessionStart context.
 ///
 /// Suggested (never required) prompt asking the agent to capture durable

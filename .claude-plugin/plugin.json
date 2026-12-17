@@ -16,7 +16,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Read|Write|Edit",
+        "matcher": "Read|Write|Edit|mcp__plugin_engram_memory__handoff_save|mcp__plugin_engram_memory__handoff_load|mcp__engramdb__handoff_save|mcp__engramdb__handoff_load",
         "hooks": [
           {
             "type": "command",
@@ -47,7 +47,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit|Bash",
+        "matcher": "Write|Edit|MultiEdit|Bash|mcp__plugin_engram_memory__handoff_save|mcp__plugin_engram_memory__handoff_load|mcp__engramdb__handoff_save|mcp__engramdb__handoff_load",
         "hooks": [
           {
             "type": "command",

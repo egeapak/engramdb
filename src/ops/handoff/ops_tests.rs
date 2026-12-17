@@ -330,3 +330,128 @@ async fn the_session_loads_default_takes_only_open_handoffs_of_its_visibility() 
     };
     assert!(load(&store, &cfg, &q, Surface::Cli).await.is_err());
 }
+
+#[tokio::test]
+async fn the_digest_shows_the_open_handoffs_of_the_branch() {
+    let (_d, store) = store().await;
+    let cfg = EngramConfig::default();
+    let now = chrono::Utc::now();
+    assert_eq!(
+        digest(
+            &store,
+            &cfg.handoff,
+            DigestScope::Branch(Some("feat")),
+            800,
+            now
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    let a = save_one(&store, input("parser", Some("s-1"), Predecessors::None)).await;
+    let mut other = input("docs", Some("s-2"), Predecessors::None);
+    other.git = Some(on_branch("main"));
+    let b = save_one(&store, other).await;
+
+    let d = digest(
+        &store,
+        &cfg.handoff,
+        DigestScope::Branch(Some("feat")),
+        800,
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(d.ids, vec![a.id.clone()]);
+    assert!(d.text.contains(&a.name), "{}", d.text);
+    assert!(d.text.contains("Open Task List: [ ] b"), "{}", d.text);
+    assert!(d.text.contains("lesson of parser"), "{}", d.text);
+    assert!(d.text.ends_with(LOAD_HINT));
+    assert!(d.text.chars().count() <= cfg.handoff.digest_chars);
+
+    // A continued handoff is not shown: its successor is.
+    let c = save_one(
+        &store,
+        input(
+            "parser 2",
+            Some("s-3"),
+            Predecessors::Named(vec![a.id.clone()]),
+        ),
+    )
+    .await;
+    let d = digest(
+        &store,
+        &cfg.handoff,
+        DigestScope::Branch(Some("feat")),
+        800,
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(d.ids, vec![c.id.clone()]);
+
+    // No open handoff on the branch: the project's newest, with its branch.
+    let d = digest(
+        &store,
+        &cfg.handoff,
+        DigestScope::Branch(Some("other")),
+        800,
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(d.ids.len(), 1);
+    assert!(d.text.contains("saved on branch"), "{}", d.text);
+
+    // A carry-over names its own handoffs, whatever the branch.
+    let carried = vec![b.id.clone()];
+    let d = digest(
+        &store,
+        &cfg.handoff,
+        DigestScope::Carried(&carried, Some("feat")),
+        800,
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(d.ids, carried);
+
+    // Older than max_age_days: not shown (but a carry-over still is).
+    let later = now + chrono::Duration::days(cfg.handoff.max_age_days as i64 + 1);
+    assert_eq!(
+        digest(
+            &store,
+            &cfg.handoff,
+            DigestScope::Branch(Some("feat")),
+            800,
+            later
+        )
+        .await
+        .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_session_carries_what_it_saved_else_what_it_loaded() {
+    let (_d, store) = store().await;
+    let cfg = EngramConfig::default();
+    assert!(session_handoffs(&store, "s-1").await.unwrap().is_empty());
+    let a = save_one(&store, input("parser", Some("s-1"), Predecessors::None)).await;
+    let q = LoadQuery {
+        target: Some(a.id.clone()),
+        session_id: Some("s-2".into()),
+        no_git: true,
+        ..Default::default()
+    };
+    load(&store, &cfg, &q, Surface::Cli).await.unwrap();
+    assert_eq!(
+        session_handoffs(&store, "s-1").await.unwrap(),
+        vec![a.id.clone()]
+    );
+    assert_eq!(session_handoffs(&store, "s-2").await.unwrap(), vec![a.id]);
+}

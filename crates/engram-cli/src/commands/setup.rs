@@ -106,6 +106,12 @@ const STALE_MCP_TOOL_SUFFIXES: &[&str] = &["search", "retrieve"];
 /// Kept apart from [`STALE_MCP_TOOL_SUFFIXES`], whose tools no longer exist.
 const NO_LONGER_AUTO_APPROVED_SUFFIXES: &[&str] = &["projects_link", "projects_unlink"];
 
+/// The handoff tools the PreToolUse hook adds the session id to and the
+/// PostToolUse hook records, under both server names. Exact names, so the
+/// matcher stays an exact list rather than a regular expression.
+const HANDOFF_TOOL_MATCHER: &str = "mcp__plugin_engram_memory__handoff_save|\
+mcp__plugin_engram_memory__handoff_load|mcp__engramdb__handoff_save|mcp__engramdb__handoff_load";
+
 /// Tool prefix when engramdb is installed as a Claude Code plugin.
 const PLUGIN_MCP_PREFIX: &str = "mcp__plugin_engram_memory__";
 
@@ -686,7 +692,7 @@ fn merge_hooks(settings: &mut Value, settings_path: &Path) -> Result<bool> {
         hooks,
         "PreToolUse",
         json!({
-            "matcher": "Read|Write|Edit",
+            "matcher": format!("Read|Write|Edit|{HANDOFF_TOOL_MATCHER}"),
             "hooks": [{
                 "type": "command",
                 "command": "engramdb hook pre-tool-use --dir ."
@@ -726,7 +732,7 @@ fn merge_hooks(settings: &mut Value, settings_path: &Path) -> Result<bool> {
         hooks,
         "PostToolUse",
         json!({
-            "matcher": "Write|Edit|MultiEdit|Bash",
+            "matcher": format!("Write|Edit|MultiEdit|Bash|{HANDOFF_TOOL_MATCHER}"),
             "hooks": [{
                 "type": "command",
                 "command": "engramdb hook post-tool-use --dir ."
@@ -737,6 +743,13 @@ fn merge_hooks(settings: &mut Value, settings_path: &Path) -> Result<bool> {
     )?;
     // Installs from before the retried-command prompt matched only file edits.
     changed |= ensure_matcher_includes(hooks, "PostToolUse", "engramdb hook post-tool-use", "Bash");
+    // Installs from before the handoff hooks (session id, save and load
+    // record) matched no MCP tool.
+    for tool in HANDOFF_TOOL_MATCHER.split('|') {
+        changed |= ensure_matcher_includes(hooks, "PreToolUse", "engramdb hook pre-tool-use", tool);
+        changed |=
+            ensure_matcher_includes(hooks, "PostToolUse", "engramdb hook post-tool-use", tool);
+    }
 
     changed |= ensure_hook_entry(
         hooks,
@@ -1370,7 +1383,10 @@ mod tests {
         .unwrap();
         let post = settings["hooks"]["PostToolUse"].as_array().unwrap();
         assert_eq!(post.len(), 1, "widened in place, not duplicated");
-        assert_eq!(post[0]["matcher"], "Write|Edit|MultiEdit|Bash");
+        assert_eq!(
+            post[0]["matcher"],
+            format!("Write|Edit|MultiEdit|Bash|{HANDOFF_TOOL_MATCHER}")
+        );
         assert_eq!(
             settings["hooks"]["PostToolUseFailure"][0]["matcher"],
             "Bash"

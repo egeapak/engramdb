@@ -1275,10 +1275,28 @@ impl LanceIndex {
     ///
     /// Omits only `provenance_source` and `confidence` which no caller reads.
     pub async fn list_filterable(&self) -> Result<Vec<IndexFilterable>> {
+        self.list_filterable_where(None).await
+    }
+
+    /// [`Self::list_filterable`] for the rows of one memory type, filtered in
+    /// Lance (a pushdown, not a scan of every row into Rust).
+    pub async fn list_filterable_of_type(&self, type_: MemoryType) -> Result<Vec<IndexFilterable>> {
+        let name = type_.as_str().replace('\'', "''");
+        self.list_filterable_where(Some(format!("type = '{name}'")))
+            .await
+    }
+
+    async fn list_filterable_where(
+        &self,
+        predicate: Option<String>,
+    ) -> Result<Vec<IndexFilterable>> {
         let table = self.open_table().await?;
 
-        let mut stream = table
-            .query()
+        let mut query = table.query();
+        if let Some(p) = predicate {
+            query = query.only_if(p);
+        }
+        let mut stream = query
             .select(crate::lance_index::project_columns(vec![
                 "id".into(),
                 "summary".into(),
