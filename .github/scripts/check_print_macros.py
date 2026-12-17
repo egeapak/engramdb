@@ -28,7 +28,7 @@ Two scans.
    `output.rs` is NOT exempt as a file.
 
 2. The library crates (`src/` and `crates/engram-{mcp,storage,models,types,
-   burn,dashboard}/src`): nothing may write to **stdout**. The MCP server
+   burn,infer,kernels,dashboard,server}/src`): nothing may write to **stdout**. The MCP server
    speaks JSON-RPC on stdout and the hooks print a protocol document there, so
    one stray `println!` in a library corrupts both. `eprintln!` is allowed in
    the libraries (there are warning sites; moving them to `tracing` is a
@@ -62,6 +62,7 @@ LIB_ROOTS = [
     "crates/engram-infer/src",
     "crates/engram-kernels/src",
     "crates/engram-dashboard/src",
+    "crates/engram-server/src",
 ]
 
 # `println!(`, `std::println!(`, `::std::eprint! (` ... The look-behind keeps
