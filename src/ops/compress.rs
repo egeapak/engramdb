@@ -170,14 +170,33 @@ pub async fn compress_apply(
             bail!("Source memory not found: {}", id);
         }
     }
-    if let Some((id, _)) = store
-        .get_batch(&source_ids)
-        .await?
-        .into_iter()
-        .find(|(_, m)| m.type_ == MemoryType::Handoff)
-    {
+    let sources = store.get_batch(&source_ids).await?;
+    if let Some((id, _)) = sources.iter().find(|(_, m)| m.type_ == MemoryType::Handoff) {
         bail!("{id} is a handoff: handoffs are closed with `handoff close`, not compressed");
     }
+    // The summary supersedes (names) every source, so it takes their
+    // visibility: personal sources get a personal summary. A project store's
+    // shared files are committed and must never name a personal memory, so
+    // a set mixing the two is refused there, naming the split to make.
+    let personal: Vec<&str> = sources
+        .iter()
+        .filter(|(_, m)| m.visibility == Visibility::Personal)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let visibility = if !personal.is_empty() && personal.len() == sources.len() {
+        Visibility::Personal
+    } else {
+        if !personal.is_empty() && !store.is_group() && !store.is_global() {
+            bail!(
+                "cannot compress shared and personal memories into one summary: a shared \
+                 summary is committed with the repository and would name the personal \
+                 memor{} {}. Compress the personal and the shared memories separately.",
+                if personal.len() == 1 { "y" } else { "ies" },
+                personal.join(", ")
+            );
+        }
+        Visibility::Shared
+    };
 
     let superseded_count = source_ids.len();
 
@@ -235,7 +254,7 @@ pub async fn compress_apply(
             criticality: 0.5,
             confidence: 0.8,
             details: None,
-            visibility: Visibility::Shared,
+            visibility,
             provenance: Provenance::agent("compress"),
             supersedes: source_ids.clone(),
             audience,
@@ -741,6 +760,64 @@ mod tests {
         let result = compress_candidates(&store, None, Some(0.4)).await.unwrap();
         assert_eq!(result.total, 0);
         assert!(result.candidates.is_empty());
+    }
+
+    /// OR-4: compressing personal memories gives a personal summary (a
+    /// shared one was refused by the privacy check, so the feature never
+    /// worked for them); a set mixing shared and personal is refused with a
+    /// message that says how to split it.
+    #[tokio::test]
+    async fn compress_apply_follows_the_sources_visibility() {
+        let (_temp, store) = setup_store().await;
+        let mut ids = Vec::new();
+        for (summary, visibility) in [
+            ("personal 1", Visibility::Personal),
+            ("personal 2", Visibility::Personal),
+            ("shared 1", Visibility::Shared),
+        ] {
+            let mut m =
+                crate::types::Memory::new(MemoryType::Debug, summary, "body", Provenance::human());
+            m.visibility = visibility;
+            m.criticality = 0.1;
+            ids.push(store.create(&m).await.unwrap());
+        }
+        let params = |source_ids: Vec<String>| CompressApplyParams {
+            source_ids,
+            summary: "Summary".to_string(),
+            content: "Merged".to_string(),
+            scope: None,
+            tags: None,
+            embed_async: false,
+        };
+
+        let err = compress_apply(
+            &store,
+            params(vec![ids[0].clone(), ids[2].clone()]),
+            None,
+            crate::ops::Surface::Cli,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Compress the personal and the shared"),
+            "{err}"
+        );
+        assert!(!store.get(&ids[0]).await.unwrap().is_invalidated());
+
+        let result = compress_apply(
+            &store,
+            params(vec![ids[0].clone(), ids[1].clone()]),
+            None,
+            crate::ops::Surface::Cli,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            store.get(&result.new_id).await.unwrap().visibility,
+            Visibility::Personal
+        );
+        assert!(store.get(&ids[0]).await.unwrap().is_invalidated());
     }
 
     #[tokio::test]
@@ -1722,7 +1799,14 @@ pub async fn consolidation_pass(
         .collect();
 
     // Pairwise similarity → union-find clusters.
-    let pairs = similar_pairs(&vectors, similarity);
+    // Never across visibilities: a consolidated fact names its sources and
+    // quotes their summaries, so a shared fact (committed with the
+    // repository) built from a personal observation would publish it.
+    // Personal and shared observations cluster separately.
+    let pairs: Vec<(usize, usize)> = similar_pairs(&vectors, similarity)
+        .into_iter()
+        .filter(|&(i, j)| observations[i].1.visibility == observations[j].1.visibility)
+        .collect();
     let clusters = cluster_pairs(observations.len(), &pairs, min_sources);
 
     // Pairwise-NLI bound per cluster: k sources cost k(k-1)/2 cross-encoder
@@ -1819,6 +1903,20 @@ pub async fn consolidate_cluster_apply(
     if let Some(h) = sources.iter().find(|m| m.type_ == MemoryType::Handoff) {
         bail!("{} is a handoff: handoffs are never consolidated", h.id);
     }
+    // The fact takes its sources' visibility, and the sources must agree:
+    // it quotes every source summary and names every source id, so a shared
+    // fact over a personal source would publish it with the repository.
+    let visibility = sources[0].visibility;
+    if let Some(m) = sources.iter().find(|m| m.visibility != visibility) {
+        bail!(
+            "consolidation sources mix shared and personal memories ({} is {:?}, {} is {:?}); \
+             consolidate each visibility on its own",
+            sources[0].id,
+            visibility,
+            m.id,
+            m.visibility
+        );
+    }
     let all_same_type = sources.windows(2).all(|w| w[0].type_ == w[1].type_);
     let common_type = if all_same_type {
         sources[0].type_
@@ -1849,6 +1947,7 @@ pub async fn consolidate_cluster_apply(
         .join("\n");
 
     let mut fact = Memory::new(common_type, &summary, &content, Provenance::inferred());
+    fact.visibility = visibility;
     fact.epistemic = Epistemic::Fact;
     fact.criticality = criticality;
     fact.decay = Some(crate::types::Decay::none());
@@ -1874,6 +1973,10 @@ pub async fn consolidate_cluster_apply(
         fact.physical.clear();
         fact.audience = consolidated_audience(store, &sources);
     }
+
+    // The raw `store.create` below skips `create_memory`'s privacy check:
+    // run it here (no personal id in a committed file).
+    super::links::check_privacy(store, None, fact.visibility, source_ids, &[], false).await?;
 
     let new_id = store.create(&fact).await?;
 
@@ -2070,6 +2173,69 @@ mod consolidation_tests {
         assert_eq!(
             store.get(&mixed_id).await.unwrap().type_,
             MemoryType::Context
+        );
+    }
+
+    /// OR-2: a consolidated fact takes its sources' visibility, and a
+    /// cluster mixing shared and personal memories is refused, so no shared
+    /// (committed) fact ever quotes or names a personal memory.
+    #[tokio::test]
+    async fn consolidation_never_mixes_visibilities() {
+        let tmp = TempDir::new().unwrap();
+        let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        for (id, visibility) in [
+            ("vis-p1", crate::types::Visibility::Personal),
+            ("vis-p2", crate::types::Visibility::Personal),
+            ("vis-s1", crate::types::Visibility::Shared),
+        ] {
+            let mut m = Memory::new(MemoryType::Debug, id, "body", Provenance::human());
+            m.id = id.to_string();
+            m.visibility = visibility;
+            store.create(&m).await.unwrap();
+        }
+        let personal: Vec<String> = vec!["vis-p1".into(), "vis-p2".into()];
+        let id = consolidate_cluster_apply(&store, &personal, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get(&id).await.unwrap().visibility,
+            crate::types::Visibility::Personal
+        );
+
+        let mixed: Vec<String> = vec!["vis-s1".into(), "vis-p1".into()];
+        let err = consolidate_cluster_apply(&store, &mixed, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("mix shared and personal"), "{err}");
+    }
+
+    /// OR-2, the pass: similar shared and personal observations never form
+    /// one cluster.
+    #[tokio::test]
+    async fn consolidation_pass_clusters_each_visibility_apart() {
+        let (_t, store, engine, config) = gate_fixture().await;
+        for id in ["vp-1", "vp-2"] {
+            observation(&store, id, &format!("groupA behavior seen in {id}")).await;
+        }
+        let mut m = Memory::new(
+            MemoryType::Debug,
+            "groupA behavior seen in vp-3",
+            "groupA behavior seen in vp-3",
+            Provenance::human(),
+        );
+        m.id = "vp-3".to_string();
+        m.visibility = crate::types::Visibility::Personal;
+        store.create(&m).await.unwrap();
+
+        let report = consolidation_pass(&store, &engine, &config, false)
+            .await
+            .unwrap();
+        assert!(
+            report.clusters.is_empty(),
+            "2 shared + 1 personal must not reach min_sources together: {:?}",
+            report.clusters
         );
     }
 
