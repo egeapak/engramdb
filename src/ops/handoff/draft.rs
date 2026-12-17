@@ -430,7 +430,10 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("`echo 'x'` failed"), "{text}");
-        assert_eq!(sections::strip_current_state(&text).trim_end(), text.trim_end());
+        assert_eq!(
+            sections::strip_current_state(&text).trim_end(),
+            text.trim_end()
+        );
     }
 
     #[test]
