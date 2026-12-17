@@ -57,16 +57,34 @@ pub struct ApplyOutcome {
 }
 
 /// Settle the pending-materialization record of `sync`'s log after its
-/// files were written: removed, or narrowed to the memories whose file
-/// failed (`failed`), which are tried again.
+/// files were written: removed, or narrowed to the memories still to write:
+/// those whose file failed now (`outcome.failed`), and those the repair
+/// before it could not write (`still`) unless this write settled them.
 async fn sync_finish_pending(
     sync: &Option<std::sync::Arc<super::sync::StoreSync>>,
-    failed: &[String],
+    outcome: &ApplyOutcome,
+    still: &HashSet<String>,
 ) -> Result<()> {
     let Some(sync) = sync.clone() else {
         return Ok(());
     };
-    let failed: std::collections::BTreeSet<String> = failed.iter().cloned().collect();
+    let settled: HashSet<&str> = outcome
+        .written
+        .iter()
+        .map(|m| m.id.as_str())
+        .chain(outcome.deleted.iter().map(String::as_str))
+        .collect();
+    let failed: std::collections::BTreeSet<String> = outcome
+        .failed
+        .iter()
+        .cloned()
+        .chain(
+            still
+                .iter()
+                .filter(|id| !settled.contains(id.as_str()))
+                .cloned(),
+        )
+        .collect();
     tokio::task::spawn_blocking(move || {
         if failed.is_empty() {
             sync.clear_pending()
@@ -118,7 +136,7 @@ impl MemoryStore {
         // An earlier apply cut short is finished first (in the lock), so
         // this one's before/after comparison starts from files that match
         // the fold.
-        let lock = self.lock_for_apply().await?;
+        let (lock, still) = self.lock_for_apply().await?;
         // This device's own entries are already in its ledger.
         let me = sync.log().device();
         let patches = ledger_patches(ops.iter().filter(|op| op.device() != me).map(|op| &op.body));
@@ -127,7 +145,7 @@ impl MemoryStore {
             .await
             .map_err(|e| StorageError::Validation(format!("op log apply: {e}")))??;
         let outcome = self.write_applied_locked(applied).await?;
-        sync_finish_pending(&self.sync, &outcome.failed).await?;
+        sync_finish_pending(&self.sync, &outcome, &still).await?;
         self.write_ledger_patches(patches).await;
         drop(lock);
         // Outside the store's lock: the usage rollup has its own.
@@ -171,23 +189,28 @@ impl MemoryStore {
         sync: std::sync::Arc<super::sync::StoreSync>,
         cut: engram_types::sync::Hlc,
     ) -> Result<ApplyOutcome> {
-        let _lock = self.lock_for_apply().await?;
+        let (_lock, still) = self.lock_for_apply().await?;
         let s = sync.clone();
         let applied = tokio::task::spawn_blocking(move || s.rewind(cut))
             .await
             .map_err(|e| StorageError::Validation(format!("op log rewind: {e}")))??;
         let outcome = self.write_applied_locked(applied).await?;
-        sync_finish_pending(&Some(sync), &outcome.failed).await?;
+        sync_finish_pending(&Some(sync), &outcome, &still).await?;
         Ok(outcome)
     }
 
     /// The store's write lock, with any apply cut short finished first
     /// ([`Self::materialize_pending_locked`]), for a path that writes
     /// files from the fold (an apply, re-bootstrap or rewind).
-    pub(super) async fn lock_for_apply(&self) -> Result<write_lock::WriteLockGuard> {
+    ///
+    /// Returns the memories the repair still could not write, which the
+    /// caller keeps in the pending record ([`sync_finish_pending`]).
+    pub(super) async fn lock_for_apply(
+        &self,
+    ) -> Result<(write_lock::WriteLockGuard, HashSet<String>)> {
         let lock = write_lock::acquire_write_lock(&self.project_id).await?;
-        self.materialize_pending_locked().await?;
-        Ok(lock)
+        let still = self.materialize_pending_locked().await?;
+        Ok((lock, still))
     }
 
     /// The store's write lock for a local write. Every local write path
@@ -207,7 +230,7 @@ impl MemoryStore {
     ///   crate has no model); `reindex` does it, and `doctor` names any
     ///   left without vectors.
     pub(super) async fn lock_for_local_write(&self) -> Result<write_lock::WriteLockGuard> {
-        let lock = self.lock_for_apply().await?;
+        let (lock, _) = self.lock_for_apply().await?;
         if let Some(sync) = self.sync.clone() {
             let dir = self.project_dir.clone();
             let settled = tokio::task::spawn_blocking(move || sync.owner_settled(&dir))
@@ -310,7 +333,7 @@ impl MemoryStore {
             applied.len()
         );
         let outcome = self.write_applied_locked(applied).await?;
-        sync_finish_pending(&Some(sync), &outcome.failed).await?;
+        sync_finish_pending(&Some(sync), &outcome, &HashSet::new()).await?;
         Ok(outcome.failed.into_iter().collect())
     }
 
@@ -330,13 +353,13 @@ impl MemoryStore {
                 "sync is off for this store; there is no op log to re-bootstrap".into(),
             ));
         };
-        let _lock = self.lock_for_apply().await?;
+        let (_lock, still) = self.lock_for_apply().await?;
         let (applied, unacked) =
             tokio::task::spawn_blocking(move || sync.rebootstrap(snapshot, pulled_seq))
                 .await
                 .map_err(|e| StorageError::Validation(format!("op log re-bootstrap: {e}")))??;
         let outcome = self.write_applied_locked(applied).await?;
-        sync_finish_pending(&self.sync, &outcome.failed).await?;
+        sync_finish_pending(&self.sync, &outcome, &still).await?;
         // The ledger follows the new fold: every entry it holds is written
         // again (the ledger's own fold makes that idempotent).
         if let Some(sync) = self.sync.clone() {

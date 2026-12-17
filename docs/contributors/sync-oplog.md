@@ -360,9 +360,13 @@ file of a memory that any commit on any branch touched
 only one git never saw (made on another machine, or in the hosted copy) is
 written; when git cannot answer, it is written, with a warning. A file
 whose write back fails is recorded pending (every path that writes files
-from the fold records its failures, so the repair retries them and scans
-leave them alone), and the stamp is not written, so the next scan runs in
-the same mode again instead of reading the absent file as a delete. A memory the fold does not know is still sent as new, and
+from the fold records its failures, and an apply, re-bootstrap or rewind
+keeps the ones its own repair still could not write, so the repair retries
+them and no scan reads their absence as a delete); the scan still stamps,
+so one file that keeps failing does not keep the store in new-owner mode.
+A take-over drops the previous checkout's state once, keyed on the stamp
+it replaces (`materialize_pending.forgot`). A memory the fold does not
+know is still sent as new, and
 personal files (one directory for every checkout of the id) follow the
 usual rules. The stamp is written only when the scan completes, so a
 process that stops between the claim and the scan runs it again on its
@@ -383,7 +387,8 @@ between the claim and the first scan,
 `the_sync_owner_claim`, `an_unregistered_checkout_does_not_sync`,
 `a_scan_rereads_the_owner_stamp`,
 `an_upgraded_store_outside_git_sends_its_edits`,
-`a_failed_write_back_keeps_the_scan_unsettled`,
+`a_failed_write_back_keeps_the_memory_pending_not_deleted`,
+`a_failing_file_stays_pending_across_later_applies`,
 `the_local_write_cache_rechecks_a_rewritten_stamp`) and
 `store/scan_tests.rs`
 (`an_upgrade_scan_does_not_write_back_a_file_a_checkout_removed`,
@@ -1201,7 +1206,9 @@ Re-bootstrap uses it.
   apply, re-bootstrap or rewind was writing (see "An apply cut short");
   `edit_base/<id>.json`: a hand-edited file's version from before such an
   apply; `materialize_pending.since`: the checkout whose first scan as the
-  log's owner completed (see "One checkout per project store").
+  log's owner completed (see "One checkout per project store");
+  `materialize_pending.forgot`: the stamp whose checkout state a take-over
+  already dropped.
 - Writers (append, rotation, compaction, re-bootstrap) hold `lock`
   exclusively. Readers (`fold`, `read_family`, `cursors`, `unacked_local`,
   `snapshot`) hold it shared: without it a reader could list a segment that

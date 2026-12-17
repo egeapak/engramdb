@@ -165,7 +165,7 @@ impl MemoryStore {
                 // A take-over: the previous checkout's git baselines, edit
                 // bases and reflog position describe another working tree.
                 if mode == OwnerMode::TakeOver {
-                    s.forget_checkout_state()?;
+                    s.forget_checkout_state_once()?;
                 }
                 Ok(mode)
             })
@@ -593,21 +593,20 @@ impl MemoryStore {
                 .map_err(StorageError::index("delete_chunks_batch"))?;
             self.delete_edges_locked(&gone_rows).await?;
         }
-        let mut failed = false;
         if !applied.is_empty() {
+            // A file that fails is recorded pending by the write path: the
+            // repair retries it and later scans leave it alone (never a
+            // delete), so the scan still counts as complete.
             let outcome = self.write_applied_locked(applied).await?;
-            // Recorded pending by the write path: the repair retries them
-            // and later scans leave them alone.
-            failed = !outcome.failed.is_empty();
             report.changed.extend(outcome.written);
         } else if !report.is_empty() {
             self.update_manifest_stats().await?;
         }
         // Only now is this checkout's first scan as owner complete: a crash
-        // before here, or a file it could not write back (now or in the
-        // repair just before), runs it again in new-owner mode (a settled
-        // scan would read that file's absence as a delete).
-        if new_owner && !failed && still_pending.is_empty() {
+        // before here runs it again in new-owner mode. A file it could not
+        // write back stays pending (above), which keeps a settled scan from
+        // reading its absence as a delete.
+        if new_owner {
             let s = sync.clone();
             let dir = self.project_dir.clone();
             tokio::task::spawn_blocking(move || s.stamp_owner(&dir))
