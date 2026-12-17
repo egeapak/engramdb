@@ -11,13 +11,29 @@ impl MemoryStore {
     pub async fn get(&self, id: &str) -> Result<Memory> {
         let shared_dir = paths::memories_dir(&self.project_dir);
         let personal_dir = paths::personal_memories_dir(&self.project_id)?;
-        let shared = locate_memory_file(&shared_dir, id).await?;
-        let personal = match locate_memory_file(&personal_dir, id).await {
-            Ok(found) => found,
+        let found = (
+            locate_memory_file(&shared_dir, id).await,
+            locate_memory_file(&personal_dir, id).await,
+        );
+        let (shared, personal) = match found {
+            (Ok(s), Ok(p)) => (s, p),
+            // An exact id in one directory wins over a prefix that is
+            // ambiguous in the other (legacy ids can prefix each other).
+            (Ok(Some(s)), Err(StorageError::AmbiguousId { .. })) if stem_id(&s) == Some(id) => {
+                (Some(s), None)
+            }
+            (Err(StorageError::AmbiguousId { .. }), Ok(Some(p))) if stem_id(&p) == Some(id) => {
+                (None, Some(p))
+            }
+            (Err(e), _) => return Err(e),
             // A shared hit used to answer without looking at the personal
-            // directory at all; a problem there must not fail it now.
-            Err(_) if shared.is_some() => None,
-            Err(e) => return Err(e),
+            // directory at all; a problem there must not fail it now. An
+            // ambiguous prefix there is not such a problem but the answer:
+            // the prefix names several memories.
+            (Ok(Some(s)), Err(e)) if !matches!(e, StorageError::AmbiguousId { .. }) => {
+                (Some(s), None)
+            }
+            (Ok(_), Err(e)) => return Err(e),
         };
 
         let candidates: Vec<&PathBuf> = match (&shared, &personal) {
