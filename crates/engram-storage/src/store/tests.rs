@@ -4,9 +4,10 @@ use engram_types::{Memory, MemoryType, Provenance, Visibility};
 use tempfile::TempDir;
 
 /// `atomic_write` must replace an existing file in place. On Unix this is
-/// `rename(2)`; on Windows `tempfile::persist` uses `MoveFileEx`-with-
-/// replace. Guard that overwriting works on every platform (and leaves no
-/// stray temp file behind).
+/// `rename(2)`; on Windows `replace_file::persist_replacing` uses
+/// `std::fs::rename` (POSIX-semantics rename when `MoveFileExW` is refused)
+/// with a bounded retry. Guard that overwriting works on every platform (and
+/// leaves no stray temp file behind).
 #[tokio::test]
 async fn atomic_write_overwrites_existing_file() {
     let tmp = TempDir::new().unwrap();
