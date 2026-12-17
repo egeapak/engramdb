@@ -36,6 +36,15 @@ import { errorBox, projHead, unavailable } from './common.js';
 
 const PAGE = 100;
 
+/**
+ * The chip for every kind this version does not know (a newer binary's),
+ * `kind=other` on the server. Without it, hiding any known kind would hide
+ * those relations too, with no way to show them again.
+ */
+const OTHER = 'other';
+const CHIPS = [...KINDS, OTHER];
+const chipLabel = (k) => (k === OTHER ? 'Other kinds' : kindLabel(k));
+
 /** A relation in words, read from its source: "A supports B". */
 const PHRASE = Object.freeze({
   __proto__: null,
@@ -73,9 +82,9 @@ const REVIEW_NOTE_MS = 15000;
 
 /** Hash ⇄ filters. `-` names "no scope", as on every endpoint. */
 function filtersOf(query) {
-  const kinds = (query.get('kind') || '').split(',').filter((k) => KINDS.includes(k));
+  const kinds = (query.get('kind') || '').split(',').filter((k) => CHIPS.includes(k));
   return {
-    kind: kinds.length === KINDS.length ? [] : kinds,
+    kind: kinds.length === CHIPS.length ? [] : kinds,
     status: STATUS.some(([v]) => v === query.get('status')) ? query.get('status') : '',
     q: query.get('q') || '',
     from_scope: query.get('from_scope') || '',
@@ -121,7 +130,7 @@ const keyOf = scopeKey;
 
 /** The picked cell in words, for the filter chip. */
 function pairText(f) {
-  const kind = f.kind.length === 1 ? f.kind[0] : null;
+  const kind = f.kind.length === 1 && f.kind[0] !== OTHER ? f.kind[0] : null;
   const a = f.from_scope && nameOf(f.from_scope);
   const b = f.to_scope && nameOf(f.to_scope);
   if (a && b) return kind ? `${a} ${phrase(kind)} ${b}` : a === b ? `Inside ${a}` : `${a} to ${b}`;
@@ -266,10 +275,10 @@ export async function renderRelations(main, ctx) {
     : null;
   mount(filterBox, search, h('label', { class: 'sel' }, statusSel), invalidated, pairChip);
 
-  const kindOn = new Set(f.kind.length ? f.kind : KINDS);
+  const kindOn = new Set(f.kind.length ? f.kind : CHIPS);
   mount(
     kindBox,
-    KINDS.map((k) =>
+    CHIPS.map((k) =>
       h(
         'button',
         {
@@ -281,11 +290,11 @@ export async function renderRelations(main, ctx) {
             if (kindOn.has(k)) kindOn.delete(k);
             else kindOn.add(k);
             if (!kindOn.size) kindOn.add(k); // never "no kind": that lists nothing
-            go({ kind: kindOn.size === KINDS.length ? [] : KINDS.filter((x) => kindOn.has(x)) }, 'kind-' + k);
+            go({ kind: kindOn.size === CHIPS.length ? [] : CHIPS.filter((x) => kindOn.has(x)) }, 'kind-' + k);
           },
         },
         currentStyle().edgeSample(k, 'confirmed', 22),
-        kindLabel(k),
+        chipLabel(k),
       ),
     ),
   );

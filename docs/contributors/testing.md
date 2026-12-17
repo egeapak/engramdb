@@ -2,7 +2,7 @@
 
 EngramDB requires `cargo-nextest`. Two reasons:
 
-1. **Process-per-test isolation.** The `engram-test-support` crate provides a `#[ctor::ctor]` arm that points `ENGRAMDB_DATA_DIR` / `ENGRAMDB_CONFIG_DIR` at per-process temp dirs (the core's `src/lib.rs` links it under `#[cfg(test)]`; downstream crates pull it in as a dev-dependency). With `cargo test`, the ctor fires once for the whole process and isolation breaks.
+1. **Process-per-test isolation.** The `engram-test-support` crate provides a `#[ctor::ctor]` arm that points `ENGRAMDB_DATA_DIR` / `ENGRAMDB_CONFIG_DIR` at per-process temp dirs (the core's `src/lib.rs` links it under `#[cfg(test)]`; downstream crates pull it in as a dev-dependency), and removes any inherited `ENGRAMDB_REMOTE_*` / `ENGRAMDB_SYNC_*` variable so a developer's sync settings cannot reach a real server. With `cargo test`, the ctor fires once for the whole process and isolation breaks.
 2. **Per-group thread caps.** `.config/nextest.toml`'s `ml-models` group runs real-model tests serially (`max-threads = 1`) so they don't thrash RAM.
 
 ## Running tests

@@ -75,7 +75,7 @@ impl MemoryStore {
         memory: &Memory,
         chunks: Option<(Vec<Vec<f32>>, Option<String>)>,
     ) -> Result<String> {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         let canonical = self
             .record_writes_locked(std::slice::from_ref(memory))
@@ -105,7 +105,7 @@ impl MemoryStore {
     where
         F: FnMut(&mut Memory) -> anyhow::Result<()>,
     {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         let mut posts = vec![memory.clone()];
         let mut old_visibility = Vec::with_capacity(ids.len());
@@ -191,7 +191,8 @@ impl MemoryStore {
                 self.get_memories_dir(&Visibility::Personal)?,
             ] {
                 for old in find_memory_files(&dir, &memory.id).await? {
-                    if old != file_path {
+                    // Exact id only: the lookup also matches a prefix.
+                    if old != file_path && stem_id(&old) == Some(memory.id.as_str()) {
                         match async_fs::remove_file(&old).await {
                             Ok(()) => {}
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -286,7 +287,7 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
 
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         // Probe BEFORE writing anything: after the writes every ID in the
         // batch would trivially "exist".
@@ -329,7 +330,8 @@ impl MemoryStore {
                     self.get_memories_dir(&Visibility::Personal)?,
                 ] {
                     for old in find_memory_files(&dir, &memory.id).await? {
-                        if old != file_path {
+                        // Exact id only: the lookup also matches a prefix.
+                        if old != file_path && stem_id(&old) == Some(memory.id.as_str()) {
                             match async_fs::remove_file(&old).await {
                                 Ok(()) => {}
                                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -385,7 +387,7 @@ impl MemoryStore {
     /// an unlocked read-modify-write — a concurrent update can be lost. Use
     /// [`MemoryStore::update_with`] to make read-modify-write atomic.
     pub async fn update(&self, id: &str, updates: MemoryUpdate) -> Result<()> {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         // Get existing memory (inside the lock)
         let mut memory = self.get(id).await?;
@@ -418,7 +420,7 @@ impl MemoryStore {
     where
         F: FnOnce(&mut Memory) -> anyhow::Result<()>,
     {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         // Re-read inside the lock so `f` sees the latest persisted state.
         let mut memory = self.get(id).await?;
@@ -467,7 +469,7 @@ impl MemoryStore {
         if ids.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         let mut current: HashMap<String, Memory> =
@@ -715,8 +717,18 @@ impl MemoryStore {
             if dir == old_dir {
                 continue;
             }
-            for other in find_listed(&mut listings, &dir, &memory.id).await? {
-                if other == file_path {
+            // `find_listed` matches a prefix (it serves user input): only a
+            // file of exactly this id is a copy of it. A legacy short id
+            // (`abc`) must not sweep away another memory (`abcd`) that
+            // merely starts with it, and two such memories are no reason to
+            // fail an update whose file is already written.
+            let others = match find_listed(&mut listings, &dir, &memory.id).await {
+                Ok(found) => found,
+                Err(StorageError::AmbiguousId { .. }) => Vec::new(),
+                Err(e) => return Err(e),
+            };
+            for other in others {
+                if other == file_path || stem_id(&other) != Some(memory.id.as_str()) {
                     continue;
                 }
                 if let Some(l) = listings.as_deref_mut() {
@@ -772,7 +784,7 @@ impl MemoryStore {
 
     /// Delete a memory.
     pub async fn delete(&self, id: &str) -> Result<()> {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         // Resolve full ID first via the index
         let full_id = self.resolve_full_id(id).await?;
@@ -798,7 +810,7 @@ impl MemoryStore {
     where
         F: FnOnce(&Memory) -> bool,
     {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         let full_id = match self.resolve_full_id(id).await {
             Ok(full_id) => full_id,
@@ -863,7 +875,7 @@ impl MemoryStore {
         if ids.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.lock_for_local_write().await?;
 
         let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         let current: HashMap<String, Memory> =

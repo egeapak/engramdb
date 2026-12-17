@@ -24,11 +24,11 @@ Windows all use the same build. The engine picks the fastest kernels the CPU
 supports when it starts (AMX, AVX-512 VNNI, AVX2 or the portable baseline on
 x86-64; NEON on ARM). The choice changes speed, never results.
 
-Versions before 0.11 loaded ONNX Runtime instead. If you installed it only for
-EngramDB (`brew install onnxruntime`, `scoop install onnxruntime`, or a
-`libonnxruntime` package), you can uninstall it. Stores built with 0.10 keep
-their vectors: the default model records the same id, so no reindex is
-needed. A store that used one of the removed embedding providers (the
+Versions 0.9 and earlier loaded ONNX Runtime instead. If you installed it
+only for EngramDB (`brew install onnxruntime`, `scoop install onnxruntime`, or
+a `libonnxruntime` package), you can uninstall it. A store embedded with the
+default model keeps its vectors: the engine records the same model id
+(`onnx/all-MiniLM-L12-v2-u8`), so no reindex is needed. A store that used one of the removed embedding providers (the
 `*-int8`, `all-minilm-l12-fp32` and quantized 1024-dimension providers) has
 embeddings disabled until you choose a supported provider and run
 `engramdb reindex --embeddings-only`.
@@ -130,7 +130,7 @@ Per-project state lives in `<project>/.engramdb/`. The vector index and personal
 cargo uninstall engram-cli
 # Optionally also remove all data:
 rm -rf ~/.local/share/engramdb ~/.config/engramdb ~/.cache/engramdb   # Linux
-rm -rf "~/Library/Application Support/engramdb" "~/Library/Caches/engramdb"   # macOS
+rm -rf "$HOME/Library/Application Support/engramdb" "$HOME/Library/Caches/engramdb"   # macOS
 ```
 
 Per-project `.engramdb/` directories are not touched — remove them manually.

@@ -413,12 +413,13 @@ async fn create_memory_unrecorded(
                 // Detect contradictions with existing memories and find its
                 // embedding neighbours: one vector search with the vector the
                 // embed above just computed (no second embed), skipped when
-                // that embed failed. Challenge writes are spawned so
-                // create_memory returns without waiting for them; per-write
-                // errors are logged inside the helper. Edge proposals run
-                // inline: they are a bounded handful of small writes
-                // (`[links] max_proposals_per_memory`), and a one-shot CLI
-                // that exits right after would otherwise drop them.
+                // that embed failed. Challenge writes and edge proposals both
+                // run inline: a one-shot CLI that exits right after would
+                // otherwise drop them (a spawned task is cancelled when the
+                // runtime is dropped at process exit). Both are bounded: one
+                // challenge per contradiction found, and at most
+                // `[links] max_proposals_per_memory` proposals. Per-write
+                // errors are logged inside the helpers.
                 let Some(query) = query else {
                     return Ok(CreateResult { id, summary });
                 };
@@ -429,17 +430,13 @@ async fn create_memory_unrecorded(
                         count = findings.contradictions.len(),
                         "NLI detected contradictions with existing memories"
                     );
-                    let store_clone = store.clone();
                     let new_meta = crate::ops::NewMemoryMeta::from(&saved);
-                    let contradictions = findings.contradictions.clone();
-                    tokio::spawn(async move {
-                        crate::ops::challenge_for_contradictions(
-                            &store_clone,
-                            &new_meta,
-                            &contradictions,
-                        )
-                        .await;
-                    });
+                    crate::ops::challenge_for_contradictions(
+                        store,
+                        &new_meta,
+                        &findings.contradictions,
+                    )
+                    .await;
                 }
                 super::link_proposals::apply_ingest_findings(
                     store,
@@ -1300,5 +1297,128 @@ mod epistemic_create_tests {
         .unwrap_err();
         assert!(err.to_string().contains("handoff save"), "{err}");
         assert!(store.list_ids().await.unwrap().is_empty());
+    }
+
+    /// Stub embedding: every text maps to the same unit vector, so every
+    /// memory is the other's nearest neighbour.
+    struct SameVector;
+
+    #[async_trait::async_trait]
+    impl crate::embeddings::EmbeddingProvider for SameVector {
+        async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            let mut v = vec![0.0f32; 384];
+            v[0] = 1.0;
+            Ok(v)
+        }
+        async fn embed_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        }
+        fn dimensions(&self) -> usize {
+            384
+        }
+        fn max_tokens(&self) -> usize {
+            256
+        }
+        fn model_id(&self) -> String {
+            "onnx/same-vector-stub".to_string()
+        }
+    }
+
+    /// Stub NLI: every pair is a full contradiction.
+    struct AlwaysContradicts;
+
+    #[async_trait::async_trait]
+    impl crate::nli::NliProvider for AlwaysContradicts {
+        async fn classify(
+            &self,
+            _premise: &str,
+            _hypothesis: &str,
+        ) -> anyhow::Result<crate::nli::NliResult> {
+            Ok(crate::nli::NliResult {
+                label: crate::nli::NliLabel::Contradiction,
+                entailment: 0.0,
+                neutral: 0.0,
+                contradiction: 1.0,
+            })
+        }
+        async fn classify_batch(
+            &self,
+            pairs: &[(&str, &str)],
+        ) -> anyhow::Result<Vec<crate::nli::NliResult>> {
+            Ok(pairs
+                .iter()
+                .map(|_| crate::nli::NliResult {
+                    label: crate::nli::NliLabel::Contradiction,
+                    entailment: 0.0,
+                    neutral: 0.0,
+                    contradiction: 1.0,
+                })
+                .collect())
+        }
+    }
+
+    /// DM-1: the synchronous (CLI) create path must write the NLI challenges
+    /// before it returns. A one-shot CLI drops its runtime right after, so a
+    /// spawned challenge task was cancelled and the challenge never written.
+    /// The runtime here is dropped the moment create returns, the way
+    /// `#[tokio::main]` drops it at process exit.
+    ///
+    /// Deterministic: the second create is the last thing the runtime runs,
+    /// and with link proposals and usage recording out of the way nothing
+    /// after the challenge step awaits, so a current-thread runtime never
+    /// polls a spawned challenge task before it is dropped. (With proposals
+    /// on, the old spawned task often finished during their awaits and the
+    /// test passed on the broken code.)
+    #[test]
+    fn sync_create_writes_nli_challenges_before_returning() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (old_id, new_id) = rt.block_on(async {
+            let store = MemoryStore::init(tmp.path(), &crate::storage::InMemoryRegistry::new())
+                .await
+                .unwrap();
+            let mut config = crate::types::EngramConfig::default();
+            config.nli.enabled = true;
+            config.links.propose_contradictions = false;
+            config.links.propose_similar = false;
+            let engine = RetrievalEngine::new(store.clone(), config)
+                .with_embedding_provider(std::sync::Arc::new(SameVector))
+                .with_nli_provider(std::sync::Arc::new(AlwaysContradicts));
+            let mut first = params(MemoryType::Decision);
+            first.content = "We use MySQL".into();
+            first.summary = "We use MySQL".into();
+            let old = create_memory_unrecorded(&store, first, Some(&engine))
+                .await
+                .unwrap();
+            let mut second = params(MemoryType::Decision);
+            second.content = "We use Postgres".into();
+            second.summary = "We use Postgres".into();
+            let new = create_memory_unrecorded(&store, second, Some(&engine))
+                .await
+                .unwrap();
+            (old.id, new.id)
+        });
+        drop(rt);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let store = MemoryStore::open(tmp.path()).await.unwrap();
+            let old = store.get(&old_id).await.unwrap();
+            let new = store.get(&new_id).await.unwrap();
+            assert!(
+                !old.challenges.is_empty() || !new.challenges.is_empty(),
+                "the NLI contradiction must be recorded as a challenge before create returns"
+            );
+        });
     }
 }

@@ -256,10 +256,20 @@ impl MemoryStore {
         dir: &Path,
         mut listings: Option<&mut Listings>,
     ) -> Result<()> {
-        let matches = match listings.as_deref_mut() {
-            Some(l) => l.find(dir, id).await?,
-            None => find_memory_files(dir, id).await?,
+        let found = match listings.as_deref_mut() {
+            Some(l) => l.find(dir, id).await,
+            None => find_memory_files(dir, id).await,
         };
+        let mut matches = match found {
+            Ok(found) => found,
+            // Several ids start with `id` and none is `id` itself.
+            Err(StorageError::AmbiguousId { .. }) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        // Every caller passes a full id, and the lookup also matches a
+        // prefix: deleting `abc` must not remove `abcd`'s file from a
+        // directory that has no `abc`.
+        matches.retain(|p| stem_id(p) == Some(id));
 
         if matches.is_empty() {
             return Err(StorageError::NotFound(id.to_string()));
@@ -782,9 +792,22 @@ pub async fn atomic_write(path: &Path, content: &str) -> Result<()> {
 #[derive(Default)]
 pub(super) struct Listings {
     dirs: HashMap<PathBuf, BTreeMap<String, Vec<PathBuf>>>,
+    /// Look ids up exactly, never as a prefix ([`Self::exact`]).
+    exact: bool,
 }
 
 impl Listings {
+    /// A listing whose lookups match a whole id only. The apply path holds
+    /// full ids that came from another replica: a prefix lookup there let a
+    /// received op whose id is a prefix of a live memory's id (`0193ab` for
+    /// `0193ab…`) remove or replace that memory's file.
+    pub(super) fn exact() -> Self {
+        Self {
+            dirs: HashMap::new(),
+            exact: true,
+        }
+    }
+
     async fn dir(&mut self, dir: &Path) -> Result<&mut BTreeMap<String, Vec<PathBuf>>> {
         if !self.dirs.contains_key(dir) {
             let mut by_id: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
@@ -808,7 +831,11 @@ impl Listings {
 
     /// [`find_memory_files`] over the listing.
     pub(super) async fn find(&mut self, dir: &Path, id: &str) -> Result<Vec<PathBuf>> {
+        let exact = self.exact;
         let by_id = self.dir(dir).await?;
+        if exact {
+            return Ok(by_id.get(id).cloned().unwrap_or_default());
+        }
         let found: Vec<(&String, &Vec<PathBuf>)> = by_id
             .range::<str, _>((std::ops::Bound::Included(id), std::ops::Bound::Unbounded))
             .take_while(|(k, _)| k.starts_with(id))

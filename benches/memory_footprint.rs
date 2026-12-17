@@ -111,7 +111,7 @@ fn rss_mib(pid: u32) -> f64 {
 ///
 /// RSS also counts file-backed pages: the code of every shared library the
 /// process has touched. Code pages first touched by a model load (tens of MiB
-/// with ONNX Runtime before 0.11) stay mapped for the life of the process — that is not memory a
+/// with ONNX Runtime in 0.9 and earlier) stay mapped for the life of the process — that is not memory a
 /// close can or should give back. The anonymous part is what the process
 /// allocated, so it is the number that shows a leak or a retained arena.
 fn heap_mib(pid: u32) -> Option<f64> {
@@ -429,7 +429,7 @@ const TOLERANCE_MIB: f64 = 64.0;
 
 /// Resident code first touched by a model load, for platforms where the heap
 /// cannot be measured on its own. Sized for the ONNX Runtime library used
-/// before 0.11 (~78 MiB of file-backed RSS on Linux x86-64); the local
+/// in 0.9 and earlier (~78 MiB of file-backed RSS on Linux x86-64); the local
 /// engine's own code is far smaller.
 const RUNTIME_CODE_ALLOWANCE_MIB: f64 = 128.0;
 

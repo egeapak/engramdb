@@ -845,7 +845,14 @@ pub(super) async fn prompt_situation(
         SituationModel::Cached { provider, .. } => Some(std::sync::Arc::clone(provider)),
         SituationModel::DaemonOrInProcess => {
             let cell = engramdb::daemon::DaemonCell::new();
-            match engramdb::daemon::resolve_daemon_providers(&cell, config, None)
+            // Ask for the embedding model alone, at a pool of one: the full
+            // project config would make the daemon load the reranker, T5
+            // titles and NLI (and the embedding pool at full size) before it
+            // answered, while the prompt waits. The same demand the daemon's
+            // own hook path makes (`ProviderCache::embedding_for_hook`).
+            let mut models = engramdb::ops::embed_model_config(config);
+            models.embeddings.pool_size = Some(1);
+            match engramdb::daemon::resolve_daemon_providers(&cell, &models, None)
                 .await
                 .and_then(|p| p.embedding)
             {
@@ -1285,7 +1292,15 @@ fn auto_memory_note_name(event: &HookEvent<'_>, file_path: &str, dir: &Path) -> 
 /// the agent), so it asks the summary to keep what a handoff would carry.
 /// The agent's own reminder to save comes after the compaction, from
 /// SessionStart with `source = compact`.
+///
+/// Only where a store exists (or a linked worktree's main checkout has one,
+/// the test `Stop` uses): the plugin registers its hooks machine-wide, and
+/// every other session's summary must not be reshaped or told about
+/// EngramDB.
 pub(super) fn pre_compact(input: &str, dir: &Path) -> Result<Option<String>> {
+    if !super::stop_may_apply(dir) {
+        return Ok(None);
+    }
     // Compaction drops the injected memories from the context, so the hooks
     // may show them again.
     forget_shown(input, dir);

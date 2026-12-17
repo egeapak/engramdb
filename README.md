@@ -16,7 +16,9 @@ EngramDB gives your AI coding agent a memory layer that persists between convers
 - **Bi-temporal validity** — outdated memories are invalidated instead of deleted; superseded and consolidated memories stay queryable as history
 - **Task-scoped memories** — declare the task a session works on; completing it demotes its task-scoped memories, re-confirmed ones get promoted, and `verify`/`doctor` re-check what's still accurate
 - **Memory lifecycle** — criticality scoring, garbage collection, compression of stale memories
+- **Handoffs** — a session leaves a note for the next one (`/engram:handoff`, `/engram:resume`, `engramdb handoff`); hooks show the open handoffs of your branch at session start and ask once to save one before a long session stops
 - **MCP server** — full Model Context Protocol integration (stdio, and a network server with `serve --listen`)
+- **Self-hosted server and device sync** — `serve --listen` runs one server for every store; `remote attach` replicates memories (and, by default, transcript copies) between your machines; `sync backup` / `sync restore` back the whole machine up
 - **Shared embedding daemon** — auto-spawned and self-healing; loads models once machine-wide instead of once per agent session, stays resident while sessions are connected, and is usable from the CLI too, with graceful in-process fallback
 - **Claude Code plugin** — one-command install with hooks, MCP, and permissions
 - **Offline-first** — every model (embeddings, contradiction detection, reranking, titles) runs locally on EngramDB's own inference engine, with nothing else to install (Ollama is optional)
@@ -95,7 +97,8 @@ When integrated with Claude Code:
 3. **UserPromptSubmit hook** — surfaces memories relevant to the prompt, inferring the situation (e.g. debugging vs. design)
 4. **PostToolUse hook** — warns when an edit touches paths a memory's validity depends on; after a Bash command that failed and later succeeded, asks once to save the cause
 5. **SessionEnd / PreCompact hooks** — task housekeeping, a compressed copy of the session transcript, and a store-your-memories reminder before compaction
-6. **MCP server** — the agent can search, create, update, and manage memories through tool calls
+6. **Stop hook** — asks the agent once per session to save a handoff after enough work (`[handoff] nudge = false` turns it off)
+7. **MCP server** — the agent can search, create, update, and manage memories through tool calls
 
 ## CLI Reference
 
@@ -113,6 +116,7 @@ When integrated with Claude Code:
 | `verify` | Confirm a memory is still accurate (stamps `verified_at`, clears doctor-flagged reviews) |
 | `link` / `unlink` / `links` | Add, remove and list typed edges between memories (contradicts, supports, supersedes, …) |
 | `task` | Declare or complete the task this session works on (`current`/`complete`) |
+| `handoff` | Notes one session leaves for the next (`save`/`load`/`list`/`tidy`/`import`/`close`/`reopen`) |
 | `stats` | Show store statistics |
 | `config` | Show effective config values, thresholds, and the store's top tags |
 | `doctor` | Check environment and store health (`--fix` to repair, `validate` to test models) |
@@ -129,6 +133,9 @@ When integrated with Claude Code:
 | `projects` | Manage registered EngramDB projects |
 | `groups` | Manage multi-project memory groups and this project's subscriptions |
 | `harvest` | Inspect past Claude Code sessions for knowledge worth remembering |
+| `remote` | Attach this machine to an EngramDB server, or detach it (`attach`/`detach`) |
+| `sync` | Sync with the attached server, and back up or restore every store (`status`/`verify`/`attach-project`/`backup`/`restore`) |
+| `train` | Fine-tune the local models on your memories with LoRA (needs the optional `engram-train` binary) |
 | `completions` | Generate shell completions |
 
 `stats --daemon` shows the embedding daemon's cumulative request metrics
@@ -201,21 +208,17 @@ When running as an MCP server (`engramdb serve`), the following tools are availa
 
 EngramDB reads configuration from `.engramdb/config.toml`:
 
-Each section is optional, but a section you *do* write must be complete: once a
-section header appears, every field in it that has no built-in default is
-required. In particular, an `[embeddings]` table must set `provider`,
-`dimensions`, and `max_tokens` (no defaults — this keeps a partial embeddings
-config from silently mismatching the index), a `[thresholds]` table must set
-`gc` and `compress`, and a `[search]` table must set `threshold`. The example below parses as-is;
-see [`docs/users/configuration.md`](docs/users/configuration.md) for the
-complete, copy-pasteable schema with every field and its default.
+Every section and every field is optional: a missing one takes its default.
+Write only what you change. Leave `[embeddings].dimensions` out: it then follows
+the provider, while a written value is kept even after you switch to a provider
+of another width. See [`docs/users/configuration.md`](docs/users/configuration.md)
+for the complete, copy-pasteable schema with every field and its default.
 
 ```toml
 [embeddings]
-backend = "auto"   # "auto" (default), "burn", or "ollama"
-provider = "onnx"  # required when [embeddings] is present ("onnx" = the default local model)
-dimensions = 384   # required; must match the provider
-max_tokens = 256   # required
+backend = "auto"         # "auto" (default), "burn", or "ollama"
+provider = "all-minilm"  # the default local model
+max_tokens = 256
 
 ```
 
@@ -236,7 +239,7 @@ idle_timeout_secs = 900   # Daemon reaps this long after the last session discon
 ### Embedding backends
 
 - **auto** (default) — the local model first, falls back to Ollama
-- **burn** — local inference on EngramDB's own engine with all-MiniLM-L12-v2 (uint8). `onnx`, the name before 0.11, still works.
+- **burn** — local inference on EngramDB's own engine with all-MiniLM-L12-v2 (uint8). `onnx`, the backend's name in 0.9 and earlier, still works.
 - **ollama** — uses a local Ollama instance for embeddings (requires `ollama` running)
 
 Models are cached in the system cache directory (`~/Library/Caches/engramdb/models` on macOS).

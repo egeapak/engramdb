@@ -52,6 +52,11 @@ pub struct StoreSync {
     cache: Mutex<FoldCache>,
     /// When the fold was last used, in ms since [`epoch`].
     used_ms: AtomicU64,
+    /// The checkout (as its path was given) this process last saw stamped
+    /// as the log's owner, with the stamp file's version then
+    /// ([`StampVersion`], [`Self::owner_settled`]): a local write re-checks
+    /// it with one stat.
+    settled: Mutex<Option<(PathBuf, StampKey)>>,
 }
 
 /// The process's reference instant for [`StoreSync::used_ms`].
@@ -117,6 +122,7 @@ impl StoreSync {
                     log,
                     cache: Mutex::new(FoldCache::new()),
                     used_ms: AtomicU64::new(now_ms()),
+                    settled: Mutex::new(None),
                 })
             })
             .clone()
@@ -129,6 +135,7 @@ impl StoreSync {
             log,
             cache: Mutex::new(FoldCache::new()),
             used_ms: AtomicU64::new(now_ms()),
+            settled: Mutex::new(None),
         })
     }
 
@@ -159,6 +166,22 @@ impl StoreSync {
     /// [`Recorded::neighbours`], for the caller to write too. Only then is
     /// the store scanned for them, so an ordinary write pays nothing.
     pub fn record_writes(&self, posts: &[Memory]) -> Result<Recorded> {
+        // A memory whose received version could not be written to its file
+        // (still pending after the repair): the file is behind the fold, and
+        // diffing it would revert the received change on every replica.
+        if let PendingRead::Found(p) = self.read_pending()? {
+            if let Some(id) = posts
+                .iter()
+                .map(|m| &m.id)
+                .find(|id| p.ids.contains(*id) || p.replaced.contains(*id))
+            {
+                return Err(crate::error::StorageError::Validation(format!(
+                    "memory {id}: the op log's version of it could not be written to its file \
+                     (see the earlier warning); fix that and run `engramdb sync` or \
+                     `engramdb reindex` before changing it here"
+                )));
+            }
+        }
         // Before this device ever pushed, a memory the fold does not know
         // is one found on disk (or written before the first sync): its ops
         // are stamped at its `updated_at` (§6.11), so an old copy does not
@@ -177,6 +200,7 @@ impl StoreSync {
                 .collect();
             let mut moved: BTreeSet<String> = BTreeSet::new();
             let mut baselined: BTreeSet<String> = BTreeSet::new();
+            let mut rebased: BTreeSet<String> = BTreeSet::new();
             for (i, post) in posts.iter().enumerate() {
                 if last.get(post.id.as_str()) != Some(&i) {
                     continue;
@@ -210,7 +234,20 @@ impl StoreSync {
                         self.clear_baseline(&post.id)?;
                         post.clone()
                     }
-                    None => post.clone(),
+                    // A file edited by hand while a received change to it
+                    // was pending (the repair left it alone): only what the
+                    // hand edit changed from the version it was made on is
+                    // sent, so the received change is kept.
+                    None => match self.edit_base(&post.id)? {
+                        Some(base) => {
+                            rebased.insert(post.id.clone());
+                            match convert::materialize(cache.state(), &post.id) {
+                                Ok(onto) => convert::rebase_edit(Some(&base), post, &onto)?,
+                                Err(_) => post.clone(),
+                            }
+                        }
+                        None => post.clone(),
+                    },
                 };
                 if let Some(v) = visibility_of(cache.state(), &post.id) {
                     if serde_json::to_value(target.visibility).ok().as_ref() != Some(&v) {
@@ -236,13 +273,16 @@ impl StoreSync {
                 Vec::new()
             } else {
                 let written: BTreeSet<&str> = posts.iter().map(|p| p.id.as_str()).collect();
-                changed_files(cache, moved, |cache| {
+                changed_files(cache, moved, |cache, _| {
                     self.append_stamped(cache, bodies).map(|_| ())
                 })?
                 .into_iter()
                 .filter(|a| !written.contains(a.id.as_str()))
                 .collect()
             };
+            for id in &rebased {
+                self.clear_edit_base(id)?;
+            }
             // A baselined memory's file stays the branch's version plus
             // this write, and becomes the new baseline.
             for post in posts {
@@ -282,7 +322,25 @@ impl StoreSync {
                 .iter()
                 .filter_map(|o| o.body.mem().map(str::to_string))
                 .collect();
-            changed_files(cache, touched, |cache| {
+            changed_files(cache, touched, |cache, views| {
+                // Before the ops are durable, so is the list of files they
+                // may change (SS-1): an apply cut short after the append is
+                // finished by `MemoryStore::materialize_pending_locked`
+                // before anything else reads the files against the fold.
+                // Each memory's version before the change goes with it: a
+                // file edited by hand before the repair is rebased on it.
+                let pending = Pending {
+                    ids: views.keys().cloned().collect(),
+                    bases: views
+                        .iter()
+                        .filter_map(|(id, v)| match v {
+                            View::Live(m) => Some((id.clone(), (**m).clone())),
+                            _ => None,
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                self.mark_pending(&pending, cache.state())?;
                 // A duplicate of an op already in the log is appended again
                 // and folds to nothing (the fold is idempotent); reads drop
                 // it.
@@ -310,9 +368,10 @@ impl StoreSync {
             }
             for id in ids {
                 self.clear_baseline(id)?;
+                self.clear_edit_base(id)?;
             }
             let touched: BTreeSet<String> = ids.iter().cloned().collect();
-            Ok(changed_files(cache, touched.clone(), |cache| {
+            Ok(changed_files(cache, touched.clone(), |cache, _| {
                 self.append(cache, bodies).map(|_| ())
             })?
             .into_iter()
@@ -322,16 +381,15 @@ impl StoreSync {
     }
 
     fn baseline_path(&self, id: &str, ext: &str) -> Option<PathBuf> {
+        self.per_memory_path("git_baseline", id, ext)
+    }
+
+    fn per_memory_path(&self, dir: &str, id: &str, ext: &str) -> Option<PathBuf> {
         let ok = !id.is_empty()
             && id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        ok.then(|| {
-            self.log
-                .dir()
-                .join("git_baseline")
-                .join(format!("{id}.{ext}"))
-        })
+        ok.then(|| self.log.dir().join(dir).join(format!("{id}.{ext}")))
     }
 
     /// The git baseline of a memory (§6.7), if the scan recorded one.
@@ -366,6 +424,7 @@ impl StoreSync {
         match baseline {
             Baseline::File(m) => {
                 state_file::write_state_file(&file, &serde_json::to_string(m)?)?;
+                self.clear_edit_base(id)?;
                 remove_if_present(&absent)
             }
             Baseline::Absent => {
@@ -383,6 +442,78 @@ impl StoreSync {
             }
         }
         Ok(())
+    }
+
+    /// The version a file was edited by hand from while a received change
+    /// to it was pending ([`MemoryStore::materialize_pending_locked`] left
+    /// the file alone). The next write of the memory sends only what the
+    /// file changed from it.
+    pub fn edit_base(&self, id: &str) -> Result<Option<Memory>> {
+        let Some(path) = self.per_memory_path("edit_base", id, "json") else {
+            return Ok(None);
+        };
+        match state_file::read_state_file(&path)? {
+            None => Ok(None),
+            Some(text) => match serde_json::from_str(&text) {
+                Ok(m) => Ok(Some(m)),
+                Err(e) => {
+                    tracing::warn!(
+                        "{}: unreadable ({e}); the file's edit is sent whole",
+                        path.display()
+                    );
+                    Ok(None)
+                }
+            },
+        }
+    }
+
+    /// Record [`Self::edit_base`].
+    pub fn set_edit_base(&self, id: &str, base: &Memory) -> Result<()> {
+        let Some(path) = self.per_memory_path("edit_base", id, "json") else {
+            return Ok(());
+        };
+        if let Some(dir) = path.parent() {
+            paths::ensure_private_dir(dir)?;
+        }
+        state_file::write_state_file(&path, &serde_json::to_string(base)?)
+    }
+
+    /// Forget [`Self::edit_base`].
+    pub fn clear_edit_base(&self, id: &str) -> Result<()> {
+        match self.per_memory_path("edit_base", id, "json") {
+            Some(p) => remove_if_present(&p),
+            None => Ok(()),
+        }
+    }
+
+    /// Forget what the previous owning checkout's scans recorded about its
+    /// working tree (every memory's git baseline and edit base, and the
+    /// reflog position).
+    pub fn forget_checkout_state(&self) -> Result<()> {
+        for dir in ["git_baseline", "edit_base"] {
+            match std::fs::remove_dir_all(self.log.dir().join(dir)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        remove_if_present(&self.log.dir().join("git_reflog"))
+    }
+
+    /// [`Self::forget_checkout_state`] once per take-over: keyed on the
+    /// stamp being replaced (`materialize_pending.forgot` holds the stamp it
+    /// was run for). A take-over whose first scan stops before it stamps
+    /// does not wipe, on its next try, what that scan already recorded for
+    /// this checkout. Returns whether it forgot.
+    pub fn forget_checkout_state_once(&self) -> Result<bool> {
+        let stamp = state_file::read_state_file(&self.pending_era_path())?.unwrap_or_default();
+        let marker = self.log.dir().join(FORGOT_FILE);
+        if state_file::read_state_file(&marker)?.as_deref() == Some(stamp.as_str()) {
+            return Ok(false);
+        }
+        self.forget_checkout_state()?;
+        state_file::write_state_file(&marker, &stamp)?;
+        Ok(true)
     }
 
     /// Where the HEAD reflog ended at the last scan (its length and last
@@ -465,6 +596,14 @@ impl StoreSync {
                 .iter()
                 .map(|id| (id.clone(), view(cache.state(), id)))
                 .collect();
+            // Every file may change (SS-1): see `apply_received`.
+            self.mark_pending(
+                &Pending {
+                    replaced: before_ids.clone(),
+                    ..Default::default()
+                },
+                cache.state(),
+            )?;
             let outcome = change(&self.log)?;
             cache.invalidate();
             self.log.refresh(cache)?;
@@ -508,6 +647,170 @@ impl StoreSync {
         })
     }
 
+    fn pending_path(&self) -> PathBuf {
+        self.log.dir().join(PENDING_FILE)
+    }
+
+    /// Record, durably, that the files of `add`'s memories are about to be
+    /// written from the fold, merged with a record an earlier apply left
+    /// (whose bases are kept: they are older). A record that does not
+    /// parse is replaced by one that names every memory of `state` (a full
+    /// repair; warned). Caller holds the fold.
+    fn mark_pending(&self, add: &Pending, state: &StoreState) -> Result<()> {
+        let mut p = match self.read_pending()? {
+            PendingRead::None => Pending::default(),
+            PendingRead::Found(p) => p,
+            PendingRead::Malformed => full_repair(state),
+        };
+        p.ids.extend(add.ids.iter().cloned());
+        p.replaced.extend(add.replaced.iter().cloned());
+        for (id, m) in &add.bases {
+            p.bases.entry(id.clone()).or_insert_with(|| m.clone());
+        }
+        self.replace_pending(&p)
+    }
+
+    fn pending_era_path(&self) -> PathBuf {
+        self.log.dir().join(PENDING_ERA_FILE)
+    }
+
+    /// How `checkout`'s next external-change scan runs, read from the
+    /// stamp file every time ([`OwnerMode`]).
+    pub fn owner_mode(&self, checkout: &Path) -> Result<OwnerMode> {
+        let text = state_file::read_state_file(&self.pending_era_path())?;
+        let stamped = text
+            .as_deref()
+            .map(|t| t.trim_end_matches('\n'))
+            .filter(|t| !t.is_empty() && *t != "1");
+        Ok(match stamped {
+            None => OwnerMode::Upgrade,
+            Some(p) if Path::new(p) == canonical_checkout(checkout) => OwnerMode::Settled,
+            Some(_) => OwnerMode::TakeOver,
+        })
+    }
+
+    /// Whether `checkout` is the checkout the log's last completed
+    /// external-change scan ran for ([`Self::stamp_owner`]), for the local
+    /// write path: answered from the cache while the stamp file's version
+    /// (size, mtime, and on Unix inode and ctime) is unchanged (one stat),
+    /// else from the file.
+    pub fn owner_settled(&self, checkout: &Path) -> Result<bool> {
+        let key = stamp_key(&self.pending_era_path());
+        if let Some((path, k)) = self
+            .settled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            if path == checkout && key.is_some() && *k == key {
+                return Ok(true);
+            }
+        }
+        let settled = self.owner_mode(checkout)? == OwnerMode::Settled;
+        if settled {
+            *self.settled.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((checkout.to_path_buf(), key));
+        }
+        Ok(settled)
+    }
+
+    /// Record that an external-change scan of `checkout` ran to the end
+    /// with this log attached: later scans there are not a new owner's.
+    pub fn stamp_owner(&self, checkout: &Path) -> Result<()> {
+        let canonical = canonical_checkout(checkout);
+        state_file::write_state_file(
+            &self.pending_era_path(),
+            &format!("{}\n", canonical.to_string_lossy()),
+        )?;
+        let key = stamp_key(&self.pending_era_path());
+        *self.settled.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((checkout.to_path_buf(), key));
+        Ok(())
+    }
+
+    /// Add `ids` to the pending record (a file write that failed): the
+    /// repair retries them, and a scan leaves them alone meanwhile.
+    pub fn add_pending(&self, ids: BTreeSet<String>) -> Result<()> {
+        let mut p = self.pending()?.unwrap_or_default();
+        p.ids.extend(ids);
+        self.replace_pending(&p)
+    }
+
+    /// Replace the pending record by `p` (what is still to write).
+    pub fn replace_pending(&self, p: &Pending) -> Result<()> {
+        state_file::write_state_file(&self.pending_path(), &serde_json::to_string(p)?)
+    }
+
+    fn read_pending(&self) -> Result<PendingRead> {
+        match state_file::read_state_file(&self.pending_path())? {
+            None => Ok(PendingRead::None),
+            Some(text) => match serde_json::from_str(&text) {
+                Ok(p) => Ok(PendingRead::Found(p)),
+                Err(e) => {
+                    tracing::warn!(
+                        "{}: does not parse ({e}); every memory is written from the op log \
+                         where its file is unchanged since EngramDB wrote it",
+                        self.pending_path().display()
+                    );
+                    Ok(PendingRead::Malformed)
+                }
+            },
+        }
+    }
+
+    /// The memories an apply, re-bootstrap or rewind was writing when it
+    /// stopped, if one did (SS-1). A record that does not parse names every
+    /// memory of the fold (warned): a full repair, which leaves every file
+    /// changed outside EngramDB alone, is safe where a guess is not.
+    pub fn pending(&self) -> Result<Option<Pending>> {
+        match self.read_pending()? {
+            PendingRead::None => Ok(None),
+            PendingRead::Found(p) => Ok(Some(p)),
+            PendingRead::Malformed => self.with_fold(|c| Ok(Some(full_repair(c.state())))),
+        }
+    }
+
+    /// Forget the pending record: every file it named was written.
+    pub fn clear_pending(&self) -> Result<()> {
+        remove_if_present(&self.pending_path())
+    }
+
+    /// What finishing `pending` writes: each named memory, and each memory
+    /// linked with one now, as the fold materializes it (removed when the
+    /// fold holds it as deleted, or when a replace named it and the new
+    /// state has never heard of it). A memory with a git baseline is left
+    /// as it is (its file is the branch's; declared), as is one whose id
+    /// cannot name a file.
+    pub fn pending_applied(&self, pending: &Pending) -> Result<Vec<Applied>> {
+        self.with_fold(|cache| {
+            let state = cache.state();
+            let mut ids: BTreeSet<String> = pending.ids.union(&pending.replaced).cloned().collect();
+            ids.extend(neighbours_of(state, &pending.ids));
+            let mut out = Vec::new();
+            for id in ids {
+                if !engram_types::sync::is_path_safe_id(&id) || self.baseline(&id)?.is_some() {
+                    continue;
+                }
+                let memory = match view(state, &id) {
+                    View::Live(m) => Some(*m),
+                    View::Deleted => None,
+                    View::Absent
+                        if pending.replaced.contains(&id) && !state.memories.contains_key(&id) =>
+                    {
+                        None
+                    }
+                    View::Absent => continue,
+                };
+                out.push(Applied {
+                    id,
+                    before: None,
+                    memory,
+                });
+            }
+            Ok(out)
+        })
+    }
+
     fn append(&self, cache: &mut FoldCache, bodies: Vec<OpBody>) -> Result<Vec<Op>> {
         if bodies.is_empty() {
             return Ok(Vec::new());
@@ -516,6 +819,107 @@ impl StoreSync {
         cache.apply_all(&ops);
         Ok(ops)
     }
+}
+
+/// The pending-materialization record, beside the op log (SS-1).
+const PENDING_FILE: &str = "materialize_pending.json";
+
+/// The checkout the log's last completed external-change scan ran for
+/// ([`StoreSync::stamp_owner`]; `1` from the binary before it named one).
+const PENDING_ERA_FILE: &str = "materialize_pending.since";
+
+/// The owner stamp whose checkout state a take-over already dropped
+/// ([`StoreSync::forget_checkout_state_once`]).
+const FORGOT_FILE: &str = "materialize_pending.forgot";
+
+/// How a checkout's next external-change scan runs ([`StoreSync::owner_mode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerMode {
+    /// The stamp names this checkout: the usual rules.
+    Settled,
+    /// No stamp, or the one from before it named a checkout (`1`): an
+    /// upgrade, or sync just turned on, in the same checkout. Its first
+    /// scan only writes live memories with no file from the fold, never
+    /// sends them as deletes.
+    Upgrade,
+    /// The stamp names another checkout: this one took the project over.
+    /// Its first scan also keeps git-clean committed files that differ from
+    /// the fold as git baselines.
+    TakeOver,
+}
+
+/// What identifies one version of the stamp file: its size and mtime, and
+/// on Unix its inode and ctime (a rewrite through a rename gets a new
+/// inode, and an in-place rewrite of the same size within the mtime's
+/// granularity still moves the ctime). `None` when it cannot be read.
+type StampKey = Option<StampVersion>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StampVersion {
+    len: u64,
+    mtime: std::time::SystemTime,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+}
+
+fn stamp_key(path: &Path) -> StampKey {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Some(StampVersion {
+        len: m.len(),
+        mtime: m.modified().ok()?,
+        #[cfg(unix)]
+        ino: m.ino(),
+        #[cfg(unix)]
+        ctime: (m.ctime(), m.ctime_nsec()),
+    })
+}
+
+/// How a checkout's path is stamped and compared.
+fn canonical_checkout(checkout: &Path) -> PathBuf {
+    std::fs::canonicalize(checkout).unwrap_or_else(|_| checkout.to_path_buf())
+}
+
+enum PendingRead {
+    None,
+    Found(Pending),
+    Malformed,
+}
+
+/// A pending record that names every memory of `state`.
+fn full_repair(state: &StoreState) -> Pending {
+    Pending {
+        replaced: state
+            .memories
+            .keys()
+            .chain(state.deleted.keys())
+            .cloned()
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// Memories whose files an apply, re-bootstrap or rewind was about to write
+/// from the fold. Written durably before the ops (or the replaced log) are,
+/// removed once every file is written; one left behind means the process
+/// stopped in between, and the files are finished from the fold before any
+/// scan or apply compares them with it.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Pending {
+    /// Memories an apply touched, and those linked with them before it.
+    #[serde(default)]
+    pub ids: BTreeSet<String>,
+    /// Every memory of the fold before a re-bootstrap or rewind replaced it.
+    #[serde(default)]
+    pub replaced: BTreeSet<String>,
+    /// Each memory's version before the change, where it was live: a file
+    /// edited by hand before the repair is rebased on it
+    /// ([`StoreSync::edit_base`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bases: BTreeMap<String, Memory>,
 }
 
 /// Two memories with the same JSON form.
@@ -571,16 +975,17 @@ pub struct Recorded {
 fn changed_files(
     cache: &mut FoldCache,
     mut touched: BTreeSet<String>,
-    mutate: impl FnOnce(&mut FoldCache) -> Result<()>,
+    mutate: impl FnOnce(&mut FoldCache, &BTreeMap<String, View>) -> Result<()>,
 ) -> Result<Vec<Applied>> {
     // Neighbours before the change (a link the change removes is no longer
     // visible after it).
     let mut neighbours = neighbours_of(cache.state(), &touched);
-    let mut views: BTreeMap<String, View> = touched
-        .union(&neighbours)
+    let about: BTreeSet<String> = touched.union(&neighbours).cloned().collect();
+    let mut views: BTreeMap<String, View> = about
+        .iter()
         .map(|id| (id.clone(), view(cache.state(), id)))
         .collect();
-    mutate(cache)?;
+    mutate(cache, &views)?;
     // Neighbours after the change too: the target of a link the change
     // added (a mirror appears there), and every memory linked with one
     // whose visibility changed. A neighbour found only now has no "before"
@@ -774,6 +1179,17 @@ pub fn sync_options(project_id: &str, global: &engram_types::GlobalConfig) -> Op
         // otherwise fold them into the snapshot, where nothing sends them).
         keep_unacked_local: !server,
     })
+}
+
+/// Whether the "sync is off in this second checkout" warning has not been
+/// given for this project and checkout in this process yet.
+pub(crate) fn warn_second_checkout_once(project_id: &str, checkout: &Path) -> bool {
+    static WARNED: OnceLock<Mutex<std::collections::HashSet<(String, PathBuf)>>> = OnceLock::new();
+    WARNED
+        .get_or_init(Default::default)
+        .lock()
+        .map(|mut seen| seen.insert((project_id.to_string(), checkout.to_path_buf())))
+        .unwrap_or(false)
 }
 
 /// Open the op log of the store with this id, as this device, when the

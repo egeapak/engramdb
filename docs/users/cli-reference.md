@@ -226,7 +226,7 @@ When this machine syncs with a server (`remote attach`), `save` pushes the proje
 - `branch-gone`: the saved branch is in no local or remote ref. Not raised for a handoff saved on another device, whose branch may never have been pushed or fetched here.
 - `superseded` / `superseded-base`: a newer open handoff of the same visibility was saved on the same branch (`-base`: on the base branch, or with no branch). Automatic drafts do not count. Confirm that it continues the same work before you close.
 
-Each candidate also lists its Key Decisions, Lessons Learned and User Preferences items. Save the ones worth keeping as memories (`create`; preferences to `--project global`), then close with `tidy --apply <name>...` (the suggested reason, or `--reason`). `--apply` closes only open handoffs. `merged` and `branch-gone` need a git checkout; outside one, only `finished`, `superseded` and `superseded-base` fire. The plugin's `worktree-gone` signal has no counterpart: a handoff records no worktree path.
+Each candidate also lists its Key Decisions, Lessons Learned and User Preferences items. Save the ones worth keeping as memories (`add`, preferences with `add --global`; over MCP, `create` with `project: "global"`), then close with `tidy --apply <name>...` (the suggested reason, or `--reason`). `--apply` closes only open handoffs. `merged` and `branch-gone` need a git checkout; outside one, only `finished`, `superseded` and `superseded-base` fire. The plugin's `worktree-gone` signal has no counterpart: a handoff records no worktree path.
 
 `import` brings in the files of the handoff plugin (`/handoff:save`): `<dir>/.claude/handoffs/*.md` (open), every `.md` in a subfolder of it (archived: imported closed, reason `archived`) and the legacy `<dir>/.claude/handoff.md`. `<dir>` defaults to where the command runs. Each file keeps its name (a taken name gets a number), its sections, its `saved-by-session` and `loaded-by-sessions` frontmatter and its Current State (branch, base branch, HEAD, status, commits since base, Saved at); the origin is `import`. A missing or empty required section reads "Unknown". A file imported before is skipped: its SHA-256 (of the text after the frontmatter, which the plugin rewrites on each load) is kept in `.engramdb/state/handoff/imported`, so running `import` again adds nothing, also after gc deleted the handoff. An archived file counts as closed from the import, so gc keeps it `keep_closed_days` from then. Symlinks are not followed (`.claude` included); files over 1 MiB, files over `max_lines`, folders more than 3 levels deep and files past the first 2000 are skipped and listed. The files stay where they are.
 
@@ -357,7 +357,7 @@ engramdb reindex --archive-only
 | `--dry-run` | Change nothing; report what a rebuild would fix. Names the memories whose file changed since it was indexed, whose vectors no longer match their text, and which are not indexed or not embedded at all. `--index-only` is ignored here: it narrows what a *rebuild* touches, not what the report may look at. |
 | `--force` | Re-embed every memory, including ones whose vectors are provably current. The repair-grade rebuild — see below. |
 | `--incremental` | Rebuild only the index rows whose file changed. Opt-in; 56–72% faster on an unchanged store — see below. |
-| `--archive-only` | Rebuild the **conversation** search rows from the stored transcript copies — the copies, not the live transcripts, even where Claude Code still has one. Touches no memory; see [`harvest search`](#harvest--mine-past-claude-code-sessions). Curated summaries are preserved — they are the one thing a rebuild cannot recreate. This is also the remediation when `[embeddings].dimensions` changed under an existing conversation index: the table's vector width is fixed at creation, so it is recreated at the new width (carrying the summaries across) before the rows are rebuilt. Rejected alongside any other flag, `--global` included: conversation rows live in the **root project's** index, which has no global-store counterpart. |
+| `--archive-only` | Rebuild the **conversation** search rows from the stored transcript copies — the copies, not the live transcripts, even where Claude Code still has one. Touches no memory; see [`harvest search`](#harvest--mine-past-claude-code-sessions). Curated summaries are preserved — they are the one thing a rebuild cannot recreate. This is also the remediation when `[embeddings].dimensions` changed under an existing conversation index: the table's vector width is fixed at creation, so it is recreated at the new width (carrying the summaries across) before the rows are rebuilt. The same holds after a switch to another embedding model of the same width (`all-minilm-l12` → `all-minilm-l6`): the table records the model its vectors came from, `harvest search` refuses a table written by another model and names this command, a machine-wide search skips (and names) such a project, and this command recreates the table. Rejected alongside any other flag, `--global` included: conversation rows live in the **root project's** index, which has no global-store counterpart. |
 
 Flags that cannot be combined: `--embeddings-only` with `--index-only`;
 `--force` with `--dry-run`; `--incremental` with `--dry-run` or
@@ -541,6 +541,9 @@ The server refuses two kinds of request with `403`:
 | `--mcp-session-keep-alive-secs <SECS>` | `server.mcp_session_keep_alive_secs` (default `1800`): how long an idle MCP session (2025 protocol) stays open. |
 | `--max-concurrent-ingests <N>` | `server.max_concurrent_ingests` (default `2`): how many memories are embedded at once. |
 | `--fan-in-max-stores <N>` | `server.fan_in_max_stores` (default `1000`): the most stores one all-projects query searches. |
+| `--index-row-cache[=BOOL]` | `server.index_row_cache` (default `true`): keep each store's parsed index rows in memory between queries, rebuilt after any write. Same results either way. |
+| `--vector-cache[=BOOL]` | `server.vector_cache` (default `true`): keep each store's chunk vectors in memory for the vector search, same results as Lance's. Costs about 1.5 KiB per chunk; turn it off on a server short of memory. |
+| `--heap-trim-interval-secs <SECS>` | `server.heap_trim_interval_secs` (default `10`): seconds between returns of freed heap memory to the OS (glibc `malloc_trim`), after caches unused for 10 minutes are dropped; `0` turns it off. |
 | `--keep-all-transcripts[=BOOL]` | `server.keep_all_transcripts` (default `true`): keep every transcript copy devices upload. With `false`, each project's maintenance pass applies its own `[harvest] archive_retention_days` and `archive_max_bytes`, as SessionEnd does on a device; copies a memory cites are kept. |
 | `--local-daemon[=BOOL]` | `server.local_daemon` (default `false`): also serve the daemon socket, so `engramdb` commands and hooks on this host use the server's models (and the server runs their hooks) instead of starting a daemon of their own. Only useful when the server runs as your own user: the socket admits only its own uid. When a daemon already serves the socket, it keeps serving and the server warns. |
 | `--allow-cross-project-writes[=BOOL]` | `security.allow_cross_project_writes` (default on the server `true`). |
@@ -592,7 +595,7 @@ engramdb setup [--global] [--no-plugin] [--dry-run]
 | Flag | Effect |
 |------|--------|
 | (none) | Writes `<project>/.claude/settings.json` (hooks, permissions), `<project>/.mcp.json` (MCP entry), and `ENGRAM.md` + `CLAUDE.md` in `<project>/.claude/`. |
-| `--global` | Writes `~/.claude/settings.json`, `~/.claude.json` (MCP entry), and `ENGRAM.md` + `CLAUDE.md` in `~/.claude/`. First tries `claude plugin add engramdb`; when that fails, writes the hooks and the MCP entry itself. |
+| `--global` | Writes `~/.claude/settings.json`, `~/.claude.json` (MCP entry), and `ENGRAM.md` + `CLAUDE.md` in `~/.claude/`. First tries `claude plugin marketplace add egeapak/engramdb` + `claude plugin install engram@engramdb`; when that fails (or Claude Code does not list the plugin afterwards), writes the hooks and the MCP entry itself. |
 | `--no-plugin` | Global only. Does not try the plugin; writes the hooks and the MCP entry directly. |
 | `--dry-run` | Prints what would change, and writes nothing. |
 
@@ -885,7 +888,7 @@ engramdb sync status
 engramdb sync attach-project <id>
 engramdb sync verify
 engramdb sync backup --out <dir>
-engramdb sync restore --from <dir>
+engramdb sync restore --from <dir> [--until <time>]
 ```
 
 A device replicates its memories with a server that runs
@@ -893,14 +896,14 @@ A device replicates its memories with a server that runs
 
 | Command | What it does |
 |---------|--------------|
-| `remote attach <url>` | Checks that the server answers, writes `[remote] url` (and `headers_file`) to the global config, then runs the first sync. Every memory this device already has is pushed, and the server's memories are pulled. `--no-sync` writes the settings only. |
+| `remote attach <url>` | Checks that the server answers, writes `[remote] url` (and `headers_file`) to the global config, then runs the first sync. Every memory this device already has is pushed, and the server's memories are pulled. With `[sync] transcripts = true` (the default) the transcript copies the SessionEnd hook keeps (whole conversations, verbatim) are uploaded too, and the server keeps them; set `[sync] transcripts = false` in the global config first to keep them on this machine. `--no-sync` writes the settings only. |
 | `remote detach` | Removes `[remote] url` (`headers_file` stays). Sync stops; every memory stays on this device. While `ENGRAMDB_REMOTE_URL` is set, it still names the server; the command warns. |
 | `sync` | One push and pull with the server, in the foreground. Exits 1 when a store fails. |
 | `sync status` | Per store: local changes not sent yet, the last server sequence pulled, and when this device last pushed and pulled. Reads the local op logs only; no network. |
 | `sync attach-project <id>` | Replicates a project that has no checkout on this machine. The project's memories go to `hosted/<id>` in the data directory, and `engramdb --dir <data dir>/hosted/<id> …` opens them. Fails when the server does not hold the project. |
 | `sync verify` | Syncs, then compares each store with the server's copy, memory by memory. Exits 1 when a store differs; the output names the memories. A store whose server copy changed during the check is reported as "not compared": run it again. |
 | `sync backup --out <dir>` | Copies every store on this machine into a new directory: memory files, op logs, harvest ledgers, transcript copies, uploaded blobs, the usage, hook and conversation tables, the registry, the global config and each checkout's `.engramdb/`. Each store is copied under its write lock, so it can run while the server runs. The search index, a server's numbered feed and lock files are left out. The backup holds the device id: restore it only onto the machine it came from or a replacement. Fails when the directory is not empty. |
-| `sync restore --from <dir>` | Restores a backup into an empty data and config directory (it refuses a machine that already has stores, a registry or any file of the backup, before it writes anything; a `config.toml` that exists is kept). A checkout's `.engramdb/` is written back only into a checkout that is there and has none. A restore that stops partway leaves a partial copy: empty the data directory and delete the registry, then run it again. Then rebuilds every store's index, which embeds every memory again. A restored server starts a new feed, so every device takes a full copy from it on its next sync; a change the server received after the backup is lost on the devices too. |
+| `sync restore --from <dir>` | Restores a backup into an empty data and config directory (it refuses a machine that already has stores, a registry or any file of the backup, before it writes anything; a `config.toml` that exists is kept). A checkout's `.engramdb/` is written back only into a checkout that is there and has none. A restore that stops partway leaves a partial copy: empty the data directory and delete the registry, then run it again. Then rebuilds every store's index, which embeds every memory again. A restored server starts a new feed, so every device takes a full copy from it on its next sync and pushes back the changes the restored server lacks; a change only the server had is lost. `--until <time>` (RFC 3339) rewinds each store's memories to that time: the time must not be after the backup was taken nor before the last compaction of the backup's op logs, or the restore refuses before writing anything. Only memories are rewound, and devices then follow the server's rewound state instead of pushing back. See [server.md](./server.md#back-up). |
 
 The stores a device replicates are the global store, every group in its
 registry, and every registered project whose store is on this machine. A
@@ -1196,13 +1199,13 @@ whole subsection is omitted for a project that has never harvested.
 
 ```bash
 engramdb train <subcommand> [args...]
-engramdb train prepare [--all-projects] [--output <dir>]
-engramdb train embed --base <model.engw> --data <train.jsonl> [--rank <N>] [--config <train.toml>]
-engramdb train rerank --base <model.engw> --data <rerank.jsonl> [--rank <N>] [--config <train.toml>]
-engramdb train nli --base <model.engw> --data <nli.jsonl> [--rank <N>] [--config <train.toml>]
-engramdb train status
-engramdb train activate <embed|rerank|nli> <run-dir>
-engramdb train rollback <embed|rerank|nli>
+engramdb train prepare --out <dir> [--all-projects|--project <path-or-id>...|--source <path>] [--include-personal] [--include-groups] [--val-ratio <r>]
+engramdb train embed  --base <model.engw> --tokenizer <tokenizer.json> --train <train.jsonl> --out <adapter.engl|model.engw> [--val <val.jsonl>] [--activate [--force-activate]] [--rank <N>] [--config <train.toml>]
+engramdb train rerank --base <model.engw> --tokenizer <tokenizer.json> --train <train.jsonl> --out <adapter.engl|model.engw> [--val <val.jsonl>] [--activate [--force-activate]] [--rank <N>] [--config <train.toml>]
+engramdb train nli    --base <model.engw> --tokenizer <tokenizer.json> --train <train.jsonl> --out <adapter.engl|model.engw> [--activate] [--rank <N>] [--config <train.toml>]
+engramdb train status [--json]
+engramdb train activate <embed|rerank|nli> <version>
+engramdb train rollback <embed|rerank|nli> [--to-stock|--version <version>]
 ```
 
 Delegates verbatim to the optional standalone `engram-train` binary so `engramdb` stays lightweight and Burn-free while exposing local LoRA fine-tuning under a single CLI. All training runs locally on CPU and writes standalone `.engl` LoRA adapter files (applied at load time on top of a deduplicated base `.engw` model) outside the repository so adapters can be reverted or scaled cleanly.
@@ -1214,6 +1217,14 @@ Delegates verbatim to the optional standalone `engram-train` binary so `engramdb
 3. `engram-train` on `PATH`.
 
 Install `engram-train` from the release assets (`engram-train-*`) or build it from source with `cargo build --release -p engram-train`. Run `engramdb train --help` for the full set of training flags and `--config` options.
+
+**Using an activated model.** `activate` (and `--activate`) records the version in `<data dir>/models/custom/manifest.toml` (`ENGRAMDB_CUSTOM_MODELS_DIR` overrides the directory). `engramdb` reads that manifest on every model lookup and, for each role with an active version that verifies, uses it instead of the built-in model:
+
+- `rerank` replaces `[rerank].model` whenever reranking is enabled.
+- `nli` replaces `[nli].model` whenever NLI is enabled (and the configured model passes the `[security]` model policy).
+- `embed` replaces the local embedding model when the project's embeddings run on the local engine (`backend = "burn"`, or `auto` with a local model) and the trained model's width equals `[embeddings].dimensions`. An Ollama provider is never replaced. The custom model has its own id (`engw/custom/<base>@<first 8 hex digits of the .engw SHA-256>[+<adapter digits>]`), recorded as the store's embedding fingerprint, so after an activation or a rollback `doctor` reports the model change until `engramdb reindex --embeddings-only` re-embeds the store. Vectors of the two models are never compared silently. The reindex is per store: run it in each project, and `engramdb reindex --embeddings-only --global` for the global store. Group stores have no reindex command of their own; until their vectors are re-embedded, `doctor` reports the model drift and the cross-store rerank pass equalizes their scores.
+
+A running daemon or MCP session sees an activation or rollback on its next request (the model is cached under the custom id, so the newly active one loads and the old one is unloaded when idle); no restart is needed. A version that does not verify (SHA-256 mismatch, missing or symlinked file, marked `rejected`, wrong width, failed smoke check) is skipped with a warning and the built-in model is used. A failure the same files would repeat (digest mismatch, unparseable weights, failed smoke check) is recorded (`<data dir>/models/custom/load-failed/<role>`), so every process, `doctor` included, treats the role as built-in from then on; replacing the files or any manifest rewrite (activating the version again) clears the record. A file-system error (a file that could not be opened or read) is not recorded: the next lookup tries again. The custom models run on the pure-Rust `engram-infer` engine; the `custom-models` build feature (on by default) compiles this in.
 
 ## `completions` — shell completions
 

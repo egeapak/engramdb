@@ -56,11 +56,12 @@ async fn protocol_roundtrip() {
 
     let resp = DaemonResponse::Embedded {
         vectors: vec![vec![0.1, 0.2], vec![0.3, 0.4]],
+        model_id: None,
     };
     write_msg(&mut bw, &resp).await.unwrap();
     let got: DaemonResponse = read_msg(&mut ar).await.unwrap().unwrap();
     match got {
-        DaemonResponse::Embedded { vectors } => assert_eq!(vectors.len(), 2),
+        DaemonResponse::Embedded { vectors, .. } => assert_eq!(vectors.len(), 2),
         other => panic!("unexpected {other:?}"),
     }
 }
@@ -243,6 +244,7 @@ async fn large_frame_reassembles_across_buffer_boundaries() {
     // ~ 20k floats ⇒ hundreds of KB of JSON, dwarfing the 8 KiB buffer.
     let big = DaemonResponse::Embedded {
         vectors: (0..2000).map(|i| vec![i as f32; 10]).collect(),
+        model_id: None,
     };
     let expected_len = 2000;
     tokio::spawn(async move {
@@ -253,7 +255,7 @@ async fn large_frame_reassembles_across_buffer_boundaries() {
         .unwrap()
         .unwrap()
     {
-        DaemonResponse::Embedded { vectors } => assert_eq!(vectors.len(), expected_len),
+        DaemonResponse::Embedded { vectors, .. } => assert_eq!(vectors.len(), expected_len),
         other => panic!("unexpected {other:?}"),
     }
 }
@@ -1034,14 +1036,47 @@ async fn poll_until_unconnectable(socket: &std::path::Path) {
 }
 
 /// Poll until a daemon on `socket` starts accepting connections.
+///
+/// Up to 30 s: a cold Windows runner took longer than the old 5 s window.
+/// It returns as soon as a connect succeeds, so a green run pays nothing.
 async fn poll_until_connectable(socket: &std::path::Path) {
-    for _ in 0..200 {
+    for _ in 0..1200 {
         if super::transport::connect(socket).await.is_ok() {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     panic!("daemon on {:?} never became connectable", socket);
+}
+
+/// Start a daemon on `socket` right after another one was shut down there,
+/// and wait until it accepts connections.
+///
+/// The old daemon stops accepting before it persists and exits, so on
+/// Windows its pipe instance can still exist when the new one binds:
+/// `bind_or_yield` then yields (`ERROR_PIPE_BUSY` / `ERROR_ACCESS_DENIED`)
+/// and `run_daemon` returns `Ok(())` with nothing listening. Start it again
+/// whenever the previous attempt ended without becoming connectable, for
+/// up to 30 s.
+async fn restart_daemon_until_connectable(socket: &std::path::Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut task = tokio::spawn(run_daemon(socket.to_path_buf(), Duration::from_secs(3600)));
+    loop {
+        if super::transport::connect(socket).await.is_ok() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no daemon on {socket:?} became connectable within 30 s"
+        );
+        if task.is_finished() {
+            if let Ok(Err(e)) = (&mut task).await {
+                panic!("daemon on {socket:?} failed to start: {e:#}");
+            }
+            task = tokio::spawn(run_daemon(socket.to_path_buf(), Duration::from_secs(3600)));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 /// A daemon that accepts connections but never responds (wedged model mutex,
@@ -1141,8 +1176,7 @@ async fn daemon_cell_respawns_after_handle_lost() {
     assert!(h3.is_none(), "Dead daemon: ConnectOnly should yield None");
 
     // Start a fresh daemon on the same socket (simulates re-spawn).
-    tokio::spawn(run_daemon(socket.clone(), Duration::from_secs(3600)));
-    poll_until_connectable(&socket).await;
+    restart_daemon_until_connectable(&socket).await;
 
     // Cell re-connects to the new daemon without poisoning.
     let h4 = cell.get(&socket, 3600, DaemonPolicy::ConnectOnly).await;
@@ -1538,8 +1572,7 @@ async fn cell_self_heals_after_daemon_killed() {
     );
 
     // Simulate what the heartbeat ConnectOrSpawn would do: a new daemon starts.
-    tokio::spawn(run_daemon(socket.clone(), Duration::from_secs(3600)));
-    poll_until_connectable(&socket).await;
+    restart_daemon_until_connectable(&socket).await;
 
     // Cell must re-connect without poisoning.
     let h3 = cell.get(&socket, 3600, DaemonPolicy::ConnectOnly).await;
@@ -1823,6 +1856,7 @@ async fn delegate_hook_without_a_daemon_is_not_sent() {
     )
     .await;
     assert!(matches!(out, super::HookDelegation::NotSent(_)), "{out:?}");
+    assert!(!out.daemon_may_serve_models(), "nothing is listening");
 }
 
 /// A v5 daemon cannot parse the Hook op; the client must not send it one.
@@ -1908,6 +1942,8 @@ async fn delegate_hook_refused_is_not_sent() {
     tokio::spawn(run_daemon(socket.clone(), Duration::from_secs(3600)));
     wait_connectable(&socket).await;
     let out = super::delegate_hook(&socket, &super::HookCall::PreCompact, tmp.path(), "{}").await;
+    // A daemon with no hook runner may still serve the embedding model.
+    assert!(out.daemon_may_serve_models(), "{out:?}");
     match out {
         super::HookDelegation::NotSent(why) => assert!(why.contains("does not run hooks"), "{why}"),
         other => panic!("expected NotSent, got {other:?}"),
@@ -2082,7 +2118,13 @@ async fn daemon_refuses_a_hook_from_a_different_environment() {
     };
     match wait_request(&socket, req).await {
         DaemonResponse::Error { message } => {
-            assert!(message.contains("ENGRAMDB_DATA_DIR"), "{message}")
+            assert!(message.contains("ENGRAMDB_DATA_DIR"), "{message}");
+            // DM-2: the in-process run of a hook refused for its environment
+            // must not ask this daemon for a model either.
+            assert!(
+                !super::HookDelegation::NotSent(message).daemon_may_serve_models(),
+                "an env-mismatch refusal must keep models off the daemon"
+            );
         }
         other => panic!("expected a refusal, got {other:?}"),
     }
@@ -2746,4 +2788,51 @@ async fn the_model_sweeper_unloads_idle_models_without_a_daemon() {
         .await
         .expect("the sweeper stops on shutdown")
         .expect("the sweeper task does not panic");
+}
+
+/// The daemon picks its embedding model per request, so the model behind an
+/// `Embed` can differ from the one `Meta` named when the session resolved
+/// its providers (an activation or rollback of a trained model in between).
+/// The client refuses those vectors rather than stamping them with the
+/// other model's id; a matching id, or none (an older daemon), is accepted.
+#[tokio::test]
+async fn remote_embedding_refuses_vectors_of_another_model() {
+    let tmp = super::private_tempdir();
+    let socket = tmp.path().join("d.sock");
+    let served = std::sync::Arc::new(std::sync::Mutex::new(Some("model-b".to_string())));
+    let reply_with = std::sync::Arc::clone(&served);
+    spawn_recording_stub(socket.clone(), move |op| match op {
+        DaemonOp::Meta => Some(DaemonResponse::Meta {
+            dimensions: 2,
+            max_tokens: 128,
+            model_id: "model-b".to_string(),
+        }),
+        DaemonOp::Embed { .. } => Some(DaemonResponse::Embedded {
+            vectors: vec![vec![0.6, 0.8]],
+            model_id: reply_with.lock().unwrap().clone(),
+        }),
+        _ => Some(current_pong()),
+    });
+    wait_connectable(&socket).await;
+    let config = crate::types::EngramConfig::default();
+    let providers = super::remote_providers(
+        super::DaemonHandle::connect_existing(socket.clone()),
+        ModelSelection::from_config(&config, None),
+        &config,
+    )
+    .await
+    .expect("remote providers");
+    let emb = providers.embedding.expect("embedding");
+    assert_eq!(emb.model_id(), "model-b");
+    assert!(emb.embed("same model").await.is_ok());
+
+    *served.lock().unwrap() = Some("engw/custom/tiny@aaaaaaaa".to_string());
+    let err = emb.embed("activated meanwhile").await.unwrap_err();
+    assert!(
+        err.to_string().contains("engw/custom/tiny@aaaaaaaa"),
+        "{err}"
+    );
+
+    *served.lock().unwrap() = None;
+    assert!(emb.embed("an older daemon").await.is_ok());
 }

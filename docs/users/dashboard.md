@@ -284,7 +284,8 @@ for review — at any store size, on a phone, and with a screen reader.
   scope too, so a graph that turns out to have more than 150 memories under
   the link's filters opens that scope rather than the overview). Proposed relations come
   first, then contradictions, then the newest; 100 at a time, *Load more*
-  for the next 100. Filter by kind, status (proposed and confirmed by
+  for the next 100. Filter by kind (*Other kinds* covers the kinds a newer
+  engramdb wrote and this version does not know), status (proposed and confirmed by
   default; *Rejected* or *Every status* to see rejected ones), text (both
   memories' summaries and the note), and invalidated memories. With
   `--allow-writes`, every proposed relation has the review controls (see
@@ -299,7 +300,8 @@ linked. The graph's relations table links here with its filters (*Open in
 Relations*).
 
 The API behind it, `GET /api/projects/{id}/relations`, takes `kind=`
-(repeatable or a comma list), `status=` (`proposed`, `confirmed`,
+(repeatable or a comma list; `other` is every kind this version does not
+know), `status=` (`proposed`, `confirmed`,
 `rejected`, `all`; default every status but rejected, or add
 `include_rejected=true`), `q=`, `include_invalidated=`, the scope pair
 `from_scope=`/`to_scope=` (exact names, `-` for no scope; a symmetric kind
@@ -383,6 +385,9 @@ panel (each proposed row), in a pinned relation's panel, on the memory
 page, and in the Relations tab's list (which, read-only, shows one note
 instead of controls). Without `--allow-writes` the memory panel shows no buttons, only a
 note, and the other two show them disabled, with the command to restart.
+A proposed relation of a kind this version does not know (a newer engramdb
+wrote it) has no review controls, only a note to review it with a newer
+engramdb.
 After a review the graph reloads to show the new status, with the same
 memory selected and the result read out; if that memory was just
 superseded (hidden unless *Invalidated* is on), the other end of the

@@ -246,6 +246,48 @@ async fn bad_pushes_and_unknown_stores_are_answered_plainly() {
     assert_eq!(r.status().as_u16(), 403);
 }
 
+/// SS-3 / SEC-1 / SEC-4: a push whose memory id cannot name a file, or
+/// whose ids are unbounded, is refused with a 400 naming the op, before
+/// anything is applied, written or numbered.
+#[tokio::test]
+async fn a_push_with_a_path_hostile_memory_id_is_refused() {
+    let _models = no_models();
+    let f = fixture().await;
+    let key = StoreKey::project("00000000000000ae").unwrap();
+    let data = engramdb::storage::paths::global_data_dir().unwrap();
+    for hostile in [
+        "../../../../escaped".to_string(),
+        "/tmp/escaped".to_string(),
+        "x".repeat(engramdb::types::sync::MAX_ID_BYTES + 1),
+    ] {
+        let (_, mut ops) = create_ops(&key, "Hostile");
+        for op in &mut ops {
+            if let engramdb::types::sync::OpBody::Create { mem, .. }
+            | engramdb::types::sync::OpBody::Set { mem, .. } = &mut op.body
+            {
+                *mem = hostile.clone();
+            }
+        }
+        let (status, body) = push(&f, &key, &ops).await;
+        assert_eq!(status, 400, "{hostile}");
+        let err: SyncError = serde_json::from_value(body).unwrap();
+        assert_eq!(err.error, "invalid_op");
+        assert!(
+            err.message.contains(&ops[0].id.to_string()),
+            "{}",
+            err.message
+        );
+    }
+    // Nothing was made: no log, no hosted store, no file outside.
+    assert!(!engramdb::storage::oplog::oplog_dir(&key).unwrap().exists());
+    assert!(
+        !engramdb::storage::paths::hosted_project_dir("00000000000000ae")
+            .unwrap()
+            .exists()
+    );
+    assert!(!data.join("escaped.md").exists());
+}
+
 /// A memory written while sync was off (before this was a server) becomes
 /// ops at start, so devices receive it.
 #[tokio::test]
@@ -257,6 +299,7 @@ async fn memories_from_before_sync_reach_the_feed_at_start() {
     std::fs::create_dir(&alpha).unwrap();
     // The local profile, no remote: no op log.
     let store = MemoryStore::init(&alpha, registry.as_ref()).await.unwrap();
+    super::register_on_machine(&alpha, &store.project_id).await;
     assert!(store.sync().is_none());
     let m = Memory::new(
         MemoryType::Decision,
@@ -388,6 +431,69 @@ async fn the_feed_has_an_epoch_and_maintenance_numbers_what_it_missed() {
     assert_eq!(
         hub.pull(&store, 0, 100).await.unwrap().head,
         (ops.len() + later.len()) as u64
+    );
+}
+
+/// SS-6: a store whose `[maintenance]` is off still has its sync step on
+/// the timer, so ops another process wrote are numbered for devices.
+#[tokio::test]
+async fn the_sync_step_runs_when_a_stores_maintenance_is_off() {
+    let _models = no_models();
+    engramdb::storage::config::set_security_profile(
+        engramdb::types::config::SecurityProfile::Server,
+    );
+    let registry: Arc<dyn RegistryBackend> = Arc::new(InMemoryRegistry::new());
+    let state = Arc::new(engram_mcp::server::NetworkState::new(registry, 16));
+    let hub = crate::sync::SyncHub::new(state.clone(), ProviderCache::new(), &Default::default())
+        .unwrap();
+    let store = StoreKey::project("00000000000000bb").unwrap();
+    let (_, ops) = create_ops(&store, "First");
+    let reply = hub
+        .push(
+            &store,
+            engramdb::types::sync_wire::PushBatch {
+                ops: ops.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let dir = engramdb::storage::paths::hosted_project_dir("00000000000000bb").unwrap();
+    std::fs::write(
+        dir.join(".engramdb/config.toml"),
+        "[maintenance]\nenabled = false\n",
+    )
+    .unwrap();
+    let (_, later) = create_ops(&store, "Written by another process");
+    engramdb::storage::oplog::OpLog::open(
+        &engramdb::storage::oplog::oplog_dir(&store).unwrap(),
+        store.clone(),
+        DEVICE,
+        Default::default(),
+    )
+    .unwrap()
+    .append_received(&later)
+    .unwrap();
+
+    let cache = ProviderCache::new();
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let mut schedule = crate::maintenance::Schedule::default();
+    let report = crate::maintenance::tick(&state, &cache, Some(&hub), &mut schedule, &rx).await;
+    assert!(
+        report
+            .sync_only
+            .iter()
+            .any(|s| s.contains("00000000000000bb")),
+        "{report:?}"
+    );
+    assert!(
+        !report.full.iter().any(|s| s.contains("00000000000000bb")),
+        "{report:?}"
+    );
+    let pulled = hub.pull(&store, reply.head, 100).await.unwrap();
+    assert_eq!(
+        pulled.ops.into_iter().map(|o| o.op).collect::<Vec<_>>(),
+        later
     );
 }
 

@@ -10,7 +10,7 @@ use crate::nli::NliResult;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use engram_storage::MemoryStore;
-use engram_types::{Challenge, Epistemic, Memory, ProvenanceSource, Status};
+use engram_types::{Challenge, Epistemic, Memory, ProvenanceSource, Status, Visibility};
 
 /// Result of a challenge operation.
 pub struct ChallengeResult {
@@ -30,6 +30,10 @@ pub struct NewMemoryMeta {
     pub confidence: f64,
     /// Entrenchment timestamp: `verified_at.unwrap_or(created_at)`.
     pub anchor: DateTime<Utc>,
+    /// Who sees the new memory. A challenge's evidence names the other
+    /// memory (id and summary), so a shared file in a project store must
+    /// never get one about a personal memory.
+    pub visibility: Visibility,
 }
 
 impl From<&Memory> for NewMemoryMeta {
@@ -41,6 +45,7 @@ impl From<&Memory> for NewMemoryMeta {
             provenance_source: m.provenance.source,
             confidence: m.confidence,
             anchor: m.verified_at.unwrap_or(m.created_at),
+            visibility: m.visibility,
         }
     }
 }
@@ -257,7 +262,31 @@ pub async fn challenge_for_contradictions(
             }
         };
 
-        let write_result = match route_contradiction(new_memory, &existing, nli_result) {
+        let action = route_contradiction(new_memory, &existing, nli_result);
+        // The memory the write lands on, and the one its evidence names.
+        let (target, named) = match &action {
+            ConflictAction::ChallengeNew { .. } => (new_memory.visibility, existing.visibility),
+            _ => (existing.visibility, new_memory.visibility),
+        };
+        // A project's shared files are committed to its repository: one must
+        // never name a personal memory, let alone quote its summary (the
+        // rule `ops::links::check_privacy` enforces for edges). Skip the
+        // write; the pair still gets its proposed `contradicts` edge, which
+        // `link` places on the personal side.
+        if !store.is_global()
+            && !store.is_group()
+            && target == Visibility::Shared
+            && named == Visibility::Personal
+        {
+            tracing::debug!(
+                "NLI contradiction between {} and {existing_id}: no challenge written, \
+                 a shared memory must not name a personal one",
+                new_memory.id
+            );
+            continue;
+        }
+
+        let write_result = match action {
             ConflictAction::ChallengeExisting { evidence } => {
                 challenge_memory(store, existing_id, &evidence, None)
                     .await
@@ -472,6 +501,7 @@ mod routing_tests {
             provenance_source: ProvenanceSource::Agent,
             confidence: 0.8,
             anchor: "2026-07-01T00:00:00Z".parse().unwrap(),
+            visibility: Visibility::Shared,
         }
     }
 
@@ -687,5 +717,73 @@ mod routing_tests {
         let new_mem = store.get("new-id").await.unwrap();
         assert_eq!(new_mem.status, Status::Challenged, "new side yields");
         assert!(new_mem.challenges[0].evidence.contains("old-id"));
+    }
+
+    /// OR-1: an NLI contradiction between a shared and a personal memory of
+    /// a project store never writes a challenge into the shared (committed)
+    /// file, in either direction; the personal side may still be challenged.
+    #[tokio::test]
+    async fn a_shared_memory_never_gets_a_challenge_naming_a_personal_one() {
+        use engram_storage::{InMemoryRegistry, MemoryStore};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+
+        // New personal observation vs an existing shared one:
+        // ChallengeExisting would write the personal summary into the
+        // shared file.
+        let shared_old = existing(Epistemic::Observation);
+        store.create(&shared_old).await.unwrap();
+        let mut personal_new = new_meta(Epistemic::Observation);
+        personal_new.visibility = Visibility::Personal;
+        personal_new.summary = "secret personal claim".into();
+        challenge_for_contradictions(&store, &personal_new, &[("old-id".to_string(), nli(0.9))])
+            .await;
+        let old = store.get("old-id").await.unwrap();
+        assert!(old.challenges.is_empty(), "{:?}", old.challenges);
+        assert_eq!(old.status, Status::Active);
+
+        // New shared fact vs an entrenched personal fact: ChallengeNew would
+        // write the personal summary into the new shared file.
+        let mut fact = existing(Epistemic::Fact);
+        fact.id = "personal-fact".into();
+        fact.summary = "secret entrenched claim".into();
+        fact.visibility = Visibility::Personal;
+        fact.provenance = Provenance::human();
+        store.create(&fact).await.unwrap();
+        let mut new_mem = Memory::new(
+            MemoryType::Context,
+            "new claim",
+            "content",
+            Provenance::agent("test"),
+        );
+        new_mem.id = "new-id".into();
+        new_mem.epistemic = Epistemic::Fact;
+        store.create(&new_mem).await.unwrap();
+        challenge_for_contradictions(
+            &store,
+            &new_meta(Epistemic::Fact),
+            &[("personal-fact".to_string(), nli(0.9))],
+        )
+        .await;
+        let new_mem = store.get("new-id").await.unwrap();
+        assert!(new_mem.challenges.is_empty(), "{:?}", new_mem.challenges);
+
+        // The personal side may name the shared one: a shared new memory
+        // still challenges an existing personal observation.
+        let mut personal_obs = existing(Epistemic::Observation);
+        personal_obs.id = "personal-obs".into();
+        personal_obs.visibility = Visibility::Personal;
+        store.create(&personal_obs).await.unwrap();
+        challenge_for_contradictions(
+            &store,
+            &new_meta(Epistemic::Observation),
+            &[("personal-obs".to_string(), nli(0.9))],
+        )
+        .await;
+        assert_eq!(store.get("personal-obs").await.unwrap().challenges.len(), 1);
     }
 }

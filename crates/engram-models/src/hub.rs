@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 ///
 /// In offline mode (`ENGRAMDB_OFFLINE`) a missing file fails fast instead of
 /// downloading, checked per file: a cache filled by an older version can
-/// hold the repository without a file this version needs (0.10 never
+/// hold the repository without a file this version needs (0.9 never
 /// fetched `config.json` for NLI or T5). `what` names the model in that error.
 pub(crate) fn fetch(what: &str, repo: &str, files: &[&str]) -> Result<Vec<PathBuf>> {
     ensure_cached_when_offline(what, repo)?;

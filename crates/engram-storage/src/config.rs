@@ -294,7 +294,12 @@ pub async fn load_global_config(config_path: &Path) -> Result<GlobalConfig> {
         return Ok(GlobalConfig::default());
     }
     let content = tokio::fs::read_to_string(config_path).await?;
-    let table: toml::Table = toml::from_str(&content)?;
+    parse_global_config(config_path, &content)
+}
+
+/// [`load_global_config`] over text already read from `config_path`.
+fn parse_global_config(config_path: &Path, content: &str) -> Result<GlobalConfig> {
+    let table: toml::Table = toml::from_str(content)?;
     let unknown = GlobalConfig::unknown_top_level_keys(&table);
     if !unknown.is_empty() {
         warn_once(
@@ -337,6 +342,9 @@ pub async fn load_global_config(config_path: &Path) -> Result<GlobalConfig> {
 pub async fn load_global_settings(profile: SecurityProfile) -> Result<GlobalConfig> {
     let config_path = crate::paths::global_config_path()?;
     let mut config = load_global_config(&config_path).await?;
+    if profile == SecurityProfile::Server && global_file_has_content(&config_path).await {
+        remember_server_security(&config);
+    }
     let errors = apply_process_layers(&mut config, profile);
     if !errors.is_empty() {
         return Err(super::error::StorageError::Validation(
@@ -367,8 +375,9 @@ pub fn settings_errors_message(errors: &[SettingError]) -> String {
 /// `stats --daemon`. Daemon failures must never break an operation, so a bad
 /// file means defaults, not an error.
 pub async fn load_global_config_or_default() -> GlobalConfig {
-    let mut config = load_global_file_or_default().await;
-    for error in apply_process_layers(&mut config, security_profile()) {
+    let profile = security_profile();
+    let mut config = load_global_file_or_default(profile).await;
+    for error in apply_process_layers(&mut config, profile) {
         warn_once(
             Path::new(error.env),
             WarnKind::InvalidEnv,
@@ -379,30 +388,111 @@ pub async fn load_global_config_or_default() -> GlobalConfig {
     config
 }
 
-/// The global config file alone, defaults on any failure (warned once).
-async fn load_global_file_or_default() -> GlobalConfig {
+/// The global config file alone, defaults on any failure (warned once),
+/// except `[security]` under [`SecurityProfile::Server`] (see
+/// [`lenient_fallback`]).
+async fn load_global_file_or_default(profile: SecurityProfile) -> GlobalConfig {
     let config_path = match crate::paths::global_config_path() {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!("cannot resolve the global config path ({e}); using defaults");
-            return GlobalConfig::default();
+            let mut config = GlobalConfig::default();
+            if profile == SecurityProfile::Server {
+                deny_security(&mut config, Path::new("<global config path>"));
+            }
+            return config;
         }
     };
-    match load_global_config(&config_path).await {
-        Ok(config) => config,
-        Err(e) => {
-            let text = tokio::fs::read_to_string(&config_path).await.ok();
-            lenient_fallback(&config_path, text.as_deref(), &e.to_string())
-        }
+    // One read: whether the file is missing or empty must be decided on the
+    // bytes that are parsed, or a truncate-then-write editor slips between.
+    let text = match tokio::fs::read_to_string(&config_path).await {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return lenient_fallback(&config_path, None, &e.to_string(), profile),
+    };
+    let mut config = match text.as_deref() {
+        None => GlobalConfig::default(),
+        Some(text) => match parse_global_config(&config_path, text) {
+            Ok(config) => config,
+            Err(e) => return lenient_fallback(&config_path, Some(text), &e.to_string(), profile),
+        },
+    };
+    if profile == SecurityProfile::Server {
+        settle_server_security(&mut config, text.as_deref(), &config_path);
+    }
+    config
+}
+
+/// The `[security]` section of the last global file a server process read
+/// with content in it (the strict start-up load, then every later read).
+static LAST_SERVER_SECURITY: Mutex<Option<engram_types::config::SecurityConfig>> = Mutex::new(None);
+
+fn remember_server_security(config: &GlobalConfig) {
+    *LAST_SERVER_SECURITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(config.security.clone());
+}
+
+/// Whether the global file exists and holds more than whitespace.
+async fn global_file_has_content(path: &Path) -> bool {
+    tokio::fs::read_to_string(path)
+        .await
+        .is_ok_and(|t| !t.trim().is_empty())
+}
+
+/// Under [`SecurityProfile::Server`], an unset switch defaults to *allow*.
+/// A global file read as missing or empty (deleted, or caught between an
+/// editor's truncate and its write) would therefore open every gate the
+/// file closed. Such a read keeps the `[security]` values of the last read
+/// that had content (warned once); any other read becomes the new
+/// last-known values. With no earlier read, the defaults apply, as they did
+/// at start-up.
+fn settle_server_security(config: &mut GlobalConfig, text: Option<&str>, path: &Path) {
+    let absent = text.is_none_or(|t| t.trim().is_empty());
+    if !absent {
+        remember_server_security(config);
+        return;
+    }
+    let last = LAST_SERVER_SECURITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(last) = last {
+        config.security = last;
+        warn_once(
+            path,
+            WarnKind::SecurityKept,
+            &format!(
+                "the global config file {} is missing or empty; keeping the [security] \
+                 values it held before (restart the server to drop them)",
+                path.display()
+            ),
+        );
     }
 }
 
 /// The global file when the strict parse failed: section by section if the
 /// file is TOML at all (a bad section keeps its defaults, the others still
 /// apply), defaults otherwise. Warned once per path either way.
-fn lenient_fallback(config_path: &Path, text: Option<&str>, error: &str) -> GlobalConfig {
+///
+/// `[security]` is the exception under [`SecurityProfile::Server`]: there an
+/// unset switch defaults to *allow*, so falling back to the defaults would
+/// open a gate the file closed (a typo anywhere in the file, a string where
+/// a bool belongs, an unreadable file). When the `[security]` section could
+/// not be read, every switch is set to `false` instead (fail closed), and
+/// the warning says so. Flags and environment variables still apply over it.
+fn lenient_fallback(
+    config_path: &Path,
+    text: Option<&str>,
+    error: &str,
+    profile: SecurityProfile,
+) -> GlobalConfig {
+    let server = profile == SecurityProfile::Server;
     if let Some(table) = text.and_then(|t| toml::from_str::<toml::Table>(t).ok()) {
-        let (config, errors) = GlobalConfig::from_table_lenient(&table);
+        let (mut config, errors) = GlobalConfig::from_table_lenient(&table);
+        if server && errors.iter().any(|e| e.starts_with("[security]")) {
+            deny_security(&mut config, config_path);
+        }
         warn_once(
             config_path,
             WarnKind::Unreadable,
@@ -424,7 +514,30 @@ fn lenient_fallback(config_path: &Path, text: Option<&str>, error: &str) -> Glob
             config_path.display()
         ),
     );
-    GlobalConfig::default()
+    let mut config = GlobalConfig::default();
+    if server {
+        deny_security(&mut config, config_path);
+    }
+    config
+}
+
+/// Close every `[security]` switch: the server's fallback when the section
+/// could not be read (see [`lenient_fallback`]). Warned once per path.
+fn deny_security(config: &mut GlobalConfig, config_path: &Path) {
+    config.security.allow_cross_project_writes = Some(false);
+    config.security.allow_all_projects_harvest = Some(false);
+    config.security.allow_custom_model_repos = Some(false);
+    warn_once(
+        config_path,
+        WarnKind::SecurityDenied,
+        &format!(
+            "the [security] section of the global config file {} could not be read; \
+             every [security] switch is OFF (cross-project writes, all-projects harvest \
+             and custom model repos are refused) until the file is fixed — \
+             see `engramdb doctor`",
+            config_path.display()
+        ),
+    );
 }
 
 /// Warn once when the settings are invalid only after the environment and
@@ -446,24 +559,40 @@ fn warn_invalid_after_layers(config: &GlobalConfig) {
 /// callers that are not async (the model policy). Same layers and the same
 /// warnings.
 pub fn load_global_config_or_default_sync() -> GlobalConfig {
+    let profile = security_profile();
     let mut config = match crate::paths::global_config_path() {
-        Err(_) => GlobalConfig::default(),
+        Err(_) => {
+            let mut config = GlobalConfig::default();
+            if profile == SecurityProfile::Server {
+                deny_security(&mut config, Path::new("<global config path>"));
+            }
+            config
+        }
         Ok(path) => match std::fs::read_to_string(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => GlobalConfig::default(),
-            Err(e) => lenient_fallback(&path, None, &e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut config = GlobalConfig::default();
+                if profile == SecurityProfile::Server {
+                    settle_server_security(&mut config, None, &path);
+                }
+                config
+            }
+            Err(e) => lenient_fallback(&path, None, &e.to_string(), profile),
             Ok(text) => match toml::from_str::<toml::Table>(&text) {
                 Ok(table) => match table.clone().try_into::<GlobalConfig>() {
                     Ok(mut config) => {
                         config.record_file_sources(&table);
+                        if profile == SecurityProfile::Server {
+                            settle_server_security(&mut config, Some(&text), &path);
+                        }
                         config
                     }
-                    Err(e) => lenient_fallback(&path, Some(&text), &e.to_string()),
+                    Err(e) => lenient_fallback(&path, Some(&text), &e.to_string(), profile),
                 },
-                Err(e) => lenient_fallback(&path, None, &e.to_string()),
+                Err(e) => lenient_fallback(&path, None, &e.to_string(), profile),
             },
         },
     };
-    for error in apply_process_layers(&mut config, security_profile()) {
+    for error in apply_process_layers(&mut config, profile) {
         warn_once(
             Path::new(error.env),
             WarnKind::InvalidEnv,
@@ -489,6 +618,8 @@ enum WarnKind {
     RetiredKeys,
     Embeddings,
     UnknownGlobalKeys,
+    SecurityDenied,
+    SecurityKept,
 }
 
 /// Emit `tracing::warn!` for a config problem once per path and kind per
@@ -757,6 +888,41 @@ enabled = false
         );
     }
 
+    /// ST-1, the empty and the missing file: under the server profile a
+    /// read that finds the global file missing or empty keeps the
+    /// `[security]` values of the last read that had content, instead of
+    /// the allow defaults; a later file with content replaces them.
+    #[test]
+    fn an_empty_or_missing_file_keeps_the_last_security_on_the_server() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let read = |text: Option<&str>| {
+            let mut cfg = match text {
+                Some(t) => parse_global_config(&path, t).unwrap(),
+                None => GlobalConfig::default(),
+            };
+            settle_server_security(&mut cfg, text, &path);
+            cfg.effective_security(SecurityProfile::Server)
+        };
+        let closed =
+            "[security]\nallow_cross_project_writes = false\nallow_all_projects_harvest = false\n";
+        assert!(!read(Some(closed)).allow_cross_project_writes);
+        for absent in [Some(""), Some("  \n"), None] {
+            let eff = read(absent);
+            assert!(!eff.allow_cross_project_writes, "{absent:?}");
+            assert!(!eff.allow_all_projects_harvest, "{absent:?}");
+        }
+        // A file with content that sets nothing is a deliberate change.
+        assert!(read(Some("[daemon]\nenabled = true\n")).allow_cross_project_writes);
+        assert!(read(Some("")).allow_cross_project_writes);
+        let log = emitted().lock().unwrap().clone();
+        assert!(
+            log.iter()
+                .any(|m| m.contains("missing or empty") && m.contains("keeping")),
+            "{log:?}"
+        );
+    }
+
     /// A bad value in one new section keeps `[security]` and `[daemon]`.
     #[test]
     fn the_fallback_keeps_the_good_sections() {
@@ -765,6 +931,7 @@ enabled = false
             path,
             Some("[dashboard]\nbind = \"localhost\"\n[daemon]\nenabled = false\n"),
             "bad",
+            SecurityProfile::Local,
         );
         assert!(!cfg.daemon.enabled);
         let log = emitted().lock().unwrap().clone();
@@ -774,9 +941,51 @@ enabled = false
             "{log:?}"
         );
         assert!(
-            lenient_fallback(path, Some("not toml {"), "bad")
+            lenient_fallback(path, Some("not toml {"), "bad", SecurityProfile::Local)
                 .daemon
                 .enabled
+        );
+    }
+
+    /// Under the server profile a `[security]` section that cannot be read
+    /// closes every gate: an unset switch would default to allow there.
+    #[test]
+    fn a_broken_security_section_fails_closed_on_the_server() {
+        let path = Path::new("/nonexistent/server-global.toml");
+        let closed = |cfg: GlobalConfig| {
+            let eff = cfg.effective_security(SecurityProfile::Server);
+            !eff.allow_cross_project_writes
+                && !eff.allow_all_projects_harvest
+                && !eff.allow_custom_model_repos
+        };
+        // Not TOML at all, a bad value in [security], an unreadable file.
+        for text in [
+            Some("[security]\nallow_cross_project_writes = false\n\"unclosed"),
+            Some("[security]\nallow_cross_project_writes = \"false\"\n"),
+            None,
+        ] {
+            let cfg = lenient_fallback(path, text, "bad", SecurityProfile::Server);
+            assert!(closed(cfg), "{text:?}");
+        }
+        // A bad *other* section keeps the server defaults for [security].
+        let cfg = lenient_fallback(
+            path,
+            Some("[dashboard]\nbind = \"localhost\"\n"),
+            "bad",
+            SecurityProfile::Server,
+        );
+        assert!(
+            cfg.effective_security(SecurityProfile::Server)
+                .allow_cross_project_writes
+        );
+        // The local profile keeps the plain defaults.
+        let cfg = lenient_fallback(path, Some("not toml {"), "bad", SecurityProfile::Local);
+        assert_eq!(cfg.security.allow_cross_project_writes, None);
+        let log = emitted().lock().unwrap().clone();
+        assert!(
+            log.iter()
+                .any(|m| m.contains("server-global.toml") && m.contains("switch is OFF")),
+            "{log:?}"
         );
     }
 

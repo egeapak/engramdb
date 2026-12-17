@@ -147,9 +147,6 @@
 - **Model files are checked against SHA-256 digests.** A built-in model file
   that does not match is not loaded, and the model falls back as if it were
   missing. `doctor`'s "Embedding model cache" check names the file.
-- **ONNX Runtime is never loaded by bare name.** The search uses absolute
-  paths only, and a relative `ORT_DYLIB_PATH` must exist under the
-  executable's directory. See [installation.md](./users/installation.md).
 - **`stats` and `init` know every embedding provider** that the config
   accepts. Before, eight documented providers read as "unknown provider" in
   `stats`.

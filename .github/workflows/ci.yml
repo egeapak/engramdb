@@ -596,15 +596,11 @@ jobs:
       # profile. The shards wait for this job, so this step's time is added to
       # every run; if that turns out to be minutes, move it to its own job.
       #
-      # NOT BLOCKING YET (`continue-on-error`): doctests have never run in CI
-      # or in the sandbox this step was written in, so whether today's tree
-      # passes is unknown, and a required job must not be shipped red. A
-      # failure shows as an annotation on the run. Remove `continue-on-error`
-      # after the first green run of this step; if it is slow because each
+      # Blocking since every doctest suite passed on master (runs 49962534498
+      # and 49966925339, ~3 s for the step). If it becomes slow because an
       # example links the LanceDB stack, mark the heavy ones `no_run` (they
       # still compile) rather than dropping the step.
-      - name: Doctests (not blocking yet)
-        continue-on-error: true
+      - name: Doctests
         run: cargo test --doc --workspace --all-features --locked
 
       # What the `frontend-browser` job needs: the debug binary and

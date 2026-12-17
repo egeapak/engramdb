@@ -29,15 +29,55 @@
 //! - Every file is read, hashed and parsed on every scan (as `reindex`
 //!   does); there is no stat cache yet. Measured cost is the `reindex`
 //!   parse, about 20 ms per 1,000 memories serially.
-//! - The fold can be ahead of a file after a crash between the op append and
-//!   the file write; the scan sees an unchanged row and file and does not
-//!   repair that (Phase 3 `replay_unmaterialized`).
+//! - A received op's file is never read as a local edit: an apply records
+//!   the memories it is about to write (`materialize_pending.json` beside
+//!   the log) before its ops are durable, and the scan first finishes an
+//!   apply that stopped ([`MemoryStore::materialize_pending_locked`]).
+//! - A local write can still leave the fold ahead of its file (a crash
+//!   between the op append and the file write); the scan sees an unchanged
+//!   row and file and does not repair that.
 //! - "HEAD moved" is per store and per scan window: a user edit committed in
 //!   the same window as a checkout, and clean afterwards, is skipped with
 //!   the checkout's changes (the rule as the plan states it).
+//!
+//! **New-owner mode.** The log records which checkout its last completed
+//! scan ran for (`materialize_pending.since`, read from the file on every
+//! scan). A checkout's first scan under another stamp runs in one of two
+//! modes ([`super::sync::OwnerMode`]):
+//!
+//! - **Upgrade** (no stamp, or the older `1`: sync just turned on, or a
+//!   binary from before the stamp, in the same checkout): a live memory of
+//!   the fold with no file is written from the fold, never sent as a
+//!   delete (it may be an apply cut short before the pending record
+//!   existed). Nothing else changes: a file that differs is a local edit as
+//!   always.
+//! - **Take-over** (the stamp names another checkout: a hosted copy taken
+//!   over, a moved checkout replaced, an entry `ensure_registered`
+//!   repointed): missing files are written the same way, the previous
+//!   owner's git baselines, edit bases and reflog position are dropped,
+//!   and, in a git checkout only, a committed shared file of a live memory
+//!   that differs from the fold and that git lists as clean (an older
+//!   version from git) becomes the memory's git baseline: not sent, not
+//!   overwritten. A modified or untracked file is a local edit, and so is
+//!   every differing file outside git or when git cannot answer.
+//!
+//! A missing shared file that git removed is not written back into the
+//! branch: it is recorded as absent. After an upgrade that is the usual
+//! removal rule (the HEAD reflog moved since the last scan and git tracked
+//! the file before). A take-over has no reflog position of its own, so
+//! there a missing file of a memory that any commit on any branch touched
+//! (`git log --all`, one call) is absent, and only one git never saw (made
+//! on another machine or in the hosted copy) is written; when git cannot
+//! answer, it is written (warned). The stamp is written only
+//! when the scan completes, so a crash runs it again; a local write in a
+//! checkout that has not run it runs it first.
+//!
+//! Declared: such a first scan restores, rather than deletes, a memory
+//! whose file was removed by hand before it (the safe direction: a delete
+//! is final on every replica, a restored file can be deleted again).
 
 use super::git_rule::{self, GitProbe};
-use super::sync::{Applied, Baseline};
+use super::sync::{Applied, Baseline, OwnerMode};
 use super::*;
 
 /// What a scan found and did.
@@ -97,10 +137,51 @@ impl MemoryStore {
     }
 
     async fn scan_external_inner(&self, git: &GitProbe, full: bool) -> Result<ScanReport> {
+        if self.sync.is_none() {
+            return Ok(ScanReport::default());
+        }
+        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        self.scan_locked(git, full).await
+    }
+
+    /// The scan, under the write lock the caller holds.
+    pub(super) async fn scan_locked(&self, git: &GitProbe, full: bool) -> Result<ScanReport> {
         let Some(sync) = self.sync.clone() else {
             return Ok(ScanReport::default());
         };
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        // Files an interrupted apply did not write are written first: the
+        // gap between them and the fold is not a local edit (SS-1). Those
+        // whose write failed again stay pending, and the scan leaves them
+        // alone (their file is behind the fold, not edited).
+        let still_pending = self.materialize_pending_locked().await?;
+        // The first scan of this checkout as the log's owner runs in
+        // new-owner mode; see the module docs. Read from the stamp file on
+        // every scan (another process may have stamped another checkout).
+        let mode = {
+            let s = sync.clone();
+            let dir = self.project_dir.clone();
+            tokio::task::spawn_blocking(move || -> Result<OwnerMode> {
+                let mode = s.owner_mode(&dir)?;
+                // A take-over: the previous checkout's git baselines, edit
+                // bases and reflog position describe another working tree.
+                if mode == OwnerMode::TakeOver {
+                    s.forget_checkout_state_once()?;
+                }
+                Ok(mode)
+            })
+            .await
+            .map_err(|e| StorageError::Validation(format!("op log: {e}")))??
+        };
+        let new_owner = mode != OwnerMode::Settled;
+        let take_over = mode == OwnerMode::TakeOver;
+        if take_over {
+            tracing::info!(
+                "{}: first scan since this checkout became the one that syncs project {}",
+                self.project_dir.display(),
+                self.project_id
+            );
+        }
+        let full = full || take_over;
         let mut report = ScanReport::default();
 
         // 1. Read every file.
@@ -163,7 +244,7 @@ impl MemoryStore {
         };
         let mut changed: Vec<String> = Vec::new();
         for (id, f) in &found {
-            if fold.deleted.contains(id) {
+            if fold.deleted.contains(id) || still_pending.contains(id) {
                 continue;
             }
             // A file of a type this binary does not know was written by a
@@ -191,6 +272,42 @@ impl MemoryStore {
                 changed.push(id.clone());
             }
         }
+        // A take-over: a committed shared file of a memory the fold holds
+        // live that differs from the fold may be an older version from git
+        // (this working tree never received the later changes). One git
+        // lists as clean becomes the memory's git baseline, neither sent nor
+        // overwritten; a modified or untracked one is a local edit. Outside
+        // git, or when git cannot answer, the usual rules apply (an edit).
+        let mut owner_baselined: Vec<String> = Vec::new();
+        let in_git =
+            self.project_id != paths::GLOBAL_PROJECT_ID && !paths::is_group_id(&self.project_id);
+        if take_over && in_git && git_rule::git_dir_for(&self.project_dir).is_some() {
+            let differing: Vec<String> = sync.with_fold(|cache| {
+                let mut out = Vec::new();
+                for id in &changed {
+                    let Some(f) = found.get(id) else { continue };
+                    if !f.shared || !fold.live.contains_key(id) {
+                        continue;
+                    }
+                    if !crate::oplog::convert::write_ops(cache.state(), &f.memory)?.is_empty() {
+                        out.push(id.clone());
+                    }
+                }
+                Ok(out)
+            })?;
+            if !differing.is_empty() {
+                match git_rule::unclean_memory_ids(git, &self.project_dir).await {
+                    Some(unclean) => owner_baselined
+                        .extend(differing.into_iter().filter(|id| !unclean.contains(id))),
+                    None => tracing::warn!(
+                        "{}: git cannot say which of {} memory files that differ from the \
+                         op log are git's; they are sent as local edits",
+                        self.project_dir.display(),
+                        differing.len()
+                    ),
+                }
+            }
+        }
         // A live memory the fold cannot materialize (a newer binary's field
         // or value) still has this binary's older file: diffing that file
         // against the fold would send ops that undo the newer change on
@@ -212,12 +329,29 @@ impl MemoryStore {
         }
         changed.sort();
         let mut removed: Vec<String> = Vec::new();
+        // In new-owner mode a live memory with no file was never written in
+        // this working tree (it took the project over), or its apply was cut
+        // short before the pending record existed: it is written from the
+        // fold, never sent as a delete (SS-1). After that one scan such a
+        // memory is a removal like any other. Declared: that first scan
+        // brings back a memory deleted while the log was not attached.
+        let mut unwritten: Vec<String> = Vec::new();
         for id in fold.live.keys() {
-            if found.contains_key(id) || unparseable_ids.contains(id) {
+            if found.contains_key(id) || unparseable_ids.contains(id) || still_pending.contains(id)
+            {
+                continue;
+            }
+            // An id no file can carry (a log from before received ops were
+            // checked): never a file here, so never a delete.
+            if !engram_types::sync::is_path_safe_id(id) {
                 continue;
             }
             if matches!(sync.baseline(id)?, Some(Baseline::Absent)) {
                 continue; // git removed it earlier; still no tombstone
+            }
+            if new_owner {
+                unwritten.push(id.clone());
+                continue;
             }
             removed.push(id.clone());
         }
@@ -247,23 +381,25 @@ impl MemoryStore {
         removed.sort();
 
         // 3. The git rule, for committed shared files of a project store.
-        let in_git =
-            self.project_id != paths::GLOBAL_PROJECT_ID && !paths::is_group_id(&self.project_id);
         let git_dir = if in_git {
             git_rule::git_dir_for(&self.project_dir)
         } else {
             None
         };
-        let mut skip: HashSet<String> = HashSet::new();
+        let mut skip: HashSet<String> = owner_baselined.iter().cloned().collect();
         if let Some(git_dir) = &git_dir {
             let since = sync.reflog_position()?;
             let check = git_rule::reflog_check(git_dir, since.as_deref());
             let shared_changes: Vec<&String> = changed
                 .iter()
-                .filter(|id| found.get(*id).is_some_and(|f| f.shared))
+                .filter(|id| found.get(*id).is_some_and(|f| f.shared) && !skip.contains(*id))
                 .collect();
+            // A missing file the new owner would write back is git's too when
+            // a checkout removed it: it stays absent (no untracked file is
+            // written into the branch).
             let shared_removals: Vec<&String> = removed
                 .iter()
+                .chain(unwritten.iter())
                 .filter(|id| fold.live.get(*id).copied().unwrap_or(false))
                 .collect();
             let any = !shared_changes.is_empty() || !shared_removals.is_empty();
@@ -310,6 +446,33 @@ impl MemoryStore {
             }
         }
 
+        // A take-over has no reflog position to tell what a checkout
+        // removed (it belonged to the previous checkout). A missing file of
+        // a memory that git knows of (any commit on any branch touched it)
+        // is git's business in this working tree: it stays absent, never
+        // written back as an untracked file. One never committed anywhere
+        // (written on another machine or the hosted copy) is written.
+        if take_over && git_dir.is_some() {
+            let missing: Vec<String> = unwritten
+                .iter()
+                .filter(|id| fold.live.get(*id).copied().unwrap_or(false) && !skip.contains(*id))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                match git_rule::memory_ids_in_history(git, &self.project_dir).await {
+                    Some(known) => {
+                        skip.extend(missing.into_iter().filter(|id| known.contains(id)));
+                    }
+                    None => tracing::warn!(
+                        "{}: git cannot say which of {} missing memory files it knows of; \
+                         they are written from the op log",
+                        self.project_dir.display(),
+                        missing.len()
+                    ),
+                }
+            }
+        }
+
         // 4a. Skipped changes: a baseline, and the index follows the file.
         let mut rows_to_write: Vec<(Memory, crate::digest::FileDigest)> = Vec::new();
         for id in changed.iter().filter(|id| skip.contains(*id)) {
@@ -319,7 +482,11 @@ impl MemoryStore {
             report.git_skipped.push(id.clone());
         }
         let mut gone_rows: Vec<String> = Vec::new();
-        for id in removed.iter().filter(|id| skip.contains(*id)) {
+        for id in removed
+            .iter()
+            .chain(unwritten.iter())
+            .filter(|id| skip.contains(*id))
+        {
             sync.set_baseline(id, &Baseline::Absent)?;
             gone_rows.push(id.clone());
             report.git_skipped.push(id.clone());
@@ -332,6 +499,21 @@ impl MemoryStore {
             .map(|id| found[id].memory.clone())
             .collect();
         let mut applied: Vec<Applied> = Vec::new();
+        unwritten.retain(|id| !skip.contains(id));
+        if !unwritten.is_empty() {
+            let s = sync.clone();
+            let pending = super::sync::Pending {
+                ids: unwritten.iter().cloned().collect(),
+                ..Default::default()
+            };
+            let fill = tokio::task::spawn_blocking(move || s.pending_applied(&pending))
+                .await
+                .map_err(|e| StorageError::Validation(format!("op log fold: {e}")))??;
+            // Only the memories themselves: `pending_applied` adds their
+            // neighbours, whose files are not missing.
+            let unwritten: HashSet<&String> = unwritten.iter().collect();
+            applied.extend(fill.into_iter().filter(|a| unwritten.contains(&a.id)));
+        }
         if !posts.is_empty() {
             let recorded = {
                 let sync = sync.clone();
@@ -412,10 +594,24 @@ impl MemoryStore {
             self.delete_edges_locked(&gone_rows).await?;
         }
         if !applied.is_empty() {
+            // A file that fails is recorded pending by the write path: the
+            // repair retries it and later scans leave it alone (never a
+            // delete), so the scan still counts as complete.
             let outcome = self.write_applied_locked(applied).await?;
             report.changed.extend(outcome.written);
         } else if !report.is_empty() {
             self.update_manifest_stats().await?;
+        }
+        // Only now is this checkout's first scan as owner complete: a crash
+        // before here runs it again in new-owner mode. A file it could not
+        // write back stays pending (above), which keeps a settled scan from
+        // reading its absence as a delete.
+        if new_owner {
+            let s = sync.clone();
+            let dir = self.project_dir.clone();
+            tokio::task::spawn_blocking(move || s.stamp_owner(&dir))
+                .await
+                .map_err(|e| StorageError::Validation(format!("op log: {e}")))??;
         }
         Ok(report)
     }

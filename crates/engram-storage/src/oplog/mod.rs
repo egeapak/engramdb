@@ -241,6 +241,109 @@ pub fn oplog_dir_in(data: &Path, store: &StoreKey) -> PathBuf {
     }
 }
 
+/// Remove from a received state (a server's snapshot) every memory whose
+/// id cannot name a file ([`engram_types::sync::is_portable_memory_id`], within
+/// [`engram_types::sync::MAX_ID_BYTES`]) and every carried op that fails
+/// [`Op::validate_received`]; the ids and op ids removed, for a warning.
+/// The snapshot is the one received input that is not ops, so it gets the
+/// same check a pulled op gets.
+pub fn drop_unsafe_received(state: &mut StoreState) -> Vec<String> {
+    let ok = |id: &str| {
+        id.len() <= engram_types::sync::MAX_ID_BYTES
+            && engram_types::sync::is_portable_memory_id(id)
+    };
+    let mut dropped: Vec<String> = Vec::new();
+    state.memories.retain(|id, _| {
+        let keep = ok(id);
+        if !keep {
+            dropped.push(id.clone());
+        }
+        keep
+    });
+    state.deleted.retain(|id, _| {
+        let keep = ok(id);
+        if !keep {
+            dropped.push(id.clone());
+        }
+        keep
+    });
+    state.carried.retain(|id, op| {
+        let keep = op.validate_received().is_ok();
+        if !keep {
+            dropped.push(id.to_string());
+        }
+        keep
+    });
+    dropped
+}
+
+/// Whether a memory id is this system's file name but not every system's
+/// (`con`, `a:b` on Linux): such a memory stays on the device that has it.
+fn is_local_only_id(id: &str) -> bool {
+    id.len() <= engram_types::sync::MAX_ID_BYTES
+        && engram_types::sync::is_path_safe_id(id)
+        && !engram_types::sync::is_portable_memory_id(id)
+}
+
+/// An op that is refused on receipt only because its memory id is not
+/// portable, and that is valid here: a local-only memory's op.
+fn is_local_only_op(op: &Op) -> bool {
+    op.body.mem().is_some_and(is_local_only_id) && op.body.validate().is_ok()
+}
+
+/// Drop every memory whose id cannot name a file here (or is unbounded),
+/// and every carried op refused on receipt; return what was dropped.
+fn drop_unsafe_local(state: &mut StoreState) -> Vec<String> {
+    let ok = |id: &str| {
+        id.len() <= engram_types::sync::MAX_ID_BYTES && engram_types::sync::is_path_safe_id(id)
+    };
+    let mut dropped: Vec<String> = Vec::new();
+    state.memories.retain(|id, _| {
+        let keep = ok(id);
+        if !keep {
+            dropped.push(id.clone());
+        }
+        keep
+    });
+    state.deleted.retain(|id, _| {
+        let keep = ok(id);
+        if !keep {
+            dropped.push(id.clone());
+        }
+        keep
+    });
+    dropped
+}
+
+/// Move this device's local-only memories ([`is_local_only_id`]) out of
+/// `state`, into the state returned.
+fn take_local_only(state: &mut StoreState) -> StoreState {
+    let mut out = StoreState::default();
+    let ids: Vec<String> = state
+        .memories
+        .keys()
+        .filter(|id| is_local_only_id(id))
+        .cloned()
+        .collect();
+    for id in ids {
+        if let Some(m) = state.memories.remove(&id) {
+            out.memories.insert(id, m);
+        }
+    }
+    let ids: Vec<String> = state
+        .deleted
+        .keys()
+        .filter(|id| is_local_only_id(id))
+        .cloned()
+        .collect();
+    for id in ids {
+        if let Some(h) = state.deleted.remove(&id) {
+            out.deleted.insert(id, h);
+        }
+    }
+    out
+}
+
 /// `<data>/sync/device_id`.
 pub fn device_id_path() -> Result<PathBuf> {
     Ok(paths::global_data_dir()?.join("sync").join("device_id"))
@@ -259,14 +362,21 @@ pub fn load_or_create_device_id(path: &Path) -> Result<DeviceId> {
         paths::ensure_private_dir(parent)?;
     }
     let id = DeviceId::random();
-    state_file::write_state_file(path, &format!("{id}\n"))?;
-    // Two processes can race to create it; whichever rename landed last is
-    // the id, so read it back.
+    // Two processes can race to create it. The file is created only when
+    // absent (never replaced), so the first id written is the one every
+    // process uses: replacing it would leave the loser's process writing
+    // ops under an id no later process pushes.
+    if state_file::create_state_file_exclusive(path, &format!("{id}\n"))? {
+        return Ok(id);
+    }
     match state_file::read_state_file(path)? {
         Some(text) => text.trim().parse().map_err(|e| {
             StorageError::Validation(format!("{} is not a device id: {e}", path.display()))
         }),
-        None => Ok(id),
+        None => Err(StorageError::Validation(format!(
+            "{} was created by another process and is gone",
+            path.display()
+        ))),
     }
 }
 
@@ -298,6 +408,9 @@ pub fn load_devices(path: &Path) -> Result<std::collections::BTreeMap<String, De
     }
 }
 
+/// The most devices `<data>/sync/devices.json` lists.
+pub const MAX_DEVICES: usize = 1024;
+
 /// Record a device's hello (label, version, time). A file that does not
 /// parse is replaced: it holds nothing but this record of who said hello.
 pub fn record_device(path: &Path, device: DeviceId, record: DeviceRecord) -> Result<()> {
@@ -307,7 +420,20 @@ pub fn record_device(path: &Path, device: DeviceId, record: DeviceRecord) -> Res
     let lock = state_file::open_lock_file(&path.with_extension("lock"))?;
     lock.lock()?;
     let mut all = load_devices(path).unwrap_or_default();
-    all.insert(device.to_string(), record);
+    let key = device.to_string();
+    // Any client can say hello with a fresh id: the file keeps at most
+    // `MAX_DEVICES`, the one seen longest ago making room (SEC-4).
+    while !all.contains_key(&key) && all.len() >= MAX_DEVICES {
+        let Some(oldest) = all
+            .iter()
+            .min_by_key(|(_, r)| r.last_seen_ms)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        all.remove(&oldest);
+    }
+    all.insert(key, record);
     let r = state_file::write_state_json(path, &serde_json::to_string_pretty(&all)?);
     let _ = lock.unlock();
     r
@@ -665,14 +791,22 @@ impl OpLog {
     }
 
     /// Append ops made elsewhere, verbatim, and move the clock past them.
-    /// An op for another store is refused (nothing is written). Duplicates
-    /// are harmless to the fold; the caller dedupes by id if it cares.
+    /// An op for another store, or one that fails
+    /// [`Op::validate_received`] (a memory id that cannot name a file, an
+    /// unbounded id or name), is refused and nothing is written: callers
+    /// check first (the server answers 400, a device skips the op), this is
+    /// the last line. Duplicates are harmless to the fold; the caller
+    /// dedupes by id if it cares.
     pub fn append_received(&self, ops: &[Op]) -> Result<()> {
         if let Some(op) = ops.iter().find(|op| op.store != self.store) {
             return Err(StorageError::Validation(format!(
                 "op {} is for store {}, not {}",
                 op.id, op.store, self.store
             )));
+        }
+        for op in ops {
+            op.validate_received()
+                .map_err(|e| StorageError::Validation(format!("op {}: {e}", op.id)))?;
         }
         // An op this close to the end of the clock's range would leave this
         // device unable to issue a later reading (see `tick`). No real clock
@@ -1159,13 +1293,50 @@ impl OpLog {
             ));
         }
         let mut server = server;
+        let dropped = drop_unsafe_received(&mut server.state);
+        if !dropped.is_empty() {
+            tracing::warn!(
+                "the server's snapshot of {} holds {} entries this device refuses \
+                 (a memory id that cannot name a file, or an unbounded id): {:?}; they are \
+                 left out",
+                self.store,
+                dropped.len(),
+                dropped
+            );
+        }
         let _g = self.lock()?;
         let snapshot = self.read_snapshot_inner()?;
         let generation = snapshot.as_ref().map_or(1, |(g, _)| g + 1);
         let mut previous = snapshot.map(|(_, s)| s.state).unwrap_or_default();
         let read = self.read_family_inner(Family::Memory)?;
-        let memory_ops = read.ops;
+        // A log can hold ops pulled before received ops were checked. Nothing
+        // that would be refused on receipt is recreated, merged back or
+        // pushed again from here: the re-bootstrap drops it from the log
+        // with a warning. A memory whose id names a file here but not on
+        // every system (`con` on Linux) is this device's own: it stays in
+        // the log and on disk, and is never pushed (`OpBody::validate`).
+        let (memory_ops, rest): (Vec<Op>, Vec<Op>) = read
+            .ops
+            .into_iter()
+            .partition(|op| op.validate_received().is_ok());
+        let (local_ops, refused): (Vec<Op>, Vec<Op>) = rest.into_iter().partition(is_local_only_op);
+        let mut dropped = drop_unsafe_local(&mut previous);
+        dropped.extend(refused.iter().map(|op| op.id.to_string()));
         previous.apply_all(&memory_ops);
+        previous.apply_all(&local_ops);
+        dropped.extend(drop_unsafe_local(&mut previous));
+        let local_only = take_local_only(&mut previous);
+        dropped.extend(drop_unsafe_received(&mut previous));
+        if !dropped.is_empty() {
+            tracing::warn!(
+                "sync: re-bootstrapping {} drops {} entries of this device's log that no \
+                 replica accepts (a memory id that cannot name a file on every system, or \
+                 an unbounded id): {:?}",
+                self.store,
+                dropped.len(),
+                dropped
+            );
+        }
         previous.raw.extend(read.foreign);
         // Lines this binary cannot read are kept, not deleted with the log.
         server.state.raw.extend(previous.raw.iter().cloned());
@@ -1188,6 +1359,10 @@ impl OpLog {
             .collect();
         unacked.sort_by_key(|op| (op.hlc, op.id));
 
+        // This device's local-only memories go into the new base as they
+        // were (the server's snapshot cannot name them).
+        server.state.memories.extend(local_only.memories);
+        server.state.deleted.extend(local_only.deleted);
         let mut state = server.state.clone();
         state.apply_all(&unacked);
 

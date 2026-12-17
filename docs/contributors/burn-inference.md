@@ -3,7 +3,7 @@
 `crates/engram-burn` runs every local model of EngramDB: the uint8 MiniLM
 embedding models, the NLI cross-encoder, the reranker and the T5 title
 model. It is compiled in by the `burn` feature, which is on by default.
-Since 0.11 it is the only local engine: ONNX Runtime, `ort` and `fastembed`
+Since 0.10 it is the only local engine: ONNX Runtime, `ort` and `fastembed`
 are gone from the build. The embedding backend is `burn` (or `auto`, which
 uses it first); `onnx` is still accepted as an alias.
 
@@ -24,13 +24,13 @@ models; phase 2 ported NLI, the reranker and T5 and removed ONNX Runtime.
 An embedding provider with no local model (`nomic-embed-text`,
 `mxbai-embed-large`) runs on Ollama; under `backend = "burn"` it disables
 embeddings. An unknown reranker name falls back to `jina-turbo-q` with a
-warning. 0.11 removed the models the engine does not run: the signed-int8
+warning. 0.10 removed the models the engine does not run: the signed-int8
 and fp32 MiniLM exports, the quantized 1024-dimension embedders, the fp32
 NLI model and the other fastembed rerankers.
 
 The engine reads the same files from the same model cache as the ONNX
 Runtime path did, verifies them with `integrity::verify`, and records the same
-model id. A store embedded by 0.10 needs no reindex.
+model id. A store embedded by 0.9 with the default model needs no reindex.
 Because the id (and so the embed digest) is the same, a plain `reindex`
 after the upgrade re-embeds nothing. To make every vector of a store come from
 one engine, run `engramdb reindex --embeddings-only --force`.

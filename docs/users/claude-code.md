@@ -8,7 +8,7 @@ Once wired up, EngramDB exposes its MCP tool surface and runs these hooks automa
 - **PostToolUse (Write|Edit|MultiEdit)** warns when an edit touches a path a memory is watching.
 - **PostToolUse / PostToolUseFailure (Bash)** notices a command that failed and later succeeded in the same session, and asks once to save the cause if it is not documented.
 - **SessionEnd** does task housekeeping and keeps a compressed copy of the session transcript (no context output).
-- **PreCompact** asks the compaction summary to keep durable discoveries and handoff notes.
+- **PreCompact** asks the compaction summary to keep durable discoveries and handoff notes (only in a project with an EngramDB store).
 - **Stop** asks the agent once per session to save a handoff, after enough work.
 
 Two ways to wire this up: the plugin (recommended) or `engramdb setup`.
@@ -62,7 +62,7 @@ engramdb setup --global --dry-run
 engramdb setup --global --no-plugin
 ```
 
-`setup --global` without `--no-plugin` first tries to install the plugin by running `claude plugin add engramdb`. That command is not the documented plugin install (Option A uses `/plugin install engram@engramdb` inside a session), so expect it to fail. When the `claude` command is missing or the install fails, `setup` prints why and writes the hooks to `~/.claude/settings.json` and the MCP entry to `~/.claude.json` itself. `--no-plugin` skips the attempt. Project scope never tries the plugin.
+`setup --global` without `--no-plugin` first tries to install the plugin by running `claude plugin marketplace add egeapak/engramdb` and then `claude plugin install engram@engramdb` (the command-line form of Option A). The install counts only when it exits successfully and Claude Code's `~/.claude/plugins/installed_plugins.json` then lists the plugin. When the `claude` command is missing or the install fails, `setup` prints why and writes the hooks to `~/.claude/settings.json` and the MCP entry to `~/.claude.json` itself. `--no-plugin` skips the attempt. Project scope never tries the plugin.
 
 Both scopes also:
 - create or update `ENGRAM.md` (the directive file the agent reads) in the `.claude/` directory of the table above,
@@ -139,7 +139,7 @@ Both scopes also:
 }
 ```
 
-If the MCP file already has an `engramdb` entry, `setup` leaves it as it is, even if you changed it. An `engramdb` entry under `mcpServers` in `settings.json` (written by earlier versions; Claude Code never reads it there) is removed if it is unchanged. An existing `PostToolUse` entry for `engramdb hook post-tool-use` whose matcher lacks `Bash` gets `|Bash` added. If the plugin is installed, `setup` writes no hooks and no MCP entry; it only manages permissions.
+If the MCP file already has an `engramdb` entry, `setup` leaves it as it is, even if you changed it. An `engramdb` entry under `mcpServers` in `settings.json` (written by earlier versions; Claude Code never reads it there) is removed if it is unchanged. An existing `PostToolUse` entry for `engramdb hook post-tool-use` whose matcher lacks `Bash` gets `|Bash` added, and the existing `PreToolUse` and `PostToolUse` entries get any of the four handoff tool names (`handoff_save` and `handoff_load`, under the plugin's and the manual server's names) their matcher lacks. If the plugin is installed, `setup` writes no hooks and no MCP entry; it only manages permissions.
 
 ## How the hooks behave
 
@@ -218,8 +218,12 @@ It is a **verbatim copy of the whole conversation**: your prompts, the
 assistant's replies, and full tool output — in practice that includes command
 output, file contents, and anything pasted into the chat. It is kept verbatim
 on purpose: it is the evidence a challenged memory resolves back to, and a
-reduction taken at copy time could never be improved on later. It stays on your
-machine, owner-readable only; nothing is transmitted.
+reduction taken at copy time could never be improved on later. It is kept
+owner-readable only. Without sync it never leaves your machine. When this
+machine syncs with a server (`engramdb remote attach`), every copy is uploaded
+to that server, which keeps it, unless the global config sets
+`[sync] transcripts = false` (the default is `true`); see
+[server.md](./server.md#connect-devices).
 
 The same run appends one line to the project's harvest ledger, recording where
 the copy landed and its size. The ledger is an append-only JSONL log at

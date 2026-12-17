@@ -65,6 +65,7 @@ async fn fixture_with(options: ServerOptions) -> Fixture {
     std::fs::create_dir(&alpha).unwrap();
     let store = MemoryStore::init(&alpha, registry.as_ref()).await.unwrap();
     let project_id = store.project_id.clone();
+    register_on_machine(&alpha, &project_id).await;
 
     let server = Server::build_with_registry(options, registry.clone())
         .await
@@ -87,6 +88,17 @@ async fn fixture_with(options: ServerOptions) -> Fixture {
         serve,
         cancel,
     }
+}
+
+/// Register a project in the machine's registry too: a writable open asks
+/// that one which checkout syncs a project, and syncs none it lacks.
+async fn register_on_machine(dir: &std::path::Path, project_id: &str) {
+    use engramdb::storage::registry::RegistryBackend as _;
+    engramdb::storage::registry::FileRegistry::global()
+        .unwrap()
+        .update(dir, project_id)
+        .await
+        .unwrap();
 }
 
 /// An HTTP client that never goes through a proxy from the environment.
@@ -436,7 +448,8 @@ async fn a_maintenance_tick_runs_each_store_once_per_interval() {
     let root = tempfile::TempDir::new().unwrap();
     let alpha = root.path().join("alpha");
     std::fs::create_dir(&alpha).unwrap();
-    MemoryStore::init(&alpha, registry.as_ref()).await.unwrap();
+    let store = MemoryStore::init(&alpha, registry.as_ref()).await.unwrap();
+    register_on_machine(&alpha, &store.project_id).await;
     MemoryStore::open_global().await.unwrap();
 
     // No model: an empty cache, and no download. The pass then runs
@@ -467,6 +480,7 @@ async fn transcript_retention_runs_only_when_the_server_does_not_keep_all() {
     let alpha = root.path().join("alpha");
     std::fs::create_dir(&alpha).unwrap();
     let store = MemoryStore::init(&alpha, registry.as_ref()).await.unwrap();
+    register_on_machine(&alpha, &store.project_id).await;
     // Retention 0 days: every copy is too old.
     std::fs::write(
         alpha.join(".engramdb/config.toml"),

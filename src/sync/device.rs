@@ -406,6 +406,18 @@ impl DeviceSync {
         else {
             return Ok(QuickSync::busy());
         };
+        // Before the store's first full sync, the memories found on disk are
+        // recorded at their `updated_at` only while nothing was pushed yet
+        // (`acked_local` unset). A quick push acknowledges ops and ends that,
+        // so the first full scan would then give every older local copy a
+        // fresh clock and revert newer edits from other devices (SS-5). The
+        // handoff's ops wait for that full sync, as a quick pull does.
+        let cursors = log.cursors()?;
+        if cursors.pulled_seq.is_none() && cursors.last_pull_ms.is_none() {
+            return Ok(QuickSync::Queued {
+                reason: "this store has not had its first sync; run `engramdb sync`".into(),
+            });
+        }
         self.hello(vec![key.clone()]).await?;
         let pushed = self.push_unacked(&key, &log).await?;
         Ok(QuickSync::Synced { ops: pushed })
@@ -675,13 +687,69 @@ impl DeviceSync {
     async fn push_unacked(&self, key: &StoreKey, log: &OpLog) -> anyhow::Result<usize> {
         let l = log.clone();
         let unacked = tokio::task::spawn_blocking(move || l.unacked_local()).await??;
+        // An op no replica accepts (a memory id that is not a file name on
+        // every system, from a log written before ops were checked) is
+        // never sent: it is dropped, loudly, and acknowledged with the
+        // ops around it, so the push does not stop on it forever.
+        let (unacked, refused): (Vec<Op>, Vec<Op>) = unacked
+            .into_iter()
+            .partition(|op| op.validate_received().is_ok());
+        let mut dropped: HashSet<OpId> = HashSet::new();
+        for op in &refused {
+            tracing::warn!(
+                "sync: op {} of {key} is not sent and never will be: {}",
+                op.id,
+                op.validate_received().err().unwrap_or_default()
+            );
+            dropped.insert(op.id);
+        }
+        if unacked.is_empty() && !dropped.is_empty() {
+            let (l, ids) = (log.clone(), dropped.clone());
+            tokio::task::spawn_blocking(move || l.ack_pushed(&ids)).await??;
+        }
         let mut pushed = 0;
         let mut batches: std::collections::VecDeque<Vec<Op>> = batches(unacked).into();
-        while let Some(batch) = batches.pop_front() {
+        while let Some(mut batch) = batches.pop_front() {
             // A copy's bytes reach the server before its record does.
             super::blobs::upload_for(&self.client, key, &batch, log.device()).await?;
             match self.client.push(key, &batch).await {
                 Ok(_) => {}
+                // The server refuses one op (a newer server's stricter
+                // check): drop that op with a warning and push the rest,
+                // rather than retry the same batch forever.
+                Err(CallError::Server {
+                    status: 400,
+                    code,
+                    message,
+                }) if code == "invalid_op" => {
+                    let refused =
+                        refused_op_id(&message).filter(|id| batch.iter().any(|op| op.id == *id));
+                    let Some(id) = refused else {
+                        anyhow::bail!("the server refused an op of {key}: {message}");
+                    };
+                    let (gone, mem) = drop_refused(&mut batch, &mut batches, id);
+                    match &mem {
+                        Some(mem) => tracing::warn!(
+                            "sync: the server refused op {id} of {key} ({message}); it and \
+                             every other unsent change to memory {mem} ({} op(s)) are \
+                             dropped: this device's copy of memory {mem} now differs from \
+                             the server's",
+                            gone.len()
+                        ),
+                        None => tracing::warn!(
+                            "sync: the server refused op {id} of {key} ({message}); it is \
+                             dropped and stays on this device only"
+                        ),
+                    }
+                    dropped.extend(gone);
+                    if batch.is_empty() {
+                        let (l, ids) = (log.clone(), dropped.clone());
+                        tokio::task::spawn_blocking(move || l.ack_pushed(&ids)).await??;
+                    } else {
+                        batches.push_front(batch);
+                    }
+                    continue;
+                }
                 // Too large for the server's body limit: halve it.
                 Err(CallError::Server { status: 413, .. }) if batch.len() > 1 => {
                     let mut first = batch;
@@ -692,7 +760,13 @@ impl DeviceSync {
                 }
                 Err(e) => return Err(e.into()),
             }
-            let ids: HashSet<OpId> = batch.iter().map(|op| op.id).collect();
+            // Dropped ops ride every acknowledgement: the mark moves only
+            // over a run of acknowledged ops.
+            let ids: HashSet<OpId> = batch
+                .iter()
+                .map(|op| op.id)
+                .chain(dropped.iter().copied())
+                .collect();
             let l = log.clone();
             tokio::task::spawn_blocking(move || l.ack_pushed(&ids)).await??;
             pushed += batch.len();
@@ -732,6 +806,48 @@ impl DeviceSync {
         r.pushed += self.push_unacked(key, log).await?;
         Ok(snap.seq)
     }
+}
+
+/// Take the op `id` out of `batch` and the batches still to push, with
+/// every other op of the same memory (sent alone, the rest would build a
+/// different memory on the server than here). Returns the ids taken and
+/// the memory, if the op is a memory's. Ops of other memories stay.
+fn drop_refused(
+    batch: &mut Vec<Op>,
+    rest: &mut std::collections::VecDeque<Vec<Op>>,
+    id: OpId,
+) -> (Vec<OpId>, Option<String>) {
+    let mem = batch
+        .iter()
+        .find(|op| op.id == id)
+        .and_then(|op| op.body.mem().map(str::to_string));
+    let mut gone = Vec::new();
+    let mut take = |b: &mut Vec<Op>| {
+        b.retain(|op| {
+            let hit = op.id == id || (mem.is_some() && op.body.mem() == mem.as_deref());
+            if hit {
+                gone.push(op.id);
+            }
+            !hit
+        });
+    };
+    take(batch);
+    for b in rest.iter_mut() {
+        take(b);
+    }
+    rest.retain(|b| !b.is_empty());
+    (gone, mem)
+}
+
+/// The op a 400 `invalid_op` names: its message starts `op <id>:`.
+fn refused_op_id(message: &str) -> Option<OpId> {
+    message
+        .strip_prefix("op ")?
+        .split(':')
+        .next()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// How one store compares with the server (`sync verify`).
@@ -873,6 +989,34 @@ pub struct StoreStatus {
     pub error: Option<String>,
 }
 
+/// The id of the project store in `dir` when sync is on for it but the
+/// project is not in the registry: such a checkout does not sync until it
+/// is registered (`init`, or a session start). `None` otherwise, and for
+/// the project's hosted copy, which needs no entry. Reads the registry and
+/// computes the id (which may ask git for the remote); writes nothing.
+pub async fn unregistered_store(
+    registry: &dyn RegistryBackend,
+    dir: &std::path::Path,
+    global: &GlobalConfig,
+) -> Option<String> {
+    use crate::storage::paths;
+    if !paths::project_dir(dir).is_dir() {
+        return None;
+    }
+    let id = crate::storage::project_id::compute_project_id(dir);
+    crate::storage::store::sync::sync_options(&id, global)?;
+    let here = dir.canonicalize().ok();
+    if paths::hosted_project_dir(&id)
+        .ok()
+        .and_then(|h| h.canonicalize().ok())
+        .is_some_and(|h| Some(h) == here)
+    {
+        return None;
+    }
+    let reg = registry.load().await.ok()?;
+    (!reg.projects.iter().any(|e| e.project_id == id)).then_some(id)
+}
+
 /// Every replicated store's sync state, read from the op logs only (no
 /// network, no store opened, no log created).
 pub async fn status(
@@ -933,6 +1077,83 @@ pub async fn status(
 mod tests {
     use super::*;
     use engram_types::sync::{DeviceId, Hlc, OpBody};
+
+    /// `sync status` names a store in the current directory that sync
+    /// would cover but that is not registered (so does not sync), and says
+    /// nothing once it is registered or when sync is off.
+    #[tokio::test]
+    async fn an_unregistered_store_here_is_named() {
+        use crate::storage::{InMemoryRegistry, MemoryStore, RegistryBackend};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = MemoryStore::init(&dir, &InMemoryRegistry::new())
+            .await
+            .unwrap()
+            .project_id
+            .clone();
+        let mut on = GlobalConfig::default();
+        on.sync.enabled = Some(true);
+        let empty = InMemoryRegistry::new();
+        assert_eq!(
+            unregistered_store(&empty, &dir, &on).await.as_deref(),
+            Some(id.as_str())
+        );
+        assert_eq!(
+            unregistered_store(&empty, &dir, &GlobalConfig::default()).await,
+            None
+        );
+        let registered = InMemoryRegistry::new();
+        registered.update(&dir, &id).await.unwrap();
+        assert_eq!(unregistered_store(&registered, &dir, &on).await, None);
+        assert_eq!(
+            unregistered_store(&empty, tmp.path(), &on).await,
+            None,
+            "no store here"
+        );
+    }
+
+    #[test]
+    fn the_op_a_refused_push_names_is_read_from_the_message() {
+        let id = op(1, 1).id;
+        assert_eq!(
+            refused_op_id(&format!("op {id}: memory id \"con\" cannot name a file")),
+            Some(id)
+        );
+        assert_eq!(refused_op_id("something else"), None);
+    }
+
+    /// A refused op takes every unsent op of its memory with it, from this
+    /// batch and the ones still to push; other memories' ops stay.
+    #[test]
+    fn a_refused_op_drops_every_unsent_op_of_its_memory() {
+        let set = |n: u64, mem: &str| {
+            Op::new(
+                Hlc::new(1_700_000_000_000 + n, 0, DeviceId([1; 8])),
+                StoreKey::global(),
+                OpBody::Set {
+                    mem: mem.into(),
+                    field: "summary".into(),
+                    val: serde_json::json!(n),
+                },
+            )
+        };
+        let mut batch = vec![set(1, "a"), set(2, "b"), set(3, "a")];
+        let mut rest: std::collections::VecDeque<Vec<Op>> =
+            vec![vec![set(4, "a")], vec![set(5, "b"), set(6, "a")]].into();
+        let refused = batch[0].id;
+        let (gone, mem) = drop_refused(&mut batch, &mut rest, refused);
+        assert_eq!(mem.as_deref(), Some("a"));
+        assert_eq!(gone.len(), 4);
+        assert!(gone.contains(&refused));
+        let left: Vec<&str> = batch
+            .iter()
+            .chain(rest.iter().flatten())
+            .filter_map(|op| op.body.mem())
+            .collect();
+        assert_eq!(left, ["b", "b"]);
+        assert_eq!(rest.len(), 1, "an emptied batch is not pushed");
+    }
 
     fn op(n: u64, bytes: usize) -> Op {
         Op::new(

@@ -22,13 +22,16 @@ Two scans.
        diagnostics, and holds no formatter. The rest of `commands/hook/` is
        scanned like any other file.
      - the four `Sink::Stdout => println!("{}", args),` arms in `output.rs`,
-       which are the sink.
+       which were the sink, and the three locked-handle writes of the
+       writers that replaced them (`write_stdout`, `write_stdout_bytes`,
+       `write_stderr`, which exit quietly on a closed pipe instead of
+       panicking), matched by their exact lines.
      - `clap_complete::generate(.., &mut io::stdout())` in
        `commands/completions.rs`, which hands the stream to clap.
    `output.rs` is NOT exempt as a file.
 
 2. The library crates (`src/` and `crates/engram-{mcp,storage,models,types,
-   burn,dashboard}/src`): nothing may write to **stdout**. The MCP server
+   burn,infer,kernels,dashboard,server}/src`): nothing may write to **stdout**. The MCP server
    speaks JSON-RPC on stdout and the hooks print a protocol document there, so
    one stray `println!` in a library corrupts both. `eprintln!` is allowed in
    the libraries (there are warning sites; moving them to `tracing` is a
@@ -62,6 +65,7 @@ LIB_ROOTS = [
     "crates/engram-infer/src",
     "crates/engram-kernels/src",
     "crates/engram-dashboard/src",
+    "crates/engram-server/src",
 ]
 
 # `println!(`, `std::println!(`, `::std::eprint! (` ... The look-behind keeps
@@ -88,6 +92,13 @@ STREAM_METHOD_STDOUT = re.compile(
 SINK_ARM = re.compile(
     r'^\s*Sink::(Stdout|Stderr) => (eprintln|println|eprint|print)!\("\{\}", args\),$'
 )
+
+# The sink's writers in `output.rs`, by exact line.
+SINK_WRITERS = {
+    "if let Err(e) = io::stdout().lock().write_fmt(args) {",
+    "let mut out = io::stdout().lock();",
+    "let _ = io::stderr().lock().write_fmt(args);",
+}
 
 CFG_TEST_MOD = re.compile(
     r"#\[cfg\((?P<cfg>[^\]]*)\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(?P<name>\w+)\s*(?P<open>[{;])"
@@ -249,7 +260,7 @@ def scan_tree(root: str, patterns: list[re.Pattern], allow, exempt_files=frozens
 
 
 def allow_cli(path: str, line: str) -> bool:
-    if path.endswith("/output.rs") and SINK_ARM.match(line):
+    if path.endswith("/output.rs") and (SINK_ARM.match(line) or line.strip() in SINK_WRITERS):
         return True
     if path.endswith("/commands/completions.rs") and re.search(
         r"\bgenerate\s*\(.*&mut\s+(?:std::)?io::stdout\(\)\s*\)", line

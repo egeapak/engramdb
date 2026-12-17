@@ -50,9 +50,6 @@ impl MemoryStore {
         // Migrate only when the store is genuinely behind: a version at or ahead
         // of current (a newer binary's store) is left untouched, and a
         // manifest-less store is treated as pre-migration.
-        let schema_stale = stored
-            .as_deref()
-            .is_none_or(|v| !manifest::schema_version_is_current(v));
         // Second, independent axis: the `keyword_stems` column can be present
         // and well-formed while its contents were produced by a different
         // stemmer or stoplist. Those stems no longer match query terms, so the
@@ -60,8 +57,12 @@ impl MemoryStore {
         // version this is an equality check, not an ordering one: any
         // difference, older or newer, means the stored stems were not produced
         // by this binary's normalizer.
-        let normalizer_stale = stored_normalizer.as_deref() != Some(engram_types::NORMALIZER_STAMP);
-        if !schema_stale && !normalizer_stale {
+        let normalizer_stale = manifest::normalizer_is_stale(stored_normalizer.as_deref());
+        // `manifest.toml` is committed, the table is per machine: a manifest
+        // pulled from a teammate who already migrated says "current" over a
+        // table still missing the new columns. Free here (read at open).
+        let columns_missing = self.lance_index.memories_schema_was_behind();
+        if !needs_rebuild(stored.as_deref(), normalizer_stale, columns_missing) {
             return Ok(());
         }
 
@@ -76,11 +77,13 @@ impl MemoryStore {
         let loaded = manifest::load_manifest(&manifest_path).await.ok();
         let stored = loaded.as_ref().map(|m| m.schema_version.clone());
         let stored_normalizer = loaded.as_ref().and_then(|m| m.normalizer.clone());
-        let schema_stale = stored
-            .as_deref()
-            .is_none_or(|v| !manifest::schema_version_is_current(v));
-        let normalizer_stale = stored_normalizer.as_deref() != Some(engram_types::NORMALIZER_STAMP);
-        if !schema_stale && !normalizer_stale {
+        let normalizer_stale = manifest::normalizer_is_stale(stored_normalizer.as_deref());
+        let columns_missing = self
+            .lance_index
+            .memories_schema_is_behind()
+            .await
+            .map_err(StorageError::index("memories-table schema read"))?;
+        if !needs_rebuild(stored.as_deref(), normalizer_stale, columns_missing) {
             return Ok(());
         }
         #[cfg(test)]
@@ -121,10 +124,18 @@ impl MemoryStore {
         // a load-modify-save of `manifest.toml` racing every mutating op's
         // `update_manifest_stats`.
         let mut manifest = manifest::load_manifest(&manifest_path).await?;
-        manifest.schema_version = manifest::CURRENT_SCHEMA_VERSION.to_string();
+        // Never stamp a newer binary's store back down (see
+        // `manifest::schema_version_is_ahead`).
+        if !manifest::schema_version_is_ahead(&manifest.schema_version) {
+            manifest.schema_version = manifest::CURRENT_SCHEMA_VERSION.to_string();
+        }
         // Stamped together and only on success: the rebuild that refreshed the
         // columns is the same one that regenerated the stems, so recording one
         // without the other would leave the store claiming a state it is not in.
+        // That holds over a newer normalizer's stamp too: this rebuild (for a
+        // schema behind or a missing column, never for a newer normalizer)
+        // regenerated the stems with this binary's normalizer. The newer
+        // binary then rebuilds once, and this one does not rebuild back.
         manifest.normalizer = Some(engram_types::NORMALIZER_STAMP.to_string());
         manifest::save_manifest(&manifest_path, &manifest).await?;
         Ok(())
@@ -586,5 +597,47 @@ impl MemoryStore {
             shadowed,
             renamed,
         })
+    }
+}
+
+/// Whether a writable open must rebuild the memories table.
+///
+/// - A store a **newer** binary migrated (`stored` ahead of this binary's
+///   version) is never rebuilt: rebuilding would recreate the table with
+///   this binary's columns, and the newer binary would rebuild it back on
+///   its next open (a column the newer binary dropped would loop forever).
+///   A missing column this binary writes is warned about instead (its
+///   writes may fail until it is upgraded), as is a normalizer difference.
+/// - Otherwise: a stamp behind this binary's, a stale normalizer
+///   ([`manifest::normalizer_is_stale`]: never a newer one), or a table
+///   missing a column (a committed `manifest.toml` pulled from a teammate
+///   who migrated, over this machine's unmigrated table).
+pub(super) fn needs_rebuild(
+    stored: Option<&str>,
+    normalizer_stale: bool,
+    columns_missing: bool,
+) -> bool {
+    match stored {
+        Some(v) if manifest::schema_version_is_ahead(v) => {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if (normalizer_stale || columns_missing)
+                && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    "this store's index was built by a newer EngramDB (schema {v}, this binary \
+                     {}){}; leaving it as it is — upgrade this engramdb",
+                    manifest::CURRENT_SCHEMA_VERSION,
+                    if columns_missing {
+                        " and lacks a column this binary writes, so writes may fail"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            false
+        }
+        Some(v) => !manifest::schema_version_is_current(v) || normalizer_stale || columns_missing,
+        None => true,
     }
 }

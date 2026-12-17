@@ -231,6 +231,13 @@ impl EngwEmbeddingProvider {
         })
     }
 
+    /// Embeds one text on the calling thread (for a synchronous smoke check
+    /// in a blocking loader, where `embed().await` is not available).
+    pub fn embed_one_sync(&self, text: &str) -> Result<Vec<f32>> {
+        let mut ws = Workspace::default();
+        self.inner.embed_one(text, &mut ws)
+    }
+
     /// Loads `spec` from the EngramDB model cache (converting the cached ONNX
     /// file to a sibling `.engw` once on first use, then loading `.engw`
     /// directly on subsequent startups).
@@ -525,6 +532,14 @@ impl EmbeddingProvider for EngwEmbeddingProvider {
 
     fn model_id(&self) -> String {
         self.inner.model_id.clone()
+    }
+
+    /// Every call runs on its own blocking task with its own workspace, so
+    /// pool members can share one loaded model.
+    fn share_weights(&self) -> Option<Arc<dyn EmbeddingProvider>> {
+        Some(Arc::new(Self {
+            inner: Arc::clone(&self.inner),
+        }))
     }
 }
 

@@ -10,7 +10,7 @@
 //! - [`title`] — automatic title generation (keyword extraction or T5-small).
 //!
 //! Every local model runs on `engram-burn` (Rust kernels) and reads the same
-//! ONNX exports from the model cache that ONNX Runtime ran before 0.11.
+//! ONNX exports from the model cache that ONNX Runtime ran in 0.9 and earlier.
 //!
 //! Re-exported by the top-level `engramdb` crate under its historical
 //! `embeddings` / `nli` / `title` module paths (and `retrieval::reranker` for

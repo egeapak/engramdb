@@ -680,7 +680,9 @@ settings_section! {
         /// `serve --listen`, whose `/mcp` endpoint has no own project).
         /// Unless on, MCP mutating
         /// tools (`create`, `update`, `delete`, `challenge`, `resolve`, `verify`,
-        /// `task_complete`, `compress_apply`, `gc`, `reindex`, `harvest_mark`) are
+        /// `link`, `unlink`, `link_status`, `task_complete`, `compress_apply`,
+        /// `gc`, `reindex`, `harvest_mark`, `handoff_save`, `handoff_close`, and
+        /// `handoff_load`, which records the load on the handoff) are
         /// rejected when their `project` override resolves to a project id other
         /// than the session's own. `doctor` is gated too, but only for a call that
         /// passes `fix: true` — a plain diagnostic read stays open, the flip to

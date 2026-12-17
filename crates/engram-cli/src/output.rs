@@ -26,9 +26,10 @@ mod handoff;
 
 /// Where a rendered line goes.
 ///
-/// Production always uses [`Sink::Stdout`] / [`Sink::Stderr`], which forward to
-/// the same `println!` / `eprintln!` this module used to call directly, so
-/// buffering, locking and interleaving with the rest of the CLI are unchanged.
+/// Production always uses [`Sink::Stdout`] / [`Sink::Stderr`], which write to
+/// the same locked handles `println!` / `eprintln!` use, so buffering, locking
+/// and interleaving with the rest of the CLI are unchanged; only a failed
+/// write is handled instead of panicking ([`write_stdout`]).
 ///
 /// [`Sink::Capture`] exists so tests can read back what a renderer produced.
 /// Without it the only observable effect of a `print_*` method is on the
@@ -53,8 +54,8 @@ impl Sink {
     /// Write `args` followed by a newline.
     fn line(&self, args: std::fmt::Arguments<'_>) {
         match self {
-            Sink::Stdout => println!("{}", args),
-            Sink::Stderr => eprintln!("{}", args),
+            Sink::Stdout => write_stdout(format_args!("{}\n", args)),
+            Sink::Stderr => write_stderr(format_args!("{}\n", args)),
             Sink::Capture(buf) => {
                 let mut buf = buf.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = writeln!(buf, "{}", args);
@@ -65,8 +66,8 @@ impl Sink {
     /// Write `args` with no trailing newline.
     fn raw(&self, args: std::fmt::Arguments<'_>) {
         match self {
-            Sink::Stdout => print!("{}", args),
-            Sink::Stderr => eprint!("{}", args),
+            Sink::Stdout => write_stdout(args),
+            Sink::Stderr => write_stderr(args),
             Sink::Capture(buf) => {
                 let mut buf = buf.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = write!(buf, "{}", args);
@@ -74,6 +75,64 @@ impl Sink {
         }
     }
 }
+
+/// Write to stdout the way `print!` does (same buffered, locked handle), but
+/// without its panic on a failed write ([`stdout_failed`]).
+///
+/// Stdout is line-buffered, so a failed line write surfaces here. A trailing
+/// `outraw!` with no newline is flushed by std at exit, where an error is not
+/// reported (declared; every renderer ends its output with a newline).
+fn write_stdout(args: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    if let Err(e) = io::stdout().lock().write_fmt(args) {
+        stdout_failed(&e);
+    }
+}
+
+/// Raw bytes to stdout, with [`write_stdout`]'s error handling (shell
+/// completions, which clap renders into a buffer first).
+pub(crate) fn write_stdout_bytes(bytes: &[u8]) {
+    use std::io::Write as _;
+    let mut out = io::stdout().lock();
+    if let Err(e) = out.write_all(bytes).and_then(|()| out.flush()) {
+        stdout_failed(&e);
+    }
+}
+
+/// A write to stdout failed: end the process, never carry on as if the
+/// output had been written.
+///
+/// - **`EPIPE`** (`engramdb list | head -1`): Rust ignores `SIGPIPE`, so the
+///   write returns an error, and `print!` panicked on it; with the release
+///   profile's `panic = "abort"` that was a `SIGABRT` and a core dump. The
+///   reader is gone and nothing more can be shown: exit quietly with the
+///   shell's code for a `SIGPIPE` death (128 + 13), the way a C program dies
+///   on the signal.
+/// - **Anything else** (`ENOSPC`, `EIO`: `list --format json > out.json` on
+///   a full disk): the output is truncated, so say so on stderr and exit 1.
+///   Exiting 0 would let a script keep a truncated file.
+fn stdout_failed(e: &io::Error) -> ! {
+    if e.kind() == io::ErrorKind::BrokenPipe {
+        std::process::exit(EXIT_BROKEN_PIPE);
+    }
+    write_stderr(format_args!("engramdb: error writing to stdout: {e}\n"));
+    std::process::exit(EXIT_STDOUT_ERROR);
+}
+
+/// The exit code when stdout could not be written for any reason but a
+/// closed pipe.
+pub(crate) const EXIT_STDOUT_ERROR: i32 = 1;
+
+/// [`write_stdout`] for stderr: every error is ignored (a closed stderr has
+/// nowhere to be reported, and must not end the command's work).
+fn write_stderr(args: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let _ = io::stderr().lock().write_fmt(args);
+}
+
+/// The exit code when stdout's reader went away: what a shell reports for a
+/// process killed by `SIGPIPE`.
+pub(crate) const EXIT_BROKEN_PIPE: i32 = 141;
 
 // The four macros below are the crate's replacements for `println!` and
 // friends. Command modules import them by name — `use crate::output::outln;` —

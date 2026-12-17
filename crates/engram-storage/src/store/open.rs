@@ -104,7 +104,7 @@ impl MemoryStore {
             }
         }
 
-        let sync = Self::open_sync(&project_id).await?;
+        let sync = Self::open_sync(&project_id, dir, Some(registry)).await?;
         let store = Self {
             project_dir: dir.to_path_buf(),
             project_id,
@@ -357,7 +357,7 @@ impl MemoryStore {
         let lance_index = LanceIndex::new(lance_path, config.embeddings.dimensions)
             .await
             .map_err(StorageError::index(what))?;
-        let sync = Self::open_sync(&project_id).await?;
+        let sync = Self::open_sync(&project_id, &project_dir, None).await?;
         let store = Self {
             project_dir,
             project_id,
@@ -372,15 +372,95 @@ impl MemoryStore {
     /// The op log of a writable open, when the global settings turn sync on
     /// for this store ([`sync::open_for`]). Blocking file IO, run on the
     /// blocking pool.
-    async fn open_sync(project_id: &str) -> Result<Option<std::sync::Arc<sync::StoreSync>>> {
+    ///
+    /// A project store's log is attached only in the checkout that owns the
+    /// project id in the registry (SS-2): two clones of one remote share
+    /// the id, so they would share one log and one fold while each has its
+    /// own `.engramdb/memories/`. Received ops are written to the owning
+    /// checkout only, so a scan or a write from another clone would read
+    /// every memory it lacks as a delete and every older file as a revert,
+    /// and send them to every replica. The other clone opens with sync off
+    /// (warned once per process; `doctor` names it): its writes are not
+    /// replicated, and its shared files travel by git.
+    ///
+    /// Ownership is settled by [`super::registry::claim_sync_owner`]: with
+    /// no entry no checkout syncs (fail closed until `init` or
+    /// `ensure_registered` registers one; the hosted copy needs none), one
+    /// whose registered path is gone or no longer a store takes the entry
+    /// over under the registry lock (the moved-checkout case: only the
+    /// first clone to open does; a path on an unmounted drive is not gone),
+    /// and a real checkout takes the entry over from a hosted copy
+    /// (`sync attach-project`). A checkout that took over runs its first
+    /// external-change scan in new-owner mode (`store::scan`), which writes
+    /// what it lacks from the fold and keeps git's older files as
+    /// baselines; nothing is written at open. A registry that cannot be
+    /// read leaves sync off (fail closed).
+    async fn open_sync(
+        project_id: &str,
+        checkout: &Path,
+        registry: Option<&dyn super::registry::RegistryBackend>,
+    ) -> Result<Option<std::sync::Arc<sync::StoreSync>>> {
+        use super::registry::SyncOwner;
         let global = sync_settings().await;
         if sync::sync_options(project_id, &global).is_none() {
             return Ok(None);
         }
+        if project_id != paths::GLOBAL_PROJECT_ID && !paths::is_group_id(project_id) {
+            let file_registry;
+            let backend: &dyn super::registry::RegistryBackend = match registry {
+                Some(r) => r,
+                None => match super::registry::FileRegistry::global() {
+                    Ok(r) => {
+                        file_registry = r;
+                        &file_registry
+                    }
+                    Err(e) => return Ok(sync_off_unknown_owner(project_id, checkout, &e)),
+                },
+            };
+            match super::registry::claim_sync_owner(backend, project_id, checkout).await {
+                Ok(SyncOwner::Owner) => {}
+                Ok(SyncOwner::TookOver(previous)) => tracing::warn!(
+                    "{} takes over syncing project {} from {}, which no longer syncs it; \
+                     the first scan here writes what this checkout lacks from the op log",
+                    checkout.display(),
+                    project_id,
+                    previous.display()
+                ),
+                Ok(SyncOwner::Unregistered) => {
+                    if sync::warn_second_checkout_once(project_id, checkout) {
+                        tracing::warn!(
+                            "sync is off in {}: project {} is not in the registry, so which \
+                             checkout syncs it is unknown; run `engramdb init` there (or start \
+                             a session, which registers it) to sync it",
+                            checkout.display(),
+                            project_id
+                        );
+                    }
+                    return Ok(None);
+                }
+                Ok(SyncOwner::Other(owner)) => {
+                    if sync::warn_second_checkout_once(project_id, checkout) {
+                        tracing::warn!(
+                            "sync is off in {}: project {} is synced in the checkout that \
+                             owns its id, {} (two checkouts of one repository share one op \
+                             log); changes made here are not replicated",
+                            checkout.display(),
+                            project_id,
+                            owner.display()
+                        );
+                    }
+                    return Ok(None);
+                }
+                // Which checkout owns the id is unknown: fail closed, or
+                // two checkouts could both attach (SS-2).
+                Err(e) => return Ok(sync_off_unknown_owner(project_id, checkout, &e)),
+            }
+        }
         let id = project_id.to_string();
-        tokio::task::spawn_blocking(move || sync::open_for(&id, &global))
+        let sync = tokio::task::spawn_blocking(move || sync::open_for(&id, &global))
             .await
-            .map_err(|e| StorageError::Validation(format!("opening the op log: {e}")))?
+            .map_err(|e| StorageError::Validation(format!("opening the op log: {e}")))??;
+        Ok(sync)
     }
 
     /// Attach an op log to this store, whatever the settings say (tests, and
@@ -495,12 +575,15 @@ impl MemoryStore {
         let schema_stale = stored
             .as_deref()
             .is_none_or(|v| !manifest::schema_version_is_current(v));
-        let normalizer_stale = loaded.as_ref().and_then(|m| m.normalizer.as_deref())
-            != Some(engram_types::NORMALIZER_STAMP);
+        let normalizer_stale =
+            manifest::normalizer_is_stale(loaded.as_ref().and_then(|m| m.normalizer.as_deref()));
+        let ahead = stored
+            .as_deref()
+            .is_some_and(manifest::schema_version_is_ahead);
         SchemaState {
             stored,
             current: manifest::CURRENT_SCHEMA_VERSION,
-            needs_migration: schema_stale || normalizer_stale,
+            needs_migration: !ahead && (schema_stale || normalizer_stale),
         }
     }
 }
@@ -510,6 +593,24 @@ impl MemoryStore {
 /// `ENGRAMDB_SYNC_*` / `ENGRAMDB_REMOTE_*` variables or its security
 /// profile change. A writable open (hooks included) then costs one `stat`
 /// here instead of a read and a TOML parse.
+/// Sync stays off when the registry cannot say which checkout owns a
+/// project id (warned once per checkout).
+fn sync_off_unknown_owner(
+    project_id: &str,
+    checkout: &Path,
+    e: &dyn std::fmt::Display,
+) -> Option<std::sync::Arc<sync::StoreSync>> {
+    if sync::warn_second_checkout_once(project_id, checkout) {
+        tracing::warn!(
+            "sync is off in {}: the registry cannot be read ({e}), so it is unknown \
+             which checkout of project {} syncs",
+            checkout.display(),
+            project_id
+        );
+    }
+    None
+}
+
 async fn sync_settings() -> engram_types::GlobalConfig {
     use std::sync::{Mutex, OnceLock};
     type Key = (

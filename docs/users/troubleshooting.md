@@ -13,8 +13,8 @@ It runs a full environment check: platform paths, embedding backend, model files
 **`cargo install` fails with `protoc not found`.**
 Install the Protocol Buffers compiler. macOS: `brew install protobuf`. Debian/Ubuntu: `sudo apt-get install -y protobuf-compiler`.
 
-**Embeddings stopped working after the upgrade to 0.11.**
-0.11 runs every model on EngramDB's own engine and removed the embedding providers that engine does not run: `all-minilm-l12-int8`, `all-minilm-l6-int8`, `all-minilm-l12-fp32`, `mxbai-embed-large-q`, `bge-large-en-q` and `gte-large-en-q`. A config that names one of them now disables embeddings, and `engramdb doctor` reports the unknown provider. Set `[embeddings].provider` to `all-minilm` (the default) or `all-minilm-l6`, or to an Ollama provider, then run `engramdb reindex --embeddings-only`. ONNX Runtime is no longer used; you can uninstall it if nothing else needs it.
+**Embeddings stopped working after the upgrade to 0.10.**
+0.10 runs every model on EngramDB's own engine and removed the embedding providers that engine does not run: `all-minilm-l12-int8`, `all-minilm-l6-int8`, `all-minilm-l12-fp32`, `mxbai-embed-large-q`, `bge-large-en-q` and `gte-large-en-q`. A config that names one of them now disables embeddings, and `engramdb doctor` reports the unknown provider. Set `[embeddings].provider` to `all-minilm` (the default) or `all-minilm-l6`, or to an Ollama provider, then run `engramdb reindex --embeddings-only`. ONNX Runtime is no longer used; you can uninstall it if nothing else needs it.
 
 **Long compile times on first build.**
 LanceDB pulls in heavy native code. Subsequent builds are cached. Use `cargo build --release` for the production binary; debug builds are slower at runtime but compile faster.

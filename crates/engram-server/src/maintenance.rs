@@ -25,7 +25,10 @@
 //! - **Sync** (in the full pass): the external-change scan, so a file
 //!   changed outside the server (an editor, a CLI) becomes ops devices
 //!   receive; then the store's own new ops are fed to devices and its op log
-//!   and feed are compacted ([`crate::sync::SyncHub::compact`]).
+//!   and feed are compacted ([`crate::sync::SyncHub::compact`]). A store
+//!   whose maintenance is off (`[maintenance] enabled = false`, or
+//!   `ENGRAMDB_DISABLE_AUTO_MAINTENANCE`) still gets this step, alone, on
+//!   the same interval: feed retention and numbering are not optional.
 //!
 //! - **Transcript retention** (in the full pass of a project store), only
 //!   with `[server] keep_all_transcripts = false`: the project's own
@@ -67,6 +70,8 @@ pub struct TickReport {
     pub compacted: Vec<String>,
     /// Whether the registry cleanup ran.
     pub registry: bool,
+    /// Stores whose maintenance is off that had the sync step alone.
+    pub sync_only: Vec<String>,
 }
 
 /// Start the schedule. It stops when `shutdown` changes.
@@ -131,6 +136,22 @@ pub async fn tick(
         };
         let status = engramdb::ops::maintenance_status(&config.maintenance).await;
         if !status.enabled {
+            // The sync step is not user-facing housekeeping: without it the
+            // feed and the op log grow without bound and a write made on
+            // this machine outside the server never reaches devices. It runs
+            // on the same interval whatever `[maintenance] enabled` or
+            // `ENGRAMDB_DISABLE_AUTO_MAINTENANCE` say (SS-6).
+            let due = hub.is_some()
+                && schedule
+                    .full
+                    .get(&key)
+                    .is_none_or(|t| t.elapsed() >= status.interval);
+            if due {
+                schedule.full.insert(key.clone(), Instant::now());
+                if sync_pass(cache, hub, &key).await {
+                    report.sync_only.push(key.spec());
+                }
+            }
             continue;
         }
 
@@ -222,19 +243,56 @@ async fn full_pass(
         &mut report,
     )
     .await;
-    if store.sync().is_some() {
-        if let Err(e) = engramdb::ops::sync_apply::scan_external(&engine).await {
+    sync_step(hub, key, &store, &engine).await;
+}
+
+/// The sync step alone, for a store whose maintenance is off: open it, scan
+/// for external changes, number and compact. Whether the store has sync.
+async fn sync_pass(
+    cache: &ProviderCache,
+    hub: Option<&crate::sync::SyncHub>,
+    key: &StoreKey,
+) -> bool {
+    let store = match key.open(OpenMode::ReadWrite).await {
+        Ok(s) => s,
+        Err(e) => {
             tracing::warn!(
-                "engramdb server maintenance: the external-change scan of {} failed: {e}",
+                "engramdb server maintenance: store {} did not open: {e}",
                 key.spec()
             );
+            return false;
         }
-        if let (Some(hub), Ok(sync_key)) = (
-            hub,
-            engramdb::storage::store::sync::store_key(&store.project_id),
-        ) {
-            hub.compact(&sync_key).await;
-        }
+    };
+    if store.sync().is_none() {
+        return false;
+    }
+    let engine = engramdb::sync::stores::engine_for(store.clone(), cache).await;
+    sync_step(hub, key, &store, &engine).await;
+    true
+}
+
+/// The external-change scan, then the hub's numbering and compaction of
+/// the store's log and feed.
+async fn sync_step(
+    hub: Option<&crate::sync::SyncHub>,
+    key: &StoreKey,
+    store: &engramdb::storage::MemoryStore,
+    engine: &engramdb::retrieval::RetrievalEngine,
+) {
+    if store.sync().is_none() {
+        return;
+    }
+    if let Err(e) = engramdb::ops::sync_apply::scan_external(engine).await {
+        tracing::warn!(
+            "engramdb server maintenance: the external-change scan of {} failed: {e}",
+            key.spec()
+        );
+    }
+    if let (Some(hub), Ok(sync_key)) = (
+        hub,
+        engramdb::storage::store::sync::store_key(&store.project_id),
+    ) {
+        hub.compact(&sync_key).await;
     }
 }
 

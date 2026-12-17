@@ -24,14 +24,19 @@
 //! - `ended`: one `<session> <unix ms>` line per session that really ended
 //!   (not `/clear`, not resume) without saving a handoff; the automatic
 //!   draft (plan D10) reads it, and appends `<session> <unix ms> done` once
-//!   the session needs no draft (built, or given up on), so the file is
-//!   never rewritten. A `done` line is final: a session resumed after its
-//!   draft and ended again gets no second draft (declared).
+//!   the session needs no draft (built, or given up on). Appends take no
+//!   lock; the file is rewritten only by [`compact_ended`], under the draft
+//!   lock, once settled lines are most of it. A `done` line is final: a
+//!   session resumed after its draft and ended again gets no second draft,
+//!   unless the resume comes after compaction dropped a `done` line older
+//!   than [`ENDED_KEEP`] (declared).
 //! - `imported`: one SHA-256 per line, of each file `handoff import`
 //!   brought in, so a file is never imported twice, also after gc deleted
 //!   its handoff. Never pruned.
-//! - `draft.lock`: held (non-blocking) by the one process building drafts. [`prune_stale`] deletes it once nothing was
-//!   appended for [`ENDED_KEEP`].
+//! - `draft.lock`: held (non-blocking) by the one process building drafts.
+//!   Never pruned: deleting a lock file another process holds would let a
+//!   third process lock a new inode at the same path and draft the same
+//!   session twice.
 //!
 //! Declared gaps:
 //! - A session that ends with `/clear` writes the carry-over and drops its
@@ -304,6 +309,9 @@ pub fn ended_without_handoff(project_dir: &Path) -> Vec<(String, u64)> {
         return Vec::new();
     };
     let mut ended: Vec<(String, u64)> = Vec::new();
+    // Dedup by set, not by scanning `ended` per line: the file grows with
+    // every session end, and a linear scan per line was quadratic.
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut done: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for l in text.lines() {
         let mut words = l.split(' ');
@@ -320,7 +328,7 @@ pub fn ended_without_handoff(project_dir: &Path) -> Vec<(String, u64)> {
             Some(_) => {}
             None => {
                 if let Ok(at) = at.trim().parse() {
-                    if !ended.iter().any(|(e, _)| e == s) {
+                    if seen.insert(s) {
                         ended.push((s.to_string(), at));
                     }
                 }
@@ -329,6 +337,91 @@ pub fn ended_without_handoff(project_dir: &Path) -> Vec<(String, u64)> {
     }
     ended.retain(|(s, _)| !done.contains(s.as_str()));
     ended
+}
+
+/// The `ended` file is never compacted below this many lines.
+const ENDED_COMPACT_MIN_LINES: usize = 256;
+
+/// Rewrite the `ended` file to what still matters, once that drops at least
+/// a quarter of it: the first `ended` line of each session still waiting for its
+/// draft, and the `done` lines younger than [`ENDED_KEEP`]. On a project used
+/// every day nothing is ever 14 days old, so [`prune_stale`] never deletes
+/// the file, and every session end and every settled draft adds a line.
+///
+/// The caller must hold [`try_draft_lock`]: both `done` writers do, so no
+/// `done` line can land meanwhile. `ended` lines are appended without a lock
+/// (SessionEnd), so the rewrite goes through a synced temp and gives up when
+/// the file grew after it was read. Declared: an append that lands between
+/// that last check and the rename is lost, and that session gets no
+/// automatic draft. [`ended_without_handoff`] answers the same before and
+/// after, except for a session whose `done` line was dropped as old and
+/// which then ends again (see the module docs).
+///
+/// Returns whether the file was rewritten.
+pub fn compact_ended(project_dir: &Path) -> bool {
+    let path = state_dir(project_dir).join(ENDED_FILE);
+    let len = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| m.len());
+    let Some(read_len) = len(&path) else {
+        return false;
+    };
+    let Ok(Some(text)) = read_state_file(&path) else {
+        return false;
+    };
+    let lines = text.lines().count();
+    if lines < ENDED_COMPACT_MIN_LINES {
+        return false;
+    }
+    let keep_after = now_ms().saturating_sub(ENDED_KEEP.as_millis() as u64);
+    let mut first_end: Vec<(&str, &str)> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // The newest `done` instant of each settled session.
+    let mut done: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+    for l in text.lines() {
+        let mut words = l.split(' ');
+        let (Some(s), Some(at)) = (words.next(), words.next()) else {
+            continue;
+        };
+        if !is_valid_session_id(s) {
+            continue;
+        }
+        let at = at.trim();
+        match words.next() {
+            Some("done") => {
+                let ms = at.parse().unwrap_or(0);
+                let e = done.entry(s).or_insert(ms);
+                *e = (*e).max(ms);
+            }
+            Some(_) => {}
+            None => {
+                if at.parse::<u64>().is_ok() && seen.insert(s) {
+                    first_end.push((s, at));
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    for (s, at) in &first_end {
+        if !done.contains_key(s) {
+            out.push_str(&format!("{s} {at}\n"));
+        }
+    }
+    let mut recent_done: Vec<(&str, u64)> = done
+        .into_iter()
+        .filter(|(_, ms)| *ms >= keep_after)
+        .collect();
+    recent_done.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+    for (s, ms) in &recent_done {
+        out.push_str(&format!("{s} {ms} done\n"));
+    }
+    // Worth a rewrite only when it drops at least a quarter of the lines.
+    if (lines - out.lines().count()) * 4 < lines {
+        return false;
+    }
+    crate::state_file::replace_state_file_if(&path, out.as_bytes(), || len(&path) == Some(read_len))
+        .unwrap_or_else(|e| {
+            tracing::debug!("handoff: could not compact {}: {e}", path.display());
+            false
+        })
 }
 
 /// Delete session records not written to for [`PRUNE_AFTER`], and the
@@ -384,6 +477,48 @@ mod tests {
         assert_eq!(ids(p), vec!["s-1".to_string(), "s-2".to_string()]);
         record_draft_done(p, "s-1").unwrap();
         assert_eq!(ids(p), vec!["s-2".to_string()]);
+    }
+
+    /// ST-5: the `ended` file of a busy project is compacted to what still
+    /// matters, and the pending list is the same before and after.
+    #[test]
+    fn the_ended_file_is_compacted_without_changing_the_pending_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        for i in 0..200 {
+            let s = format!("s-{i}");
+            record_ended_without_handoff(p, &s).unwrap();
+            if i % 10 != 0 {
+                record_draft_done(p, &s).unwrap();
+            }
+        }
+        // A session ended twice (resumed), still pending: its first line counts.
+        record_ended_without_handoff(p, "s-0").unwrap();
+        // An old `done` line (past ENDED_KEEP) is dropped.
+        let path = state_dir(p).join(ENDED_FILE);
+        append_state_file(&path, "old-1 1 done\n").unwrap();
+        let before = ended_without_handoff(p);
+        assert_eq!(before.len(), 20);
+
+        assert!(compact_ended(p));
+        let text = read_state_file(&path).unwrap().unwrap();
+        assert_eq!(text.lines().count(), 20 + 180, "{text}");
+        assert!(!text.contains("old-1"), "an old done line is dropped");
+        assert_eq!(ended_without_handoff(p), before);
+        // A settled session that ends again still gets no second draft.
+        record_ended_without_handoff(p, "s-1").unwrap();
+        assert_eq!(ended_without_handoff(p), before);
+        // Nothing to gain the second time.
+        assert!(!compact_ended(p));
+    }
+
+    #[test]
+    fn a_small_ended_file_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        record_ended_without_handoff(p, "s-1").unwrap();
+        record_draft_done(p, "s-1").unwrap();
+        assert!(!compact_ended(p));
     }
 
     #[test]

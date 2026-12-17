@@ -1014,7 +1014,7 @@ impl RetrievalEngine {
     /// tokenizer setup and the model entry for the local backend; a
     /// whole HTTP round trip for Ollama; a whole socket round trip for the
     /// daemon. Measured on the default quantized all-MiniLM (on ONNX Runtime,
-    /// before 0.11):
+    /// in 0.9 and earlier):
     /// 511ms for 64 texts one at a time vs 208ms batched (2.5x); at 8 texts
     /// it is 1.6x (`benches/parallel_simd.rs`, `embed_batching/*`).
     ///

@@ -457,6 +457,11 @@ pub struct LanceIndex {
     table_name: String,
     chunks_table_name: String,
     dimensions: usize,
+    /// Whether the `memories` table lacked a column of
+    /// [`Self::memories_schema`] when [`Self::new`] opened it. Read from the
+    /// table handle the open already holds, so it costs no extra I/O; see
+    /// [`Self::memories_schema_was_behind`].
+    memories_schema_behind: bool,
 }
 
 /// Create `name` only when it does not exist.
@@ -470,18 +475,18 @@ async fn ensure_named_table(
     connection: &Connection,
     name: &str,
     schema: Arc<Schema>,
-) -> Result<()> {
+) -> Result<Option<Table>> {
     match connection.open_table(name).execute().await {
-        Ok(_) => return Ok(()),
+        Ok(table) => return Ok(Some(table)),
         Err(lancedb::Error::TableNotFound { .. }) => {}
         Err(e) => {
             return Err(e).with_context(|| format!("Failed to open LanceDB {name} table"));
         }
     }
     match connection.create_empty_table(name, schema).execute().await {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(None),
         Err(create_err) => match connection.open_table(name).execute().await {
-            Ok(_) => Ok(()),
+            Ok(table) => Ok(Some(table)),
             Err(_) => {
                 Err(create_err).with_context(|| format!("Failed to create LanceDB {name} table"))
             }
@@ -502,14 +507,21 @@ impl LanceIndex {
             .context("Failed to connect to LanceDB")?;
 
         let connection = Arc::new(connection);
-        let store = Self {
+        let mut store = Self {
             connection,
             table_name: "memories".to_string(),
             chunks_table_name: "chunks".to_string(),
             dimensions,
+            memories_schema_behind: false,
         };
 
-        store.ensure_table_exists().await?;
+        if let Some(table) = store.ensure_table_exists().await? {
+            // The handle's dataset is already loaded: no further read.
+            store.memories_schema_behind = match table.schema().await {
+                Ok(live) => store.lacks_memories_columns(&live),
+                Err(_) => false,
+            };
+        }
         store.ensure_chunks_table_exists().await?;
         Ok(store)
     }
@@ -539,6 +551,7 @@ impl LanceIndex {
             table_name: "memories".to_string(),
             chunks_table_name: "chunks".to_string(),
             dimensions,
+            memories_schema_behind: false,
         };
         if store.open_table().await.is_err() {
             return Ok(None);
@@ -703,7 +716,7 @@ impl LanceIndex {
         Ok(batch)
     }
 
-    async fn ensure_table_exists(&self) -> Result<()> {
+    async fn ensure_table_exists(&self) -> Result<Option<Table>> {
         ensure_named_table(&self.connection, &self.table_name, self.memories_schema()).await
     }
 
@@ -714,6 +727,39 @@ impl LanceIndex {
             self.chunks_schema(),
         )
         .await
+        .map(|_| ())
+    }
+
+    /// Whether `live` lacks a column this binary writes to `memories`.
+    fn lacks_memories_columns(&self, live: &Schema) -> bool {
+        self.memories_schema()
+            .fields()
+            .iter()
+            .any(|f| live.field_with_name(f.name()).is_err())
+    }
+
+    /// Whether the `memories` table lacked a column this binary writes when
+    /// this handle was opened. The schema migration trusts `manifest.toml`'s
+    /// stamp, and that file is committed while the table is per machine: a
+    /// manifest pulled from a teammate who already migrated says "current"
+    /// over a table that is not. This catches that case without a read.
+    pub fn memories_schema_was_behind(&self) -> bool {
+        self.memories_schema_behind
+    }
+
+    /// Re-read the `memories` table's columns now (one table open), for the
+    /// re-check under the write lock.
+    pub async fn memories_schema_is_behind(&self) -> Result<bool> {
+        let table = match self.connection.open_table(&self.table_name).execute().await {
+            Ok(table) => table,
+            Err(lancedb::Error::TableNotFound { .. }) => return Ok(false),
+            Err(e) => return Err(e).context("Failed to open LanceDB memories table"),
+        };
+        let live = table
+            .schema()
+            .await
+            .context("Failed to read memories schema")?;
+        Ok(self.lacks_memories_columns(&live))
     }
 
     async fn open_table(&self) -> Result<Table> {

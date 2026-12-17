@@ -1,6 +1,6 @@
 # Parallelization and SIMD
 
-> **Since 0.11 EngramDB runs no ONNX Runtime.** Every local model runs on
+> **Since 0.10 EngramDB runs no ONNX Runtime.** Every local model runs on
 > `crates/engram-burn` (see [burn-inference.md](./burn-inference.md)), and
 > the providers it does not run were removed. The measurements below were
 > taken on ONNX Runtime and are kept as a record; names such as `fastembed`,

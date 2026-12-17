@@ -560,7 +560,8 @@ pub async fn doctor_environment(
                 suggestion: Some(
                     "Two checkouts of the same remote share one index; memories created \
                      in the other checkout appear as stale entries here, and reindex runs \
-                     in non-destructive mode. Prefer running engramdb from the registered \
+                     in non-destructive mode. Sync is off in this checkout: only the \
+                     registered one replicates. Prefer running engramdb from the registered \
                      checkout, or remove it and run `engramdb init` here to take over."
                         .to_string(),
                 ),
@@ -708,10 +709,25 @@ pub async fn doctor_environment(
             project_checks.push(check_project_gitignore(dir));
             project_checks.push(check_project_disk_usage(dir, &project_id).await);
         } else {
+            // With sync on, an unregistered checkout does not sync: which
+            // clone of the project owns its op log is unknown until one is
+            // registered (`registry::claim_sync_owner`).
+            let global = crate::storage::config::load_global_config_or_default().await;
+            let hosted = crate::storage::paths::hosted_project_dir(&project_id)
+                .ok()
+                .and_then(|h| h.canonicalize().ok());
+            let sync_off = crate::storage::store::sync::sync_options(&project_id, &global)
+                .is_some()
+                && hosted != dir.canonicalize().ok();
             project_checks.push(EnvironmentCheck {
                 name: "Registry".to_string(),
                 passed: true,
-                message: "not registered".to_string(),
+                message: if sync_off {
+                    "not registered; sync is off for this project until it is registered"
+                        .to_string()
+                } else {
+                    "not registered".to_string()
+                },
                 suggestion: Some("Run `engramdb init` to register this project".to_string()),
                 details: vec![],
                 status: Some(CheckStatus::Warn),

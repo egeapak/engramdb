@@ -13,7 +13,7 @@
 //! - AVX2 + FMA: a `fearless_simd::kernel!` copy, entered with the `Avx2`
 //!   token `Level::new()` detected.
 //! - aarch64: the target's baseline copy (NEON) with fused multiply-add,
-//!   which every aarch64 CPU has. (It ran without FMA before 0.11 was
+//!   which every aarch64 CPU has. (It ran without FMA before 0.10 was
 //!   released; no released version stored vectors from that copy.)
 //! - Everything else: the target's baseline copy, without fused
 //!   multiply-add.

@@ -880,7 +880,7 @@ async fn dispatch(req: DaemonRequest, ctx: &Ctx) -> DaemonResponse {
             // in-process (an `Error` reply is `NotSent`).
             if let Some(key) = super::hooks::env_mismatch(&env, &super::hooks::hook_env()) {
                 return DaemonResponse::Error {
-                    message: format!("the daemon's {key} differs from this session's"),
+                    message: format!("the daemon's {key} {}", super::client::ENV_MISMATCH_SUFFIX),
                 };
             }
             // A session starts: pull now rather than at the next interval,
@@ -970,7 +970,10 @@ async fn serve_model_op(op: DaemonOp, providers: EngineProviders, ctx: &Ctx) -> 
                 match p.embed_batch(&refs).await {
                     Ok(vectors) => {
                         ctx.counters.incr_embed();
-                        DaemonResponse::Embedded { vectors }
+                        DaemonResponse::Embedded {
+                            vectors,
+                            model_id: Some(p.model_id()),
+                        }
                     }
                     Err(e) => DaemonResponse::Error {
                         message: format!("embed failed: {e}"),

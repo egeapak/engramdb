@@ -200,7 +200,7 @@ async fn run_setup_inner(
         formatter.print_message("Plugin already installed — skipping hooks and MCP setup.");
         true
     } else if global && !no_plugin {
-        let plugin_installed = try_install_plugin(dry_run, formatter);
+        let plugin_installed = try_install_plugin(dry_run, plugins_dir_override, formatter);
         if !plugin_installed {
             any_changes |= install_settings_fallback(&claude_dir, dry_run, formatter)?;
             any_changes |= install_mcp_json(&mcp_json_path, dry_run, formatter)?;
@@ -287,10 +287,44 @@ fn install_failed_message(reason: Option<&str>) -> String {
     )
 }
 
-/// Try to install the engramdb plugin via `claude plugin add`.
-/// Returns true if successful, false if claude CLI is unavailable or the command fails.
-fn try_install_plugin(dry_run: bool, formatter: &OutputFormatter) -> bool {
-    let claude_available = Command::new("claude")
+/// The marketplace the plugin is published in (`.claude-plugin/marketplace.json`).
+const PLUGIN_MARKETPLACE_SOURCE: &str = "egeapak/engramdb";
+/// The plugin as `<plugin>@<marketplace>` (`.claude-plugin/plugin.json` is
+/// named `engram`, the marketplace `engramdb`).
+const PLUGIN_ID: &str = "engram@engramdb";
+
+/// Try to install the plugin with the `claude` CLI: `claude plugin
+/// marketplace add egeapak/engramdb`, then `claude plugin install
+/// engram@engramdb` (the CLI form of the documented `/plugin` commands).
+///
+/// Returns true only when the install exited successfully **and** Claude
+/// Code's `installed_plugins.json` now lists the plugin: a true answer makes
+/// `setup` skip writing the hooks and the MCP entry, so it must not rest on
+/// the wording of an error message. Every other outcome (no CLI, a failed
+/// command, an install the registry does not show) returns false and `setup`
+/// writes the fallback.
+fn try_install_plugin(
+    dry_run: bool,
+    plugins_dir: Option<&Path>,
+    formatter: &OutputFormatter,
+) -> bool {
+    try_install_plugin_with(
+        std::ffi::OsStr::new("claude"),
+        dry_run,
+        plugins_dir,
+        formatter,
+    )
+}
+
+/// [`try_install_plugin`] with the `claude` program named (tests pass a
+/// stand-in script).
+fn try_install_plugin_with(
+    claude: &std::ffi::OsStr,
+    dry_run: bool,
+    plugins_dir: Option<&Path>,
+    formatter: &OutputFormatter,
+) -> bool {
+    let claude_available = Command::new(claude)
         .arg("--version")
         .output()
         .map(|o| o.status.success())
@@ -302,28 +336,46 @@ fn try_install_plugin(dry_run: bool, formatter: &OutputFormatter) -> bool {
     }
 
     if dry_run {
-        formatter.print_message("Would install engramdb plugin via `claude plugin add`.");
+        formatter.print_message(&format!(
+            "Would install the plugin via `claude plugin marketplace add {PLUGIN_MARKETPLACE_SOURCE}` and `claude plugin install {PLUGIN_ID}`."
+        ));
         return true;
     }
 
-    let result = Command::new("claude")
-        .args(["plugin", "add", "engramdb"])
+    // Adding a marketplace that is already added fails on some CLI
+    // versions; the install below decides, so this outcome is only logged.
+    match Command::new(claude)
+        .args(["plugin", "marketplace", "add", PLUGIN_MARKETPLACE_SOURCE])
+        .output()
+    {
+        Ok(o) if !o.status.success() => tracing::debug!(
+            "claude plugin marketplace add: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::debug!("claude plugin marketplace add: {e}"),
+    }
+
+    let result = Command::new(claude)
+        .args(["plugin", "install", PLUGIN_ID])
         .output();
 
     match result {
         Ok(output) if output.status.success() => {
-            formatter.print_success("Installed engramdb plugin.");
-            true
+            if is_plugin_installed_in(plugins_dir) {
+                formatter.print_success("Installed the engram plugin.");
+                true
+            } else {
+                formatter.print_message(&install_failed_message(Some(
+                    "the install reported success but Claude Code does not list the plugin",
+                )));
+                false
+            }
         }
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("already") {
-                formatter.print_message("Plugin already installed.");
-                true
-            } else {
-                formatter.print_message(&install_failed_message(stderr.lines().next()));
-                false
-            }
+            formatter.print_message(&install_failed_message(stderr.lines().next()));
+            false
         }
         Err(e) => {
             formatter.print_message(&install_failed_message(Some(&e.to_string())));
@@ -1141,6 +1193,69 @@ mod tests {
 
     fn test_formatter() -> OutputFormatter {
         OutputFormatter::new(Some(OutputFormat::Plain), false, true)
+    }
+
+    /// A stand-in `claude` CLI: `--version` succeeds, `plugin install` runs
+    /// `install_body` (a shell snippet), every other call exits 0.
+    #[cfg(unix)]
+    fn fake_claude(tmp: &TempDir, install_body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = tmp.path().join("claude");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = plugin ] && [ \"$2\" = install ]; then\n{install_body}\nfi\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// DM-6: a failed install is a failure whatever its stderr says; the old
+    /// code took any stderr containing "already" as success and skipped the
+    /// hooks and the MCP entry.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_plugin_install_is_never_taken_for_success() {
+        let tmp = TempDir::new().unwrap();
+        let plugins = fake_plugins_dir(&tmp);
+        let claude = fake_claude(&tmp, "echo 'already something' >&2; exit 1");
+        assert!(!try_install_plugin_with(
+            claude.as_os_str(),
+            false,
+            Some(&plugins),
+            &test_formatter()
+        ));
+    }
+
+    /// An install that exits 0 counts only when Claude Code then lists the
+    /// plugin.
+    #[cfg(unix)]
+    #[test]
+    fn a_plugin_install_counts_only_when_the_plugin_is_listed() {
+        let tmp = TempDir::new().unwrap();
+        let plugins = fake_plugins_dir(&tmp);
+        let claude = fake_claude(&tmp, "exit 0");
+        assert!(
+            !try_install_plugin_with(claude.as_os_str(), false, Some(&plugins), &test_formatter()),
+            "success with nothing installed is not an install"
+        );
+
+        let registry = plugins.join("installed_plugins.json");
+        let claude = fake_claude(
+            &tmp,
+            &format!(
+                "printf '%s' '{{\"version\":2,\"plugins\":{{\"engram@engramdb\":[]}}}}' > '{}'; exit 0",
+                registry.display()
+            ),
+        );
+        assert!(try_install_plugin_with(
+            claude.as_os_str(),
+            false,
+            Some(&plugins),
+            &test_formatter()
+        ));
     }
 
     /// Create a fake plugins dir with no installed plugins (empty registry).

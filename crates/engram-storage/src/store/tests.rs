@@ -5817,3 +5817,244 @@ async fn a_listing_finds_what_a_fresh_listing_finds() {
         .unwrap()
         .is_empty());
 }
+
+/// ST-2: `manifest.toml` is committed, the index is per machine. A manifest
+/// pulled from a teammate who already migrated says "current" over this
+/// machine's table that still lacks the new columns: the open must still
+/// rebuild, or every later write fails on the schema mismatch.
+#[tokio::test]
+async fn a_current_stamp_over_a_table_missing_columns_still_migrates() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    {
+        let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+        store
+            .create(&create_test_memory("pulled-1", Visibility::Shared))
+            .await
+            .unwrap();
+    }
+    downgrade_dropping(
+        tmp.path(),
+        &["content_sha256", "content_len"],
+        manifest::CURRENT_SCHEMA_VERSION,
+    )
+    .await;
+    assert!(!memories_columns(tmp.path())
+        .await
+        .contains(&"content_sha256".to_string()));
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    let columns = memories_columns(tmp.path()).await;
+    assert!(
+        columns.contains(&"content_sha256".to_string()),
+        "{columns:?}"
+    );
+    assert!(columns.contains(&"content_len".to_string()), "{columns:?}");
+    store
+        .create(&create_test_memory("pulled-2", Visibility::Shared))
+        .await
+        .unwrap();
+    assert_eq!(store.get("pulled-1").await.unwrap().id, "pulled-1");
+}
+
+/// ST-3: a store a newer binary migrated (schema stamp ahead, another
+/// normalizer) is neither rebuilt nor stamped back down by this binary.
+#[tokio::test]
+async fn a_newer_binarys_store_is_not_rebuilt_or_stamped_down() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    {
+        let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+        store
+            .create(&create_test_memory("newer-1", Visibility::Shared))
+            .await
+            .unwrap();
+    }
+    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
+    let mut m = manifest::load_manifest(&manifest_path).await.unwrap();
+    m.schema_version = "99.0.0".to_string();
+    m.normalizer = Some("a-newer-normalizer".to_string());
+    manifest::save_manifest(&manifest_path, &m).await.unwrap();
+    let before = memories_table_version(tmp.path()).await;
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert_eq!(
+        memories_table_version(tmp.path()).await,
+        before,
+        "the open rebuilt a newer binary's index"
+    );
+    let m = manifest::load_manifest(&manifest_path).await.unwrap();
+    assert_eq!(m.schema_version, "99.0.0");
+    assert_eq!(m.normalizer.as_deref(), Some("a-newer-normalizer"));
+    assert!(!store.schema_state().await.needs_migration);
+}
+
+/// ST-4: a prefix naming one memory in the shared directory and another in
+/// the personal one is ambiguous for `get` and `update`, as it is within
+/// one directory and for `delete`; an exact id still resolves.
+#[tokio::test]
+async fn a_prefix_matching_both_directories_is_ambiguous() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    store
+        .create(&create_test_memory("amb-shared", Visibility::Shared))
+        .await
+        .unwrap();
+    store
+        .create(&create_test_memory("amb-personal", Visibility::Personal))
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(
+            store.get("amb-").await,
+            Err(StorageError::AmbiguousId { .. })
+        ),
+        "a cross-directory prefix must be ambiguous"
+    );
+    let update = MemoryUpdate {
+        content: Some("overwritten".into()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        store.update("amb-", update).await,
+        Err(StorageError::AmbiguousId { .. })
+    ));
+    assert_ne!(
+        store.get("amb-shared").await.unwrap().content,
+        "overwritten"
+    );
+    assert_eq!(store.get("amb-personal").await.unwrap().id, "amb-personal");
+    assert_eq!(store.get("amb-s").await.unwrap().id, "amb-shared");
+}
+
+/// SEC-2: a legacy short id (`abc`) and another memory whose id merely
+/// starts with it (`abcd`) in the other directory: writing or deleting the
+/// first never removes the second's file.
+#[tokio::test]
+async fn exact_id_writes_never_touch_a_longer_id_in_the_other_directory() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    store
+        .create(&create_test_memory("abc", Visibility::Shared))
+        .await
+        .unwrap();
+    store
+        .create(&create_test_memory("abcd", Visibility::Personal))
+        .await
+        .unwrap();
+    let personal_dir = store.get_memories_dir(&Visibility::Personal).unwrap();
+    let abcd_files = || async {
+        find_memory_files(&personal_dir, "abcd")
+            .await
+            .unwrap()
+            .len()
+    };
+
+    let update = MemoryUpdate {
+        content: Some("changed".into()),
+        ..Default::default()
+    };
+    store.update("abc", update).await.unwrap();
+    assert_eq!(abcd_files().await, 1, "update of abc removed abcd's file");
+    // A re-create of `abc` sweeps both directories for copies of `abc`.
+    store
+        .create(&create_test_memory("abc", Visibility::Shared))
+        .await
+        .unwrap();
+    assert_eq!(abcd_files().await, 1, "create of abc removed abcd's file");
+    store.delete("abc").await.unwrap();
+    assert_eq!(abcd_files().await, 1, "delete of abc removed abcd's file");
+    assert_eq!(store.get("abcd").await.unwrap().id, "abcd");
+}
+
+/// ST-3, the normalizer axis: a stamp of this normalizer with a newer `-vN`
+/// (a newer binary regenerated the stems) is neither rebuilt nor stamped
+/// down; an older one is rebuilt.
+#[tokio::test]
+async fn a_newer_normalizer_stamp_is_not_rebuilt_or_stamped_down() {
+    let (base, version) = engram_types::NORMALIZER_STAMP.rsplit_once("-v").unwrap();
+    let version: u64 = version.parse().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    {
+        let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+        store
+            .create(&create_test_memory("norm-1", Visibility::Shared))
+            .await
+            .unwrap();
+    }
+    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
+    let stamp = |n: Option<String>| {
+        let manifest_path = manifest_path.clone();
+        async move {
+            let mut m = manifest::load_manifest(&manifest_path).await.unwrap();
+            m.normalizer = n;
+            manifest::save_manifest(&manifest_path, &m).await.unwrap();
+        }
+    };
+    let newer = format!("{base}-v{}", version + 1);
+    stamp(Some(newer.clone())).await;
+    let before = memories_table_version(tmp.path()).await;
+    MemoryStore::open(tmp.path()).await.unwrap();
+    assert_eq!(memories_table_version(tmp.path()).await, before);
+    let m = manifest::load_manifest(&manifest_path).await.unwrap();
+    assert_eq!(m.normalizer.as_deref(), Some(newer.as_str()));
+
+    stamp(Some(format!("{base}-v{}", version.saturating_sub(1)))).await;
+    MemoryStore::open(tmp.path()).await.unwrap();
+    assert!(memories_table_version(tmp.path()).await > before);
+    let m = manifest::load_manifest(&manifest_path).await.unwrap();
+    assert_eq!(
+        m.normalizer.as_deref(),
+        Some(engram_types::NORMALIZER_STAMP)
+    );
+}
+
+/// A store a newer binary migrated is never rebuilt, even when its table
+/// lacks a column this binary writes (a future release may drop one: a
+/// rebuild here would loop with the newer binary's).
+#[tokio::test]
+async fn a_newer_binarys_store_missing_a_column_is_not_rebuilt() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    {
+        let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+        store
+            .create(&create_test_memory("dropcol-1", Visibility::Shared))
+            .await
+            .unwrap();
+    }
+    downgrade_dropping(tmp.path(), &["content_sha256", "content_len"], "99.0.0").await;
+    let before = memories_table_version(tmp.path()).await;
+    MemoryStore::open(tmp.path()).await.unwrap();
+    assert_eq!(memories_table_version(tmp.path()).await, before);
+    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
+    assert_eq!(schema_version_of(&manifest_path).await, "99.0.0");
+}
+
+/// ST-4: a personal directory where the prefix itself is ambiguous is not
+/// hidden behind the one shared match.
+#[tokio::test]
+async fn an_ambiguous_personal_prefix_is_not_swallowed_by_a_shared_match() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    store
+        .create(&create_test_memory("amb2-shared", Visibility::Shared))
+        .await
+        .unwrap();
+    for id in ["amb2-personal-a", "amb2-personal-b"] {
+        store
+            .create(&create_test_memory(id, Visibility::Personal))
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        store.get("amb2-").await,
+        Err(StorageError::AmbiguousId { .. })
+    ));
+    assert_eq!(store.get("amb2-s").await.unwrap().id, "amb2-shared");
+}

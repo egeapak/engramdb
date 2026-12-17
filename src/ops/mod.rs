@@ -8,6 +8,7 @@ pub mod challenge;
 pub mod compress;
 pub mod config;
 pub mod create;
+pub(crate) mod custom_models;
 pub mod delete;
 pub mod discover;
 pub mod doctor;
@@ -359,7 +360,7 @@ pub fn provider_info(provider: &str) -> Option<ProviderInfo> {
 /// (whichever backends are compiled in). `None` ⇒ unknown provider string
 /// (embeddings disabled). The ONE place the provider→spec table lives.
 ///
-/// Removed in 0.11 with ONNX Runtime, so now unknown (embeddings disabled,
+/// Removed in 0.10 with ONNX Runtime, so now unknown (embeddings disabled,
 /// reported by `doctor` and the config check): `all-minilm-l12-int8`,
 /// `all-minilm-l6-int8`, `all-minilm-l12-fp32`, `mxbai-embed-large-q`,
 /// `bge-large-en-q`, `gte-large-en-q`.
@@ -459,6 +460,17 @@ pub fn expected_embedding_fingerprint(config: &EngramConfig) -> Option<Embedding
     let specs = provider_specs(provider)?;
     let composition = config.embeddings.composition_id();
     if uses_local_engine(provider, backend) {
+        // A model activated with `engramdb train` replaces the local model:
+        // its own id, so switching to or from it reads as a model change.
+        if let Some((model, dimensions)) =
+            custom_models::embedding(provider, backend, config.embeddings.dimensions)
+        {
+            return Some(EmbeddingFingerprint {
+                model,
+                dimensions,
+                composition,
+            });
+        }
         #[cfg(feature = "burn")]
         {
             let spec = specs.local?;
@@ -627,11 +639,18 @@ pub async fn embedding_model_report(
 ///
 /// `threads` is the local model's thread count per call (`None` = every
 /// CPU); see [`embedding_session_intra_threads`].
+///
+/// `custom` is the id of the model activated with `engramdb train` that
+/// replaces the local model ([`custom_models::embedding`]) and the configured
+/// width; when it does not load, the built-in model is used (warned).
 fn resolve_provider(
     model: &str,
     backend: EmbeddingBackend,
     threads: Option<usize>,
+    custom: Option<(&str, usize)>,
 ) -> Option<Arc<dyn EmbeddingProvider>> {
+    #[cfg(not(feature = "custom-models"))]
+    let _ = custom;
     let Some(specs) = provider_specs(model) else {
         eprintln!(
             "Warning: unknown embedding model '{}', embeddings disabled",
@@ -649,6 +668,16 @@ fn resolve_provider(
                 );
                 return None;
             };
+            #[cfg(feature = "custom-models")]
+            if let Some((id, dimensions)) = custom {
+                if let Some(p) = custom_models::load_embedding(id, spec.max_tokens, dimensions) {
+                    return Some(p);
+                }
+                tracing::warn!(
+                    "the activated custom embedding model {id} did not load; using the \
+                     built-in model"
+                );
+            }
             match BurnProvider::with_model(spec, threads) {
                 Ok(p) => return Some(Arc::new(p)),
                 // Debug, not warn: an offline machine with no cached model
@@ -659,7 +688,7 @@ fn resolve_provider(
         }
         #[cfg(not(feature = "burn"))]
         {
-            let _ = threads;
+            let _ = (threads, custom);
             if backend == EmbeddingBackend::Burn {
                 eprintln!(
                     "Warning: embedding backend 'burn' selected but the local model engine is \
@@ -797,21 +826,27 @@ pub fn resolve_engine_providers(
     embedding_pool_size: usize,
 ) -> EngineProviders {
     let backend = resolve_backend(config.embeddings.backend, backend_override);
+    let provider = config.embeddings.provider.as_str();
+    let custom_embedding =
+        custom_models::embedding(provider, backend, config.embeddings.dimensions).map(|(id, _)| id);
     let mut providers = EngineProviders {
         embedding: build_embedding_pool(
-            config.embeddings.provider.as_str(),
+            provider,
             backend,
             config.embeddings.dimensions,
             embedding_pool_size,
+            custom_embedding.as_deref(),
         )
         .map(|(pool, _)| pool),
         ..EngineProviders::default()
     };
     if let Some(model) = model_policy::permitted_nli_model(&config.nli) {
-        providers.nli = build_nli(model);
+        let custom = custom_models::active_id(custom_models::Role::Nli);
+        providers.nli = build_nli(model, custom.as_deref());
     }
     if config.rerank.enabled {
-        providers.reranker = build_reranker(&config.rerank.model);
+        let custom = custom_models::active_id(custom_models::Role::Rerank);
+        providers.reranker = build_reranker(&config.rerank.model, custom.as_deref());
     }
     if config.title.strategy == crate::title::TitleStrategy::T5 {
         providers.title = build_t5_pool(t5_pool_request(
@@ -847,12 +882,18 @@ pub(crate) fn t5_pool_request(
 /// exactly as a single-load failure behaved before; a later session failing
 /// just yields a smaller pool (graceful degradation). Returns the pool and
 /// how many sessions it really has. Blocking.
+///
+/// `custom` names the model activated with `engramdb train` that replaces
+/// the local model ([`custom_models::embedding`]); `None` loads the built-in
+/// model exactly as before.
 pub(crate) fn build_embedding_pool(
     provider_name: &str,
     backend: EmbeddingBackend,
     configured_dimensions: usize,
     pool_size: usize,
+    custom: Option<&str>,
 ) -> Option<(Arc<dyn EmbeddingProvider>, usize)> {
+    let custom = custom.map(|id| (id, configured_dimensions));
     let intra_threads =
         embedding_session_intra_threads(pool_size, crate::types::config::available_cores());
     let mut sessions: Vec<Arc<dyn EmbeddingProvider>> = Vec::with_capacity(pool_size.max(1));
@@ -863,8 +904,8 @@ pub(crate) fn build_embedding_pool(
         let member = match sessions.first() {
             Some(first) => first
                 .share_weights()
-                .or_else(|| resolve_provider(provider_name, backend, intra_threads)),
-            None => resolve_provider(provider_name, backend, intra_threads),
+                .or_else(|| resolve_provider(provider_name, backend, intra_threads, custom)),
+            None => resolve_provider(provider_name, backend, intra_threads, custom),
         };
         match member {
             Some(p) => sessions.push(p),
@@ -903,13 +944,26 @@ pub(crate) fn build_embedding_pool(
 /// ([`model_policy::nli_repo_permitted`]) before anything touches the model
 /// cache or the network. The callers ask the policy first; this is the last
 /// line, so no path can load an unlisted repository by calling here directly.
-pub(crate) fn build_nli(model: &str) -> Option<Arc<dyn NliProvider>> {
+///
+/// `custom` names the NLI model activated with `engramdb train`, which
+/// replaces `model` once the policy permitted `model`; when it does not load,
+/// `model` is loaded (warned).
+pub(crate) fn build_nli(model: &str, custom: Option<&str>) -> Option<Arc<dyn NliProvider>> {
     if let Err(reason) =
         model_policy::nli_repo_permitted(model, model_policy::custom_repos_allowed())
     {
         tracing::warn!("{reason}");
         return None;
     }
+    #[cfg(feature = "custom-models")]
+    if let Some(id) = custom {
+        if let Some(p) = custom_models::load_nli(id) {
+            return Some(p);
+        }
+        tracing::warn!("the activated custom NLI model {id} did not load; using {model}");
+    }
+    #[cfg(not(feature = "custom-models"))]
+    let _ = custom;
     #[cfg(feature = "burn")]
     {
         match LocalNliProvider::try_new(model) {
@@ -932,7 +986,19 @@ pub(crate) fn build_nli(model: &str) -> Option<Arc<dyn NliProvider>> {
 }
 
 /// Load the cross-encoder reranker on the local engine. Blocking.
-pub(crate) fn build_reranker(model: &str) -> Option<Arc<dyn Reranker>> {
+///
+/// `custom` names the reranker activated with `engramdb train`, which
+/// replaces `model`; when it does not load, `model` is loaded (warned).
+pub(crate) fn build_reranker(model: &str, custom: Option<&str>) -> Option<Arc<dyn Reranker>> {
+    #[cfg(feature = "custom-models")]
+    if let Some(id) = custom {
+        if let Some(r) = custom_models::load_reranker(id) {
+            return Some(r);
+        }
+        tracing::warn!("the activated custom reranker {id} did not load; using {model}");
+    }
+    #[cfg(not(feature = "custom-models"))]
+    let _ = custom;
     #[cfg(feature = "burn")]
     {
         match LocalReranker::load(model) {
@@ -1079,7 +1145,7 @@ mod tests {
         )
         .unwrap_err()
         .contains("allow_custom_model_repos"));
-        assert!(build_nli("attacker/repo").is_none());
+        assert!(build_nli("attacker/repo", None).is_none());
         assert_eq!(
             std::fs::read_dir(cache.path()).unwrap().count(),
             0,

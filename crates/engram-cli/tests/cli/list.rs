@@ -457,3 +457,78 @@ fn list_combined_type_scope_limit() {
         arr.len()
     );
 }
+
+/// Run `args` with stdout a pipe whose reader is already closed: every write
+/// fails with `EPIPE`.
+#[cfg(unix)]
+fn run_with_closed_stdout(args: &[&str]) -> std::process::Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = helpers::std_cmd()
+        .args(args)
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// DM-3: `engramdb list | head -1` must not abort (a panic on `EPIPE`, which
+/// the release profile's `panic = "abort"` made a `SIGABRT`). It exits
+/// quietly with the shell's code for a `SIGPIPE` death.
+#[cfg(unix)]
+#[test]
+fn a_closed_stdout_exits_quietly() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = TempDir::new().unwrap();
+    helpers::init_store(dir.path());
+    helpers::seed_store(dir.path());
+    let d = dir.path().to_str().unwrap();
+    for args in [
+        vec!["--dir", d, "--format", "plain", "list"],
+        vec!["completions", "bash"],
+    ] {
+        let out = run_with_closed_stdout(&args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.signal(),
+            None,
+            "{args:?} died on a signal: {stderr}"
+        );
+        assert_eq!(out.status.code(), Some(141), "{args:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+    }
+}
+
+/// DM-3: any other stdout error (here `ENOSPC` from `/dev/full`) must not be
+/// swallowed: the output is truncated, so the command says so and fails.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stdout_write_error_fails_the_command() {
+    let dir = TempDir::new().unwrap();
+    helpers::init_store(dir.path());
+    helpers::seed_store(dir.path());
+    let d = dir.path().to_str().unwrap();
+    for args in [
+        vec!["--dir", d, "--format", "json", "list"],
+        vec!["completions", "bash"],
+    ] {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let out = helpers::std_cmd()
+            .args(&args)
+            .stdout(full)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("error writing to stdout"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+    }
+}

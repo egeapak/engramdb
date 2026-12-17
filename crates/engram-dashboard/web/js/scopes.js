@@ -92,7 +92,9 @@ export function warnGlyph(size = 18) {
   );
 }
 
-export const TYPE_LABEL = {
+// Null prototype: a stored type may be any lowercase name, `constructor`
+// included, and must never read an inherited property.
+export const TYPE_LABEL = Object.assign(Object.create(null), {
   context: 'Context',
   convention: 'Convention',
   decision: 'Decision',
@@ -101,7 +103,8 @@ export const TYPE_LABEL = {
   intent: 'Intent',
   preference: 'Preference',
   relationship: 'Relationship',
-};
+  handoff: 'Handoff',
+});
 
 /**
  * A top scope as it goes into a comma-joined `top_scope=` (and

@@ -7,4 +7,4 @@ expression: body
 --- stdout ---
 --- stderr ---
 --- error ---
-Invalid memory type: blueprint. Valid types: decision, convention, hazard, context, intent, relationship, debug, preference
+Invalid memory type: blueprint. Valid types: decision, convention, hazard, context, intent, relationship, debug, preference, handoff

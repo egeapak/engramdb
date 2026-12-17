@@ -52,7 +52,9 @@ fn real_model_cache() -> Option<PathBuf> {
 /// machine: no running daemon (in-process, and a socket under `runtime` that
 /// nothing binds — a client would otherwise send `Shutdown` to an older
 /// daemon), no real home or XDG dirs, no `~/.claude`, no inherited session
-/// ids or editor. `None` removes the variable. The one thing kept real is the
+/// ids or editor, and no `[remote]` / `[sync]` setting (a developer's
+/// `ENGRAMDB_REMOTE_URL` would turn sync on for every test store).
+/// `None` removes the variable. The one thing kept real is the
 /// model cache (see [`real_model_cache`]).
 ///
 /// Shared by [`cmd`], the snapshot fixture and the dashboard tests, so a new
@@ -84,7 +86,16 @@ pub fn isolation_env(home: &Path, runtime: &Path) -> Vec<(&'static str, Option<O
         // not change what a test binds.
         ("ENGRAMDB_SERVER_LISTEN", None),
         ("ENGRAMDB_SERVER_DEFAULT_PORT", None),
+        // The trained-model manifest must come from the fixture's data dir,
+        // never a developer's own `engramdb train` models.
+        ("ENGRAMDB_CUSTOM_MODELS_DIR", None),
     ];
+    for spec in engramdb::types::RemoteConfig::SETTINGS
+        .iter()
+        .chain(engramdb::types::SyncConfig::SETTINGS)
+    {
+        env.push((spec.env, None));
+    }
     if let Some(cache) = real_model_cache() {
         env.push(("ENGRAMDB_MODEL_CACHE_DIR", Some(cache.into_os_string())));
     }

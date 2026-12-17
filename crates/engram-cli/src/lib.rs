@@ -482,6 +482,11 @@ pub async fn run(cli: Cli) -> Result<()> {
     // against warm state. Only a hook the daemon provably did not run falls
     // through to the in-process path below, with the stdin already read.
     let mut hook_input: Option<String> = None;
+    // Whether an in-process hook run keeps its models out of the daemon:
+    // `--in-process`, or a daemon that did not take the hook for a reason
+    // that also rules out asking it for a model (`use_for_cli = false`, a
+    // different session environment; `Delegated::RunHere`).
+    let mut hook_in_process = in_process_flag;
     if let Command::Hook { command: Some(cmd) } = &cli.command {
         if let Some(call) = commands::hook::hook_call(cmd) {
             let input = commands::hook::read_stdin();
@@ -494,10 +499,11 @@ pub async fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             if !in_process_flag && call.delegable() {
-                if let commands::hook::Delegated::Done =
-                    commands::hook::delegate_to_daemon(&call, &dir, &input).await
-                {
-                    return Ok(());
+                match commands::hook::delegate_to_daemon(&call, &dir, &input).await {
+                    commands::hook::Delegated::Done => return Ok(()),
+                    commands::hook::Delegated::RunHere { daemon_models } => {
+                        hook_in_process = !daemon_models;
+                    }
                 }
             }
             hook_input = Some(input);
@@ -528,7 +534,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                     command,
                     &dir,
                     hook_input,
-                    in_process_flag,
+                    hook_in_process,
                     config.stats.enabled,
                     started,
                 )
@@ -1141,7 +1147,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 command,
                 &dir,
                 hook_input,
-                in_process_flag,
+                hook_in_process,
                 config.stats.enabled,
                 started,
             )

@@ -4,7 +4,7 @@ Every EngramDB memory is the same struct underneath. This page lists every field
 
 ## Types
 
-The `type` field is one of these eight. They differ in **default decay** and in how a human reading the store will think about them — there's no hard mechanical difference beyond decay.
+The `type` field is one of these nine. They differ in **default decay** and in how a human reading the store will think about them — there's no hard mechanical difference beyond decay.
 
 | Type | What it means | Default decay |
 |------|---------------|---------------|
@@ -16,6 +16,9 @@ The `type` field is one of these eight. They differ in **default decay** and in 
 | `relationship` | Connection between components / modules. | none |
 | `debug` | A debugging insight or investigation result. Expected to fade. | exponential, half-life 30 days |
 | `preference` | User or agent preference. | none |
+| `handoff` | A note one session leaves for the next. Created only by `handoff_save` (CLI `handoff save`); `create` with this type is refused. Left out of every query unless `types` names it. | none |
+
+A memory written by a newer EngramDB can carry a type this version does not know. It is kept and shown as-is (decay none, class `observation`), and a `types` filter matches it by name; the type survives every write. New memories must use one of the types above.
 
 Orthogonal to `type` is the **epistemic class** — what *kind of claim* the memory makes. See [Epistemic classes](#epistemic-classes) below.
 
@@ -248,7 +251,7 @@ These rules are enforced at write time:
 - `criticality` must be in [0.0, 1.0].
 - `confidence` must be in [0.0, 1.0].
 - `decay.floor` must be in [0.0, 1.0].
-- `type` must be one of the eight enum values.
+- `type` must be one of the nine types above (`handoff` only through `handoff_save`).
 - `visibility` must be `shared` or `personal`.
 - `status` must be one of the three enum values.
 - `epistemic` must be `fact`, `observation`, or `decision`.
