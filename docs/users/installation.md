@@ -130,7 +130,7 @@ Per-project state lives in `<project>/.engramdb/`. The vector index and personal
 cargo uninstall engram-cli
 # Optionally also remove all data:
 rm -rf ~/.local/share/engramdb ~/.config/engramdb ~/.cache/engramdb   # Linux
-rm -rf "~/Library/Application Support/engramdb" "~/Library/Caches/engramdb"   # macOS
+rm -rf "$HOME/Library/Application Support/engramdb" "$HOME/Library/Caches/engramdb"   # macOS
 ```
 
 Per-project `.engramdb/` directories are not touched — remove them manually.
