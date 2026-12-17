@@ -240,49 +240,54 @@ revert, and sent both to every replica.
 So each of them first writes `materialize_pending.json` beside the log
 (durably, merged with one an earlier run left): the memories it is about to
 write. For an apply that is the touched memories and those linked with them
-before the ops (`changed_files` passes that set to its `mutate`); for a
-re-bootstrap or rewind, every memory of the fold before the change. The
-record is removed once every file is written, or narrowed to the memories
-whose file could not be written: one file that fails (a permission, a full
-disk, a name the system refuses) is warned and skipped, never fails the
-whole page, and is tried again next time; a scan leaves a memory that is
-still pending alone. While a record is there,
+before the ops, each with its version before the change (`bases`;
+`changed_files` passes the before-views to its `mutate`); for a
+re-bootstrap or rewind, every memory of the fold before the change (no
+versions: they would be the whole store). The record is removed once every
+file is written, or narrowed to the memories whose file could not be
+written: one file that fails (a permission, a full disk, a name the system
+refuses) is warned and skipped, never fails the whole page, and is tried
+again next time. While a record is there,
 `MemoryStore::materialize_pending_locked` runs first in every apply,
-re-bootstrap, rewind, external-change scan and **local write** (every write
-path takes the store lock through `lock_for_local_write`, so a local write
-never reads a file the fold is ahead of), under the store's lock: each
-named memory, and each memory linked with one now, is written as the fold
-materializes it, removed when the fold holds it deleted (or, for a replace,
-when the new state never heard of it). One stat when nothing is pending.
+re-bootstrap, rewind (`lock_for_apply`), external-change scan and **local
+write** (`lock_for_local_write`), under the store's lock: each named memory,
+and each memory linked with one now, is written as the fold materializes
+it, removed when the fold holds it deleted (or, for a replace, when the new
+state never heard of it). One stat when nothing is pending. A memory still
+pending after that (its write failed again) is left alone by the scan, and
+a local write of it is refused with an error naming it
+(`StoreSync::record_writes`) instead of diffing its stale file. A record
+that does not parse is not an error for unrelated writes: it is warned and
+read as one naming every memory of the fold (a full repair, which leaves
+every file changed outside EngramDB alone).
 
 A named file whose bytes are not what its index row records changed
 outside EngramDB since its last write here (or was written by the
-interrupted apply itself before its row): it is left to the
-external-change scan, never overwritten. That covers the window between
-writing the record and appending the ops too: a record whose ops never
-reached the log names files the fold does not change, and a hand edit in
-them survives.
-
-Logs from before the record existed get one more guard, once: the first
-scan of such a log (`materialize_pending.since` absent beside it) writes a
-live memory with neither a file nor an index row from the fold instead of
-sending a `delete` (it may be an apply cut short before the record
-existed). That scan writes the stamp; later scans treat such a memory as a
-removal, so a memory deleted in a clone with sync off, or while sync was
-off, is deleted on every replica.
+interrupted apply itself before its row): it is never overwritten. Its
+version from before the apply is kept as its **edit base**
+(`<log>/edit_base/<id>.json`, `StoreSync::edit_base`), and the next write
+of the memory (the scan's, or a local one) is rebased on it like a
+git-baselined edit (`convert::rebase_edit`): only the fields the hand edit
+changed are sent, and the file is rewritten as the fold then materializes
+it, so the received change and the hand edit both stand. That covers the
+window between writing the record and appending the ops too: a record whose
+ops never reached the log names files the fold does not change, and a hand
+edit in them survives.
 
 Declared: a memory with a git baseline is not rewritten by this repair (its
-file is the branch's version); the first scan of an old log brings back a
-memory deleted while the log was not attached; a memory whose file keeps
-failing stays behind the fold, and a local write of it in that state diffs
-its stale file.
+file is the branch's version); a file edited by hand before the repair of
+an interrupted **re-bootstrap or rewind** has no edit base, so its edit is
+diffed against the new state, and fields it left as they were revert what
+the re-bootstrap brought for that memory.
 
 Tests: `store/apply_tests.rs`
 (`an_apply_cut_short_is_finished_not_turned_into_deletes_or_reverts`,
 `the_next_apply_finishes_one_cut_short`,
 `a_local_write_after_an_apply_cut_short_keeps_the_received_change`,
 `a_hand_edit_made_before_the_repair_survives_it`,
-`a_live_memory_with_no_file_and_no_row_is_written_not_deleted`,
+`a_local_write_after_a_skipped_repair_keeps_the_received_change`,
+`a_still_pending_memory_refuses_a_local_write`,
+`a_new_owners_first_scan_writes_missing_files_instead_of_deleting`,
 `a_memory_deleted_while_the_log_was_detached_stays_deleted`).
 
 ### One checkout per project store
@@ -293,28 +298,56 @@ clones would share one op log and one fold while each has its own
 registry says owns the id (`sync::stores::target_for`), so a scan or a
 write in the other clone read every memory it lacked as a `delete` and
 every older file as a revert. Only the owning checkout attaches the log
-(`MemoryStore::open_sync`, `registry::claim_sync_owner`, under the registry
-lock, by the same rule `target_for` reads):
+(`MemoryStore::open_sync`, `registry::claim_sync_owner`, by the same rule
+`target_for` reads):
 
 - the registered checkout (or a git worktree of it) owns the store;
-- with no entry, or a registered path that is gone or holds no store (a
-  moved checkout), the first checkout to open registers itself and owns it;
+- with no entry, this checkout owns it and **nothing is written**: an open
+  never registers a project (`init` and `ensure_registered` do);
+- a registered path that is gone or holds no store (a moved checkout) is
+  taken over, under the registry lock, by the first checkout to open,
+  unless the path is on a drive that is not mounted now
+  (`volume::on_unmounted_volume`), which keeps it;
 - a real checkout takes an entry that points at the project's hosted copy
-  (`sync attach-project`, `<data>/hosted/<id>`) over, and marks every memory
-  of the fold pending with `force`, so the files are written into it before
-  any scan (git's older versions included: the fold wins); the hosted copy is
-  no longer synced and can be removed;
+  (`sync attach-project`, `<data>/hosted/<id>`) over; the hosted copy is no
+  longer synced and can be removed;
 - any other existing checkout owns it, and this clone opens the store with
   sync off, warned once per process; `doctor`'s "Checkout identity" check
   says so;
 - a registry that cannot be read leaves sync off (fail closed).
 
+A take-over writes nothing at open. Every change of owner (a hosted
+take-over, a moved checkout replaced, an entry `ensure_registered`
+repointed) is handled by one rule, the **new owner's first scan**: the log
+records which checkout its last completed external-change scan ran for
+(`materialize_pending.since` holds its canonical path; a missing stamp or
+the older `1` counts as none). The first scan of any other checkout runs
+in new-owner mode (`store/scan.rs`): a live memory of the fold with no file
+is written from the fold, never sent as a delete; a committed shared file
+of a live memory that differs from the fold is a git baseline when git
+lists it clean (not sent, not overwritten), and a local edit only when git
+lists it modified or untracked; when git cannot answer (or the store is not
+in a git checkout) such a file is a baseline too, warned. A memory the fold
+does not know is still sent as new, and personal files (one directory for
+every checkout of the id) follow the usual rules. The previous owner's git
+baselines and reflog position are dropped first. The stamp is written only
+when the scan completes, so a process that stops between the claim and the
+scan runs it again on its next open, and a local write in a checkout that
+has not run it runs it first (`lock_for_local_write`; declared: what that
+scan changes is not embedded there, `reindex` does it). Declared: the first
+scan of a log from before the stamp brings back a memory deleted while the
+log was not attached, and outside git keeps a differing file as a baseline
+even when it was an edit made while sync was off (it replicates once the
+memory is edited again).
+
 A clone with sync off does not replicate its writes (its shared files travel
 by git; a personal memory it writes is in the shared personal directory,
 where the owner's next full scan picks it up). Tests: `store/apply_tests.rs`
 (`only_the_checkout_that_owns_the_id_attaches_the_op_log`,
-`a_moved_owner_is_replaced_by_the_first_clone_to_open`,
-`a_checkout_takes_a_project_over_from_its_hosted_copy`).
+`a_moved_owner_is_replaced_by_the_first_clone_to_open`, which also stops
+between the claim and the first scan,
+`a_checkout_takes_a_project_over_from_its_hosted_copy`,
+`the_sync_owner_claim`).
 
 ## The server's routes (Phase 3.1)
 
@@ -1046,13 +1079,19 @@ pull) skips such an op with a warning and never folds it; a server
 snapshot's memories and carried ops are filtered the same way before a
 re-bootstrap (`oplog::drop_unsafe_received`), and so are the device's own
 log and fold (an op pulled before this check existed is neither recreated,
-merged back nor pushed again; it leaves the log); `append_received`
-refuses one as the last line. A device never pushes an op that fails the
-check (it is dropped with a warning and acknowledged, so the push does not
-stop on it), and when a server still answers 400 `invalid_op` (a newer,
-stricter server) the device drops the op that message names and pushes the
-rest. So a local memory whose id is not portable (`con` on Linux) stays on
-that device. Behind them, `write_memory_file` refuses an
+merged back nor pushed again; it leaves the log), except a memory whose id
+names a file here but not on every system (`con` on Linux): that one is
+this device's own, so a re-bootstrap keeps it in the new log, as it was,
+and its file stays (it is neither merged back nor pushed);
+`append_received` refuses one as the last line. A device never pushes an
+op that fails the check (it is dropped with a warning and acknowledged, so
+the push does not stop on it), and when a server still answers 400
+`invalid_op` (a newer, stricter server) the device drops the op that
+message names together with every other unsent op of the same memory
+(sent alone, they would build a different memory on the server), warns
+that its copy of that memory now differs from the server's, and pushes the
+rest; other memories' ops are kept. So a local memory whose id is not
+portable stays on that device. Behind them, `write_memory_file` refuses an
 id the parsers would refuse, the apply path writes nothing for an id that
 cannot name a file, and it looks files up by **exact** id
 (`Listings::exact`): the prefix lookup meant for user input let a received
@@ -1120,7 +1159,9 @@ Re-bootstrap uses it.
   process pushed.
 - `materialize_pending.json` beside the log: the memories an interrupted
   apply, re-bootstrap or rewind was writing (see "An apply cut short");
-  `materialize_pending.since`: the first scan under that record ran.
+  `edit_base/<id>.json`: a hand-edited file's version from before such an
+  apply; `materialize_pending.since`: the checkout whose first scan as the
+  log's owner completed (see "One checkout per project store").
 - Writers (append, rotation, compaction, re-bootstrap) hold `lock`
   exclusively. Readers (`fold`, `read_family`, `cursors`, `unacked_local`,
   `snapshot`) hold it shared: without it a reader could list a segment that

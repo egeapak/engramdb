@@ -108,7 +108,7 @@ impl MemoryStore {
         // An earlier apply cut short is finished first (in the lock), so
         // this one's before/after comparison starts from files that match
         // the fold.
-        let lock = self.lock_for_local_write().await?;
+        let lock = self.lock_for_apply().await?;
         // This device's own entries are already in its ledger.
         let me = sync.log().device();
         let patches = ledger_patches(ops.iter().filter(|op| op.device() != me).map(|op| &op.body));
@@ -161,7 +161,7 @@ impl MemoryStore {
         sync: std::sync::Arc<super::sync::StoreSync>,
         cut: engram_types::sync::Hlc,
     ) -> Result<ApplyOutcome> {
-        let _lock = self.lock_for_local_write().await?;
+        let _lock = self.lock_for_apply().await?;
         let s = sync.clone();
         let applied = tokio::task::spawn_blocking(move || s.rewind(cut))
             .await
@@ -172,13 +172,42 @@ impl MemoryStore {
     }
 
     /// The store's write lock, with any apply cut short finished first
-    /// ([`Self::materialize_pending_locked`]). Every local write path takes
-    /// the lock through here: a write that read a file the fold is ahead of
-    /// would diff that stale file against the fold and revert the received
-    /// change (or bring back a received delete) on every replica.
-    pub(super) async fn lock_for_local_write(&self) -> Result<write_lock::WriteLockGuard> {
+    /// ([`Self::materialize_pending_locked`]), for a path that writes
+    /// files from the fold (an apply, re-bootstrap or rewind).
+    pub(super) async fn lock_for_apply(&self) -> Result<write_lock::WriteLockGuard> {
         let lock = write_lock::acquire_write_lock(&self.project_id).await?;
         self.materialize_pending_locked().await?;
+        Ok(lock)
+    }
+
+    /// The store's write lock for a local write. Every local write path
+    /// takes the lock through here, and two things are settled first:
+    ///
+    /// - an apply cut short is finished ([`Self::materialize_pending_locked`]):
+    ///   a write that read a file the fold is ahead of would diff that stale
+    ///   file against the fold and revert the received change (or bring
+    ///   back a received delete) on every replica; a memory whose received
+    ///   version still could not be written refuses the write
+    ///   ([`super::sync::StoreSync::record_writes`]);
+    /// - a checkout that has not scanned as the log's owner yet (it took
+    ///   the project over, or the log predates the owner stamp) runs that
+    ///   first scan now, in new-owner mode ([`Self::scan_external`]): its
+    ///   files may be another working tree's older versions. Declared: the
+    ///   memories that scan changes are not embedded here (the storage
+    ///   crate has no model); `reindex` does it, and `doctor` names any
+    ///   left without vectors.
+    pub(super) async fn lock_for_local_write(&self) -> Result<write_lock::WriteLockGuard> {
+        let lock = self.lock_for_apply().await?;
+        if let Some(sync) = self.sync.clone() {
+            let dir = self.project_dir.clone();
+            let settled = tokio::task::spawn_blocking(move || sync.owner_settled(&dir))
+                .await
+                .map_err(|e| StorageError::Validation(format!("op log: {e}")))??;
+            if !settled {
+                self.scan_locked(&super::git_rule::GitProbe::default(), false)
+                    .await?;
+            }
+        }
         Ok(lock)
     }
 
@@ -193,31 +222,37 @@ impl MemoryStore {
     /// A file whose bytes are not what its index row records was changed
     /// outside EngramDB after its last write here (or written by the
     /// interrupted apply itself, with its row not yet refreshed): it is
-    /// left for the external-change scan, never overwritten, so an edit
-    /// made by hand between the stop and the repair survives (the window
-    /// between writing the record and appending the ops included). A
-    /// take-over record (`force`, a checkout taking a hosted store over)
-    /// writes every file.
+    /// never overwritten, so an edit made by hand between the stop and the
+    /// repair survives (the window between writing the record and
+    /// appending the ops included). Its version from before the apply is
+    /// kept as its edit base ([`super::sync::StoreSync::edit_base`]), so the
+    /// next write of it (the scan's, or a local one) sends only what the
+    /// hand edit changed and keeps the received change. Declared: an
+    /// interrupted re-bootstrap or rewind records no versions (they would
+    /// be the whole store); a file edited by hand before its repair is
+    /// diffed against the new state, so its unchanged fields revert what
+    /// the re-bootstrap brought for that memory.
     ///
     /// Returns the memories still pending (their file write failed again,
-    /// warned): a scan leaves those alone.
+    /// warned): a scan leaves those alone, and a local write of one is
+    /// refused.
     pub(super) async fn materialize_pending_locked(&self) -> Result<HashSet<String>> {
         let Some(sync) = self.sync.clone() else {
             return Ok(HashSet::new());
         };
         let s = sync.clone();
-        let found = tokio::task::spawn_blocking(move || -> Result<Option<(bool, Vec<_>)>> {
+        let found = tokio::task::spawn_blocking(move || -> Result<Option<(_, Vec<_>)>> {
             match s.pending()? {
                 None => Ok(None),
-                Some(p) => s.pending_applied(&p).map(|a| Some((p.force, a))),
+                Some(p) => s.pending_applied(&p).map(|a| Some((p.bases, a))),
             }
         })
         .await
         .map_err(|e| StorageError::Validation(format!("op log pending files: {e}")))??;
-        let Some((force, mut applied)) = found else {
+        let Some((bases, mut applied)) = found else {
             return Ok(HashSet::new());
         };
-        if !force && !applied.is_empty() {
+        if !applied.is_empty() {
             let rows: HashMap<String, Option<String>> = self
                 .lance_index
                 .list_digests()
@@ -241,11 +276,15 @@ impl MemoryStore {
                         let digest = crate::digest::FileDigest::of(&bytes);
                         let row = rows.get(&a.id).cloned().flatten();
                         if row.as_deref() != Some(digest.sha256.as_str()) {
-                            tracing::debug!(
-                                "memory {}: its file changed outside EngramDB; left for \
-                                 the external-change scan",
+                            tracing::warn!(
+                                "memory {}: its file changed outside EngramDB while a \
+                                 received change to it was pending; the file is kept, and \
+                                 only what was edited in it is sent",
                                 a.id
                             );
+                            if let Some(base) = bases.get(&a.id) {
+                                sync.set_edit_base(&a.id, base)?;
+                            }
                             continue 'next;
                         }
                     }
@@ -281,7 +320,7 @@ impl MemoryStore {
                 "sync is off for this store; there is no op log to re-bootstrap".into(),
             ));
         };
-        let _lock = self.lock_for_local_write().await?;
+        let _lock = self.lock_for_apply().await?;
         let (applied, unacked) =
             tokio::task::spawn_blocking(move || sync.rebootstrap(snapshot, pulled_seq))
                 .await
