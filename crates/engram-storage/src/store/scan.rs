@@ -166,6 +166,12 @@ impl MemoryStore {
             if fold.deleted.contains(id) {
                 continue;
             }
+            // A file of a type this binary does not know was written by a
+            // newer binary, with fields this one cannot read: ops built from
+            // it here would lack them. That binary's own scan sends it.
+            if !f.memory.type_.is_known() {
+                continue;
+            }
             let row_matches =
                 rows.get(id).cloned().flatten().as_deref() == Some(f.digest.sha256.as_str());
             let candidate = if fold.live.contains_key(id) {

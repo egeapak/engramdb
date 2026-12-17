@@ -125,7 +125,11 @@ async fn project_handoffs(
         .map(|m| {
             let saved_at = m.handoff.as_ref().map_or(m.created_at, |h| h.saved_at);
             let mut flags = Vec::new();
-            if hs.status(m) == HandoffStatus::Open && now - saved_at > stale_after {
+            // `max_age_days = 0` means no limit: nothing is stale.
+            if config.handoff.max_age_days > 0
+                && hs.status(m) == HandoffStatus::Open
+                && now - saved_at > stale_after
+            {
                 flags.push("stale");
             }
             if let Some(c) = report.candidates.iter().find(|c| c.handoff.id == m.id) {

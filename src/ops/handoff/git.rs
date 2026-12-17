@@ -4,7 +4,7 @@
 //! Every call runs `git -C <dir>` with every `GIT_*` variable removed (a hook
 //! started inside `git commit` inherits `GIT_DIR`, and an inherited
 //! `GIT_CONFIG_*` could make `git status` run a command), no
-//! optional locks, no stdin and a 2 s limit. Any failure is "unknown"
+//! optional locks, no stdin and a 2 s limit per call (a probe makes several). Any failure is "unknown"
 //! (`None`), never an error: a handoff saved outside a repository simply has
 //! no branch.
 

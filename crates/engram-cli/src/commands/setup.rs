@@ -945,7 +945,14 @@ fn ensure_matcher_includes(
         let Some(matcher) = entry.get("matcher").and_then(|m| m.as_str()) else {
             continue;
         };
-        if runs_command && !matcher.split('|').any(|m| m == tool) {
+        // An empty matcher, `*` or a regular expression already matches
+        // more than a plain list; appending `|tool` would turn it into an
+        // exact-name list (or a broken expression) and narrow it.
+        let plain_list = !matcher.is_empty()
+            && matcher
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '|');
+        if runs_command && plain_list && !matcher.split('|').any(|m| m == tool) {
             let widened = format!("{matcher}|{tool}");
             entry["matcher"] = Value::String(widened);
             changed = true;
@@ -1405,6 +1412,26 @@ mod tests {
             "Bash"
         );
         assert!(!install_settings_fallback(tmp.path(), false, &f).unwrap());
+    }
+
+    #[test]
+    fn test_settings_fallback_never_narrows_a_match_all_matcher() {
+        let tmp = TempDir::new().unwrap();
+        let f = test_formatter();
+        let old = json!({"hooks": {"PreToolUse": [
+            {"matcher": "", "hooks": [{"type": "command", "command": "engramdb hook pre-tool-use --dir ."}]},
+            {"matcher": "*", "hooks": [{"type": "command", "command": "engramdb hook pre-tool-use --dir ."}]},
+            {"matcher": "Read|Edit.*", "hooks": [{"type": "command", "command": "engramdb hook pre-tool-use --dir ."}]}
+        ]}});
+        std::fs::write(tmp.path().join("settings.json"), old.to_string()).unwrap();
+        install_settings_fallback(tmp.path(), false, &f).unwrap();
+        let settings: Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
+        let matchers: Vec<&str> = pre.iter().map(|e| e["matcher"].as_str().unwrap()).collect();
+        assert_eq!(matchers, ["", "*", "Read|Edit.*"]);
     }
 
     #[test]

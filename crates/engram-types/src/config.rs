@@ -1489,8 +1489,9 @@ pub struct HandoffConfig {
     pub sections: Vec<String>,
     /// Sections a save must fill.
     pub required: Vec<String>,
-    /// Sections never cut when a handoff must be shortened (the digest, a
-    /// save over the line limit).
+    /// Sections the session-start digest shows first, so they are the last
+    /// to be cut when its room runs out. A save is never shortened: over
+    /// `max_lines` it is refused.
     pub never_trim: Vec<String>,
     /// Lines a handoff should stay under; a longer save is warned.
     pub soft_max_lines: usize,
@@ -1620,9 +1621,9 @@ impl HandoffConfig {
         if !(1..=20).contains(&self.max_loaded) {
             anyhow::bail!("handoff.max_loaded ({}) must be in 1..=20", self.max_loaded);
         }
-        if !(200..=4000).contains(&self.digest_chars) {
+        if !(400..=4000).contains(&self.digest_chars) {
             anyhow::bail!(
-                "handoff.digest_chars ({}) must be in 200..=4000",
+                "handoff.digest_chars ({}) must be in 400..=4000",
                 self.digest_chars
             );
         }

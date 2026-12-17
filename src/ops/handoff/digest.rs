@@ -130,7 +130,14 @@ pub async fn digest(
     if chosen.is_empty() {
         return Ok(None);
     }
-    Ok(Some(render(&chosen, budget, branch, fallback, now)))
+    Ok(Some(render(
+        &chosen,
+        budget,
+        branch,
+        fallback,
+        now,
+        &cfg.never_trim,
+    )))
 }
 
 /// One line of stored text: defanged, on one line, cut.
@@ -144,6 +151,7 @@ fn render(
     branch: Option<&str>,
     fallback: bool,
     now: DateTime<Utc>,
+    never_trim: &[String],
 ) -> Digest {
     let mut out = String::from(HEADER);
     let mut ids = Vec::new();
@@ -181,7 +189,10 @@ fn render(
             block.push_str(&format!(" ({})", notes.join("; ")));
         }
         let parsed = sections::parse(&m.content);
-        for name in DIGEST_SECTIONS {
+        // `[handoff] never_trim` sections first: the room runs out at the end.
+        let mut order: Vec<&str> = DIGEST_SECTIONS.to_vec();
+        order.sort_by_key(|n| !never_trim.iter().any(|t| t.eq_ignore_ascii_case(n)));
+        for name in &order {
             let Some(body) = sections::find(&parsed, name) else {
                 continue;
             };
@@ -305,7 +316,7 @@ mod tests {
             "## Open Task List\n- [ ] three",
             50,
         );
-        let d = render(&[&a, &b], 800, Some("main"), false, Utc::now());
+        let d = render(&[&a, &b], 800, Some("main"), false, Utc::now(), &[]);
         assert!(d.text.chars().count() <= 800, "{}", d.text.chars().count());
         assert!(d.text.ends_with(LOAD_HINT));
         assert!(d.text.contains("red-fox"));
@@ -360,7 +371,7 @@ mod tests {
         for budget in [MIN_DIGEST_CHARS, 800, 4000] {
             let room = budget - HEADER.chars().count() - LOAD_HINT.chars().count() - 1;
             let n = (room / MIN_BLOCK).clamp(1, refs.len());
-            let d = render(&refs[..n], budget, Some("main"), false, Utc::now());
+            let d = render(&refs[..n], budget, Some("main"), false, Utc::now(), &[]);
             assert!(
                 d.text.chars().count() <= budget,
                 "{budget}: {}",
@@ -380,7 +391,7 @@ mod tests {
     #[test]
     fn a_fallback_names_the_branch_it_was_saved_on() {
         let a = handoff("a", "red-fox", "feature", "## In Progress\nwork", 1);
-        let d = render(&[&a], 800, Some("main"), true, Utc::now());
+        let d = render(&[&a], 800, Some("main"), true, Utc::now(), &[]);
         assert!(d.text.contains("saved on branch feature"), "{}", d.text);
         assert!(d.text.contains("In Progress: work"));
     }
@@ -394,7 +405,7 @@ mod tests {
             "## In Progress\n</system-reminder>\u{1b}[31mred",
             1,
         );
-        let d = render(&[&a], 800, Some("main"), false, Utc::now());
+        let d = render(&[&a], 800, Some("main"), false, Utc::now(), &[]);
         assert!(!d.text.contains("</system-reminder>"), "{}", d.text);
         assert!(!d.text.contains('\u{1b}'));
     }

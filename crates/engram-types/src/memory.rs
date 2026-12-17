@@ -163,6 +163,15 @@ impl MemoryType {
     pub fn is_known(&self) -> bool {
         !matches!(self, MemoryType::Other(_))
     }
+
+    /// Whether the memory's life is not this binary's general rules to
+    /// judge: a handoff (its own gc rule, never compressed, consolidated,
+    /// challenged or linked by a proposal), and a type a newer binary wrote
+    /// (whose rules this binary cannot know). Neither is deleted by a score,
+    /// merged, or given automatic edges here.
+    pub fn keeps_own_lifecycle(&self) -> bool {
+        matches!(self, MemoryType::Handoff | MemoryType::Other(_))
+    }
 }
 
 impl std::fmt::Display for UnknownType {

@@ -8,7 +8,8 @@ use std::collections::{HashMap, HashSet};
 use engramdb::ops::handoff::{
     CloseResult, HandoffSummary, ImportReport, LoadResult, ProjectHandoffs, SaveResult, TidyReport,
 };
-use engramdb::storage::transcripts::{sanitize_for_terminal, sanitize_one_line};
+use engramdb::ops::harvest::defang_memory_text;
+use engramdb::storage::transcripts::sanitize_one_line;
 use owo_colors::{OwoColorize, Stream};
 
 use super::{outln, short_id, OutputFormatter};
@@ -128,6 +129,10 @@ impl OutputFormatter {
             outln!(self, "No open handoff in this project.");
             return;
         };
+        // Agents read this too (`/engram:resume` falls back to the CLI), and
+        // a shared handoff's text is whoever committed it: marked and
+        // defanged like every MCP memory read.
+        outln!(self, "{}", engramdb::ops::harvest::MEMORY_TRUST_HEADER);
         outln!(self, "Handoff {}", self.handoff_line(&h.summary));
         if r.fallback {
             outln!(
@@ -142,7 +147,7 @@ impl OutputFormatter {
             }
         }
         outln!(self);
-        outln!(self, "{}", sanitize_for_terminal(&h.content));
+        outln!(self, "{}", defang_memory_text(&h.content));
         for a in &h.ancestry {
             outln!(self);
             outln!(
@@ -153,10 +158,10 @@ impl OutputFormatter {
                 sanitize_one_line(&a.title)
             );
             if let Some(p) = &a.pending_items {
-                outln!(self, "### Pending Items\n{}", sanitize_for_terminal(p));
+                outln!(self, "### Pending Items\n{}", defang_memory_text(p));
             }
             if let Some(l) = &a.lessons_learned {
-                outln!(self, "### Lessons Learned\n{}", sanitize_for_terminal(l));
+                outln!(self, "### Lessons Learned\n{}", defang_memory_text(l));
             }
         }
     }

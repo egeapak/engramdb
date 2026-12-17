@@ -356,7 +356,16 @@ fn parse_file(text: &str, cfg: &crate::types::HandoffConfig) -> ParsedFile {
     // title) is not a section.
     let parsed = sections::parse(body);
     let mut content = String::new();
-    for s in parsed.iter().filter(|s| !s.heading.is_empty()) {
+    // A required section that is there but empty (the plugin's template can
+    // leave one) is filled below like a missing one, so it is left out here.
+    for s in parsed.iter().filter(|s| {
+        !s.heading.is_empty()
+            && !(sections::is_blank(s.body)
+                && cfg
+                    .required
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(s.heading)))
+    }) {
         if !content.is_empty() {
             content.push_str("\n\n");
         }
@@ -369,7 +378,7 @@ fn parse_file(text: &str, cfg: &crate::types::HandoffConfig) -> ParsedFile {
         read_current_state(state, &mut out);
     }
     for name in &cfg.required {
-        if sections::find(&parsed, name).is_none() {
+        if sections::find(&parsed, name).is_none_or(sections::is_blank) {
             content.push_str(&format!(
                 "\n\n## {name}\nUnknown: the imported file had no {name} section."
             ));

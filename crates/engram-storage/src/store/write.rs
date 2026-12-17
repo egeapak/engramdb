@@ -389,6 +389,7 @@ impl MemoryStore {
 
         // Get existing memory (inside the lock)
         let mut memory = self.get(id).await?;
+        refuse_unknown_type(&memory)?;
         let old_visibility = memory.visibility;
 
         // Apply updates
@@ -421,6 +422,7 @@ impl MemoryStore {
 
         // Re-read inside the lock so `f` sees the latest persisted state.
         let mut memory = self.get(id).await?;
+        refuse_unknown_type(&memory)?;
         let old_visibility = memory.visibility;
 
         f(&mut memory).map_err(|e| StorageError::Validation(format!("{:#}", e)))?;
@@ -513,6 +515,10 @@ impl MemoryStore {
             // string it can act on — while `updated` reports the canonical one.
             let canonical = memory.id.clone();
             let old_visibility = memory.visibility;
+            if let Err(e) = refuse_unknown_type(&memory) {
+                errors.push((given.clone(), e.to_string()));
+                continue;
+            }
             if let Err(e) = f(&mut memory) {
                 errors.push((given.clone(), format!("{:#}", e)));
                 continue;
@@ -1044,4 +1050,20 @@ pub struct SuccessorView {
     pub memories: HashMap<String, Memory>,
     /// Ids that exist among the successors and their successors.
     pub live: std::collections::HashSet<String>,
+}
+
+/// Refuse a local write to a memory of a type this binary does not know: it
+/// was written by a newer binary, whose fields this one cannot read, so a
+/// rewrite here would drop them. Only that binary edits it; sync still
+/// materializes it from the fold.
+fn refuse_unknown_type(memory: &Memory) -> Result<()> {
+    if memory.type_.is_known() {
+        return Ok(());
+    }
+    Err(StorageError::Validation(format!(
+        "memory {} has type {}, which this version of EngramDB does not know; \
+         update it with a newer version",
+        memory.id,
+        memory.type_.as_str()
+    )))
 }
