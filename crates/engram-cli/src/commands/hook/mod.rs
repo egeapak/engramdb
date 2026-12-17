@@ -3480,7 +3480,10 @@ mod daemon_executor_tests {
         let bare = TempDir::new().unwrap();
         let run = daemon_run(&exec, &HookCall::PreCompact, bare.path(), "{}").await;
         assert!(run.project.is_none(), "an un-init'ed dir collects no stats");
-        assert!(run.stdout.is_some(), "the reminder still prints");
+        assert!(
+            run.stdout.is_none(),
+            "no compaction instructions where there is no store"
+        );
 
         let (tmp, store) = setup_store_with_memories().await;
         let run = daemon_run(

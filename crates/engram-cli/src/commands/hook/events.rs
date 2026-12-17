@@ -1292,7 +1292,15 @@ fn auto_memory_note_name(event: &HookEvent<'_>, file_path: &str, dir: &Path) -> 
 /// the agent), so it asks the summary to keep what a handoff would carry.
 /// The agent's own reminder to save comes after the compaction, from
 /// SessionStart with `source = compact`.
+///
+/// Only where a store exists (or a linked worktree's main checkout has one,
+/// the test `Stop` uses): the plugin registers its hooks machine-wide, and
+/// every other session's summary must not be reshaped or told about
+/// EngramDB.
 pub(super) fn pre_compact(input: &str, dir: &Path) -> Result<Option<String>> {
+    if !super::stop_may_apply(dir) {
+        return Ok(None);
+    }
     // Compaction drops the injected memories from the context, so the hooks
     // may show them again.
     forget_shown(input, dir);

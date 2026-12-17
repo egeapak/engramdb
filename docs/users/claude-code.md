@@ -8,7 +8,7 @@ Once wired up, EngramDB exposes its MCP tool surface and runs these hooks automa
 - **PostToolUse (Write|Edit|MultiEdit)** warns when an edit touches a path a memory is watching.
 - **PostToolUse / PostToolUseFailure (Bash)** notices a command that failed and later succeeded in the same session, and asks once to save the cause if it is not documented.
 - **SessionEnd** does task housekeeping and keeps a compressed copy of the session transcript (no context output).
-- **PreCompact** asks the compaction summary to keep durable discoveries and handoff notes.
+- **PreCompact** asks the compaction summary to keep durable discoveries and handoff notes (only in a project with an EngramDB store).
 - **Stop** asks the agent once per session to save a handoff, after enough work.
 
 Two ways to wire this up: the plugin (recommended) or `engramdb setup`.
