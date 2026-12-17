@@ -111,8 +111,8 @@ fn parse_batch(read: Vec<(String, PathBuf, String)>) -> Vec<(String, Memory)> {
 /// ([`MemoryStore::schema_state`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SchemaState {
-    /// The `schema_version` recorded in `manifest.toml`; `None` when the
-    /// manifest is missing or unreadable.
+    /// The `schema_version` this machine's index records
+    /// ([`crate::index_state`]); `None` when nothing records one.
     pub stored: Option<String>,
     /// This binary's [`manifest::CURRENT_SCHEMA_VERSION`].
     pub current: &'static str,
@@ -121,9 +121,22 @@ pub struct SchemaState {
     pub needs_migration: bool,
 }
 
+impl SchemaState {
+    /// Nothing records this machine's schema version (no index state, and
+    /// no old fields in the committed manifest): unknown, and not reported
+    /// as behind. A writable open seeds the state and decides then.
+    pub fn unknown() -> Self {
+        Self {
+            stored: None,
+            current: manifest::CURRENT_SCHEMA_VERSION,
+            needs_migration: false,
+        }
+    }
+}
+
 /// Main storage interface for EngramDB operations.
 ///
-/// Manages memory files, a unified LanceDB index, manifest, and coordinates
+/// Manages memory files, a unified LanceDB index, its index state, and coordinates
 /// between shared (project-level) and personal (user-level) storage locations.
 ///
 /// # Concurrency
@@ -622,113 +635,106 @@ impl MemoryStore {
         Ok(skipped)
     }
 
-    /// Recompute and persist manifest stats (load-modify-save of
-    /// `manifest.toml`).
+    /// Path of this store's [`crate::index_state`] file, beside its
+    /// `lancedb/` in the data dir.
+    pub fn index_state_path(&self) -> Result<PathBuf> {
+        paths::index_state_path(&self.project_id)
+    }
+
+    /// The state of this machine's index of the store (schema and
+    /// normalizer stamps, embedding fingerprint, stats), read without
+    /// writing anything: the index state file, else what an older binary
+    /// left in the committed manifest. `None` when neither says anything.
+    pub async fn index_state(&self) -> Option<crate::index_state::IndexState> {
+        let path = self.index_state_path().ok()?;
+        crate::index_state::read(&path, &self.project_dir).await
+    }
+
+    /// The index state to modify and save. Callers hold the write lock.
+    async fn index_state_for_update(&self) -> Result<(PathBuf, crate::index_state::IndexState)> {
+        let path = self.index_state_path()?;
+        let state = crate::index_state::load_for_update(&path, &self.project_dir).await;
+        Ok((path, state))
+    }
+
+    /// Recompute and persist the index stats (load-modify-save of the
+    /// store's index state file; never the committed manifest, ST-2).
     ///
     /// Callers MUST hold the per-project write lock — every call site
     /// (`create`, `write_updated_locked`, `delete`, `reindex`) already runs
-    /// inside it. Calling this unlocked could race another manifest writer
+    /// inside it. Calling this unlocked could race another state writer
     /// (e.g. [`Self::set_embedding_fingerprint`]) and clobber its fields.
     ///
     /// This runs on every mutation while the lock is held, so it is kept
     /// deliberately cheap: one single-column index scan (no 7-column
-    /// deserialize, no per-row summary allocation), and the `manifest.toml`
-    /// rewrite is skipped entirely when the stats did not change (the common
-    /// case for updates).
+    /// deserialize, no per-row summary allocation), and the rewrite is
+    /// skipped entirely when the stats did not change (the common case for
+    /// updates).
     async fn update_manifest_stats(&self) -> Result<()> {
-        let (manifest_path, manifest) = self.load_manifest_for_stats().await;
-        self.rescan_manifest_stats(&manifest_path, manifest).await
+        let (path, state) = self.index_state_for_update().await?;
+        self.rescan_manifest_stats(&path, state).await
     }
 
     /// [`Self::update_manifest_stats`] for a write that added `added` rows
     /// carrying `new_scopes`, without the full `logical` column scan when the
-    /// manifest can be shown to have been current.
+    /// stats can be shown to have been current.
     ///
     /// The check is `count_rows()` (table metadata, no scan) against
-    /// `manifest.memory_count + added`: when they agree the manifest was in
-    /// step before this write, so the new count and the union of the scopes
-    /// are exactly what the scan would produce. Any disagreement — the
-    /// manifest is a committed file, and a branch switch or a merge can change
-    /// it under the index — falls back to the scan, so a drifted manifest
-    /// still self-heals on the next write. (A manifest whose count happens to
-    /// match while its scope list is stale is corrected by the next update,
-    /// delete or reindex, all of which always scan.)
+    /// `memory_count + added`: when they agree the stats were in step before
+    /// this write, so the new count and the union of the scopes are exactly
+    /// what the scan would produce. Any disagreement falls back to the scan,
+    /// so drifted stats still self-heal on the next write. (Stats whose
+    /// count happens to match while the scope list is stale are corrected by
+    /// the next update, delete or reindex, all of which always scan.)
     async fn update_manifest_stats_after(&self, added: usize, new_scopes: &[String]) -> Result<()> {
-        let (manifest_path, mut manifest) = self.load_manifest_for_stats().await;
+        let (path, mut state) = self.index_state_for_update().await?;
         let rows = self
             .lance_index
             .count()
             .await
             .map_err(StorageError::index("count"))?;
-        if rows != manifest.stats.memory_count + added {
-            return self.rescan_manifest_stats(&manifest_path, manifest).await;
+        if rows != state.stats.memory_count + added {
+            return self.rescan_manifest_stats(&path, state).await;
         }
-        let mut logical_scopes = manifest.stats.logical_scopes.clone();
+        let mut logical_scopes = state.stats.logical_scopes.clone();
         logical_scopes.extend(new_scopes.iter().cloned());
         logical_scopes.sort();
         logical_scopes.dedup();
-        manifest::update_stats(&mut manifest, rows, logical_scopes);
-        manifest::save_manifest(&manifest_path, &manifest).await?;
-        Ok(())
-    }
-
-    /// The manifest to refresh, or a rebuilt default one.
-    async fn load_manifest_for_stats(&self) -> (PathBuf, manifest::Manifest) {
-        let manifest_path = paths::project_dir(&self.project_dir).join("manifest.toml");
-        // Stats refresh runs AFTER the mutation (file + index row) is durable,
-        // so a missing/corrupt manifest must not fail the operation — the
-        // caller would report failure for a create/update/delete that in fact
-        // succeeded, and nothing would ever self-heal the manifest. Rebuild a
-        // default one instead (the project id is known) and let the stats
-        // write below recreate the file.
-        let manifest = match manifest::load_manifest(&manifest_path).await {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!(
-                    "manifest.toml missing or unreadable ({e}); recreating with fresh stats"
-                );
-                manifest::Manifest {
-                    // Same derivation as `init` (the manifest records the
-                    // human project NAME; the registry owns the id).
-                    project: self
-                        .project_dir
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "unnamed-project".to_string()),
-                    ..Default::default()
-                }
-            }
-        };
-        (manifest_path, manifest)
+        state.stats.memory_count = rows;
+        state.stats.logical_scopes = logical_scopes;
+        crate::index_state::save(&path, &state).await
     }
 
     /// Recompute the stats from the index (one `logical` column scan) and
-    /// write the manifest when they changed.
+    /// write the index state when they changed.
     async fn rescan_manifest_stats(
         &self,
-        manifest_path: &Path,
-        mut manifest: manifest::Manifest,
+        path: &Path,
+        mut state: crate::index_state::IndexState,
     ) -> Result<()> {
         let (memory_count, scope_set) = self
             .lance_index
             .count_and_logical_scopes()
             .await
             .map_err(StorageError::index("stats scan"))?;
-        // Sorted for a deterministic manifest (HashSet order used to make
-        // the scope list churn between otherwise-identical rewrites).
+        // Sorted for a deterministic file (HashSet order used to make the
+        // scope list churn between otherwise-identical rewrites).
         let mut logical_scopes: Vec<String> = scope_set.into_iter().collect();
         logical_scopes.sort();
 
-        let mut current = manifest.stats.logical_scopes.clone();
+        let mut current = state.stats.logical_scopes.clone();
         current.sort();
-        if manifest.stats.memory_count == memory_count && current == logical_scopes {
-            return Ok(());
+        if state.stats.memory_count == memory_count && current == logical_scopes {
+            // Unchanged, but a missing file is still written: this is also
+            // how a store whose state file was lost gets one back.
+            if tokio::fs::try_exists(path).await.unwrap_or(true) {
+                return Ok(());
+            }
         }
 
-        manifest::update_stats(&mut manifest, memory_count, logical_scopes);
-        manifest::save_manifest(manifest_path, &manifest).await?;
-
-        Ok(())
+        state.stats.memory_count = memory_count;
+        state.stats.logical_scopes = logical_scopes;
+        crate::index_state::save(path, &state).await
     }
 }
 
@@ -766,7 +772,7 @@ pub async fn atomic_write(path: &Path, content: &str) -> Result<()> {
         // fsync BEFORE rename: otherwise the rename can be persisted without
         // the file contents.
         tmp.as_file().sync_all()?;
-        tmp.persist(&path)?;
+        crate::replace_file::persist_replacing(tmp, &path)?;
         // fsync the directory so the rename (the file's existence under its
         // final name) is durable. Directories can't be opened for writing on
         // Windows, so this is Unix-only; the data itself is already synced.

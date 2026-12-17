@@ -1,14 +1,16 @@
 //! Manifest file read/write operations.
 //!
-//! This module manages the manifest.toml file, which stores project metadata
-//! and statistics. The manifest includes:
-//! - Schema version (for future format changes)
-//! - Project name and description
-//! - Creation timestamp
-//! - Statistics (memory count, logical scopes)
+//! `.engramdb/manifest.toml` is committed with the shared memories, so it
+//! holds only what every checkout shares: the project's name, description,
+//! creation time and parent link. What describes one machine's index (the
+//! schema and normalizer stamps, the embedding fingerprint, the memory
+//! count) lives in the store's data dir, in [`crate::index_state`] (ST-2).
 //!
-//! The manifest is automatically updated when memories are created, updated,
-//! or deleted, ensuring statistics remain accurate.
+//! Manifests written before that carry those fields too. They are read as
+//! `legacy_*` fields, only to seed a store's index state on its first
+//! writable open, and are removed from the file then. [`save_manifest`]
+//! never writes them, except an empty `[stats]` table that older binaries
+//! require to parse the file.
 
 use super::error::Result;
 use chrono::{DateTime, Utc};
@@ -49,9 +51,9 @@ use std::path::Path;
 /// cannot be recomputed from anything.
 pub const CURRENT_SCHEMA_VERSION: &str = "0.9.0";
 
-/// The pre-migration baseline, used as the serde default so a manifest written
+/// The pre-migration baseline, used as the serde default so a state written
 /// before the field existed parses as "needs migration" rather than failing.
-fn default_schema_version() -> String {
+pub(crate) fn default_schema_version() -> String {
     "0.1.0".to_string()
 }
 
@@ -125,28 +127,16 @@ fn parse_schema_version(v: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-/// Project manifest stored in manifest.toml.
-#[derive(Debug, Serialize, Deserialize)]
+/// The project manifest committed in `.engramdb/manifest.toml`.
+///
+/// Only the shared fields are written ([`save_manifest`]). The `legacy_*`
+/// fields are what a manifest written by an older binary (or by an older
+/// teammate's binary, after this machine seeded its own state) records about
+/// *its* index; this binary reads them only through
+/// [`crate::index_state::IndexState::from_legacy`], to seed a store that has
+/// no index state yet.
+#[derive(Debug, Clone, Deserialize)]
 pub struct Manifest {
-    /// Schema version for the on-disk LanceDB memories table (see
-    /// [`CURRENT_SCHEMA_VERSION`]).
-    #[serde(default = "default_schema_version")]
-    pub schema_version: String,
-    /// Which text-normalization behaviour produced the stored `keyword_stems`
-    /// (see `engram_types::NORMALIZER_STAMP`).
-    ///
-    /// A second invalidation axis, independent of [`CURRENT_SCHEMA_VERSION`]:
-    /// the column can be present and correctly shaped while its *contents*
-    /// are stale, because a stemmer or stoplist change alters what a given
-    /// word normalizes to. Stems written under one stamp and compared against
-    /// query terms produced under another silently stop matching — the same
-    /// hazard `EmbeddingFingerprint` guards for vectors, and handled the same
-    /// way: a mismatch triggers the ordinary reindex.
-    ///
-    /// `None` on a manifest written before the field existed, which reads as
-    /// "needs regeneration".
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub normalizer: Option<String>,
     /// Project name
     pub project: String,
     /// When this manifest was created
@@ -158,14 +148,50 @@ pub struct Manifest {
     /// the registry is the source of truth for hierarchy routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_project_id: Option<String>,
-    /// Project statistics (updated automatically)
-    pub stats: ManifestStats,
-    /// Identity of the embedding model the stored vectors were produced
-    /// with. `None` on legacy stores created before model tracking
-    /// (treated as "untracked" — a reindex stamps it). Used to detect a
-    /// model swap so search isn't silently served from mixed/stale vectors.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub embedding: Option<EmbeddingFingerprint>,
+    /// `schema_version` as an older binary wrote it (index state).
+    #[serde(default, rename = "schema_version")]
+    pub legacy_schema_version: Option<String>,
+    /// `normalizer` as an older binary wrote it (index state).
+    #[serde(default, rename = "normalizer")]
+    pub legacy_normalizer: Option<String>,
+    /// `[embedding]` as an older binary wrote it (index state).
+    #[serde(default, rename = "embedding")]
+    pub legacy_embedding: Option<EmbeddingFingerprint>,
+    /// `[stats]` as an older binary wrote it (index state). This binary
+    /// writes an empty one ([`ManifestStats::default`]), which reads as none.
+    #[serde(default, rename = "stats")]
+    pub legacy_stats: Option<ManifestStats>,
+}
+
+impl Manifest {
+    /// Whether this manifest carries index state an older binary wrote
+    /// (anything but the empty `[stats]` [`save_manifest`] writes).
+    pub fn has_legacy_index_fields(&self) -> bool {
+        self.legacy_schema_version.is_some()
+            || self.legacy_normalizer.is_some()
+            || self.legacy_embedding.is_some()
+            || self
+                .legacy_stats
+                .as_ref()
+                .is_some_and(|s| *s != ManifestStats::default())
+    }
+}
+
+/// What [`save_manifest`] writes: the shared fields, then the empty
+/// `[stats]` table every binary up to 0.9 requires (its `stats` field has no
+/// serde default, so a manifest without it would not parse there). An
+/// older binary that reads this file finds no `schema_version` and takes
+/// the pre-migration default: it rebuilds its index once (seconds, no
+/// re-embed) and writes its own fields back, which this binary ignores once
+/// its index state exists.
+#[derive(Serialize)]
+struct SharedManifest<'a> {
+    project: &'a str,
+    created_at: &'a DateTime<Utc>,
+    description: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_project_id: Option<&'a str>,
+    stats: ManifestStats,
 }
 
 /// Composition id recorded when the metadata-vector embed composition is in
@@ -270,8 +296,10 @@ pub fn embedding_status(
     }
 }
 
-/// Statistics tracked in the manifest.
-#[derive(Debug, Serialize, Deserialize)]
+/// Memory count and logical scopes of a store's index
+/// ([`crate::index_state::IndexState::stats`]; formerly `[stats]` of the
+/// manifest).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestStats {
     /// Total number of memories (shared + personal)
     pub memory_count: usize,
@@ -282,20 +310,14 @@ pub struct ManifestStats {
 impl Default for Manifest {
     fn default() -> Self {
         Self {
-            // New stores are born at the current schema (their empty tables
-            // already have the latest columns), so they never migrate.
-            schema_version: CURRENT_SCHEMA_VERSION.to_string(),
-            // Likewise born current: an empty store has no stems to be stale.
-            normalizer: Some(engram_types::NORMALIZER_STAMP.to_string()),
             project: "engramdb-project".to_string(),
             created_at: Utc::now(),
             description: "Agent memory store. See config.toml for retrieval settings.".to_string(),
             parent_project_id: None,
-            stats: ManifestStats {
-                memory_count: 0,
-                logical_scopes: Vec::new(),
-            },
-            embedding: None,
+            legacy_schema_version: None,
+            legacy_normalizer: None,
+            legacy_embedding: None,
+            legacy_stats: None,
         }
     }
 }
@@ -307,18 +329,22 @@ pub async fn load_manifest(path: &Path) -> Result<Manifest> {
     Ok(manifest)
 }
 
-/// Save manifest to manifest.toml atomically via write-to-temp-then-rename.
+/// Save the shared fields of a manifest to manifest.toml atomically via
+/// write-to-temp-then-rename. The `legacy_*` fields are never written (see
+/// [`SharedManifest`]), so saving a manifest an older binary wrote removes
+/// them.
 pub async fn save_manifest(path: &Path, manifest: &Manifest) -> Result<()> {
-    let content = toml::to_string_pretty(manifest)
+    let shared = SharedManifest {
+        project: &manifest.project,
+        created_at: &manifest.created_at,
+        description: &manifest.description,
+        parent_project_id: manifest.parent_project_id.as_deref(),
+        stats: ManifestStats::default(),
+    };
+    let content = toml::to_string_pretty(&shared)
         .map_err(|e| super::error::StorageError::Validation(e.to_string()))?;
     super::store::atomic_write(path, &content).await?;
     Ok(())
-}
-
-/// Update manifest stats (memory count and logical scopes)
-pub fn update_stats(manifest: &mut Manifest, memory_count: usize, logical_scopes: Vec<String>) {
-    manifest.stats.memory_count = memory_count;
-    manifest.stats.logical_scopes = logical_scopes;
 }
 
 #[cfg(test)]
@@ -344,26 +370,47 @@ mod tests {
     #[test]
     fn test_manifest_default() {
         let manifest = Manifest::default();
-        assert_eq!(manifest.schema_version, CURRENT_SCHEMA_VERSION);
-        assert_eq!(manifest.stats.memory_count, 0);
-        assert!(manifest.stats.logical_scopes.is_empty());
+        assert!(!manifest.has_legacy_index_fields());
     }
 
-    /// A manifest written before `schema_version` existed parses as the
-    /// pre-migration baseline (so it triggers migration), not a parse error.
+    /// A manifest written by an older binary still parses, and its index
+    /// fields are read as legacy ones; a manifest from before
+    /// `schema_version` existed seeds the pre-migration baseline.
     #[test]
-    fn legacy_manifest_without_schema_version_defaults_to_baseline() {
+    fn legacy_manifest_fields_are_read_as_legacy() {
         let toml = r#"
+project = "p"
+created_at = "2020-01-01T00:00:00Z"
+description = "d"
+[stats]
+memory_count = 3
+logical_scopes = []
+"#;
+        let m: Manifest = toml::from_str(toml).unwrap();
+        assert!(m.legacy_schema_version.is_none());
+        assert!(m.has_legacy_index_fields());
+        let state = crate::index_state::IndexState::from_legacy(&m).unwrap();
+        assert_eq!(state.schema_version, "0.1.0");
+        assert_eq!(state.stats.memory_count, 3);
+
+        let toml = r#"
+schema_version = "0.9.0"
+normalizer = "x-v1"
 project = "p"
 created_at = "2020-01-01T00:00:00Z"
 description = "d"
 [stats]
 memory_count = 0
 logical_scopes = []
+[embedding]
+model = "m"
+dimensions = 384
 "#;
         let m: Manifest = toml::from_str(toml).unwrap();
-        assert_eq!(m.schema_version, "0.1.0");
-        assert_ne!(m.schema_version, CURRENT_SCHEMA_VERSION);
+        let state = crate::index_state::IndexState::from_legacy(&m).unwrap();
+        assert_eq!(state.schema_version, "0.9.0");
+        assert_eq!(state.normalizer.as_deref(), Some("x-v1"));
+        assert_eq!(state.embedding.unwrap().model, "m");
     }
 
     /// The migration gate compares by version *ordering*, not equality: a store
@@ -397,22 +444,74 @@ logical_scopes = []
         let dir = tempdir().unwrap();
         let manifest_path = dir.path().join("manifest.toml");
 
-        let mut original = Manifest {
+        let original = Manifest {
             project: "test_project".to_string(),
             description: "Test description".to_string(),
+            parent_project_id: Some("abc".to_string()),
             ..Default::default()
         };
-        original.stats.memory_count = 42;
-        original.stats.logical_scopes = vec!["scope1".to_string(), "scope2".to_string()];
 
         save_manifest(&manifest_path, &original).await.unwrap();
         let loaded = load_manifest(&manifest_path).await.unwrap();
 
-        assert_eq!(loaded.schema_version, original.schema_version);
         assert_eq!(loaded.project, original.project);
         assert_eq!(loaded.description, original.description);
-        assert_eq!(loaded.stats.memory_count, original.stats.memory_count);
-        assert_eq!(loaded.stats.logical_scopes, original.stats.logical_scopes);
+        assert_eq!(loaded.parent_project_id, original.parent_project_id);
+        assert_eq!(loaded.created_at, original.created_at);
+        assert!(!loaded.has_legacy_index_fields());
+    }
+
+    /// ST-2: the committed manifest carries no index state, only the empty
+    /// `[stats]` an older binary needs to parse it. Saving a manifest an
+    /// older binary wrote drops its index fields.
+    #[tokio::test]
+    async fn saved_manifest_carries_no_index_state_but_stays_readable_by_old_binaries() {
+        /// The 0.9 shape of the manifest: `stats` is required there.
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldManifest {
+            #[serde(default = "default_schema_version")]
+            schema_version: String,
+            project: String,
+            created_at: DateTime<Utc>,
+            description: String,
+            stats: ManifestStats,
+        }
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("manifest.toml");
+        let mut m = Manifest {
+            project: "p".to_string(),
+            ..Default::default()
+        };
+        m.legacy_schema_version = Some("0.9.0".into());
+        m.legacy_normalizer = Some("n-v1".into());
+        m.legacy_embedding = Some(EmbeddingFingerprint {
+            model: "m".into(),
+            dimensions: 384,
+            composition: None,
+        });
+        m.legacy_stats = Some(ManifestStats {
+            memory_count: 12,
+            logical_scopes: vec!["a".into()],
+        });
+        save_manifest(&path, &m).await.unwrap();
+
+        let raw = tokio::fs::read_to_string(&path).await.unwrap();
+        for key in [
+            "schema_version",
+            "normalizer",
+            "embedding",
+            "memory_count = 12",
+        ] {
+            assert!(!raw.contains(key), "{key} written:\n{raw}");
+        }
+        let old: OldManifest = toml::from_str(&raw).expect("an old binary parses it");
+        assert_eq!(old.schema_version, "0.1.0", "an old binary migrates once");
+        assert_eq!(old.stats, ManifestStats::default());
+        assert!(!load_manifest(&path)
+            .await
+            .unwrap()
+            .has_legacy_index_fields());
     }
 
     #[tokio::test]
@@ -556,61 +655,5 @@ logical_scopes = []
         ] {
             assert!(!s.is_consistent(), "{s:?} must not be consistent");
         }
-    }
-
-    #[tokio::test]
-    async fn manifest_embedding_fingerprint_roundtrips() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("manifest.toml");
-
-        let mut original = Manifest {
-            project: "p".to_string(),
-            ..Default::default()
-        };
-        original.embedding = Some(EmbeddingFingerprint {
-            model: "onnx/all-MiniLM-L6-v2-q".to_string(),
-            dimensions: 384,
-            composition: Some(COMPOSITION_METADATA_V1.to_string()),
-        });
-
-        save_manifest(&path, &original).await.unwrap();
-        let loaded = load_manifest(&path).await.unwrap();
-        assert_eq!(loaded.embedding, original.embedding);
-    }
-
-    #[tokio::test]
-    async fn manifest_without_embedding_section_loads_as_none() {
-        // Backward-compat: a manifest written before the lifecycle (no
-        // `[embedding]`) must still parse, with `embedding == None`. A
-        // `None` fingerprint must also not serialize a stray `embedding`
-        // key (skip_serializing_if) — old readers would choke on it.
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("manifest.toml");
-
-        let legacy = Manifest {
-            project: "p".to_string(),
-            ..Default::default()
-        };
-        assert!(legacy.embedding.is_none());
-        save_manifest(&path, &legacy).await.unwrap();
-
-        let raw = tokio::fs::read_to_string(&path).await.unwrap();
-        assert!(
-            !raw.contains("embedding"),
-            "a None fingerprint must not serialize an `embedding` key; got:\n{raw}"
-        );
-        let loaded = load_manifest(&path).await.unwrap();
-        assert!(loaded.embedding.is_none());
-    }
-
-    #[test]
-    fn test_update_stats() {
-        let mut manifest = Manifest::default();
-        let scopes = vec!["scope_a".to_string(), "scope_b".to_string()];
-
-        update_stats(&mut manifest, 100, scopes.clone());
-
-        assert_eq!(manifest.stats.memory_count, 100);
-        assert_eq!(manifest.stats.logical_scopes, scopes);
     }
 }

@@ -35,7 +35,7 @@ Three common causes:
 3. You're in a different project than you think (worktree routing, wrong CWD). Run `engramdb projects info` to see which project ID is in scope.
 
 **Search results look stale or wrong.**
-Run `engramdb reindex`. Then run `engramdb doctor` to see if there's a manifest/embedding fingerprint mismatch.
+Run `engramdb reindex`. Then run `engramdb doctor` to see if there's a stored embedding fingerprint mismatch.
 
 **A memory disappeared from `list` / `query` but the file is still on disk.**
 It was probably invalidated — its validity window was closed by a superseding memory, an explicit invalidation (`engramdb update <id> --invalidate`, the "Invalidate" choice in `engramdb review`, or the MCP `resolve` tool), or compression (which invalidates its sources instead of deleting them). Invalidated memories are excluded by default; confirm with `engramdb list --include-invalidated` (also available on `query`). If it was closed by mistake, reopen it with `engramdb update <id> --clear-invalidated`. GC purges invalidated memories only after `[epistemic].invalidated_retention_days` (default 180; `0` = keep forever).
@@ -50,7 +50,7 @@ First-run model download is failing. Check:
 - In a sandboxed environment, pre-stage models manually (see [embeddings.md](./embeddings.md) and the CLAUDE.md web-sandbox section).
 
 **"embedding model changed" warning.**
-The store's manifest fingerprint doesn't match the live provider. Run the exact command in the warning (typically `engramdb reindex --embeddings-only`). This is harmless to ignore short-term but means semantic search quality is degraded until you reindex.
+The store's recorded fingerprint doesn't match the live provider. Run the exact command in the warning (typically `engramdb reindex --embeddings-only`). This is harmless to ignore short-term but means semantic search quality is degraded until you reindex.
 
 **Want to disable embeddings entirely.**
 Pass `--no-embeddings` at init, or set `[embeddings].provider = "none"` in `config.toml` (any other unrecognized name has the same effect, but the loader and `doctor` warn about it as a likely typo). Queries fall back to keyword and relevance scoring.
@@ -159,7 +159,13 @@ Per-process model load. Use the daemon (the global `[daemon].enabled = true`, th
 `engramdb migrate --dry-run` first to see what would change. Then `engramdb migrate`. To revert, `engramdb rollback --target-version <N> --dry-run` then `engramdb rollback`.
 
 **Lost / corrupted manifest.**
-Delete `.engramdb/manifest.toml` and re-init — the index can be rebuilt from memory files with `engramdb reindex`. Memory files themselves are the source of truth.
+`.engramdb/manifest.toml` holds only the project's name, description, creation time and parent link (a merge conflict in it is safe to resolve by hand). Or delete it and re-init. Memory files themselves are the source of truth.
+
+**Lost / corrupted index state.**
+`index_state.toml`, beside the store's `lancedb/` in the data directory, records this machine's index: schema version, embedding fingerprint, counts. If it is deleted or unreadable, the next command rebuilds the index from the memory files (seconds, no re-embed) and writes it again; `doctor` may then report the embedding model as untracked until you run `engramdb reindex --embeddings-only`.
+
+**"No recorded embedding model" after upgrading to 0.10.**
+0.10 keeps the embedding fingerprint on each machine instead of in the committed `manifest.toml`, and copies it from the manifest the first time it opens a store. If a teammate on 0.10 committed the new manifest before you upgraded (you pulled it while still on 0.9), there is nothing left to copy: the store holds vectors, but nothing records which model made them. EngramDB does not guess. The store stays untracked (a new memory's embed does not stamp it), and the open warning and `doctor` ask you to run `engramdb reindex --embeddings-only`, which embeds every memory with the current model and records it. Until then search works, but older vectors may come from another model.
 
 **Lost / corrupted LanceDB index.**
 Run `engramdb reindex`. It rebuilds the index rows from the memory files and embeds every memory again, because the vectors were stored in the same place. `--index-only` rebuilds the rows without embedding: use it only when the vectors are intact.

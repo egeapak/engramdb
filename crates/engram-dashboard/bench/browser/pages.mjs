@@ -262,7 +262,13 @@ async function writable(browser, url) {
   // E7: after a review the Overview refreshes and focus lands on the
   // "Needs attention" heading, not <body>.
   const k1 = await review(t.p, 'Confirm');
-  await t.p.waitForTimeout(1100);
+  // The refresh comes 600 ms after the write answered, then refetches
+  // /stats: on a slow runner (a debug binary opening a writable store) a
+  // fixed 1100 ms wait read the page mid-refresh (focus on <body>, and the
+  // next review found no controls). Wait for the focus itself, bounded.
+  await t.p
+    .waitForFunction(() => document.activeElement && document.activeElement.id === 'attention-title', null, { timeout: 20000 })
+    .catch(() => {});
   const focus = await t.p.evaluate(() => ({ id: document.activeElement.id, tag: document.activeElement.tagName }));
   ok('overview: a review refresh returns focus to the section heading', k1 && focus.id === 'attention-title', { reviewed: k1, focus });
 

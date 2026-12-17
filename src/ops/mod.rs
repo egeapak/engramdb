@@ -502,23 +502,22 @@ pub fn expected_embedding_fingerprint(config: &EngramConfig) -> Option<Embedding
     }
 }
 
-/// Read the embedding fingerprint stamped in a shared store's manifest.
+/// Read the embedding fingerprint stamped in a shared store's index state.
 ///
 /// `store_id` is a group id (`__g_…`) or the global store id
-/// (`GLOBAL_PROJECT_ID`); the path is resolved accordingly. Returns `None` when
-/// the store doesn't exist, has no manifest, or the manifest carries no
-/// fingerprint (a legacy/unstamped store — only `reindex` stamps one). One cheap
-/// manifest read, no store open (so it never creates the store).
+/// (`GLOBAL_PROJECT_ID`); the paths are resolved accordingly. Returns `None`
+/// when the store doesn't exist or carries no fingerprint (an unstamped
+/// store — the first embed or `reindex` stamps one). One cheap file read, no
+/// store open (so it never creates the store).
 pub async fn shared_store_fingerprint(store_id: &str) -> Option<EmbeddingFingerprint> {
     let store_dir = if crate::storage::paths::is_group_id(store_id) {
         crate::storage::paths::group_store_dir(store_id).ok()?
     } else {
         crate::storage::paths::global_store_dir().ok()?
     };
-    let manifest_path = crate::storage::paths::project_dir(&store_dir).join("manifest.toml");
-    crate::storage::manifest::load_manifest(&manifest_path)
-        .await
-        .ok()?
+    let state_path = crate::storage::paths::index_state_path(store_id).ok()?;
+    crate::storage::index_state::read(&state_path, &store_dir)
+        .await?
         .embedding
 }
 
@@ -1452,21 +1451,18 @@ mod tests {
     // the same-fingerprint (and unstamped-store) cases take the fast path.
     #[tokio::test]
     async fn cross_store_equalization_needed_detects_drift() {
-        use crate::storage::manifest::{load_manifest, save_manifest, EmbeddingFingerprint};
+        use crate::storage::manifest::EmbeddingFingerprint;
         use crate::types::EngramConfig;
 
-        // Stamp a shared store's manifest, routing group ids vs the global id
-        // the same way `shared_store_fingerprint` does.
+        // Stamp a shared store's index state.
         async fn stamp(store_id: &str, fp: &EmbeddingFingerprint) {
-            let dir = if crate::storage::paths::is_group_id(store_id) {
-                crate::storage::paths::group_store_dir(store_id).unwrap()
-            } else {
-                crate::storage::paths::global_store_dir().unwrap()
-            };
-            let path = crate::storage::paths::project_dir(&dir).join("manifest.toml");
-            let mut m = load_manifest(&path).await.unwrap();
+            let path = crate::storage::paths::index_state_path(store_id).unwrap();
+            let mut m = crate::storage::index_state::load(&path)
+                .await
+                .unwrap()
+                .unwrap();
             m.embedding = Some(fp.clone());
-            save_manifest(&path, &m).await.unwrap();
+            crate::storage::index_state::save(&path, &m).await.unwrap();
         }
 
         let config = EngramConfig::default();

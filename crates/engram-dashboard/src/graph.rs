@@ -484,6 +484,20 @@ pub(crate) fn flag(
     }
 }
 
+/// The order `edges` is answered in: by endpoints, kind, then the rest, so
+/// it never follows the index's row order (`graph` sorts by it).
+fn edge_order(e: &GraphEdge) -> (&str, Option<&str>, &str, &str, &str, &str, DateTime<Utc>) {
+    (
+        e.src.as_str(),
+        e.dst_store.as_deref(),
+        e.dst.as_str(),
+        e.kind.as_str(),
+        e.status.as_str(),
+        e.origin.as_str(),
+        e.created_at,
+    )
+}
+
 /// Probe the stores the external edges point into (module docs).
 pub(crate) async fn foreign_states(
     edges: &[&GraphEdge],
@@ -805,7 +819,7 @@ pub(crate) async fn project_graph(
         external: graph.external,
         ..Counts::default()
     };
-    let drawable: Vec<&GraphEdge> = graph
+    let mut drawable: Vec<&GraphEdge> = graph
         .edges
         .iter()
         .chain(graph.dangling_edges.iter())
@@ -826,6 +840,13 @@ pub(crate) async fn project_graph(
             keep
         })
         .collect();
+    // `edges` in one order whatever order the index scan returned them in:
+    // a reindex of the same files can write the edges table's rows in
+    // another order, and this order is the drawing's stacking (a later
+    // relation is drawn over an earlier one where their routes share a
+    // segment), the relations table's order, and the layout cache's key.
+    // Unordered, one store drew differently from one reindex to the next.
+    drawable.sort_by(|a, b| edge_order(a).cmp(&edge_order(b)));
     let foreign = foreign_states(&drawable).await;
     let now = Utc::now();
     let mut edges = Vec::with_capacity(drawable.len());

@@ -151,7 +151,7 @@ pub fn archive_transcript(
     // names is a truncated archive after a power cut, and the ledger would
     // record it as collected.
     tmp.as_file().sync_all()?;
-    tmp.persist(&dest).map_err(|e| e.error)?;
+    crate::replace_file::persist_replacing(tmp, &dest).map_err(|e| e.error)?;
     sync_dir(parent);
     restrict_to_owner(&dest, 0o600);
     let bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
@@ -261,7 +261,7 @@ pub fn install_blob(
         .tempfile_in(&parent)?;
     tmp.as_file_mut().write_all(compressed)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(&dest).map_err(|e| e.error)?;
+    crate::replace_file::persist_replacing(tmp, &dest).map_err(|e| e.error)?;
     sync_dir(&parent);
     restrict_to_owner(&dest, 0o600);
     Ok(ArchiveRef {
@@ -411,7 +411,7 @@ pub fn export_archive_bounded(
         tmp.as_file_mut().write_all(&buf[..n])?;
     }
     tmp.as_file().sync_all()?;
-    tmp.persist(dest).map_err(|e| e.error)?;
+    crate::replace_file::persist_replacing(tmp, dest).map_err(|e| e.error)?;
     Ok(hex_digest(hasher))
 }
 

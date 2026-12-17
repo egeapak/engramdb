@@ -117,7 +117,12 @@ async fn a_backup_restores_into_an_empty_machine() {
     std::fs::remove_dir_all(paths::project_dir(&project)).unwrap();
 
     let restored = restore(&registry, &out, None, None).await.unwrap();
-    assert_eq!(restored.checkouts_restored, vec![project.clone()]);
+    // The registry keeps the canonical path (`/private/var/…` on macOS,
+    // `\\?\C:\…` on Windows), not the spelling `TempDir` gave.
+    assert_eq!(
+        restored.checkouts_restored,
+        vec![std::fs::canonicalize(&project).unwrap()]
+    );
     assert!(restored.checkouts_skipped.is_empty(), "{restored:?}");
     let mut reindexed = restored.reindexed.clone();
     reindexed.sort();
@@ -174,6 +179,8 @@ async fn a_backup_restores_into_an_empty_machine() {
 #[test]
 fn the_store_walk_leaves_out_the_index_and_the_feed() {
     assert!(skip_in_store(Path::new("lancedb")));
+    assert!(skip_in_store(Path::new("index_state.toml")));
+    assert!(!skip_in_store(Path::new("personal/index_state.toml")));
     assert!(skip_in_store(Path::new("oplog/feed")));
     assert!(!skip_in_store(Path::new("oplog")));
     assert!(!skip_in_store(Path::new("oplog/memory.jsonl")));
@@ -426,4 +433,70 @@ async fn a_restore_until_a_time_rewinds_the_logs_and_asks_devices_to_follow() {
     std::fs::remove_dir_all(dir.join("feed")).unwrap();
     let feed = oplog::feed::Feed::open(&dir, 1 << 20, 30).unwrap();
     assert!(!feed.follows(), "a later numbering is not");
+}
+
+/// A backed-up op log whose snapshot already folded ops past `--until`
+/// cannot be rewound to it: the restore is refused before anything is
+/// written, naming the store, instead of restoring a later state than the
+/// one asked for.
+#[tokio::test]
+async fn a_restore_until_a_time_a_snapshot_folded_past_is_refused() {
+    let registry = FileRegistry::new(paths::registry_path().unwrap());
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut store = MemoryStore::init(&project, &registry).await.unwrap();
+    let project_id = store.project_id.clone();
+    let key = StoreKey::project(&store.project_id).unwrap();
+    let dir = oplog::oplog_dir(&key).unwrap();
+    let device = oplog::load_or_create_device_id(&oplog::device_id_path().unwrap()).unwrap();
+    let log = OpLog::open(&dir, key.clone(), device, oplog::OplogOptions::default()).unwrap();
+    store.attach_sync(crate::storage::store::sync::StoreSync::shared(log));
+
+    store.create(&memory("m1", "before the cut")).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let until = Utc::now();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    store.create(&memory("m2", "after the cut")).await.unwrap();
+    drop(store);
+
+    // Compact as if every segment were older than `keep_ops_days`: every
+    // op, the one after `until` included, is folded into the snapshot.
+    let log = OpLog::open(&dir, key, device, oplog::OplogOptions::default()).unwrap();
+    let days = u64::from(oplog::OplogOptions::default().keep_ops_days) + 1;
+    let now_ms = u64::try_from(Utc::now().timestamp_millis()).unwrap();
+    log.compact_at(now_ms + days * 24 * 60 * 60 * 1000).unwrap();
+    drop(log);
+    let cut = oplog::snapshot_cut_in(&dir).unwrap().expect("a snapshot");
+    assert!(
+        cut.physical_ms > u64::try_from(until.timestamp_millis()).unwrap(),
+        "the snapshot folded the op after the cut"
+    );
+
+    let data = paths::global_data_dir().unwrap();
+    let config = paths::global_config_dir().unwrap();
+    let out = tmp.path().join("backup");
+    backup(&registry, &out).await.unwrap();
+    empty_dir(&data);
+    empty_dir(&config);
+    std::fs::remove_dir_all(paths::project_dir(&project)).unwrap();
+
+    let err = restore(&registry, &out, None, Some(until))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cannot go back"), "{err}");
+    assert!(err.contains(&project_id), "names the store: {err}");
+    assert!(
+        !non_empty_dir(&data.join("projects")),
+        "a refused restore wrote"
+    );
+    assert!(
+        !paths::registry_path().unwrap().exists(),
+        "a refused restore wrote the registry"
+    );
+    assert!(
+        !paths::project_dir(&project).exists(),
+        "a refused restore wrote the checkout"
+    );
 }

@@ -105,7 +105,7 @@ hold the same ops write byte-equal files, whatever order the ops came in.
   each deleted one (a deletion of a memory with no file here, such as one
   created and deleted before this store saw it, still clears its index
   rows), then one batched index upsert, the edges and the
-  manifest stats. It produces no ops. `ops::sync_apply::apply_remote` then
+  index stats. It produces no ops. `ops::sync_apply::apply_remote` then
   spawns the embeds of the written memories (`RetrievalEngine::
   spawn_embed_applied`): a memory whose stored embed digest still matches
   costs no model call, and nothing runs after the embed (no proposals, no

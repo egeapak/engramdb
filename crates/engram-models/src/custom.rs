@@ -805,7 +805,7 @@ fn mark_load_failed(dir: &Path, role: &str, model_id: &str, identity: &str) {
         let failed_dir = safe_subpath_create(dir, FAILED_DIR)?;
         let mut tmp = tempfile::NamedTempFile::new_in(&failed_dir)?;
         std::io::Write::write_all(&mut tmp, record.as_bytes())?;
-        tmp.persist(failed_dir.join(role))?;
+        engram_storage::replace_file::persist_replacing(tmp, &failed_dir.join(role))?;
         Ok(())
     };
     match write() {

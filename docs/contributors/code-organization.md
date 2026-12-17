@@ -66,7 +66,8 @@ re-exported from it).
 ├── lib.rs               # public re-exports
 ├── store/               # MemoryStore orchestrator (the central type)
 ├── lance_index.rs       # LanceDB table: schema, IndexEntry, VectorMatch
-├── manifest.rs          # manifest.toml: Manifest, EmbeddingFingerprint
+├── manifest.rs          # manifest.toml (committed, project identity): Manifest, EmbeddingFingerprint
+├── index_state.rs       # index_state.toml beside lancedb/ (per machine): stamps, fingerprint, stats
 ├── memory_file/         # frontmatter+markdown serializer (v1 YAML, v2 TOML)
 ├── paths.rs             # platform paths (project/global/cache/lancedb/...)
 ├── project_id.rs        # SHA-256-derived 16-char IDs, the hosted-id rule, detect_worktree_main
