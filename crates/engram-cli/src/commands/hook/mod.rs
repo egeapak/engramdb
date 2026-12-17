@@ -3480,7 +3480,10 @@ mod daemon_executor_tests {
         let bare = TempDir::new().unwrap();
         let run = daemon_run(&exec, &HookCall::PreCompact, bare.path(), "{}").await;
         assert!(run.project.is_none(), "an un-init'ed dir collects no stats");
-        assert!(run.stdout.is_some(), "the reminder still prints");
+        assert!(
+            run.stdout.is_none(),
+            "no compaction instructions where there is no store"
+        );
 
         let (tmp, store) = setup_store_with_memories().await;
         let run = daemon_run(
@@ -3605,7 +3608,7 @@ mod delegation_tests {
         configure(&sock_dir.path().join("nobody.sock"), true, true);
         let project = tempfile::TempDir::new().unwrap();
         let out = delegate_to_daemon(&HookCall::PreCompact, project.path(), EVENT).await;
-        assert!(matches!(out, Delegated::RunHere));
+        assert!(matches!(out, Delegated::RunHere { .. }));
     }
 
     #[tokio::test]
@@ -3626,7 +3629,7 @@ mod delegation_tests {
 
         let out = delegate_to_daemon(&HookCall::PreCompact, project.path(), EVENT).await;
 
-        assert!(matches!(out, Delegated::RunHere));
+        assert!(matches!(out, Delegated::RunHere { .. }));
         assert!(
             !sent_hook(&ops(&log)),
             "a hook was sent to an older protocol: {:?}",
@@ -3650,7 +3653,7 @@ mod delegation_tests {
 
         let out = delegate_to_daemon(&HookCall::PreCompact, project.path(), EVENT).await;
 
-        assert!(matches!(out, Delegated::RunHere));
+        assert!(matches!(out, Delegated::RunHere { .. }));
         assert!(
             ops(&log).is_empty(),
             "the daemon was contacted: {:?}",

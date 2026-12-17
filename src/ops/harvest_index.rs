@@ -125,6 +125,51 @@ impl IndexReport {
     }
 }
 
+/// The embedding model id an engine embeds conversations with (the raw text
+/// goes to the provider, so the provider's id alone identifies the vectors).
+fn engine_model(engine: &RetrievalEngine) -> Option<String> {
+    engine.embedding_provider().map(|p| p.model_id())
+}
+
+/// The error for a table whose rows another embedding model wrote.
+fn model_mismatch(stored: &str, live: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "the conversations table was embedded with `{stored}` but this project now embeds with \
+         `{live}`; a search would compare vectors from two different models. Run `engramdb \
+         reindex --archive-only` to rebuild the rows with the new model from the stored \
+         transcript copies."
+    )
+}
+
+/// Refuse a search when the table's recorded embedding model is not the
+/// engine's. Two models of the same width pass the width check on open, and
+/// their vectors are not comparable. A table with no recorded model (written
+/// before the model was recorded) is trusted, as before.
+pub async fn check_index_model(index: &ConversationIndex, engine: &RetrievalEngine) -> Result<()> {
+    let Some(live) = engine_model(engine) else {
+        return Ok(());
+    };
+    match index.stored_model().await? {
+        Some(stored) if stored != live => Err(model_mismatch(&stored, &live)),
+        _ => Ok(()),
+    }
+}
+
+/// [`check_index_model`] before a write that adds vectors, recording the
+/// engine's model on a table that has none yet. Declared: a table written
+/// before the model was recorded is assumed to hold the current model's
+/// vectors when it is first claimed (nothing recorded which one wrote them).
+async fn claim_index_model(index: &ConversationIndex, engine: &RetrievalEngine) -> Result<()> {
+    let Some(live) = engine_model(engine) else {
+        return Ok(());
+    };
+    match index.stored_model().await? {
+        Some(stored) if stored == live => Ok(()),
+        Some(stored) => Err(model_mismatch(&stored, &live)),
+        None => index.record_model(&live).await,
+    }
+}
+
 /// Open the conversation table for a scope's **root** project.
 pub async fn open_index(scope: &SessionScope, dimensions: usize) -> Result<ConversationIndex> {
     ConversationIndex::open(&scope.root_project_id, dimensions)
@@ -434,6 +479,7 @@ async fn write_row(
     fold: Option<&summary_sync::Replicated>,
 ) -> Result<IndexAction> {
     let session_id = row.session_id.clone();
+    claim_index_model(index, engine).await?;
     row.digest_vec = vector;
     if let FoldVerdict::Forgotten = reconcile_with_fold(engine, &mut row, fold).await {
         index.delete(&session_id).await?;
@@ -748,8 +794,19 @@ pub async fn forget_session(scope: &SessionScope, session_id: &str) -> Result<bo
     index.delete(session_id).await
 }
 
+/// What [`open_index_for_rebuild`] opened.
+pub struct RebuildIndex {
+    pub index: ConversationIndex,
+    /// Whether the old table was dropped (another width or another model).
+    pub recreated: bool,
+    /// The curated summaries carried across a recreate, to re-attach.
+    pub carried: Vec<(String, String)>,
+}
+
 /// Open the conversation index for a full rebuild, recreating the table when
-/// its stored vector width no longer matches the configured one.
+/// its stored vector width no longer matches the configured one, or when its
+/// recorded embedding model is not `model` (the live provider's id; `None`
+/// skips that test).
 ///
 /// Returns the curated summaries carried across such a recreate, for the
 /// caller to re-attach once the rows are back — they are the one thing a
@@ -765,16 +822,34 @@ pub async fn forget_session(scope: &SessionScope, session_id: &str) -> Result<bo
 pub async fn open_index_for_rebuild(
     scope: &SessionScope,
     dimensions: usize,
-) -> Result<(ConversationIndex, Vec<(String, String)>)> {
-    let carried = match ConversationIndex::open_existing(&scope.root_project_id).await? {
-        Some(existing) if existing.dimensions() != dimensions => {
-            let carried = existing.curated_summaries().await?;
-            existing.drop_table().await?;
-            carried
+    model: Option<&str>,
+) -> Result<RebuildIndex> {
+    let recreated = match ConversationIndex::open_existing(&scope.root_project_id).await? {
+        Some(existing) => {
+            let other_model = match model {
+                Some(live) => existing
+                    .stored_model()
+                    .await?
+                    .is_some_and(|stored| stored != live),
+                None => false,
+            };
+            if existing.dimensions() != dimensions || other_model {
+                // Every summary vector goes with the table (another width or
+                // another model's); the texts are carried and re-embedded.
+                let carried = existing.curated_summaries().await?;
+                existing.drop_table().await?;
+                Some(carried)
+            } else {
+                None
+            }
         }
-        _ => Vec::new(),
+        None => None,
     };
-    Ok((open_index(scope, dimensions).await?, carried))
+    Ok(RebuildIndex {
+        index: open_index(scope, dimensions).await?,
+        recreated: recreated.is_some(),
+        carried: recreated.unwrap_or_default(),
+    })
 }
 
 /// Every session in scope that has bytes behind it — a live transcript or a
@@ -909,6 +984,7 @@ Run `engramdb harvest index {session_id}` first."
             );
         }
         let clean = harvest::defang_prose(summary);
+        claim_index_model(index, engine).await?;
         let vector = engine.embed_text_result(&clean).await.map_err(|e| {
             embedding_failure(
                 engine,
@@ -1043,6 +1119,9 @@ async fn apply_summary_to(
     let Some(mut row) = index.fetch(session_id).await? else {
         return Ok(());
     };
+    if fields.1.is_some() {
+        claim_index_model(index, engine).await?;
+    }
     (row.summary, row.summary_vec, row.summary_updated_at) = fields;
     index.upsert(&row).await?;
     Ok(())
@@ -1135,6 +1214,7 @@ pub async fn search(
     limit: usize,
     since: Option<DateTime<Utc>>,
 ) -> Result<Vec<ConversationHit>> {
+    check_index_model(index, engine).await?;
     let vector = engine
         .embed_text_result(query)
         .await
@@ -1234,6 +1314,14 @@ pub async fn search_other_projects(
                     })
                 }
             };
+            // Another project's rows embedded by another model of the same
+            // width are not comparable with this query: skip and name it.
+            if let Err(e) = check_index_model(&index, engine).await {
+                return Err(SkippedProject {
+                    project_id: root,
+                    reason: format!("{e:#}"),
+                });
+            }
             match index.search(vector, limit, since).await {
                 Ok(hits) => Ok(hits),
                 Err(e) => Err(SkippedProject {
@@ -2760,7 +2848,8 @@ mod tests {
         );
         assert!(err.contains("reindex --archive-only"), "{err}");
 
-        let (index, carried) = open_index_for_rebuild(&scope, DIM).await.unwrap();
+        let RebuildIndex { index, carried, .. } =
+            open_index_for_rebuild(&scope, DIM, None).await.unwrap();
         assert_eq!(index.dimensions(), DIM);
         assert_eq!(
             carried,
@@ -2789,6 +2878,110 @@ mod tests {
         );
     }
 
+    /// [`KeywordEmbedder`] under another model id: the same width, so only
+    /// the recorded model can tell the two apart.
+    struct OtherModelEmbedder;
+
+    #[async_trait::async_trait]
+    impl EmbeddingProvider for OtherModelEmbedder {
+        async fn embed(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+            KeywordEmbedder.embed(text).await
+        }
+        async fn embed_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+            KeywordEmbedder.embed_batch(texts).await
+        }
+        fn dimensions(&self) -> usize {
+            DIM
+        }
+        fn model_id(&self) -> String {
+            "other-keyword-stub".into()
+        }
+        fn max_tokens(&self) -> usize {
+            512
+        }
+    }
+
+    /// OR-7: rows embedded by one model and a query embedded by another of
+    /// the same width must not be compared. The table records the model;
+    /// search refuses another model's table and names the fix, the
+    /// machine-wide search skips it, and the rebuild path recreates it.
+    #[tokio::test]
+    async fn a_same_width_model_change_is_detected_and_rebuilt() {
+        let tmp = TempDir::new().unwrap();
+        let registry = InMemoryRegistry::new();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        MemoryStore::init(&proj, &registry).await.unwrap();
+        let mut scope = scope_at(tmp.path());
+        scope.root_project_id = crate::storage::project_id::compute_project_id(&proj);
+        let engine = engine_with_embeddings(tmp.path()).await;
+        let index = ConversationIndex::open(&scope.root_project_id, DIM)
+            .await
+            .unwrap();
+        let path = write_transcript(tmp.path(), "s1", "daemon question", "answer");
+        index_one(&scope, &index, &engine, "s1", &path, false)
+            .await
+            .unwrap();
+        set_summary(&index, &engine, "s1", "the daemon socket")
+            .await
+            .unwrap();
+        assert_eq!(
+            index.stored_model().await.unwrap().as_deref(),
+            Some("keyword-stub")
+        );
+        assert!(search(&index, &engine, "daemon", 5, None).await.is_ok());
+
+        let other_dir = TempDir::new().unwrap();
+        let other = MemoryStore::init(other_dir.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        let engine_b = RetrievalEngine::new(other, EngramConfig::default())
+            .with_embedding_provider(Arc::new(OtherModelEmbedder));
+        let err = format!(
+            "{:#}",
+            search(&index, &engine_b, "daemon", 5, None)
+                .await
+                .expect_err("another model's rows must not be searched")
+        );
+        assert!(err.contains("reindex --archive-only"), "{err}");
+        assert!(err.contains("keyword-stub"), "{err}");
+        // A write under the other model is refused too: it would mix models.
+        let path2 = write_transcript(tmp.path(), "s2", "protoc question", "answer");
+        assert!(index_one(&scope, &index, &engine_b, "s2", &path2, false)
+            .await
+            .is_err());
+
+        // The machine-wide search skips the project and names it.
+        let data = registry.load().await.unwrap();
+        let (hits, skipped) =
+            search_other_projects(&data, "someone-else", &engine_b, DIM, "daemon", 5, None)
+                .await
+                .unwrap();
+        assert!(hits.is_empty(), "{hits:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert_eq!(skipped[0].project_id, scope.root_project_id);
+        drop(index);
+
+        let RebuildIndex {
+            index,
+            recreated,
+            carried,
+        } = open_index_for_rebuild(&scope, DIM, Some("other-keyword-stub"))
+            .await
+            .unwrap();
+        assert!(recreated);
+        assert_eq!(carried, vec![("s1".into(), "the daemon socket".into())]);
+        assert_eq!(index.count().await.unwrap(), 0);
+        index_one(&scope, &index, &engine_b, "s2", &path2, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            index.stored_model().await.unwrap().as_deref(),
+            Some("other-keyword-stub")
+        );
+        assert!(search(&index, &engine_b, "protoc", 5, None).await.is_ok());
+    }
+
     #[tokio::test]
     async fn the_rebuild_path_is_a_plain_open_when_the_width_still_matches() {
         // The control: a matching width must not cost the rows.
@@ -2805,7 +2998,11 @@ mod tests {
             .unwrap();
         drop(index);
 
-        let (reopened, carried) = open_index_for_rebuild(&scope, DIM).await.unwrap();
+        let RebuildIndex {
+            index: reopened,
+            carried,
+            ..
+        } = open_index_for_rebuild(&scope, DIM, None).await.unwrap();
         assert!(carried.is_empty());
         assert_eq!(
             reopened.count().await.unwrap(),

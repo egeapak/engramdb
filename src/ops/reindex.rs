@@ -450,17 +450,18 @@ pub async fn reindex(
                 errors.push(format!("{}: memory file not found", id));
             }
 
+            // An unparseable file's vectors are kept only when they are in
+            // the live model's space: the stored fingerprint equals the live
+            // one and the width did not change (plain `--force`, `doctor
+            // --fix`, an incremental run under the same model). After a model
+            // or composition change a kept vector would answer new-model
+            // queries with noise, which is worse than none.
+            let same_model = !dimension_change
+                && stored_dims.is_some()
+                && engine.embedding_fingerprint().is_some()
+                && store.embedding_fingerprint().await.ok().flatten()
+                    == engine.embedding_fingerprint();
             if full_rebuild && foreign_checkout.is_none() {
-                // Kept only when the vectors are in the live model's space:
-                // the stored fingerprint equals the live one and the width did
-                // not change (plain `--force`, `doctor --fix`). After a model
-                // or composition change a kept vector would answer new-model
-                // queries with noise, which is worse than none.
-                let same_model = !dimension_change
-                    && stored_dims.is_some()
-                    && engine.embedding_fingerprint().is_some()
-                    && store.embedding_fingerprint().await.ok().flatten()
-                        == engine.embedding_fingerprint();
                 if same_model && !broken.is_empty() {
                     store.clear_chunks_keeping(&broken).await?;
                 } else {
@@ -479,6 +480,30 @@ pub async fn reindex(
                              the file is fixed and reindexed"
                         )
                     });
+                }
+            } else if !same_model
+                && stored_dims.is_some()
+                && !broken.is_empty()
+                && foreign_checkout.is_none()
+            {
+                // Not a full rebuild, but the model changed at the same width
+                // (`all-minilm-l12` -> `all-minilm-l6`): every parseable
+                // memory is re-embedded below (the digest is salted with the
+                // model id) and the new fingerprint is stamped, so a broken
+                // file's old-model vectors would otherwise stay under it.
+                // Drop them, as the forced path does.
+                for id in &broken {
+                    match store.delete_chunks(id).await {
+                        Ok(()) => warnings.push(format!(
+                            "{id}: file does not parse; its vectors were dropped (the embedding \
+                             model changed or was never recorded) and it has none until the file \
+                             is fixed and reindexed"
+                        )),
+                        Err(e) => errors.push(format!(
+                            "{id}: file does not parse, and its old-model vectors could not be \
+                             dropped: {e}"
+                        )),
+                    }
                 }
             } else if embeddings_only {
                 // (A metadata rebuild already warned about these files, and
@@ -992,6 +1017,73 @@ mod tests {
         assert_eq!(
             store.embedding_fingerprint().await.unwrap(),
             engine_b.embedding_fingerprint()
+        );
+    }
+
+    /// OR-6: the default (not forced) `reindex --embeddings-only` after a
+    /// same-width model change must drop an unparseable file's old-model
+    /// vectors too: it re-embeds every parseable memory and stamps the new
+    /// fingerprint, so a kept vector would sit under the wrong model.
+    #[tokio::test]
+    async fn embeddings_only_after_a_model_change_drops_unparseable_vectors() {
+        let tmp = TempDir::new().unwrap();
+        let (store, _ids) = seeded_store(&tmp, 2).await;
+        let broken = add_conflicted(&store).await;
+        let engine = engine_with(store.clone(), CountingProvider::new());
+        reindex(&store, Some(&engine), ReindexOptions::default())
+            .await
+            .unwrap();
+        assert!(store.has_chunks_for(&broken).await.unwrap());
+        conflict(&tmp, &broken);
+
+        let engine_b = engine_with(
+            store.clone(),
+            CountingProvider::new().with_model("onnx/other"),
+        );
+        let r = reindex(
+            &store,
+            Some(&engine_b),
+            ReindexOptions {
+                embeddings_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(
+            !store.has_chunks_for(&broken).await.unwrap(),
+            "old-model vectors must not be kept under the new fingerprint"
+        );
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains(&broken) && w.contains("dropped")),
+            "{:?}",
+            r.warnings
+        );
+        assert_eq!(
+            store.embedding_fingerprint().await.unwrap(),
+            engine_b.embedding_fingerprint()
+        );
+
+        // Same model again: an incremental run leaves nothing to drop and
+        // keeps every vector it has.
+        let r = reindex(
+            &store,
+            Some(&engine_b),
+            ReindexOptions {
+                embeddings_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(
+            !r.warnings.iter().any(|w| w.contains("dropped")),
+            "{:?}",
+            r.warnings
         );
     }
 

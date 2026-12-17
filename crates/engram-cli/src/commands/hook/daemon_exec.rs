@@ -332,8 +332,11 @@ pub enum Delegated {
     /// The daemon ran it and its output is printed. Nothing else to do: the
     /// daemon records the call in hook stats.
     Done,
-    /// The daemon did not run it. Run it in this process.
-    RunHere,
+    /// The daemon did not run it. Run it in this process. `daemon_models`:
+    /// whether that run may still ask the daemon for its embedding model
+    /// ([`engramdb::daemon::HookDelegation::daemon_may_serve_models`]); when
+    /// false it loads the model in this process or uses the keyword tables.
+    RunHere { daemon_models: bool },
 }
 
 /// Offer a hook to an already-running daemon, before this process does any
@@ -349,13 +352,17 @@ pub enum Delegated {
 pub async fn delegate_to_daemon(call: &HookCall, dir: &Path, input: &str) -> Delegated {
     // A hook that is never sent (Stop): an older daemon could not parse it.
     if !call.delegable() {
-        return Delegated::RunHere;
+        return Delegated::RunHere {
+            daemon_models: false,
+        };
     }
     let global = engramdb::storage::config::load_global_config_or_default().await;
     // A hook is a CLI invocation: `use_for_cli = false` ("the CLI never
     // contacts a daemon") keeps it in-process, like every other command.
     if !global.daemon.enabled || !global.daemon.use_for_cli {
-        return Delegated::RunHere;
+        return Delegated::RunHere {
+            daemon_models: false,
+        };
     }
     let socket = engramdb::daemon::resolve_socket(None, &global.daemon);
     // The daemon's working directory is unrelated to ours.
@@ -381,7 +388,9 @@ pub async fn delegate_to_daemon(call: &HookCall, dir: &Path, input: &str) -> Del
                     call.name()
                 );
             }
-            Delegated::RunHere
+            Delegated::RunHere {
+                daemon_models: delegation.daemon_may_serve_models(),
+            }
         }
         engramdb::daemon::HookDelegation::Lost(why) => {
             tracing::warn!(

@@ -156,7 +156,14 @@ Two rules govern the block:
 - **Lenient per field, strict per block.** Every `links` field but `to` and
   `kind` has a default, and an unknown `kind` / `origin` / `status` parses into
   an `Other(String)` variant that round-trips verbatim (`engram_types::link`),
-  so a file written by a newer binary survives an `update` here. But a block
+  so a newer binary's link kinds, origins and statuses survive an `update`
+  here (as do a newer memory type and unknown `HandoffMeta` keys). Unknown
+  *keys* do not: a hidden-block or frontmatter field this binary does not
+  know is parsed away and is not written back, so an `update`, `challenge`,
+  `verify`, `link` or `harvest mark` by an older binary erases a field a
+  newer one added (declared for downgrades in
+  `docs/release-notes-epistemic.md`; keeping them would need a catch-all on
+  `Memory` itself, which every writer and the op log carry). But a block
   that is unclosed, unparseable, or contains a merge-conflict marker is an
   **error**, not a default: a conflicted block used to parse silently as
   "no hidden fields", and the next rewrite erased visibility, supersession,

@@ -61,8 +61,12 @@ pub async fn run_stdio(
     // consumes `service` on completion, so by the time it returns the rmcp
     // service has already dropped its clone; `finish_session` handles the
     // rest.
-    service.waiting().await?;
+    // A `JoinError` (the rmcp service task panicked or was cancelled) still
+    // runs the shutdown sequence: the ingest drain and the stats flush must
+    // not depend on how the session ended. The error is returned after.
+    let waited = service.waiting().await;
     finish_session(startup, &compaction, stats, flush_handle).await;
+    waited?;
     Ok(())
 }
 
@@ -121,7 +125,9 @@ pub(crate) async fn finish_session(
     );
     if left > 0 {
         tracing::warn!(
-            "EngramDB: {left} memory embedding(s) still running {SHUTDOWN_DRAIN_WAIT:?} after the              session ended; those memories have no vectors yet — run              `engramdb reindex --embeddings-only`"
+            "EngramDB: {left} memory embedding(s) still running {SHUTDOWN_DRAIN_WAIT:?} after the \
+             session ended; those memories have no vectors yet — run \
+             `engramdb reindex --embeddings-only`"
         );
     }
 

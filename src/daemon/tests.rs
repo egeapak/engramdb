@@ -1854,6 +1854,7 @@ async fn delegate_hook_without_a_daemon_is_not_sent() {
     )
     .await;
     assert!(matches!(out, super::HookDelegation::NotSent(_)), "{out:?}");
+    assert!(!out.daemon_may_serve_models(), "nothing is listening");
 }
 
 /// A v5 daemon cannot parse the Hook op; the client must not send it one.
@@ -1939,6 +1940,8 @@ async fn delegate_hook_refused_is_not_sent() {
     tokio::spawn(run_daemon(socket.clone(), Duration::from_secs(3600)));
     wait_connectable(&socket).await;
     let out = super::delegate_hook(&socket, &super::HookCall::PreCompact, tmp.path(), "{}").await;
+    // A daemon with no hook runner may still serve the embedding model.
+    assert!(out.daemon_may_serve_models(), "{out:?}");
     match out {
         super::HookDelegation::NotSent(why) => assert!(why.contains("does not run hooks"), "{why}"),
         other => panic!("expected NotSent, got {other:?}"),
@@ -2113,7 +2116,13 @@ async fn daemon_refuses_a_hook_from_a_different_environment() {
     };
     match wait_request(&socket, req).await {
         DaemonResponse::Error { message } => {
-            assert!(message.contains("ENGRAMDB_DATA_DIR"), "{message}")
+            assert!(message.contains("ENGRAMDB_DATA_DIR"), "{message}");
+            // DM-2: the in-process run of a hook refused for its environment
+            // must not ask this daemon for a model either.
+            assert!(
+                !super::HookDelegation::NotSent(message).daemon_may_serve_models(),
+                "an env-mismatch refusal must keep models off the daemon"
+            );
         }
         other => panic!("expected a refusal, got {other:?}"),
     }

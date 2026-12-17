@@ -8,7 +8,7 @@ Once wired up, EngramDB exposes its MCP tool surface and runs these hooks automa
 - **PostToolUse (Write|Edit|MultiEdit)** warns when an edit touches a path a memory is watching.
 - **PostToolUse / PostToolUseFailure (Bash)** notices a command that failed and later succeeded in the same session, and asks once to save the cause if it is not documented.
 - **SessionEnd** does task housekeeping and keeps a compressed copy of the session transcript (no context output).
-- **PreCompact** asks the compaction summary to keep durable discoveries and handoff notes.
+- **PreCompact** asks the compaction summary to keep durable discoveries and handoff notes (only in a project with an EngramDB store).
 - **Stop** asks the agent once per session to save a handoff, after enough work.
 
 Two ways to wire this up: the plugin (recommended) or `engramdb setup`.
@@ -62,7 +62,7 @@ engramdb setup --global --dry-run
 engramdb setup --global --no-plugin
 ```
 
-`setup --global` without `--no-plugin` first tries to install the plugin by running `claude plugin add engramdb`. That command is not the documented plugin install (Option A uses `/plugin install engram@engramdb` inside a session), so expect it to fail. When the `claude` command is missing or the install fails, `setup` prints why and writes the hooks to `~/.claude/settings.json` and the MCP entry to `~/.claude.json` itself. `--no-plugin` skips the attempt. Project scope never tries the plugin.
+`setup --global` without `--no-plugin` first tries to install the plugin by running `claude plugin marketplace add egeapak/engramdb` and then `claude plugin install engram@engramdb` (the command-line form of Option A). The install counts only when it exits successfully and Claude Code's `~/.claude/plugins/installed_plugins.json` then lists the plugin. When the `claude` command is missing or the install fails, `setup` prints why and writes the hooks to `~/.claude/settings.json` and the MCP entry to `~/.claude.json` itself. `--no-plugin` skips the attempt. Project scope never tries the plugin.
 
 Both scopes also:
 - create or update `ENGRAM.md` (the directive file the agent reads) in the `.claude/` directory of the table above,
