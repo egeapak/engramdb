@@ -27,3 +27,8 @@ sha2.workspace = true
 tempfile.workspace = true
 tokenizers.workspace = true
 toml.workspace = true
+
+# Windows-only: clear tempfile's FILE_ATTRIBUTE_TEMPORARY before the rename in
+# `replace_file.rs` (already in the tree through tempfile).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

@@ -5,19 +5,25 @@
 //! is exactly [`NamedTempFile::persist`].
 //!
 //! On Windows `persist` is `MoveFileExW(.., MOVEFILE_REPLACE_EXISTING)`, and
-//! that refuses (`ERROR_ACCESS_DENIED`, sometimes `ERROR_SHARING_VIOLATION`)
-//! while any other handle to the target is open, even one opened with
-//! `FILE_SHARE_DELETE` (as every `std::fs` open is). Our own lock-free
-//! readers hold such handles: the registry is read without its lock on every
-//! command and hook (`FileRegistry::update_inner`'s no-change fast path,
-//! `FileRegistry::load`), so a registration that ran while another process
-//! or task was reading `registry.json` failed, and the `update` that carried
-//! it was lost. Antivirus and search indexers open new files the same way.
-//! Those handles are held for the length of one read, so the rename is
-//! retried with a short backoff for up to [`RETRY_FOR`]. The same race has
+//! that refuses (`ERROR_ACCESS_DENIED`) while any other handle to the target
+//! is open, even one opened with `FILE_SHARE_DELETE` (as every `std::fs` open
+//! is). Our own lock-free readers hold such handles: the registry is read
+//! without its lock on every command and hook (`FileRegistry::update_inner`'s
+//! no-change fast path, `FileRegistry::load`), so a registration that ran
+//! while another process or task was reading `registry.json` failed, and the
+//! `update` that carried it was lost. So on Windows the rename goes through
+//! [`std::fs::rename`] instead, which, when `MoveFileExW` is refused, renames
+//! with `FileRenameInfoEx` and `FILE_RENAME_FLAG_POSIX_SEMANTICS`: that
+//! replaces a target other handles hold open, as long as they share delete.
+//! A holder that does not (antivirus, a search indexer, a filesystem without
+//! POSIX rename) still refuses it, and only for a moment, so a refused rename
+//! is retried with a short backoff for up to [`RETRY_FOR`]. The same race has
 //! been seen reported as `ERROR_FILE_NOT_FOUND` while the temp file still
 //! exists; that is retried too. Any other error, or one that outlasts the
-//! budget, is returned unchanged.
+//! budget, is returned with the temp file (which is removed when dropped).
+//!
+//! `tools/engram-train/src/replace_file.rs` is a copy of this module (that
+//! binary does not depend on this crate); change both together.
 
 use std::fs::File;
 use std::path::Path;
@@ -41,11 +47,44 @@ const MAX_DELAY: Duration = Duration::from_millis(50);
 pub fn persist_replacing(tmp: NamedTempFile, dest: &Path) -> Result<File, PersistError> {
     #[cfg(windows)]
     {
-        persist_retrying(tmp, dest, RETRY_FOR, |t, d| t.persist(d))
+        persist_retrying(tmp, dest, RETRY_FOR, rename_over)
     }
     #[cfg(not(windows))]
     {
         tmp.persist(dest)
+    }
+}
+
+/// One attempt on Windows: clear the temp file's `FILE_ATTRIBUTE_TEMPORARY`
+/// (tempfile sets it, and [`NamedTempFile::persist`] clears it the same way;
+/// a file left with it is one backup tools may skip), then
+/// [`std::fs::rename`] it over `dest`. On failure the temp file comes back
+/// whole, so the caller can retry or drop (remove) it.
+#[cfg(windows)]
+fn rename_over(tmp: NamedTempFile, dest: &Path) -> Result<File, PersistError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_NORMAL};
+
+    let (file, mut path) = tmp.into_parts();
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call.
+    // Best effort: a failure only leaves a caching hint on the file.
+    unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_NORMAL) };
+    match std::fs::rename(&path, dest) {
+        Ok(()) => {
+            // The name is gone; `TempPath::keep` would fail on it, and a drop
+            // must not delete whatever reuses the name later.
+            path.disable_cleanup(true);
+            Ok(file)
+        }
+        Err(error) => Err(PersistError {
+            error,
+            file: NamedTempFile::from_parts(file, path),
+        }),
     }
 }
 
@@ -134,6 +173,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+    }
+
+    /// The case the module exists for: another handle (sharing delete, as
+    /// every `std::fs` open does) holds the target while it is replaced.
+    #[cfg(windows)]
+    #[test]
+    fn replaces_a_file_another_handle_holds_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("registry.json");
+        std::fs::write(&dest, "old").unwrap();
+        let reader = File::open(&dest).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(reader);
+        });
+        persist_replacing(temp_in(dir.path(), "new"), &dest).unwrap();
+        holder.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(left.len(), 1, "no temp file may be left behind");
     }
 
     #[test]
