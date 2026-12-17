@@ -57,6 +57,17 @@ This page gives the upgrade steps, the breaking changes and the highlights.
      no longer change a committed file. An older EngramDB still reads the new
      manifest; it rebuilds its index once (seconds) and writes its fields back,
      which 0.10 ignores.
+     **Restart your Claude Code sessions after upgrading.** A 0.9 MCP
+     server that is still running (one per open session) writes `schema_version =
+     "0.1.0"` and its counts back into `manifest.toml` on every memory write
+     until it exits, and the next 0.9 command that opens the store rebuilds
+     its index once more. 0.10 ignores those fields and does not remove them
+     again, so after the restart discard that change
+     (`git checkout .engramdb/manifest.toml`) rather than committing it.
+     If the store has no recorded embedding model after the upgrade (a
+     teammate committed the new manifest before you upgraded), run
+     `engramdb reindex --embeddings-only` once; see the troubleshooting
+     guide.
    - A running 0.9.0 daemon is asked to shut down and is replaced.
    - The first query downloads the reranker model (see below).
 

@@ -336,6 +336,8 @@ async fn facts(root: PathBuf, index: IndexDir) -> StoreFacts {
                 let state = engramdb::storage::index_state::read(&state_path, &root).await;
                 f.memory_count = state.as_ref().map(|s| s.stats.memory_count);
                 f.schema = Some(MemoryStore::schema_state_at(&root, &state_path).await);
+            } else {
+                f.schema = Some(SchemaState::unknown());
             }
         }
         f

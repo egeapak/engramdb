@@ -45,11 +45,10 @@ impl MemoryStore {
     ///
     /// The stamps are read from this machine's index state
     /// ([`crate::index_state`]), seeded on the first writable open with this
-    /// binary from the committed manifest's old fields (`table_existed`:
-    /// whether the memories table existed before this open; see
-    /// [`crate::index_state::seed`]). A pulled `manifest.toml` no longer
-    /// decides anything (ST-2).
-    pub(super) async fn migrate_schema_if_needed(&self, table_existed: bool) -> Result<()> {
+    /// binary from the committed manifest's old fields when the memories
+    /// table already holds rows (see [`crate::index_state::seed`]). A pulled
+    /// `manifest.toml` no longer decides anything (ST-2).
+    pub(super) async fn migrate_schema_if_needed(&self) -> Result<()> {
         // A directory with no `manifest.toml` is not a store `init` finished:
         // the open fails, as it did when the stamps were read from that file
         // (an unparseable one, a merge conflict, no longer blocks the store).
@@ -60,9 +59,13 @@ impl MemoryStore {
             }
         }
         let path = self.index_state_path()?;
+        // A count that fails counts as rows: the committed fields are then
+        // used only when they exist, as before this file existed.
         let (state, _) =
-            crate::index_state::seed(&path, &self.project_dir, &self.project_id, table_existed)
-                .await?;
+            crate::index_state::seed(&path, &self.project_dir, &self.project_id, || async {
+                self.lance_index.count().await.map_or(true, |n| n > 0)
+            })
+            .await?;
         // Migrate only when the store is genuinely behind: a version at or ahead
         // of current (a newer binary's store) is left untouched.
         // Second, independent axis: the `keyword_stems` column can be present

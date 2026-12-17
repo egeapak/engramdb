@@ -765,6 +765,73 @@ async fn embed_leaves_legacy_store_unstamped() {
     );
 }
 
+/// ST-2 review: one upgrade order loses the recorded fingerprint. A store
+/// with vectors and a stamped fingerprint, a stripped manifest pulled from
+/// a teammate, then the upgrade (no index state yet): nothing describes the
+/// vectors any more. The first embed after that must not stamp the current
+/// model over them; the store stays untracked, the open warning names
+/// `reindex --embeddings-only`, and that reindex is what stamps it.
+#[tokio::test]
+async fn an_upgrade_that_lost_the_fingerprint_is_not_stamped_by_an_embed() {
+    use crate::storage::manifest::EmbeddingFingerprint;
+    use crate::types::EngramConfig;
+    use tempfile::TempDir;
+
+    let temp_dir = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let old = stub_memory("embedded before the upgrade", 0.5);
+    let state_path = {
+        let store = MemoryStore::init(temp_dir.path(), &reg).await.unwrap();
+        store.create(&old).await.unwrap();
+        store
+            .upsert_chunks(&old.id, vec![vec![0.7f32; 384]])
+            .await
+            .unwrap();
+        store
+            .set_embedding_fingerprint(EmbeddingFingerprint {
+                model: "model-before-the-upgrade".into(),
+                dimensions: 384,
+                composition: None,
+            })
+            .await
+            .unwrap();
+        store.index_state_path().unwrap()
+    };
+    // The upgrade: no state file on this machine, and the committed
+    // manifest (written by a teammate's newer binary) carries no stamps.
+    tokio::fs::remove_file(&state_path).await.unwrap();
+
+    let store = MemoryStore::open(temp_dir.path()).await.unwrap();
+    assert!(store.has_any_chunks().await.unwrap(), "vectors kept");
+    assert_eq!(store.embedding_fingerprint().await.unwrap(), None);
+
+    let new = stub_memory("written after the upgrade", 0.5);
+    store.create(&new).await.unwrap();
+    let engine = RetrievalEngine::new(store.clone(), EngramConfig::default())
+        .with_embedding_provider(Arc::new(MarkerEmbeddingProvider));
+    engine.embed_memory(&new).await.unwrap();
+    assert_eq!(
+        store.embedding_fingerprint().await.unwrap(),
+        None,
+        "vectors of unknown vintage must keep the store untracked"
+    );
+
+    let current = EmbeddingFingerprint {
+        model: "current-model".into(),
+        dimensions: 384,
+        composition: None,
+    };
+    let report = crate::ops::embedding_model_report(&store, Some(current)).await;
+    assert!(
+        report
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("reindex --embeddings-only")),
+        "{:?}",
+        report.warning
+    );
+}
+
 // Note: These tests would require a real MemoryStore instance,
 // which would need a temp directory setup. For now, we provide
 // unit tests for the helper types.

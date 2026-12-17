@@ -1078,6 +1078,33 @@ async fn stores_are_cached_and_a_stale_schema_is_reported_not_fixed() {
     assert_eq!(m.schema_version, "0.1.0", "the dashboard never migrates");
 }
 
+/// ST-2 review: a store with a table but no index state (a stripped
+/// committed manifest, nothing seeded on this machine yet) reads as an
+/// unknown schema, not as behind: no 409 `schema_behind`, nothing created.
+#[tokio::test]
+async fn a_store_without_index_state_reads_as_unknown_not_behind() {
+    let fx = fixture().await;
+    let state_path = engramdb::storage::paths::index_state_path(&fx.id).unwrap();
+    std::fs::remove_file(&state_path).unwrap();
+
+    let app = app(Some(fx.current.clone()));
+    let (s, v) = get_json(&app, "/api/projects").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let me = find(&v, &fx.id);
+    assert_eq!(me["schema"]["needs_migration"], false, "{me}");
+    assert!(me["schema"]["stored"].is_null(), "{me}");
+
+    let base = format!("/api/projects/{}", fx.id);
+    for path in ["stats", "memories"] {
+        let (s, v) = get_json(&app, &format!("{base}/{path}")).await;
+        assert_eq!(s, StatusCode::OK, "{path}: {v}");
+        if path == "stats" {
+            assert_eq!(v["schema"]["needs_migration"], false, "{v}");
+        }
+    }
+    assert!(!state_path.exists(), "the dashboard creates no index state");
+}
+
 #[tokio::test]
 async fn the_cache_evicts_at_capacity_and_never_caches_a_failure() {
     use crate::projects::{Location, StoreKind};
