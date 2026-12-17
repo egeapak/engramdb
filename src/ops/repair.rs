@@ -467,12 +467,21 @@ async fn copy_personal(old_ids: &[String], new_id: &str) -> Result<(usize, usize
         for (file_name, path) in memory_files(&from).await {
             match plan_file(&path, &to).await {
                 Some(FileAction::Copy { replaces }) => {
-                    // Remove the older copy first, or the same memory ends up
-                    // in two files and which one wins is `read_dir` order.
+                    // Atomic (temp, fsync, rename), like every other memory
+                    // file write: a crash or a full disk mid-copy must not
+                    // leave a truncated `.md` in the live directory. The
+                    // older copy goes only after the new one is in place, or
+                    // a failed copy loses it; until then the same memory sits
+                    // in two files, which the next run resolves the same way.
+                    // The caller holds the live id's write lock.
+                    let target = to.join(&file_name);
+                    let content = async_fs::read_to_string(&path).await?;
+                    crate::storage::store::atomic_write(&target, &content).await?;
                     if let Some(old) = replaces {
-                        async_fs::remove_file(&old).await?;
+                        if old != target {
+                            async_fs::remove_file(&old).await?;
+                        }
                     }
-                    async_fs::copy(&path, to.join(&file_name)).await?;
                     copied += 1;
                 }
                 Some(FileAction::Superseded) => superseded += 1,
