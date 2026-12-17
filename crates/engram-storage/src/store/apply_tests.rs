@@ -942,8 +942,8 @@ async fn a_checkout_takes_a_project_over_from_its_hosted_copy() {
         .is_none());
 }
 
-/// Who syncs a project id: no entry means this checkout, with nothing
-/// written; a registered path on a drive that is not mounted keeps it; one
+/// Who syncs a project id: with no entry nobody does (fail closed), and
+/// nothing is written; a registered path on a drive that is not mounted keeps it; one
 /// that is gone is taken over.
 #[tokio::test]
 async fn the_sync_owner_claim() {
@@ -954,7 +954,7 @@ async fn the_sync_owner_claim() {
     let empty = InMemoryRegistry::new();
     assert_eq!(
         claim_sync_owner(&empty, "p1", &here).await.unwrap(),
-        SyncOwner::Owner
+        SyncOwner::Unregistered
     );
     assert!(empty.load().await.unwrap().projects.is_empty());
 
@@ -988,6 +988,108 @@ async fn the_sync_owner_claim() {
     assert_eq!(
         Path::new(&reg.load().await.unwrap().projects[0].project_path),
         here.canonicalize().unwrap()
+    );
+}
+
+/// Two clones of one remote that are not in the registry: neither attaches
+/// the op log (which one syncs is unknown until one is registered), and
+/// neither open registers it. The project's hosted copy needs no entry.
+#[tokio::test]
+async fn an_unregistered_checkout_does_not_sync() {
+    std::env::set_var("ENGRAMDB_SYNC_ENABLED", "1");
+    let tmp = TempDir::new().unwrap();
+    let remote = "https://example.com/team/unregistered.git";
+    let (Some(first), Some(second)) = (
+        git_checkout(tmp.path(), "first", remote),
+        git_checkout(tmp.path(), "second", remote),
+    ) else {
+        eprintln!("git is not installed; skipping");
+        return;
+    };
+    // Initialized against registries of their own: the machine's has
+    // neither.
+    let id = MemoryStore::init(&first, &InMemoryRegistry::new())
+        .await
+        .unwrap()
+        .project_id
+        .clone();
+    MemoryStore::init(&second, &InMemoryRegistry::new())
+        .await
+        .unwrap();
+    assert!(MemoryStore::open(&first).await.unwrap().sync().is_none());
+    assert!(MemoryStore::open(&second).await.unwrap().sync().is_none());
+    let registry = crate::registry::FileRegistry::global().unwrap();
+    assert!(!registry
+        .load()
+        .await
+        .unwrap()
+        .projects
+        .iter()
+        .any(|e| e.project_id == id));
+
+    paths::ensure_private_dir(&paths::hosted_dir().unwrap()).unwrap();
+    let hosted_dir = paths::hosted_project_dir("feedfacefeedface").unwrap();
+    std::fs::create_dir_all(&hosted_dir).unwrap();
+    MemoryStore::init(&hosted_dir, &InMemoryRegistry::new())
+        .await
+        .unwrap();
+    assert!(MemoryStore::open(&hosted_dir)
+        .await
+        .unwrap()
+        .sync()
+        .is_some());
+}
+
+/// Every scan reads the owner stamp from its file: another process that
+/// stamped another checkout makes this checkout's next scan a take-over,
+/// so a memory it lacks is written, never sent as a delete, even though
+/// this process saw its own stamp before.
+#[tokio::test]
+async fn a_scan_rereads_the_owner_stamp() {
+    let (a, _b) = seeded(&[]).await;
+    a.store.create(&memory("y")).await.unwrap();
+    a.store.scan_external().await.unwrap();
+    let elsewhere = a._tmp.path().join("other-clone");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(
+        a.sync.log().dir().join("materialize_pending.since"),
+        format!("{}\n", elsewhere.canonicalize().unwrap().display()),
+    )
+    .unwrap();
+    let dir = a.store.get_memories_dir(&Visibility::Shared).unwrap();
+    std::fs::remove_file(dir.join("y.md")).unwrap();
+    let report = a.store.scan_external().await.unwrap();
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert!(dir.join("y.md").exists());
+    assert!(!a.sync.log().fold().unwrap().deleted.contains_key("y"));
+}
+
+/// An upgrade (the stamp from before it named a checkout) outside git: a
+/// file that differs from the fold is a local edit as always, sent, and
+/// never kept as a baseline; a missing file is written, not deleted.
+#[tokio::test]
+async fn an_upgraded_store_outside_git_sends_its_edits() {
+    let (_a, b) = seeded(&["edited", "missing"]).await;
+    std::fs::write(b.sync.log().dir().join("materialize_pending.since"), "1\n").unwrap();
+    let dir = b.store.get_memories_dir(&Visibility::Shared).unwrap();
+    let mut m = b.store.get("edited").await.unwrap();
+    m.summary = "edited by hand".into();
+    std::fs::write(
+        dir.join("edited.md"),
+        memory_file::write_memory_file(&m).unwrap(),
+    )
+    .unwrap();
+    std::fs::remove_file(dir.join("missing.md")).unwrap();
+    let report = b.store.scan_external().await.unwrap();
+    assert_eq!(report.replicated, ["edited"], "{report:?}");
+    assert!(report.git_skipped.is_empty(), "{report:?}");
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert!(b.sync.baseline("edited").unwrap().is_none());
+    assert!(dir.join("missing.md").exists());
+    let fold = b.sync.log().fold().unwrap();
+    assert_eq!(
+        fold.memories["edited"].values()["summary"],
+        serde_json::json!("edited by hand")
     );
 }
 

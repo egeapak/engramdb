@@ -502,9 +502,13 @@ pub fn conflicting_checkout_path(
 /// Which checkout replicates a project store ([`claim_sync_owner`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncOwner {
-    /// This checkout: registered here, or the project has no entry yet
-    /// (nothing is written then; `init` and `ensure_registered` register).
+    /// This checkout: registered here (or the project's hosted copy, which
+    /// needs no entry).
     Owner,
+    /// The project has no registry entry: which checkout syncs it is
+    /// unknown until `init` or `ensure_registered` registers one, so none
+    /// does (two clones of one remote would both attach the log).
+    Unregistered,
     /// This checkout, which just took the entry over from the checkout or
     /// hosted copy at this path. Its first external-change scan runs in
     /// new-owner mode (`store::scan`).
@@ -515,6 +519,7 @@ pub enum SyncOwner {
 
 enum Claim {
     Owner,
+    Unregistered,
     Other(PathBuf),
     Take(PathBuf),
 }
@@ -529,7 +534,16 @@ fn decide_claim(registry: &Registry, project_id: &str, checkout: &Path) -> Claim
         .iter()
         .find(|e| e.project_id == project_id)
     else {
-        return Claim::Owner;
+        // The hosted copy (`sync attach-project`) is the one checkout of a
+        // project that has none on this machine.
+        let hosted = paths::hosted_project_dir(project_id)
+            .ok()
+            .map(|h| canon(&h));
+        return if hosted.is_some_and(|h| h == canon(checkout)) {
+            Claim::Owner
+        } else {
+            Claim::Unregistered
+        };
     };
     let registered = canon(Path::new(&entry.project_path));
     let here = canon(checkout);
@@ -562,8 +576,9 @@ fn decide_claim(registry: &Registry, project_id: &str, checkout: &Path) -> Claim
 
 /// Settle which checkout replicates `project_id`'s store, from `checkout`'s
 /// side: the registered checkout (or a git worktree of it) owns it; with no
-/// entry, `checkout` owns it and nothing is written (registration is
-/// `init`'s and `ensure_registered`'s); a registered path that is gone or
+/// entry, none does ([`SyncOwner::Unregistered`]; registration is `init`'s
+/// and `ensure_registered`'s, never an open's), except the project's hosted
+/// copy; a registered path that is gone or
 /// holds no store (and is not on an unmounted drive) is taken over by
 /// `checkout`, under the registry lock; a real checkout takes an entry
 /// pointing at the project's hosted copy (`<data>/hosted/<id>`) over. The same rule `sync::stores::target_for`
@@ -576,6 +591,7 @@ pub async fn claim_sync_owner(
 ) -> Result<SyncOwner> {
     match decide_claim(&backend.load().await?, project_id, checkout) {
         Claim::Owner => return Ok(SyncOwner::Owner),
+        Claim::Unregistered => return Ok(SyncOwner::Unregistered),
         Claim::Other(p) => return Ok(SyncOwner::Other(p)),
         Claim::Take { .. } => {}
     }
@@ -583,6 +599,7 @@ pub async fn claim_sync_owner(
     let mut registry = backend.load().await?;
     let previous = match decide_claim(&registry, project_id, checkout) {
         Claim::Owner => return Ok(SyncOwner::Owner),
+        Claim::Unregistered => return Ok(SyncOwner::Unregistered),
         Claim::Other(p) => return Ok(SyncOwner::Other(p)),
         Claim::Take(previous) => previous,
     };

@@ -71,8 +71,18 @@ async fn sync_finish_pending(
         if failed.is_empty() {
             sync.clear_pending()
         } else {
+            // The versions before the change of the memories kept, so a
+            // hand edit of one is still rebased on it later.
+            let bases = sync
+                .pending()?
+                .map(|p| p.bases)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(id, _)| failed.contains(id))
+                .collect();
             sync.replace_pending(&super::sync::Pending {
                 ids: failed,
+                bases,
                 ..Default::default()
             })
         }
@@ -461,6 +471,9 @@ impl MemoryStore {
                     }
                 }
                 None => {
+                    if let Some(sync) = &sync {
+                        sync.clear_edit_base(&a.id)?;
+                    }
                     // A deletion of a memory with no file here (created and
                     // deleted before this store saw it, or removed by hand)
                     // still clears its index rows.

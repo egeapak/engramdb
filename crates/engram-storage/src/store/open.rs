@@ -383,8 +383,9 @@ impl MemoryStore {
     /// (warned once per process; `doctor` names it): its writes are not
     /// replicated, and its shared files travel by git.
     ///
-    /// Ownership is settled by [`super::registry::claim_sync_owner`]: a
-    /// checkout with no entry owns the id (nothing is registered here), one
+    /// Ownership is settled by [`super::registry::claim_sync_owner`]: with
+    /// no entry no checkout syncs (fail closed until `init` or
+    /// `ensure_registered` registers one; the hosted copy needs none), one
     /// whose registered path is gone or no longer a store takes the entry
     /// over under the registry lock (the moved-checkout case: only the
     /// first clone to open does; a path on an unmounted drive is not gone),
@@ -425,6 +426,18 @@ impl MemoryStore {
                     project_id,
                     previous.display()
                 ),
+                Ok(SyncOwner::Unregistered) => {
+                    if sync::warn_second_checkout_once(project_id, checkout) {
+                        tracing::warn!(
+                            "sync is off in {}: project {} is not in the registry, so which \
+                             checkout syncs it is unknown; run `engramdb init` there (or start \
+                             a session, which registers it) to sync it",
+                            checkout.display(),
+                            project_id
+                        );
+                    }
+                    return Ok(None);
+                }
                 Ok(SyncOwner::Other(owner)) => {
                     if sync::warn_second_checkout_once(project_id, checkout) {
                         tracing::warn!(

@@ -52,10 +52,10 @@ pub struct StoreSync {
     cache: Mutex<FoldCache>,
     /// When the fold was last used, in ms since [`epoch`].
     used_ms: AtomicU64,
-    /// The checkout (as its path was given) this process already saw
-    /// stamped as the log's owner ([`Self::owner_settled`]), so a local
-    /// write reads the stamp once.
-    settled: Mutex<Option<PathBuf>>,
+    /// The checkout (as its path was given) this process last saw stamped
+    /// as the log's owner, with the stamp file's size and mtime then
+    /// ([`Self::owner_settled`]): a local write re-checks it with one stat.
+    settled: Mutex<Option<(PathBuf, StampKey)>>,
 }
 
 /// The process's reference instant for [`StoreSync::used_ms`].
@@ -486,13 +486,15 @@ impl StoreSync {
     }
 
     /// Forget what the previous owning checkout's scans recorded about its
-    /// git state (every memory's git baseline and the reflog position):
-    /// they describe another working tree.
+    /// working tree (every memory's git baseline and edit base, and the
+    /// reflog position).
     pub fn forget_checkout_state(&self) -> Result<()> {
-        match std::fs::remove_dir_all(self.log.dir().join("git_baseline")) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        for dir in ["git_baseline", "edit_base"] {
+            match std::fs::remove_dir_all(self.log.dir().join(dir)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         remove_if_present(&self.log.dir().join("git_reflog"))
     }
@@ -655,36 +657,43 @@ impl StoreSync {
         self.log.dir().join(PENDING_ERA_FILE)
     }
 
+    /// How `checkout`'s next external-change scan runs, read from the
+    /// stamp file every time ([`OwnerMode`]).
+    pub fn owner_mode(&self, checkout: &Path) -> Result<OwnerMode> {
+        let text = state_file::read_state_file(&self.pending_era_path())?;
+        let stamped = text
+            .as_deref()
+            .map(|t| t.trim_end_matches('\n'))
+            .filter(|t| !t.is_empty() && *t != "1");
+        Ok(match stamped {
+            None => OwnerMode::Upgrade,
+            Some(p) if Path::new(p) == canonical_checkout(checkout) => OwnerMode::Settled,
+            Some(_) => OwnerMode::TakeOver,
+        })
+    }
+
     /// Whether `checkout` is the checkout the log's last completed
-    /// external-change scan ran for ([`Self::stamp_owner`]). `false` for a
-    /// log no scan has stamped with a path yet (one from before the stamp,
-    /// or a new log): its first scan runs as a new owner's.
+    /// external-change scan ran for ([`Self::stamp_owner`]), for the local
+    /// write path: answered from the cache while the stamp file's size
+    /// and mtime are unchanged (one stat), else from the file.
     pub fn owner_settled(&self, checkout: &Path) -> Result<bool> {
-        // The path as given, so a settled checkout costs no syscall.
-        if self
+        let key = stamp_key(&self.pending_era_path());
+        if let Some((path, k)) = self
             .settled
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_deref()
-            == Some(checkout)
+            .as_ref()
         {
-            return Ok(true);
+            if path == checkout && key.is_some() && *k == key {
+                return Ok(true);
+            }
         }
-        let settled =
-            self.stamped_owner()?.as_deref() == Some(canonical_checkout(checkout).as_path());
+        let settled = self.owner_mode(checkout)? == OwnerMode::Settled;
         if settled {
-            *self.settled.lock().unwrap_or_else(|e| e.into_inner()) = Some(checkout.to_path_buf());
+            *self.settled.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((checkout.to_path_buf(), key));
         }
         Ok(settled)
-    }
-
-    /// The checkout the stamp names: `None` when there is no stamp, or it
-    /// is the pre-path stamp (`1`).
-    pub fn stamped_owner(&self) -> Result<Option<PathBuf>> {
-        Ok(state_file::read_state_file(&self.pending_era_path())?
-            .map(|t| t.trim_end_matches('\n').to_string())
-            .filter(|t| !t.is_empty() && t != "1")
-            .map(PathBuf::from))
     }
 
     /// Record that an external-change scan of `checkout` ran to the end
@@ -695,7 +704,9 @@ impl StoreSync {
             &self.pending_era_path(),
             &format!("{}\n", canonical.to_string_lossy()),
         )?;
-        *self.settled.lock().unwrap_or_else(|e| e.into_inner()) = Some(checkout.to_path_buf());
+        let key = stamp_key(&self.pending_era_path());
+        *self.settled.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((checkout.to_path_buf(), key));
         Ok(())
     }
 
@@ -790,6 +801,30 @@ const PENDING_FILE: &str = "materialize_pending.json";
 /// The checkout the log's last completed external-change scan ran for
 /// ([`StoreSync::stamp_owner`]; `1` from the binary before it named one).
 const PENDING_ERA_FILE: &str = "materialize_pending.since";
+
+/// How a checkout's next external-change scan runs ([`StoreSync::owner_mode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerMode {
+    /// The stamp names this checkout: the usual rules.
+    Settled,
+    /// No stamp, or the one from before it named a checkout (`1`): an
+    /// upgrade, or sync just turned on, in the same checkout. Its first
+    /// scan only writes live memories with no file from the fold, never
+    /// sends them as deletes.
+    Upgrade,
+    /// The stamp names another checkout: this one took the project over.
+    /// Its first scan also keeps git-clean committed files that differ from
+    /// the fold as git baselines.
+    TakeOver,
+}
+
+/// The stamp file's size and mtime, `None` when it cannot be read.
+type StampKey = Option<(u64, std::time::SystemTime)>;
+
+fn stamp_key(path: &Path) -> StampKey {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
 
 /// How a checkout's path is stamped and compared.
 fn canonical_checkout(checkout: &Path) -> PathBuf {
