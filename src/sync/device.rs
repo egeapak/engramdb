@@ -727,12 +727,21 @@ impl DeviceSync {
                     let Some(id) = refused else {
                         anyhow::bail!("the server refused an op of {key}: {message}");
                     };
-                    tracing::warn!(
-                        "sync: the server refused op {id} of {key} ({message}); it is dropped \
-                         and stays on this device only"
-                    );
-                    dropped.insert(id);
-                    batch.retain(|op| op.id != id);
+                    let (gone, mem) = drop_refused(&mut batch, &mut batches, id);
+                    match &mem {
+                        Some(mem) => tracing::warn!(
+                            "sync: the server refused op {id} of {key} ({message}); it and \
+                             every other unsent change to memory {mem} ({} op(s)) are \
+                             dropped: this device's copy of memory {mem} now differs from \
+                             the server's",
+                            gone.len()
+                        ),
+                        None => tracing::warn!(
+                            "sync: the server refused op {id} of {key} ({message}); it is \
+                             dropped and stays on this device only"
+                        ),
+                    }
+                    dropped.extend(gone);
                     if batch.is_empty() {
                         let (l, ids) = (log.clone(), dropped.clone());
                         tokio::task::spawn_blocking(move || l.ack_pushed(&ids)).await??;
@@ -797,6 +806,37 @@ impl DeviceSync {
         r.pushed += self.push_unacked(key, log).await?;
         Ok(snap.seq)
     }
+}
+
+/// Take the op `id` out of `batch` and the batches still to push, with
+/// every other op of the same memory (sent alone, the rest would build a
+/// different memory on the server than here). Returns the ids taken and
+/// the memory, if the op is a memory's. Ops of other memories stay.
+fn drop_refused(
+    batch: &mut Vec<Op>,
+    rest: &mut std::collections::VecDeque<Vec<Op>>,
+    id: OpId,
+) -> (Vec<OpId>, Option<String>) {
+    let mem = batch
+        .iter()
+        .find(|op| op.id == id)
+        .and_then(|op| op.body.mem().map(str::to_string));
+    let mut gone = Vec::new();
+    let mut take = |b: &mut Vec<Op>| {
+        b.retain(|op| {
+            let hit = op.id == id || (mem.is_some() && op.body.mem() == mem.as_deref());
+            if hit {
+                gone.push(op.id);
+            }
+            !hit
+        });
+    };
+    take(batch);
+    for b in rest.iter_mut() {
+        take(b);
+    }
+    rest.retain(|b| !b.is_empty());
+    (gone, mem)
 }
 
 /// The op a 400 `invalid_op` names: its message starts `op <id>:`.
@@ -1018,6 +1058,38 @@ mod tests {
             Some(id)
         );
         assert_eq!(refused_op_id("something else"), None);
+    }
+
+    /// A refused op takes every unsent op of its memory with it, from this
+    /// batch and the ones still to push; other memories' ops stay.
+    #[test]
+    fn a_refused_op_drops_every_unsent_op_of_its_memory() {
+        let set = |n: u64, mem: &str| {
+            Op::new(
+                Hlc::new(1_700_000_000_000 + n, 0, DeviceId([1; 8])),
+                StoreKey::global(),
+                OpBody::Set {
+                    mem: mem.into(),
+                    field: "summary".into(),
+                    val: serde_json::json!(n),
+                },
+            )
+        };
+        let mut batch = vec![set(1, "a"), set(2, "b"), set(3, "a")];
+        let mut rest: std::collections::VecDeque<Vec<Op>> =
+            vec![vec![set(4, "a")], vec![set(5, "b"), set(6, "a")]].into();
+        let refused = batch[0].id;
+        let (gone, mem) = drop_refused(&mut batch, &mut rest, refused);
+        assert_eq!(mem.as_deref(), Some("a"));
+        assert_eq!(gone.len(), 4);
+        assert!(gone.contains(&refused));
+        let left: Vec<&str> = batch
+            .iter()
+            .chain(rest.iter().flatten())
+            .filter_map(|op| op.body.mem())
+            .collect();
+        assert_eq!(left, ["b", "b"]);
+        assert_eq!(rest.len(), 1, "an emptied batch is not pushed");
     }
 
     fn op(n: u64, bytes: usize) -> Op {

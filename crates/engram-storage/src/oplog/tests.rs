@@ -898,7 +898,18 @@ fn rebootstrap_drops_a_hostile_op_the_log_already_holds() {
         .unwrap();
     assert!(outcome.recreated.is_empty(), "{:?}", outcome.recreated);
     let live: Vec<&String> = outcome.state.live().map(|(k, _)| k).collect();
+    // This device's own `con` names a file here (not on Windows): it stays,
+    // local and unpushed.
+    #[cfg(not(windows))]
+    assert_eq!(live, ["con", "fine"]);
+    #[cfg(windows)]
     assert_eq!(live, ["fine"]);
+    assert!(outcome
+        .unacked
+        .iter()
+        .all(|op| op.body.mem() != Some("con")));
+    #[cfg(not(windows))]
+    assert!(device.fold().unwrap().memories.contains_key("con"));
     assert!(outcome
         .unacked
         .iter()

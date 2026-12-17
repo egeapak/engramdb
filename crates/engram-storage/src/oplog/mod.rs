@@ -277,6 +277,73 @@ pub fn drop_unsafe_received(state: &mut StoreState) -> Vec<String> {
     dropped
 }
 
+/// Whether a memory id is this system's file name but not every system's
+/// (`con`, `a:b` on Linux): such a memory stays on the device that has it.
+fn is_local_only_id(id: &str) -> bool {
+    id.len() <= engram_types::sync::MAX_ID_BYTES
+        && engram_types::sync::is_path_safe_id(id)
+        && !engram_types::sync::is_portable_memory_id(id)
+}
+
+/// An op that is refused on receipt only because its memory id is not
+/// portable, and that is valid here: a local-only memory's op.
+fn is_local_only_op(op: &Op) -> bool {
+    op.body.mem().is_some_and(is_local_only_id) && op.body.validate().is_ok()
+}
+
+/// Drop every memory whose id cannot name a file here (or is unbounded),
+/// and every carried op refused on receipt; return what was dropped.
+fn drop_unsafe_local(state: &mut StoreState) -> Vec<String> {
+    let ok = |id: &str| {
+        id.len() <= engram_types::sync::MAX_ID_BYTES && engram_types::sync::is_path_safe_id(id)
+    };
+    let mut dropped: Vec<String> = Vec::new();
+    state.memories.retain(|id, _| {
+        let keep = ok(id);
+        if !keep {
+            dropped.push(id.clone());
+        }
+        keep
+    });
+    state.deleted.retain(|id, _| {
+        let keep = ok(id);
+        if !keep {
+            dropped.push(id.clone());
+        }
+        keep
+    });
+    dropped
+}
+
+/// Move this device's local-only memories ([`is_local_only_id`]) out of
+/// `state`, into the state returned.
+fn take_local_only(state: &mut StoreState) -> StoreState {
+    let mut out = StoreState::default();
+    let ids: Vec<String> = state
+        .memories
+        .keys()
+        .filter(|id| is_local_only_id(id))
+        .cloned()
+        .collect();
+    for id in ids {
+        if let Some(m) = state.memories.remove(&id) {
+            out.memories.insert(id, m);
+        }
+    }
+    let ids: Vec<String> = state
+        .deleted
+        .keys()
+        .filter(|id| is_local_only_id(id))
+        .cloned()
+        .collect();
+    for id in ids {
+        if let Some(h) = state.deleted.remove(&id) {
+            out.deleted.insert(id, h);
+        }
+    }
+    out
+}
+
 /// `<data>/sync/device_id`.
 pub fn device_id_path() -> Result<PathBuf> {
     Ok(paths::global_data_dir()?.join("sync").join("device_id"))
@@ -1242,17 +1309,23 @@ impl OpLog {
         let generation = snapshot.as_ref().map_or(1, |(g, _)| g + 1);
         let mut previous = snapshot.map(|(_, s)| s.state).unwrap_or_default();
         let read = self.read_family_inner(Family::Memory)?;
-        // A log can hold ops pulled before received ops were checked (or a
-        // local op whose id is not portable). Nothing that would be refused
-        // on receipt is recreated, merged back or pushed again from here:
-        // the re-bootstrap drops it from the log with a warning.
-        let (memory_ops, refused): (Vec<Op>, Vec<Op>) = read
+        // A log can hold ops pulled before received ops were checked. Nothing
+        // that would be refused on receipt is recreated, merged back or
+        // pushed again from here: the re-bootstrap drops it from the log
+        // with a warning. A memory whose id names a file here but not on
+        // every system (`con` on Linux) is this device's own: it stays in
+        // the log and on disk, and is never pushed (`OpBody::validate`).
+        let (memory_ops, rest): (Vec<Op>, Vec<Op>) = read
             .ops
             .into_iter()
             .partition(|op| op.validate_received().is_ok());
-        let mut dropped = drop_unsafe_received(&mut previous);
+        let (local_ops, refused): (Vec<Op>, Vec<Op>) = rest.into_iter().partition(is_local_only_op);
+        let mut dropped = drop_unsafe_local(&mut previous);
         dropped.extend(refused.iter().map(|op| op.id.to_string()));
         previous.apply_all(&memory_ops);
+        previous.apply_all(&local_ops);
+        dropped.extend(drop_unsafe_local(&mut previous));
+        let local_only = take_local_only(&mut previous);
         dropped.extend(drop_unsafe_received(&mut previous));
         if !dropped.is_empty() {
             tracing::warn!(
@@ -1286,6 +1359,10 @@ impl OpLog {
             .collect();
         unacked.sort_by_key(|op| (op.hlc, op.id));
 
+        // This device's local-only memories go into the new base as they
+        // were (the server's snapshot cannot name them).
+        server.state.memories.extend(local_only.memories);
+        server.state.deleted.extend(local_only.deleted);
         let mut state = server.state.clone();
         state.apply_all(&unacked);
 
