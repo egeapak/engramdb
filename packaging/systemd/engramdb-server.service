@@ -9,7 +9,8 @@
 #   sudo systemctl enable --now engramdb-server
 #
 # Change settings with `sudo systemctl edit engramdb-server` (an override
-# file), or in the global config file /etc/engramdb/config.toml. Precedence:
+# file), or in the global config file /var/lib/engramdb/config/config.toml.
+# Precedence:
 # flag > ENGRAMDB_* variable > config file > default.
 #
 # The server has no authentication of its own. It listens on loopback here;
@@ -34,7 +35,8 @@ Environment=ENGRAMDB_SERVER_LISTEN=127.0.0.1:7443
 Environment=RUST_LOG=info
 
 # Stores, op logs, transcript copies, the registry: /var/lib/engramdb.
-# The model cache: /var/cache/engramdb. The global config: /etc/engramdb.
+# The model cache: /var/cache/engramdb. The global config:
+# /var/lib/engramdb/config/config.toml.
 # EngramDB makes each store's own folder 0700 itself; the top folders are
 # private too.
 # The config directory holds registry.json, which the server writes, so it
