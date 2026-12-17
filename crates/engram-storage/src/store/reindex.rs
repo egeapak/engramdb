@@ -50,6 +50,15 @@ impl MemoryStore {
     /// [`crate::index_state::seed`]). A pulled `manifest.toml` no longer
     /// decides anything (ST-2).
     pub(super) async fn migrate_schema_if_needed(&self, table_existed: bool) -> Result<()> {
+        // A directory with no `manifest.toml` is not a store `init` finished:
+        // the open fails, as it did when the stamps were read from that file
+        // (an unparseable one, a merge conflict, no longer blocks the store).
+        let manifest_path = paths::project_dir(&self.project_dir).join("manifest.toml");
+        if let Err(e) = async_fs::metadata(&manifest_path).await {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Err(StorageError::Io(e));
+            }
+        }
         let path = self.index_state_path()?;
         let (state, _) =
             crate::index_state::seed(&path, &self.project_dir, &self.project_id, table_existed)

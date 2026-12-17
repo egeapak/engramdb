@@ -224,7 +224,8 @@ pub enum Seeded {
 /// the values describe this machine's table as well as the committed file
 /// ever could, so no reindex), as a new table's state when it did not (the
 /// committed values describe another machine's index), and as unknown when
-/// the manifest has none (the next step rebuilds the table). The file is
+/// the manifest has none or cannot be read (the next step rebuilds the
+/// table). The file is
 /// created exclusively, so concurrent opens seed it once. An unreadable file
 /// is replaced under the store's write lock.
 ///
@@ -249,10 +250,14 @@ pub async fn seed(
     };
     let committed = committed_manifest(project_dir).await;
     let legacy = committed.as_ref().and_then(IndexState::from_legacy);
-    let (state, how) = match (table_existed, legacy) {
-        (false, _) => (IndexState::born_current(), Seeded::New),
-        (true, Some(legacy)) => (legacy, Seeded::FromManifest),
-        (true, None) => (IndexState::unknown(), Seeded::Unknown),
+    let (state, how) = match (table_existed, committed.is_some(), legacy) {
+        (true, _, Some(legacy)) => (legacy, Seeded::FromManifest),
+        (false, true, _) => (IndexState::born_current(), Seeded::New),
+        // No readable manifest (a directory `init` never finished, a
+        // conflicted file) or nothing in it about an existing table: nothing
+        // describes the store, so the open rebuilds it from the files, as it
+        // did when the stamps were read from the manifest.
+        _ => (IndexState::unknown(), Seeded::Unknown),
     };
     let state = if unreadable {
         let _lock = crate::write_lock::acquire_write_lock(store_id).await?;
