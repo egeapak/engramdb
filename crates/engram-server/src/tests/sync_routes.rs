@@ -299,6 +299,7 @@ async fn memories_from_before_sync_reach_the_feed_at_start() {
     std::fs::create_dir(&alpha).unwrap();
     // The local profile, no remote: no op log.
     let store = MemoryStore::init(&alpha, registry.as_ref()).await.unwrap();
+    super::register_on_machine(&alpha, &store.project_id).await;
     assert!(store.sync().is_none());
     let m = Memory::new(
         MemoryType::Decision,

@@ -269,7 +269,9 @@ version from before the apply is kept as its **edit base**
 of the memory (the scan's, or a local one) is rebased on it like a
 git-baselined edit (`convert::rebase_edit`): only the fields the hand edit
 changed are sent, and the file is rewritten as the fold then materializes
-it, so the received change and the hand edit both stand. That covers the
+it, so the received change and the hand edit both stand. An edit base
+goes with the memory's delete (local or received), and a pending record
+narrowed to the files that failed keeps their versions. That covers the
 window between writing the record and appending the ops too: a record whose
 ops never reached the log names files the fold does not change, and a hand
 edit in them survives.
@@ -302,8 +304,12 @@ every older file as a revert. Only the owning checkout attaches the log
 `target_for` reads):
 
 - the registered checkout (or a git worktree of it) owns the store;
-- with no entry, this checkout owns it and **nothing is written**: an open
-  never registers a project (`init` and `ensure_registered` do);
+- with no entry, **no checkout syncs it** (`SyncOwner::Unregistered`: sync
+  off, warned once per process) until `init` or `ensure_registered`
+  registers one, because two unregistered clones of one remote would both
+  attach the log; an open never registers a project. The project's hosted
+  copy (`<data>/hosted/<id>`) needs no entry, and the global store and
+  groups have no checkout and are not asked;
 - a registered path that is gone or holds no store (a moved checkout) is
   taken over, under the registry lock, by the first checkout to open,
   unless the path is on a drive that is not mounted now
@@ -316,29 +322,44 @@ every older file as a revert. Only the owning checkout attaches the log
   says so;
 - a registry that cannot be read leaves sync off (fail closed).
 
-A take-over writes nothing at open. Every change of owner (a hosted
-take-over, a moved checkout replaced, an entry `ensure_registered`
-repointed) is handled by one rule, the **new owner's first scan**: the log
-records which checkout its last completed external-change scan ran for
-(`materialize_pending.since` holds its canonical path; a missing stamp or
-the older `1` counts as none). The first scan of any other checkout runs
-in new-owner mode (`store/scan.rs`): a live memory of the fold with no file
-is written from the fold, never sent as a delete; a committed shared file
-of a live memory that differs from the fold is a git baseline when git
-lists it clean (not sent, not overwritten), and a local edit only when git
-lists it modified or untracked; when git cannot answer (or the store is not
-in a git checkout) such a file is a baseline too, warned. A memory the fold
-does not know is still sent as new, and personal files (one directory for
-every checkout of the id) follow the usual rules. The previous owner's git
-baselines and reflog position are dropped first. The stamp is written only
-when the scan completes, so a process that stops between the claim and the
-scan runs it again on its next open, and a local write in a checkout that
-has not run it runs it first (`lock_for_local_write`; declared: what that
-scan changes is not embedded there, `reindex` does it). Declared: the first
-scan of a log from before the stamp brings back a memory deleted while the
-log was not attached, and outside git keeps a differing file as a baseline
-even when it was an edit made while sync was off (it replicates once the
-memory is edited again).
+A take-over writes nothing at open. Every change of owner is handled by
+one rule, the **new owner's first scan**. The log records which checkout
+its last completed external-change scan ran for
+(`materialize_pending.since` holds its canonical path), and every scan
+reads that file (`StoreSync::owner_mode`); only the local-write fast path
+caches it, re-checked against the file's size and mtime with one stat. A
+checkout's first scan under another stamp runs in one of two modes:
+
+- **Upgrade** (no stamp, or the older `1`: a binary from before the stamp,
+  or sync just turned on, in the same checkout): a live memory of the fold
+  with no file is written from the fold, never sent as a delete (it may be
+  an apply cut short before the pending record existed). Nothing else
+  changes: a file that differs from the fold is a local edit, as always,
+  in git or not.
+- **Take-over** (the stamp names another checkout: a hosted copy taken
+  over, a moved checkout replaced, an entry `ensure_registered`
+  repointed): missing files are written the same way; the previous
+  owner's git baselines, edit bases and reflog position are dropped; and,
+  only in a git checkout, a committed shared file of a live memory that
+  differs from the fold and that git lists as clean (an older version from
+  git) becomes the memory's git baseline: not sent, not overwritten (a
+  remote change is patched into it by field, as after a checkout). A
+  modified or untracked file is a local edit, and so is every differing
+  file outside git or when git cannot answer.
+
+In both, a missing shared file that a checkout removed (the HEAD reflog
+moved since the last scan and git tracked the file before) is git's: it is
+recorded as absent, not written back into the branch (the same rule as a
+removal). A memory the fold does not know is still sent as new, and
+personal files (one directory for every checkout of the id) follow the
+usual rules. The stamp is written only when the scan completes, so a
+process that stops between the claim and the scan runs it again on its
+next open, and a local write in a checkout that has not run it runs it
+first (`lock_for_local_write`; declared: what that scan changes is not
+embedded there, `reindex` does it). Declared: such a first scan restores,
+rather than deletes, a memory whose file was removed by hand before it
+(the safe direction: a delete is final on every replica, a restored file
+can be deleted again).
 
 A clone with sync off does not replicate its writes (its shared files travel
 by git; a personal memory it writes is in the shared personal directory,
@@ -347,7 +368,10 @@ where the owner's next full scan picks it up). Tests: `store/apply_tests.rs`
 `a_moved_owner_is_replaced_by_the_first_clone_to_open`, which also stops
 between the claim and the first scan,
 `a_checkout_takes_a_project_over_from_its_hosted_copy`,
-`the_sync_owner_claim`).
+`the_sync_owner_claim`, `an_unregistered_checkout_does_not_sync`,
+`a_scan_rereads_the_owner_stamp`,
+`an_upgraded_store_outside_git_sends_its_edits`) and `store/scan_tests.rs`
+(`an_upgrade_scan_does_not_write_back_a_file_a_checkout_removed`).
 
 ## The server's routes (Phase 3.1)
 

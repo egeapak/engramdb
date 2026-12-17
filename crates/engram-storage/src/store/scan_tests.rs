@@ -389,6 +389,35 @@ async fn a_checkout_that_removes_a_file_sends_no_delete() {
     assert!(f.scan().await.is_empty());
 }
 
+/// The first scan after an upgrade (no owner stamp yet) writes a missing
+/// file back from the fold, except one a checkout removed: that one is
+/// git's, recorded as absent, not written into the branch.
+#[tokio::test]
+async fn an_upgrade_scan_does_not_write_back_a_file_a_checkout_removed() {
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    let m = memory("only on feature");
+    f.store.create(&m).await.unwrap();
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "add"]);
+    assert!(f.scan().await.is_empty());
+    f.git(&["checkout", "-q", "main"]);
+    std::fs::write(f.sync.log().dir().join("materialize_pending.since"), "1\n").unwrap();
+    let report = f.scan().await;
+    assert_eq!(report.git_skipped, vec![m.id.clone()]);
+    assert!(find_memory_files(&paths::memories_dir(&f.project()), &m.id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(matches!(
+        f.sync.baseline(&m.id).unwrap(),
+        Some(Baseline::Absent)
+    ));
+    assert!(!f.sync.log().fold().unwrap().deleted.contains_key(&m.id));
+}
+
 #[tokio::test]
 async fn without_git_a_checkout_replicates() {
     let Some((f, id)) = committed().await else {
