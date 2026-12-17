@@ -50,16 +50,35 @@ pub struct ApplyOutcome {
     pub written: Vec<Memory>,
     /// Memories whose file was removed.
     pub deleted: Vec<String>,
+    /// Memories whose file could not be written or removed (warned): they
+    /// stay in the pending record and are tried again by the next apply,
+    /// scan or local write.
+    pub failed: Vec<String>,
 }
 
-/// Remove the pending-materialization record of `sync`'s log.
-async fn sync_clear_pending(sync: &Option<std::sync::Arc<super::sync::StoreSync>>) -> Result<()> {
+/// Settle the pending-materialization record of `sync`'s log after its
+/// files were written: removed, or narrowed to the memories whose file
+/// failed (`failed`), which are tried again.
+async fn sync_finish_pending(
+    sync: &Option<std::sync::Arc<super::sync::StoreSync>>,
+    failed: &[String],
+) -> Result<()> {
     let Some(sync) = sync.clone() else {
         return Ok(());
     };
-    tokio::task::spawn_blocking(move || sync.clear_pending())
-        .await
-        .map_err(|e| StorageError::Validation(format!("op log pending files: {e}")))?
+    let failed: std::collections::BTreeSet<String> = failed.iter().cloned().collect();
+    tokio::task::spawn_blocking(move || {
+        if failed.is_empty() {
+            sync.clear_pending()
+        } else {
+            sync.replace_pending(&super::sync::Pending {
+                ids: failed,
+                ..Default::default()
+            })
+        }
+    })
+    .await
+    .map_err(|e| StorageError::Validation(format!("op log pending files: {e}")))?
 }
 
 impl MemoryStore {
@@ -86,10 +105,10 @@ impl MemoryStore {
             })
             .cloned()
             .collect();
-        let lock = write_lock::acquire_write_lock(&self.project_id).await?;
-        // An earlier apply cut short is finished first, so this one's
-        // before/after comparison starts from files that match the fold.
-        self.materialize_pending_locked().await?;
+        // An earlier apply cut short is finished first (in the lock), so
+        // this one's before/after comparison starts from files that match
+        // the fold.
+        let lock = self.lock_for_local_write().await?;
         // This device's own entries are already in its ledger.
         let me = sync.log().device();
         let patches = ledger_patches(ops.iter().filter(|op| op.device() != me).map(|op| &op.body));
@@ -98,7 +117,7 @@ impl MemoryStore {
             .await
             .map_err(|e| StorageError::Validation(format!("op log apply: {e}")))??;
         let outcome = self.write_applied_locked(applied).await?;
-        sync_clear_pending(&self.sync).await?;
+        sync_finish_pending(&self.sync, &outcome.failed).await?;
         self.write_ledger_patches(patches).await;
         drop(lock);
         // Outside the store's lock: the usage rollup has its own.
@@ -142,15 +161,25 @@ impl MemoryStore {
         sync: std::sync::Arc<super::sync::StoreSync>,
         cut: engram_types::sync::Hlc,
     ) -> Result<ApplyOutcome> {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
-        self.materialize_pending_locked().await?;
+        let _lock = self.lock_for_local_write().await?;
         let s = sync.clone();
         let applied = tokio::task::spawn_blocking(move || s.rewind(cut))
             .await
             .map_err(|e| StorageError::Validation(format!("op log rewind: {e}")))??;
         let outcome = self.write_applied_locked(applied).await?;
-        sync_clear_pending(&Some(sync)).await?;
+        sync_finish_pending(&Some(sync), &outcome.failed).await?;
         Ok(outcome)
+    }
+
+    /// The store's write lock, with any apply cut short finished first
+    /// ([`Self::materialize_pending_locked`]). Every local write path takes
+    /// the lock through here: a write that read a file the fold is ahead of
+    /// would diff that stale file against the fold and revert the received
+    /// change (or bring back a received delete) on every replica.
+    pub(super) async fn lock_for_local_write(&self) -> Result<write_lock::WriteLockGuard> {
+        let lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        self.materialize_pending_locked().await?;
+        Ok(lock)
     }
 
     /// Finish an apply, re-bootstrap or rewind that stopped between making
@@ -160,30 +189,80 @@ impl MemoryStore {
     /// external-change scan reads that gap as local edits: a missing file
     /// as a delete, an old file as a revert, both sent to every replica.
     /// One stat when there is nothing pending. Caller holds the write lock.
-    pub(super) async fn materialize_pending_locked(&self) -> Result<()> {
+    ///
+    /// A file whose bytes are not what its index row records was changed
+    /// outside EngramDB after its last write here (or written by the
+    /// interrupted apply itself, with its row not yet refreshed): it is
+    /// left for the external-change scan, never overwritten, so an edit
+    /// made by hand between the stop and the repair survives (the window
+    /// between writing the record and appending the ops included). A
+    /// take-over record (`force`, a checkout taking a hosted store over)
+    /// writes every file.
+    ///
+    /// Returns the memories still pending (their file write failed again,
+    /// warned): a scan leaves those alone.
+    pub(super) async fn materialize_pending_locked(&self) -> Result<HashSet<String>> {
         let Some(sync) = self.sync.clone() else {
-            return Ok(());
+            return Ok(HashSet::new());
         };
         let s = sync.clone();
-        let applied = tokio::task::spawn_blocking(move || -> Result<Option<Vec<_>>> {
+        let found = tokio::task::spawn_blocking(move || -> Result<Option<(bool, Vec<_>)>> {
             match s.pending()? {
                 None => Ok(None),
-                Some(p) => s.pending_applied(&p).map(Some),
+                Some(p) => s.pending_applied(&p).map(|a| Some((p.force, a))),
             }
         })
         .await
         .map_err(|e| StorageError::Validation(format!("op log pending files: {e}")))??;
-        let Some(applied) = applied else {
-            return Ok(());
+        let Some((force, mut applied)) = found else {
+            return Ok(HashSet::new());
         };
+        if !force && !applied.is_empty() {
+            let rows: HashMap<String, Option<String>> = self
+                .lance_index
+                .list_digests()
+                .await
+                .map_err(StorageError::index("list_digests"))?
+                .into_iter()
+                .map(|r| (r.memory_id, r.content_sha256))
+                .collect();
+            let dirs = [
+                self.get_memories_dir(&Visibility::Shared)?,
+                self.get_memories_dir(&Visibility::Personal)?,
+            ];
+            let mut listings = super::Listings::exact();
+            let mut keep = Vec::with_capacity(applied.len());
+            'next: for a in applied {
+                for dir in &dirs {
+                    for path in listings.find(dir, &a.id).await? {
+                        let Ok(bytes) = async_fs::read(&path).await else {
+                            continue;
+                        };
+                        let digest = crate::digest::FileDigest::of(&bytes);
+                        let row = rows.get(&a.id).cloned().flatten();
+                        if row.as_deref() != Some(digest.sha256.as_str()) {
+                            tracing::debug!(
+                                "memory {}: its file changed outside EngramDB; left for \
+                                 the external-change scan",
+                                a.id
+                            );
+                            continue 'next;
+                        }
+                    }
+                }
+                keep.push(a);
+            }
+            applied = keep;
+        }
         tracing::warn!(
             "{}: an earlier sync apply stopped before writing its files; writing {} \
              memories from the op log",
             self.project_id,
             applied.len()
         );
-        self.write_applied_locked(applied).await?;
-        sync_clear_pending(&Some(sync)).await
+        let outcome = self.write_applied_locked(applied).await?;
+        sync_finish_pending(&Some(sync), &outcome.failed).await?;
+        Ok(outcome.failed.into_iter().collect())
     }
 
     /// Re-bootstrap this store from the server's snapshot (§6.11 of the
@@ -202,14 +281,13 @@ impl MemoryStore {
                 "sync is off for this store; there is no op log to re-bootstrap".into(),
             ));
         };
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
-        self.materialize_pending_locked().await?;
+        let _lock = self.lock_for_local_write().await?;
         let (applied, unacked) =
             tokio::task::spawn_blocking(move || sync.rebootstrap(snapshot, pulled_seq))
                 .await
                 .map_err(|e| StorageError::Validation(format!("op log re-bootstrap: {e}")))??;
         let outcome = self.write_applied_locked(applied).await?;
-        sync_clear_pending(&self.sync).await?;
+        sync_finish_pending(&self.sync, &outcome.failed).await?;
         // The ledger follows the new fold: every entry it holds is written
         // again (the ledger's own fold makes that idempotent).
         if let Some(sync) = self.sync.clone() {
@@ -322,21 +400,42 @@ impl MemoryStore {
                     } else {
                         Visibility::Shared
                     };
-                    let digest = self
+                    match self
                         .write_updated_file_listed(&a.id, &memory, old, Some(&mut listings))
-                        .await?;
-                    digests.insert(a.id.clone(), digest);
-                    out.written.push(memory);
+                        .await
+                    {
+                        Ok(digest) => {
+                            digests.insert(a.id.clone(), digest);
+                            out.written.push(memory);
+                        }
+                        // One file that cannot be written (a permission, a
+                        // full disk, a name this system refuses) must not
+                        // stop the rest of the page: it stays pending.
+                        Err(e) => {
+                            tracing::warn!(
+                                "memory {}: the op log's version was not written ({e}); \
+                                 it is tried again on the next sync",
+                                a.id
+                            );
+                            out.failed.push(a.id);
+                        }
+                    }
                 }
                 None => {
                     // A deletion of a memory with no file here (created and
                     // deleted before this store saw it, or removed by hand)
                     // still clears its index rows.
                     match self.delete_files_listed(&a.id, Some(&mut listings)).await {
-                        Ok(()) | Err(StorageError::NotFound(_)) => {}
-                        Err(e) => return Err(e),
+                        Ok(()) | Err(StorageError::NotFound(_)) => out.deleted.push(a.id),
+                        Err(e) => {
+                            tracing::warn!(
+                                "memory {}: its file was not removed ({e}); it is tried \
+                                 again on the next sync",
+                                a.id
+                            );
+                            out.failed.push(a.id);
+                        }
                     }
-                    out.deleted.push(a.id);
                 }
             }
         }

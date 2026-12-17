@@ -32,9 +32,10 @@
 //! - A received op's file is never read as a local edit: an apply records
 //!   the memories it is about to write (`materialize_pending.json` beside
 //!   the log) before its ops are durable, and the scan first finishes an
-//!   apply that stopped ([`MemoryStore::materialize_pending_locked`]). A
-//!   live memory with neither a file nor an index row was never written
-//!   here, so it is written from the fold, not sent as a delete.
+//!   apply that stopped ([`MemoryStore::materialize_pending_locked`]). On a
+//!   log from before that record existed, the first scan writes a live
+//!   memory with neither a file nor an index row from the fold instead of
+//!   sending a delete (it may be such an apply); later scans do not.
 //! - A local write can still leave the fold ahead of its file (a crash
 //!   between the op append and the file write); the scan sees an unchanged
 //!   row and file and does not repair that.
@@ -108,8 +109,19 @@ impl MemoryStore {
         };
         let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
         // Files an interrupted apply did not write are written first: the
-        // gap between them and the fold is not a local edit (SS-1).
-        self.materialize_pending_locked().await?;
+        // gap between them and the fold is not a local edit (SS-1). Those
+        // whose write failed again stay pending, and the scan leaves them
+        // alone (their file is behind the fold, not edited).
+        let still_pending = self.materialize_pending_locked().await?;
+        // Logs from before the pending record existed get one scan that
+        // writes, rather than deletes, live memories with no file and no
+        // row (see below); every later scan treats them as removed.
+        let legacy = {
+            let s = sync.clone();
+            tokio::task::spawn_blocking(move || s.predates_pending_record())
+                .await
+                .map_err(|e| StorageError::Validation(format!("op log: {e}")))??
+        };
         let mut report = ScanReport::default();
 
         // 1. Read every file.
@@ -172,7 +184,7 @@ impl MemoryStore {
         };
         let mut changed: Vec<String> = Vec::new();
         for (id, f) in &found {
-            if fold.deleted.contains(id) {
+            if fold.deleted.contains(id) || still_pending.contains(id) {
                 continue;
             }
             // A file of a type this binary does not know was written by a
@@ -221,13 +233,18 @@ impl MemoryStore {
         }
         changed.sort();
         let mut removed: Vec<String> = Vec::new();
-        // Live memories with no file and no index row: EngramDB never wrote
-        // them here (a received memory whose apply was cut short before the
-        // pending record existed), so nobody here removed them. They are
-        // written from the fold, never sent as deletes (SS-1).
+        // On a log from before the pending record existed, a live memory
+        // with no file and no index row may be a received memory whose
+        // apply was cut short then: it is written from the fold once, not
+        // sent as a delete (SS-1). After that one scan the pending record
+        // covers that case, and such a memory is a removal like any other
+        // (one deleted in a clone with sync off, or while sync was off,
+        // takes its row with it). Declared: that first scan brings back a
+        // memory deleted while the log was not attached.
         let mut unwritten: Vec<String> = Vec::new();
         for id in fold.live.keys() {
-            if found.contains_key(id) || unparseable_ids.contains(id) {
+            if found.contains_key(id) || unparseable_ids.contains(id) || still_pending.contains(id)
+            {
                 continue;
             }
             // An id no file can carry (a log from before received ops were
@@ -238,7 +255,7 @@ impl MemoryStore {
             if matches!(sync.baseline(id)?, Some(Baseline::Absent)) {
                 continue; // git removed it earlier; still no tombstone
             }
-            if !rows.contains_key(id) {
+            if legacy && !rows.contains_key(id) {
                 unwritten.push(id.clone());
                 continue;
             }
@@ -359,7 +376,7 @@ impl MemoryStore {
             let s = sync.clone();
             let pending = super::sync::Pending {
                 ids: unwritten.iter().cloned().collect(),
-                replaced: Default::default(),
+                ..Default::default()
             };
             let fill = tokio::task::spawn_blocking(move || s.pending_applied(&pending))
                 .await
@@ -453,6 +470,12 @@ impl MemoryStore {
             report.changed.extend(outcome.written);
         } else if !report.is_empty() {
             self.update_manifest_stats().await?;
+        }
+        if legacy {
+            let s = sync.clone();
+            tokio::task::spawn_blocking(move || s.stamp_pending_record())
+                .await
+                .map_err(|e| StorageError::Validation(format!("op log: {e}")))??;
         }
         Ok(report)
     }

@@ -597,7 +597,7 @@ impl OpBody {
     /// something (an unknown kind, set, record or telemetry name, a
     /// structured field in a `create`), strict where the op reaches the file
     /// system or grows state without bound: the memory id must be
-    /// [`is_path_safe_id`], and every id, name and key must be
+    /// [`is_portable_memory_id`], and every id, name and key must be
     /// 1..=[`MAX_ID_BYTES`] bytes with no control character.
     pub fn validate_received(&self) -> Result<(), String> {
         if let Some(mem) = self.mem() {
@@ -653,9 +653,13 @@ impl OpBody {
     }
 
     /// Checks a locally produced op before it is written. Ops received from
-    /// another replica are checked by [`Self::validate_received`], which is
-    /// never stricter than this, so a replica never refuses an op another
-    /// replica of the same version wrote.
+    /// another replica are checked by [`Self::validate_received`] instead,
+    /// which is more lenient about kinds, sets and structured fields (a
+    /// newer binary may add them) but stricter about the memory id: it must
+    /// be portable ([`is_portable_memory_id`]), where a local id need only
+    /// name a file here ([`is_path_safe_id`]). A local op whose id is not
+    /// portable (a memory named `con` on Linux) is refused by the server
+    /// and dropped by the device with a warning: that memory stays local.
     pub fn validate(&self) -> Result<(), String> {
         let id = |what: &str, s: &str| {
             if s.is_empty() || s.len() > MAX_ID_BYTES || s.chars().any(char::is_control) {
@@ -677,7 +681,7 @@ impl OpBody {
             }
         };
         if let Some(mem) = self.mem() {
-            memory_id_ok(mem)?;
+            local_memory_id_ok(mem)?;
         }
         match self {
             OpBody::Create { fields, .. } => fields.keys().try_for_each(|f| field_ok(f)),
@@ -726,18 +730,47 @@ impl OpBody {
     }
 }
 
-/// Whether a memory id can name a file in a memories directory: not empty,
-/// no `/` or `\\`, no `..`, no control character, and on Windows no `:`
-/// (a drive prefix). The same rule the memory-file parsers apply
-/// (`validate_id_shape`), plus the Windows drive letter: a received op's
-/// memory id becomes a file name on every replica that applies it.
+/// Whether a memory id can name a file in a memories directory **on this
+/// system**: not empty, no `/` or `\\`, no `..`, no control character, and
+/// on Windows none of [`is_portable_memory_id`]'s Windows rules either. The
+/// same rule the memory-file parsers apply (`validate_id_shape`), plus what
+/// Windows cannot name. Local writes and the local op check use it, so a
+/// memory a user already has on Linux (`con`) can still be edited there.
 pub fn is_path_safe_id(id: &str) -> bool {
+    let basic = !(id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.chars().any(char::is_control));
+    basic && (!cfg!(windows) || windows_can_name(id))
+}
+
+/// Whether a memory id can name a file on **every** platform: what
+/// [`is_path_safe_id`] asks on any system, plus no `:`, no Windows reserved
+/// device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`,
+/// any case, also before a first `.`), and no trailing `.` or space. A
+/// received op's memory id becomes a file name on every replica that applies
+/// it, so received ops are held to this ([`Op::validate_received`]).
+pub fn is_portable_memory_id(id: &str) -> bool {
     !(id.is_empty()
         || id.contains('/')
         || id.contains('\\')
         || id.contains("..")
-        || id.chars().any(char::is_control)
-        || (cfg!(windows) && id.contains(':')))
+        || id.chars().any(char::is_control))
+        && windows_can_name(id)
+}
+
+fn windows_can_name(id: &str) -> bool {
+    if id.contains(':') || id.ends_with('.') || id.ends_with(' ') {
+        return false;
+    }
+    let base = id.split('.').next().unwrap_or(id).trim_end();
+    let upper = base.to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && matches!(upper.as_bytes()[3], b'1'..=b'9'));
+    !reserved
 }
 
 /// 1..=[`MAX_ID_BYTES`] bytes with no control character.
@@ -751,13 +784,27 @@ fn bounded(what: &str, s: &str) -> Result<(), String> {
     }
 }
 
+/// A received op's memory id: bounded and portable.
 fn memory_id_ok(mem: &str) -> Result<(), String> {
+    bounded("memory id", mem)?;
+    if is_portable_memory_id(mem) {
+        Ok(())
+    } else {
+        Err(format!(
+            "memory id {mem:?} cannot name a file on every system (a path separator, `..`, \
+             a drive prefix, a Windows device name or a trailing dot or space)"
+        ))
+    }
+}
+
+/// A local op's memory id: bounded, and a file name here.
+fn local_memory_id_ok(mem: &str) -> Result<(), String> {
     bounded("memory id", mem)?;
     if is_path_safe_id(mem) {
         Ok(())
     } else {
         Err(format!(
-            "memory id {mem:?} cannot name a file (a path separator, `..` or a drive prefix)"
+            "memory id {mem:?} cannot name a file (a path separator or `..`)"
         ))
     }
 }
@@ -1406,6 +1453,16 @@ mod tests {
             let op = parse(bad);
             assert!(op.validate_received().is_err(), "{bad:?}");
             assert!(op.body.validate().is_err(), "{bad:?} local");
+        }
+        // Not portable: refused on receipt on every platform.
+        for bad in [
+            "con", "NUL", "aux.x", "com1", "Lpt9", "a:b", "trail.", "trail ",
+        ] {
+            assert!(parse(bad).validate_received().is_err(), "{bad:?}");
+            assert!(!is_portable_memory_id(bad), "{bad:?}");
+        }
+        for ok in ["console", "com0", "lpt10", "nullable", "auxiliary"] {
+            assert!(parse(ok).validate_received().is_ok(), "{ok:?}");
         }
         assert!(parse(&"x".repeat(MAX_ID_BYTES + 1))
             .validate_received()

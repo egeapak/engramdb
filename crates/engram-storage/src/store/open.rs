@@ -104,8 +104,7 @@ impl MemoryStore {
             }
         }
 
-        let reg = registry.load().await.ok();
-        let sync = Self::open_sync(&project_id, dir, reg.as_ref()).await?;
+        let sync = Self::open_sync(&project_id, dir, Some(registry)).await?;
         let store = Self {
             project_dir: dir.to_path_buf(),
             project_id,
@@ -383,27 +382,41 @@ impl MemoryStore {
     /// and send them to every replica. The other clone opens with sync off
     /// (warned once per process; `doctor` names it): its writes are not
     /// replicated, and its shared files travel by git.
+    ///
+    /// Ownership is settled by [`super::registry::claim_sync_owner`], under
+    /// the registry lock: a checkout with no entry registers itself, one
+    /// whose registered path is gone or no longer a store takes the entry
+    /// over (the moved-checkout case: only the first clone to open does),
+    /// and a real checkout takes the entry over from a hosted copy
+    /// (`sync attach-project`), writing every memory of the fold into its
+    /// files. A registry that cannot be read leaves sync off (fail closed).
     async fn open_sync(
         project_id: &str,
         checkout: &Path,
-        registry: Option<&super::registry::Registry>,
+        registry: Option<&dyn super::registry::RegistryBackend>,
     ) -> Result<Option<std::sync::Arc<sync::StoreSync>>> {
+        use super::registry::SyncOwner;
         let global = sync_settings().await;
         if sync::sync_options(project_id, &global).is_none() {
             return Ok(None);
         }
+        let mut took_over = None;
         if project_id != paths::GLOBAL_PROJECT_ID && !paths::is_group_id(project_id) {
-            let loaded = match registry {
-                Some(_) => None,
+            let file_registry;
+            let backend: &dyn super::registry::RegistryBackend = match registry {
+                Some(r) => r,
                 None => match super::registry::FileRegistry::global() {
-                    Ok(r) => super::registry::RegistryBackend::load(&r).await.ok(),
-                    Err(_) => None,
+                    Ok(r) => {
+                        file_registry = r;
+                        &file_registry
+                    }
+                    Err(e) => return Ok(sync_off_unknown_owner(project_id, checkout, &e)),
                 },
             };
-            if let Some(reg) = registry.or(loaded.as_ref()) {
-                if let Some(owner) =
-                    super::registry::conflicting_checkout_path(reg, project_id, checkout)
-                {
+            match super::registry::claim_sync_owner(backend, project_id, checkout).await {
+                Ok(SyncOwner::Owner) => {}
+                Ok(SyncOwner::TookOver(hosted)) => took_over = Some(hosted),
+                Ok(SyncOwner::Other(owner)) => {
                     if sync::warn_second_checkout_once(project_id, checkout) {
                         tracing::warn!(
                             "sync is off in {}: project {} is synced in the checkout that \
@@ -416,12 +429,29 @@ impl MemoryStore {
                     }
                     return Ok(None);
                 }
+                // Which checkout owns the id is unknown: fail closed, or
+                // two checkouts could both attach (SS-2).
+                Err(e) => return Ok(sync_off_unknown_owner(project_id, checkout, &e)),
             }
         }
         let id = project_id.to_string();
-        tokio::task::spawn_blocking(move || sync::open_for(&id, &global))
+        let sync = tokio::task::spawn_blocking(move || sync::open_for(&id, &global))
             .await
-            .map_err(|e| StorageError::Validation(format!("opening the op log: {e}")))?
+            .map_err(|e| StorageError::Validation(format!("opening the op log: {e}")))??;
+        if let (Some(hosted), Some(sync)) = (took_over, sync.clone()) {
+            tracing::warn!(
+                "{} takes over syncing project {} from the hosted copy at {}; every memory \
+                 of the op log is written here, and the hosted copy is no longer synced \
+                 (remove it once you no longer need it)",
+                checkout.display(),
+                project_id,
+                hosted.display()
+            );
+            tokio::task::spawn_blocking(move || sync.mark_take_over())
+                .await
+                .map_err(|e| StorageError::Validation(format!("opening the op log: {e}")))??;
+        }
+        Ok(sync)
     }
 
     /// Attach an op log to this store, whatever the settings say (tests, and
@@ -554,6 +584,24 @@ impl MemoryStore {
 /// `ENGRAMDB_SYNC_*` / `ENGRAMDB_REMOTE_*` variables or its security
 /// profile change. A writable open (hooks included) then costs one `stat`
 /// here instead of a read and a TOML parse.
+/// Sync stays off when the registry cannot say which checkout owns a
+/// project id (warned once per checkout).
+fn sync_off_unknown_owner(
+    project_id: &str,
+    checkout: &Path,
+    e: &dyn std::fmt::Display,
+) -> Option<std::sync::Arc<sync::StoreSync>> {
+    if sync::warn_second_checkout_once(project_id, checkout) {
+        tracing::warn!(
+            "sync is off in {}: the registry cannot be read ({e}), so it is unknown \
+             which checkout of project {} syncs",
+            checkout.display(),
+            project_id
+        );
+    }
+    None
+}
+
 async fn sync_settings() -> engram_types::GlobalConfig {
     use std::sync::{Mutex, OnceLock};
     type Key = (

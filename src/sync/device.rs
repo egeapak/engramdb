@@ -687,13 +687,60 @@ impl DeviceSync {
     async fn push_unacked(&self, key: &StoreKey, log: &OpLog) -> anyhow::Result<usize> {
         let l = log.clone();
         let unacked = tokio::task::spawn_blocking(move || l.unacked_local()).await??;
+        // An op no replica accepts (a memory id that is not a file name on
+        // every system, from a log written before ops were checked) is
+        // never sent: it is dropped, loudly, and acknowledged with the
+        // ops around it, so the push does not stop on it forever.
+        let (unacked, refused): (Vec<Op>, Vec<Op>) = unacked
+            .into_iter()
+            .partition(|op| op.validate_received().is_ok());
+        let mut dropped: HashSet<OpId> = HashSet::new();
+        for op in &refused {
+            tracing::warn!(
+                "sync: op {} of {key} is not sent and never will be: {}",
+                op.id,
+                op.validate_received().err().unwrap_or_default()
+            );
+            dropped.insert(op.id);
+        }
+        if unacked.is_empty() && !dropped.is_empty() {
+            let (l, ids) = (log.clone(), dropped.clone());
+            tokio::task::spawn_blocking(move || l.ack_pushed(&ids)).await??;
+        }
         let mut pushed = 0;
         let mut batches: std::collections::VecDeque<Vec<Op>> = batches(unacked).into();
-        while let Some(batch) = batches.pop_front() {
+        while let Some(mut batch) = batches.pop_front() {
             // A copy's bytes reach the server before its record does.
             super::blobs::upload_for(&self.client, key, &batch, log.device()).await?;
             match self.client.push(key, &batch).await {
                 Ok(_) => {}
+                // The server refuses one op (a newer server's stricter
+                // check): drop that op with a warning and push the rest,
+                // rather than retry the same batch forever.
+                Err(CallError::Server {
+                    status: 400,
+                    code,
+                    message,
+                }) if code == "invalid_op" => {
+                    let refused =
+                        refused_op_id(&message).filter(|id| batch.iter().any(|op| op.id == *id));
+                    let Some(id) = refused else {
+                        anyhow::bail!("the server refused an op of {key}: {message}");
+                    };
+                    tracing::warn!(
+                        "sync: the server refused op {id} of {key} ({message}); it is dropped \
+                         and stays on this device only"
+                    );
+                    dropped.insert(id);
+                    batch.retain(|op| op.id != id);
+                    if batch.is_empty() {
+                        let (l, ids) = (log.clone(), dropped.clone());
+                        tokio::task::spawn_blocking(move || l.ack_pushed(&ids)).await??;
+                    } else {
+                        batches.push_front(batch);
+                    }
+                    continue;
+                }
                 // Too large for the server's body limit: halve it.
                 Err(CallError::Server { status: 413, .. }) if batch.len() > 1 => {
                     let mut first = batch;
@@ -704,7 +751,13 @@ impl DeviceSync {
                 }
                 Err(e) => return Err(e.into()),
             }
-            let ids: HashSet<OpId> = batch.iter().map(|op| op.id).collect();
+            // Dropped ops ride every acknowledgement: the mark moves only
+            // over a run of acknowledged ops.
+            let ids: HashSet<OpId> = batch
+                .iter()
+                .map(|op| op.id)
+                .chain(dropped.iter().copied())
+                .collect();
             let l = log.clone();
             tokio::task::spawn_blocking(move || l.ack_pushed(&ids)).await??;
             pushed += batch.len();
@@ -744,6 +797,17 @@ impl DeviceSync {
         r.pushed += self.push_unacked(key, log).await?;
         Ok(snap.seq)
     }
+}
+
+/// The op a 400 `invalid_op` names: its message starts `op <id>:`.
+fn refused_op_id(message: &str) -> Option<OpId> {
+    message
+        .strip_prefix("op ")?
+        .split(':')
+        .next()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// How one store compares with the server (`sync verify`).
@@ -945,6 +1009,16 @@ pub async fn status(
 mod tests {
     use super::*;
     use engram_types::sync::{DeviceId, Hlc, OpBody};
+
+    #[test]
+    fn the_op_a_refused_push_names_is_read_from_the_message() {
+        let id = op(1, 1).id;
+        assert_eq!(
+            refused_op_id(&format!("op {id}: memory id \"con\" cannot name a file")),
+            Some(id)
+        );
+        assert_eq!(refused_op_id("something else"), None);
+    }
 
     fn op(n: u64, bytes: usize) -> Op {
         Op::new(

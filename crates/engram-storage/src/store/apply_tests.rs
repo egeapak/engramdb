@@ -781,3 +781,173 @@ async fn only_the_checkout_that_owns_the_id_attaches_the_op_log() {
     assert!(fold.deleted.is_empty());
     assert!(fold.memories.contains_key("only-in-first"));
 }
+
+/// A git checkout of `remote` at `root/name`; `None` when git is missing.
+fn git_checkout(root: &Path, name: &str, remote: &str) -> Option<PathBuf> {
+    let git = |dir: &Path, args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    };
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q"])?;
+    git(&dir, &["remote", "add", "origin", remote])?;
+    Some(dir)
+}
+
+/// A registered checkout that moved away: the first clone to open takes
+/// the entry over, and from then on it alone syncs (the moved one, opened
+/// at its new path, does not).
+#[tokio::test]
+async fn a_moved_owner_is_replaced_by_the_first_clone_to_open() {
+    std::env::set_var("ENGRAMDB_SYNC_ENABLED", "1");
+    let tmp = TempDir::new().unwrap();
+    let remote = "https://example.com/team/moved.git";
+    let (Some(first), Some(second)) = (
+        git_checkout(tmp.path(), "first", remote),
+        git_checkout(tmp.path(), "second", remote),
+    ) else {
+        eprintln!("git is not installed; skipping");
+        return;
+    };
+    let registry = crate::registry::FileRegistry::global().unwrap();
+    assert!(MemoryStore::init(&first, &registry)
+        .await
+        .unwrap()
+        .sync()
+        .is_some());
+    assert!(MemoryStore::init(&second, &registry)
+        .await
+        .unwrap()
+        .sync()
+        .is_none());
+    let moved = tmp.path().join("moved");
+    std::fs::rename(&first, &moved).unwrap();
+    assert!(MemoryStore::open(&second).await.unwrap().sync().is_some());
+    assert!(MemoryStore::open(&moved).await.unwrap().sync().is_none());
+    assert!(MemoryStore::open(&second).await.unwrap().sync().is_some());
+}
+
+/// A real checkout takes a project over from its hosted copy (`sync
+/// attach-project`): the registry points at the checkout, and every
+/// memory of the op log is written into its files, none sent as a delete.
+#[tokio::test]
+async fn a_checkout_takes_a_project_over_from_its_hosted_copy() {
+    std::env::set_var("ENGRAMDB_SYNC_ENABLED", "1");
+    let tmp = TempDir::new().unwrap();
+    let Some(clone) = git_checkout(tmp.path(), "app", "https://example.com/team/hosted.git") else {
+        eprintln!("git is not installed; skipping");
+        return;
+    };
+    let id = crate::project_id::compute_project_id(&clone);
+    paths::ensure_private_dir(&paths::hosted_dir().unwrap()).unwrap();
+    let hosted_dir = paths::hosted_project_dir(&id).unwrap();
+    let registry = crate::registry::FileRegistry::global().unwrap();
+    let hosted = MemoryStore::init(&hosted_dir, &registry).await.unwrap();
+    assert_eq!(hosted.project_id, id);
+    assert!(hosted.sync().is_some());
+    hosted.create(&memory("from-the-server")).await.unwrap();
+
+    let store = MemoryStore::init(&clone, &registry).await.unwrap();
+    assert!(store.sync().is_some(), "the checkout takes over");
+    let report = store.scan_external().await.unwrap();
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert_eq!(
+        store.get("from-the-server").await.unwrap().summary,
+        "summary of from-the-server"
+    );
+    assert!(paths::memories_dir(&clone)
+        .join("from-the-server.md")
+        .exists());
+    assert!(MemoryStore::open(&hosted_dir)
+        .await
+        .unwrap()
+        .sync()
+        .is_none());
+}
+
+/// A local write after an apply cut short reads the fold's version: it
+/// neither reverts the received edit nor brings back a received delete.
+#[tokio::test]
+async fn a_local_write_after_an_apply_cut_short_keeps_the_received_change() {
+    let (a, b) = seeded(&["m", "d"]).await;
+    a.store
+        .update_with("m", |m| {
+            m.summary = "edited on a".into();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    a.store.delete("d").await.unwrap();
+    let ops = a.own_ops().split_off(a.sent.get());
+    cut_short(&b, &ops);
+    let m = b
+        .store
+        .update_with("m", |m| {
+            m.content = "edited on b".into();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(m.summary, "edited on a");
+    assert_eq!(m.content, "edited on b");
+    assert!(b.store.update_with("d", |_| Ok(())).await.is_err());
+    let fold = b.sync.log().fold().unwrap();
+    assert!(fold.deleted.contains_key("d"));
+    assert_eq!(
+        fold.memories["m"].values()["summary"],
+        serde_json::json!("edited on a")
+    );
+}
+
+/// A file edited by hand between an apply cut short and its repair is
+/// not overwritten: the repair leaves it to the scan, which sends the
+/// edit.
+#[tokio::test]
+async fn a_hand_edit_made_before_the_repair_survives_it() {
+    let (a, b) = seeded(&["m"]).await;
+    a.store
+        .update_with("m", |m| {
+            m.summary = "edited on a".into();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let ops = a.own_ops().split_off(a.sent.get());
+    cut_short(&b, &ops);
+    let dir = b.store.get_memories_dir(&Visibility::Shared).unwrap();
+    let mut by_hand = memory("m");
+    by_hand.content = "edited by hand".into();
+    std::fs::write(
+        dir.join("m.md"),
+        memory_file::write_memory_file(&by_hand).unwrap(),
+    )
+    .unwrap();
+    b.store.scan_external().await.unwrap();
+    assert_eq!(b.store.get("m").await.unwrap().content, "edited by hand");
+    assert!(b.sync.pending().unwrap().is_none());
+}
+
+/// Once a scan has run under the pending record, a live memory with no
+/// file and no row is a removal: one deleted while the log was not
+/// attached is deleted on every replica, not brought back.
+#[tokio::test]
+async fn a_memory_deleted_while_the_log_was_detached_stays_deleted() {
+    let (_a, b) = seeded(&["x"]).await;
+    b.store.scan_external().await.unwrap();
+    // The same store with no log attached (sync off), as a clone with sync
+    // off or a process with sync turned off would open it.
+    let detached = MemoryStore::open(&b.store.project_dir).await.unwrap();
+    assert!(detached.sync().is_none());
+    detached.delete("x").await.unwrap();
+    let report = b.store.scan_external().await.unwrap();
+    assert_eq!(report.deleted, ["x"]);
+    assert!(b.store.get("x").await.is_err());
+}

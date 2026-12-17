@@ -242,14 +242,15 @@ pub fn oplog_dir_in(data: &Path, store: &StoreKey) -> PathBuf {
 }
 
 /// Remove from a received state (a server's snapshot) every memory whose
-/// id cannot name a file ([`engram_types::sync::is_path_safe_id`], within
+/// id cannot name a file ([`engram_types::sync::is_portable_memory_id`], within
 /// [`engram_types::sync::MAX_ID_BYTES`]) and every carried op that fails
 /// [`Op::validate_received`]; the ids and op ids removed, for a warning.
 /// The snapshot is the one received input that is not ops, so it gets the
 /// same check a pulled op gets.
 pub fn drop_unsafe_received(state: &mut StoreState) -> Vec<String> {
     let ok = |id: &str| {
-        id.len() <= engram_types::sync::MAX_ID_BYTES && engram_types::sync::is_path_safe_id(id)
+        id.len() <= engram_types::sync::MAX_ID_BYTES
+            && engram_types::sync::is_portable_memory_id(id)
     };
     let mut dropped: Vec<String> = Vec::new();
     state.memories.retain(|id, _| {
@@ -340,6 +341,9 @@ pub fn load_devices(path: &Path) -> Result<std::collections::BTreeMap<String, De
     }
 }
 
+/// The most devices `<data>/sync/devices.json` lists.
+pub const MAX_DEVICES: usize = 1024;
+
 /// Record a device's hello (label, version, time). A file that does not
 /// parse is replaced: it holds nothing but this record of who said hello.
 pub fn record_device(path: &Path, device: DeviceId, record: DeviceRecord) -> Result<()> {
@@ -349,7 +353,20 @@ pub fn record_device(path: &Path, device: DeviceId, record: DeviceRecord) -> Res
     let lock = state_file::open_lock_file(&path.with_extension("lock"))?;
     lock.lock()?;
     let mut all = load_devices(path).unwrap_or_default();
-    all.insert(device.to_string(), record);
+    let key = device.to_string();
+    // Any client can say hello with a fresh id: the file keeps at most
+    // `MAX_DEVICES`, the one seen longest ago making room (SEC-4).
+    while !all.contains_key(&key) && all.len() >= MAX_DEVICES {
+        let Some(oldest) = all
+            .iter()
+            .min_by_key(|(_, r)| r.last_seen_ms)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        all.remove(&oldest);
+    }
+    all.insert(key, record);
     let r = state_file::write_state_json(path, &serde_json::to_string_pretty(&all)?);
     let _ = lock.unlock();
     r
@@ -1225,8 +1242,28 @@ impl OpLog {
         let generation = snapshot.as_ref().map_or(1, |(g, _)| g + 1);
         let mut previous = snapshot.map(|(_, s)| s.state).unwrap_or_default();
         let read = self.read_family_inner(Family::Memory)?;
-        let memory_ops = read.ops;
+        // A log can hold ops pulled before received ops were checked (or a
+        // local op whose id is not portable). Nothing that would be refused
+        // on receipt is recreated, merged back or pushed again from here:
+        // the re-bootstrap drops it from the log with a warning.
+        let (memory_ops, refused): (Vec<Op>, Vec<Op>) = read
+            .ops
+            .into_iter()
+            .partition(|op| op.validate_received().is_ok());
+        let mut dropped = drop_unsafe_received(&mut previous);
+        dropped.extend(refused.iter().map(|op| op.id.to_string()));
         previous.apply_all(&memory_ops);
+        dropped.extend(drop_unsafe_received(&mut previous));
+        if !dropped.is_empty() {
+            tracing::warn!(
+                "sync: re-bootstrapping {} drops {} entries of this device's log that no \
+                 replica accepts (a memory id that cannot name a file on every system, or \
+                 an unbounded id): {:?}",
+                self.store,
+                dropped.len(),
+                dropped
+            );
+        }
         previous.raw.extend(read.foreign);
         // Lines this binary cannot read are kept, not deleted with the log.
         server.state.raw.extend(previous.raw.iter().cloned());
