@@ -733,9 +733,10 @@ impl SyncHub {
             ));
         }
         if let Some(device) = hello.device {
+            // Client-chosen text kept in the devices file: bounded.
             let record = DeviceRecord {
-                label: hello.label.clone(),
-                version: hello.version.clone(),
+                label: hello.label.as_deref().map(cap_text),
+                version: hello.version.as_deref().map(cap_text),
                 last_seen_ms: now_ms(),
                 ..Default::default()
             };
@@ -768,6 +769,20 @@ impl SyncHub {
                 StatusCode::BAD_REQUEST,
                 "store_mismatch",
                 format!("op {} is for store {}, not {key}", op.id, op.store),
+            ));
+        }
+        // Received ops reach file names and are kept forever: a memory id
+        // that cannot name a file (`../x`), or an unbounded id or name, is
+        // refused before anything is applied, naming the op.
+        if let Some((op, e)) = batch
+            .ops
+            .iter()
+            .find_map(|op| op.validate_received().err().map(|e| (op, e)))
+        {
+            return Err(SyncFailure::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_op",
+                format!("op {}: {e}", op.id),
             ));
         }
         // An alias's ops go to its target, keeping ids and HLCs. A push that
@@ -1258,4 +1273,20 @@ pub fn router(hub: Arc<SyncHub>, max_body_bytes: usize, max_blob_bytes: usize) -
                 .layer(DefaultBodyLimit::max(max_blob_bytes)),
         )
         .with_state(hub)
+}
+
+/// The most bytes of a device's label or version the server keeps.
+const MAX_DEVICE_TEXT_BYTES: usize = 256;
+
+/// `s` cut to [`MAX_DEVICE_TEXT_BYTES`] at a character boundary, with
+/// control characters removed.
+fn cap_text(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars().filter(|c| !c.is_control()) {
+        if out.len() + c.len_utf8() > MAX_DEVICE_TEXT_BYTES {
+            break;
+        }
+        out.push(c);
+    }
+    out
 }

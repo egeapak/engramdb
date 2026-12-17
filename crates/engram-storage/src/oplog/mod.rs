@@ -241,6 +241,41 @@ pub fn oplog_dir_in(data: &Path, store: &StoreKey) -> PathBuf {
     }
 }
 
+/// Remove from a received state (a server's snapshot) every memory whose
+/// id cannot name a file ([`engram_types::sync::is_path_safe_id`], within
+/// [`engram_types::sync::MAX_ID_BYTES`]) and every carried op that fails
+/// [`Op::validate_received`]; the ids and op ids removed, for a warning.
+/// The snapshot is the one received input that is not ops, so it gets the
+/// same check a pulled op gets.
+pub fn drop_unsafe_received(state: &mut StoreState) -> Vec<String> {
+    let ok = |id: &str| {
+        id.len() <= engram_types::sync::MAX_ID_BYTES && engram_types::sync::is_path_safe_id(id)
+    };
+    let mut dropped: Vec<String> = Vec::new();
+    state.memories.retain(|id, _| {
+        let keep = ok(id);
+        if !keep {
+            dropped.push(id.clone());
+        }
+        keep
+    });
+    state.deleted.retain(|id, _| {
+        let keep = ok(id);
+        if !keep {
+            dropped.push(id.clone());
+        }
+        keep
+    });
+    state.carried.retain(|id, op| {
+        let keep = op.validate_received().is_ok();
+        if !keep {
+            dropped.push(id.to_string());
+        }
+        keep
+    });
+    dropped
+}
+
 /// `<data>/sync/device_id`.
 pub fn device_id_path() -> Result<PathBuf> {
     Ok(paths::global_data_dir()?.join("sync").join("device_id"))
@@ -259,14 +294,21 @@ pub fn load_or_create_device_id(path: &Path) -> Result<DeviceId> {
         paths::ensure_private_dir(parent)?;
     }
     let id = DeviceId::random();
-    state_file::write_state_file(path, &format!("{id}\n"))?;
-    // Two processes can race to create it; whichever rename landed last is
-    // the id, so read it back.
+    // Two processes can race to create it. The file is created only when
+    // absent (never replaced), so the first id written is the one every
+    // process uses: replacing it would leave the loser's process writing
+    // ops under an id no later process pushes.
+    if state_file::create_state_file_exclusive(path, &format!("{id}\n"))? {
+        return Ok(id);
+    }
     match state_file::read_state_file(path)? {
         Some(text) => text.trim().parse().map_err(|e| {
             StorageError::Validation(format!("{} is not a device id: {e}", path.display()))
         }),
-        None => Ok(id),
+        None => Err(StorageError::Validation(format!(
+            "{} was created by another process and is gone",
+            path.display()
+        ))),
     }
 }
 
@@ -665,14 +707,22 @@ impl OpLog {
     }
 
     /// Append ops made elsewhere, verbatim, and move the clock past them.
-    /// An op for another store is refused (nothing is written). Duplicates
-    /// are harmless to the fold; the caller dedupes by id if it cares.
+    /// An op for another store, or one that fails
+    /// [`Op::validate_received`] (a memory id that cannot name a file, an
+    /// unbounded id or name), is refused and nothing is written: callers
+    /// check first (the server answers 400, a device skips the op), this is
+    /// the last line. Duplicates are harmless to the fold; the caller
+    /// dedupes by id if it cares.
     pub fn append_received(&self, ops: &[Op]) -> Result<()> {
         if let Some(op) = ops.iter().find(|op| op.store != self.store) {
             return Err(StorageError::Validation(format!(
                 "op {} is for store {}, not {}",
                 op.id, op.store, self.store
             )));
+        }
+        for op in ops {
+            op.validate_received()
+                .map_err(|e| StorageError::Validation(format!("op {}: {e}", op.id)))?;
         }
         // An op this close to the end of the clock's range would leave this
         // device unable to issue a later reading (see `tick`). No real clock
@@ -1159,6 +1209,17 @@ impl OpLog {
             ));
         }
         let mut server = server;
+        let dropped = drop_unsafe_received(&mut server.state);
+        if !dropped.is_empty() {
+            tracing::warn!(
+                "the server's snapshot of {} holds {} entries this device refuses \
+                 (a memory id that cannot name a file, or an unbounded id): {:?}; they are \
+                 left out",
+                self.store,
+                dropped.len(),
+                dropped
+            );
+        }
         let _g = self.lock()?;
         let snapshot = self.read_snapshot_inner()?;
         let generation = snapshot.as_ref().map_or(1, |(g, _)| g + 1);

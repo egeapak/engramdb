@@ -56,6 +56,37 @@ pub(crate) fn write_state_json(path: &Path, contents: &str) -> Result<()> {
     write_via_temp(path, contents.as_bytes(), || true).map(|_| ())
 }
 
+/// Create a state file holding `contents` unless one exists, atomically:
+/// the complete, synced temp is hard-linked into place, which fails when
+/// the path exists (`O_EXCL` semantics, where a rename would replace).
+/// `Ok(true)` when this call created it, `Ok(false)` when another writer
+/// got there first (the caller reads that one).
+pub(crate) fn create_state_file_exclusive(path: &Path, contents: &str) -> Result<bool> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let (mut file, tmp) = create_temp(path)?;
+    let linked = (|| -> std::io::Result<bool> {
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        match std::fs::hard_link(&tmp, path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            // A filesystem with no hard links: create-if-absent by rename,
+            // which keeps the old race only there.
+            Err(_) if std::fs::symlink_metadata(path).is_ok() => Ok(false),
+            Err(_) => std::fs::rename(&tmp, path).map(|()| true),
+        }
+    })();
+    drop(file);
+    let _ = std::fs::remove_file(&tmp);
+    let created = linked?;
+    if created {
+        sync_parent_dir(path);
+    }
+    Ok(created)
+}
+
 /// Replace a state file of any extension, atomically. Same discipline as
 /// [`write_state_json`].
 pub(crate) fn write_state_file(path: &Path, contents: &str) -> Result<()> {

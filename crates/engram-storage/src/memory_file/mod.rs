@@ -337,6 +337,16 @@ pub fn recover_id(content: &str, path: &std::path::Path) -> Option<String> {
 
 /// Write a memory in the latest format.
 pub fn write_memory_file(memory: &Memory) -> Result<String> {
+    // The last line against a hostile id (a received op's, a hand-built
+    // `Memory`): the id becomes the file name (`memory_filename`), and a
+    // file the parsers would refuse must never be written either.
+    validate_id_shape(&memory.id)?;
+    if !engram_types::sync::is_path_safe_id(&memory.id) {
+        return Err(super::error::StorageError::Validation(format!(
+            "memory id {:?} cannot name a file on this system",
+            memory.id
+        )));
+    }
     let writer = latest_writer();
     writer.write(memory)
 }

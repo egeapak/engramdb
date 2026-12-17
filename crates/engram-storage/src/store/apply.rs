@@ -52,6 +52,16 @@ pub struct ApplyOutcome {
     pub deleted: Vec<String>,
 }
 
+/// Remove the pending-materialization record of `sync`'s log.
+async fn sync_clear_pending(sync: &Option<std::sync::Arc<super::sync::StoreSync>>) -> Result<()> {
+    let Some(sync) = sync.clone() else {
+        return Ok(());
+    };
+    tokio::task::spawn_blocking(move || sync.clear_pending())
+        .await
+        .map_err(|e| StorageError::Validation(format!("op log pending files: {e}")))?
+}
+
 impl MemoryStore {
     /// Apply ops received from another replica. Errors when no op log is
     /// attached (sync is off for this store) or an op is for another store.
@@ -61,8 +71,25 @@ impl MemoryStore {
                 "sync is off for this store; there is no op log to apply to".into(),
             ));
         };
+        // A received op whose memory id cannot name a file (`../x`), or
+        // whose ids are unbounded, is skipped with a warning and never
+        // folded: the server refuses such a push, and a device must not
+        // let one replica write outside its memories directory.
+        let ops: Vec<Op> = ops
+            .iter()
+            .filter(|op| match op.validate_received() {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!("sync: received op {} skipped: {e}", op.id);
+                    false
+                }
+            })
+            .cloned()
+            .collect();
         let lock = write_lock::acquire_write_lock(&self.project_id).await?;
-        let ops = ops.to_vec();
+        // An earlier apply cut short is finished first, so this one's
+        // before/after comparison starts from files that match the fold.
+        self.materialize_pending_locked().await?;
         // This device's own entries are already in its ledger.
         let me = sync.log().device();
         let patches = ledger_patches(ops.iter().filter(|op| op.device() != me).map(|op| &op.body));
@@ -71,6 +98,7 @@ impl MemoryStore {
             .await
             .map_err(|e| StorageError::Validation(format!("op log apply: {e}")))??;
         let outcome = self.write_applied_locked(applied).await?;
+        sync_clear_pending(&self.sync).await?;
         self.write_ledger_patches(patches).await;
         drop(lock);
         // Outside the store's lock: the usage rollup has its own.
@@ -115,10 +143,47 @@ impl MemoryStore {
         cut: engram_types::sync::Hlc,
     ) -> Result<ApplyOutcome> {
         let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
-        let applied = tokio::task::spawn_blocking(move || sync.rewind(cut))
+        self.materialize_pending_locked().await?;
+        let s = sync.clone();
+        let applied = tokio::task::spawn_blocking(move || s.rewind(cut))
             .await
             .map_err(|e| StorageError::Validation(format!("op log rewind: {e}")))??;
-        self.write_applied_locked(applied).await
+        let outcome = self.write_applied_locked(applied).await?;
+        sync_clear_pending(&Some(sync)).await?;
+        Ok(outcome)
+    }
+
+    /// Finish an apply, re-bootstrap or rewind that stopped between making
+    /// its ops durable and writing their files (SS-1): every memory its
+    /// pending record names is written from the fold (or removed), then the
+    /// record goes. Without it the files stay behind the fold, and the next
+    /// external-change scan reads that gap as local edits: a missing file
+    /// as a delete, an old file as a revert, both sent to every replica.
+    /// One stat when there is nothing pending. Caller holds the write lock.
+    pub(super) async fn materialize_pending_locked(&self) -> Result<()> {
+        let Some(sync) = self.sync.clone() else {
+            return Ok(());
+        };
+        let s = sync.clone();
+        let applied = tokio::task::spawn_blocking(move || -> Result<Option<Vec<_>>> {
+            match s.pending()? {
+                None => Ok(None),
+                Some(p) => s.pending_applied(&p).map(Some),
+            }
+        })
+        .await
+        .map_err(|e| StorageError::Validation(format!("op log pending files: {e}")))??;
+        let Some(applied) = applied else {
+            return Ok(());
+        };
+        tracing::warn!(
+            "{}: an earlier sync apply stopped before writing its files; writing {} \
+             memories from the op log",
+            self.project_id,
+            applied.len()
+        );
+        self.write_applied_locked(applied).await?;
+        sync_clear_pending(&Some(sync)).await
     }
 
     /// Re-bootstrap this store from the server's snapshot (§6.11 of the
@@ -138,11 +203,13 @@ impl MemoryStore {
             ));
         };
         let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        self.materialize_pending_locked().await?;
         let (applied, unacked) =
             tokio::task::spawn_blocking(move || sync.rebootstrap(snapshot, pulled_seq))
                 .await
                 .map_err(|e| StorageError::Validation(format!("op log re-bootstrap: {e}")))??;
         let outcome = self.write_applied_locked(applied).await?;
+        sync_clear_pending(&self.sync).await?;
         // The ledger follows the new fold: every entry it holds is written
         // again (the ledger's own fold makes that idempotent).
         if let Some(sync) = self.sync.clone() {
@@ -187,8 +254,18 @@ impl MemoryStore {
         let mut digests: HashMap<String, crate::digest::FileDigest> = HashMap::new();
         let shared_dir = self.get_memories_dir(&Visibility::Shared)?;
         let sync = self.sync.clone();
-        let mut listings = super::Listings::default();
+        // Exact ids: every id here is a whole id from the fold.
+        let mut listings = super::Listings::exact();
         for a in applied {
+            // A log written before received ops were checked can hold an id
+            // that cannot name a file: it stays in the fold, never on disk.
+            if !engram_types::sync::is_path_safe_id(&a.id) {
+                tracing::warn!(
+                    "memory id {:?} in the op log cannot name a file; not written",
+                    a.id
+                );
+                continue;
+            }
             let baseline = match &sync {
                 Some(sync) => sync.baseline(&a.id)?,
                 None => None,

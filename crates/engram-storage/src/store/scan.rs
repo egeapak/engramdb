@@ -29,9 +29,15 @@
 //! - Every file is read, hashed and parsed on every scan (as `reindex`
 //!   does); there is no stat cache yet. Measured cost is the `reindex`
 //!   parse, about 20 ms per 1,000 memories serially.
-//! - The fold can be ahead of a file after a crash between the op append and
-//!   the file write; the scan sees an unchanged row and file and does not
-//!   repair that (Phase 3 `replay_unmaterialized`).
+//! - A received op's file is never read as a local edit: an apply records
+//!   the memories it is about to write (`materialize_pending.json` beside
+//!   the log) before its ops are durable, and the scan first finishes an
+//!   apply that stopped ([`MemoryStore::materialize_pending_locked`]). A
+//!   live memory with neither a file nor an index row was never written
+//!   here, so it is written from the fold, not sent as a delete.
+//! - A local write can still leave the fold ahead of its file (a crash
+//!   between the op append and the file write); the scan sees an unchanged
+//!   row and file and does not repair that.
 //! - "HEAD moved" is per store and per scan window: a user edit committed in
 //!   the same window as a checkout, and clean afterwards, is skipped with
 //!   the checkout's changes (the rule as the plan states it).
@@ -101,6 +107,9 @@ impl MemoryStore {
             return Ok(ScanReport::default());
         };
         let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        // Files an interrupted apply did not write are written first: the
+        // gap between them and the fold is not a local edit (SS-1).
+        self.materialize_pending_locked().await?;
         let mut report = ScanReport::default();
 
         // 1. Read every file.
@@ -212,12 +221,26 @@ impl MemoryStore {
         }
         changed.sort();
         let mut removed: Vec<String> = Vec::new();
+        // Live memories with no file and no index row: EngramDB never wrote
+        // them here (a received memory whose apply was cut short before the
+        // pending record existed), so nobody here removed them. They are
+        // written from the fold, never sent as deletes (SS-1).
+        let mut unwritten: Vec<String> = Vec::new();
         for id in fold.live.keys() {
             if found.contains_key(id) || unparseable_ids.contains(id) {
                 continue;
             }
+            // An id no file can carry (a log from before received ops were
+            // checked): never a file here, so never a delete.
+            if !engram_types::sync::is_path_safe_id(id) {
+                continue;
+            }
             if matches!(sync.baseline(id)?, Some(Baseline::Absent)) {
                 continue; // git removed it earlier; still no tombstone
+            }
+            if !rows.contains_key(id) {
+                unwritten.push(id.clone());
+                continue;
             }
             removed.push(id.clone());
         }
@@ -332,6 +355,20 @@ impl MemoryStore {
             .map(|id| found[id].memory.clone())
             .collect();
         let mut applied: Vec<Applied> = Vec::new();
+        if !unwritten.is_empty() {
+            let s = sync.clone();
+            let pending = super::sync::Pending {
+                ids: unwritten.iter().cloned().collect(),
+                replaced: Default::default(),
+            };
+            let fill = tokio::task::spawn_blocking(move || s.pending_applied(&pending))
+                .await
+                .map_err(|e| StorageError::Validation(format!("op log fold: {e}")))??;
+            // Only the memories themselves: `pending_applied` adds their
+            // neighbours, whose files are not missing.
+            let unwritten: HashSet<&String> = unwritten.iter().collect();
+            applied.extend(fill.into_iter().filter(|a| unwritten.contains(&a.id)));
+        }
         if !posts.is_empty() {
             let recorded = {
                 let sync = sync.clone();

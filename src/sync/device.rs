@@ -406,6 +406,18 @@ impl DeviceSync {
         else {
             return Ok(QuickSync::busy());
         };
+        // Before the store's first full sync, the memories found on disk are
+        // recorded at their `updated_at` only while nothing was pushed yet
+        // (`acked_local` unset). A quick push acknowledges ops and ends that,
+        // so the first full scan would then give every older local copy a
+        // fresh clock and revert newer edits from other devices (SS-5). The
+        // handoff's ops wait for that full sync, as a quick pull does.
+        let cursors = log.cursors()?;
+        if cursors.pulled_seq.is_none() && cursors.last_pull_ms.is_none() {
+            return Ok(QuickSync::Queued {
+                reason: "this store has not had its first sync; run `engramdb sync`".into(),
+            });
+        }
         self.hello(vec![key.clone()]).await?;
         let pushed = self.push_unacked(&key, &log).await?;
         Ok(QuickSync::Synced { ops: pushed })

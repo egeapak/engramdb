@@ -592,8 +592,70 @@ impl OpBody {
         }
     }
 
+    /// Checks an op received from another replica before it is kept
+    /// ([`Op::validate_received`]). Lenient where a newer binary may add
+    /// something (an unknown kind, set, record or telemetry name, a
+    /// structured field in a `create`), strict where the op reaches the file
+    /// system or grows state without bound: the memory id must be
+    /// [`is_path_safe_id`], and every id, name and key must be
+    /// 1..=[`MAX_ID_BYTES`] bytes with no control character.
+    pub fn validate_received(&self) -> Result<(), String> {
+        if let Some(mem) = self.mem() {
+            memory_id_ok(mem)?;
+        }
+        let keys = |what: &str, m: &Map<String, Value>| m.keys().try_for_each(|k| bounded(what, k));
+        match self {
+            OpBody::Create { fields, .. } => keys("field name", fields),
+            OpBody::Set { field, .. } => bounded("field name", field),
+            OpBody::LinkPut { key, attrs, .. } | OpBody::LinkPropose { key, attrs, .. } => {
+                link_key_ok(key)?;
+                keys("link attribute", attrs)
+            }
+            OpBody::LinkDel { key, .. } => link_key_ok(key),
+            OpBody::ElemAdd { set, elem, .. } | OpBody::ElemDel { set, elem, .. } => {
+                bounded("set name", set)?;
+                bounded("set element", elem)
+            }
+            OpBody::ChallengeAdd { cid, .. } => bounded("challenge id", cid),
+            OpBody::ChallengeClear { cids, .. } => {
+                cids.iter().try_for_each(|c| bounded("challenge id", c))
+            }
+            OpBody::Delete { .. } => Ok(()),
+            OpBody::Record {
+                ns, key, fields, ..
+            } => {
+                bounded("record kind", ns)?;
+                bounded("record key", key)?;
+                keys("record field", fields)
+            }
+            OpBody::Events { ns, events } => {
+                bounded("telemetry kind", ns)?;
+                events.iter().try_for_each(|e| {
+                    keys("row key", e)?;
+                    match e.get("id") {
+                        Some(Value::String(s)) => bounded("row id", s),
+                        _ => Ok(()),
+                    }
+                })
+            }
+            OpBody::Unknown { fields } => {
+                keys("key", fields)?;
+                if let Some(Value::String(op)) = fields.get("op") {
+                    bounded("op kind", op)?;
+                }
+                // A newer kind about a memory is still about a file name.
+                if let Some(Value::String(mem)) = fields.get("mem") {
+                    memory_id_ok(mem)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Checks a locally produced op before it is written. Ops received from
-    /// another replica are not checked: they are kept as they are.
+    /// another replica are checked by [`Self::validate_received`], which is
+    /// never stricter than this, so a replica never refuses an op another
+    /// replica of the same version wrote.
     pub fn validate(&self) -> Result<(), String> {
         let id = |what: &str, s: &str| {
             if s.is_empty() || s.len() > MAX_ID_BYTES || s.chars().any(char::is_control) {
@@ -615,7 +677,7 @@ impl OpBody {
             }
         };
         if let Some(mem) = self.mem() {
-            id("memory id", mem)?;
+            memory_id_ok(mem)?;
         }
         match self {
             OpBody::Create { fields, .. } => fields.keys().try_for_each(|f| field_ok(f)),
@@ -664,6 +726,50 @@ impl OpBody {
     }
 }
 
+/// Whether a memory id can name a file in a memories directory: not empty,
+/// no `/` or `\\`, no `..`, no control character, and on Windows no `:`
+/// (a drive prefix). The same rule the memory-file parsers apply
+/// (`validate_id_shape`), plus the Windows drive letter: a received op's
+/// memory id becomes a file name on every replica that applies it.
+pub fn is_path_safe_id(id: &str) -> bool {
+    !(id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.chars().any(char::is_control)
+        || (cfg!(windows) && id.contains(':')))
+}
+
+/// 1..=[`MAX_ID_BYTES`] bytes with no control character.
+fn bounded(what: &str, s: &str) -> Result<(), String> {
+    if s.is_empty() || s.len() > MAX_ID_BYTES || s.chars().any(char::is_control) {
+        Err(format!(
+            "{what} must be 1..={MAX_ID_BYTES} bytes with no control characters"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn memory_id_ok(mem: &str) -> Result<(), String> {
+    bounded("memory id", mem)?;
+    if is_path_safe_id(mem) {
+        Ok(())
+    } else {
+        Err(format!(
+            "memory id {mem:?} cannot name a file (a path separator, `..` or a drive prefix)"
+        ))
+    }
+}
+
+fn link_key_ok(key: &LinkKey) -> Result<(), String> {
+    bounded("link target", &key.to)?;
+    bounded("link kind", &key.kind)?;
+    key.store
+        .as_deref()
+        .map_or(Ok(()), |s| bounded("link store", s))
+}
+
 /// One operation in a store's log.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Op {
@@ -680,6 +786,15 @@ pub struct Op {
 }
 
 impl Op {
+    /// Checks an op received from another replica (a push, a pull) before
+    /// it is appended or folded: [`OpBody::validate_received`], and every
+    /// key a newer binary added is bounded too. A replica refuses (a server)
+    /// or skips (a device) an op that fails.
+    pub fn validate_received(&self) -> Result<(), String> {
+        self.extra.keys().try_for_each(|k| bounded("key", k))?;
+        self.body.validate_received()
+    }
+
     /// A new op stamped with a fresh UUIDv7 id.
     pub fn new(hlc: Hlc, store: StoreKey, body: OpBody) -> Self {
         Op {
@@ -1265,6 +1380,78 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn received_ops_with_a_path_hostile_or_unbounded_id_are_refused() {
+        let line = |mem: &str| {
+            format!(
+                r#"{{"v":1,"id":"0193b2a0-0000-7000-8000-000000000001","hlc":"5:0000:0000000000000001","store":"global","op":"create","mem":{},"fields":{{}}}}"#,
+                Value::String(mem.into())
+            )
+        };
+        let parse = |mem: &str| serde_json::from_str::<Op>(&line(mem)).unwrap();
+        assert!(parse("0193b2a0-0000-7000-8000-00000000abcd")
+            .validate_received()
+            .is_ok());
+        assert!(parse("auth-decision").validate_received().is_ok());
+        for bad in [
+            "../../../.claude/CLAUDE",
+            "/home/u/.claude/CLAUDE",
+            "a\\b",
+            "..",
+            "",
+            "a\u{1b}b",
+        ] {
+            let op = parse(bad);
+            assert!(op.validate_received().is_err(), "{bad:?}");
+            assert!(op.body.validate().is_err(), "{bad:?} local");
+        }
+        assert!(parse(&"x".repeat(MAX_ID_BYTES + 1))
+            .validate_received()
+            .is_err());
+        // A field name, a link target, a record key: bounded too.
+        let long = "f".repeat(MAX_ID_BYTES + 1);
+        let mut fields = Map::new();
+        fields.insert(long.clone(), Value::Null);
+        assert!(OpBody::Create {
+            mem: "m".into(),
+            fields
+        }
+        .validate_received()
+        .is_err());
+        assert!(OpBody::LinkDel {
+            mem: "m".into(),
+            key: LinkKey {
+                to: long.clone(),
+                kind: "supports".into(),
+                store: None
+            }
+        }
+        .validate_received()
+        .is_err());
+        // A newer binary's kind is still accepted, unless its memory id is
+        // hostile.
+        let mut unknown = Map::new();
+        unknown.insert("op".into(), json!("future_kind"));
+        unknown.insert("mem".into(), json!("ok-id"));
+        assert!(OpBody::Unknown {
+            fields: unknown.clone()
+        }
+        .validate_received()
+        .is_ok());
+        unknown.insert("mem".into(), json!("../x"));
+        assert!(OpBody::Unknown { fields: unknown }
+            .validate_received()
+            .is_err());
+        // Unknown sets and record kinds stay lenient on receipt.
+        assert!(OpBody::ElemAdd {
+            mem: "m".into(),
+            set: "future_set".into(),
+            elem: "x".into()
+        }
+        .validate_received()
+        .is_ok());
     }
 
     #[test]

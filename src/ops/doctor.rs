@@ -560,7 +560,8 @@ pub async fn doctor_environment(
                 suggestion: Some(
                     "Two checkouts of the same remote share one index; memories created \
                      in the other checkout appear as stale entries here, and reindex runs \
-                     in non-destructive mode. Prefer running engramdb from the registered \
+                     in non-destructive mode. Sync is off in this checkout: only the \
+                     registered one replicates. Prefer running engramdb from the registered \
                      checkout, or remove it and run `engramdb init` here to take over."
                         .to_string(),
                 ),
