@@ -156,7 +156,18 @@ in a file with mode 0600, one `Name: value` per line, and add
 `--headers-file <file>`.
 
 `remote attach` pushes every memory the machine has, pulls the server's, and
-from then on the shared daemon syncs in the background. `engramdb sync status`
+from then on the shared daemon syncs in the background.
+
+By default it also uploads the machine's transcript copies: the verbatim
+Claude Code conversations the SessionEnd hook keeps for harvest, with every
+prompt, tool output and anything pasted into the chat. The server keeps every
+copy (`[server] keep_all_transcripts = true`). To keep them on the machine, set
+this in its global config before `remote attach`:
+
+```toml
+[sync]
+transcripts = false
+``` `engramdb sync status`
 shows what is not sent yet; `engramdb sync verify` compares every store with
 the server's copy. A project that has no checkout on this machine can be
 replicated with `engramdb sync attach-project <id>`.

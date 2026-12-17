@@ -81,8 +81,11 @@ project's `.engramdb/config.toml`, where `[daemon]` is ignored.
 >
 > It is a verbatim copy of the whole conversation: your prompts, the
 > assistant's replies, and full tool output — in practice that includes
-> command output, file contents, and anything pasted into the chat. It stays
-> on your machine, owner-readable only; nothing is transmitted. Bounded by
+> command output, file contents, and anything pasted into the chat. It is
+> kept owner-readable only. Without sync it never leaves your machine; when
+> the machine syncs with a server (`engramdb remote attach`), every copy is
+> uploaded to that server unless the global config sets
+> `[sync] transcripts = false` (the default is `true`). Bounded by
 > age (365 days), total size (2 GiB, oldest evicted first), and per-file size
 > (16 MiB).
 >

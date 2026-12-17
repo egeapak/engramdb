@@ -893,7 +893,7 @@ A device replicates its memories with a server that runs
 
 | Command | What it does |
 |---------|--------------|
-| `remote attach <url>` | Checks that the server answers, writes `[remote] url` (and `headers_file`) to the global config, then runs the first sync. Every memory this device already has is pushed, and the server's memories are pulled. `--no-sync` writes the settings only. |
+| `remote attach <url>` | Checks that the server answers, writes `[remote] url` (and `headers_file`) to the global config, then runs the first sync. Every memory this device already has is pushed, and the server's memories are pulled. With `[sync] transcripts = true` (the default) the transcript copies the SessionEnd hook keeps (whole conversations, verbatim) are uploaded too, and the server keeps them; set `[sync] transcripts = false` in the global config first to keep them on this machine. `--no-sync` writes the settings only. |
 | `remote detach` | Removes `[remote] url` (`headers_file` stays). Sync stops; every memory stays on this device. While `ENGRAMDB_REMOTE_URL` is set, it still names the server; the command warns. |
 | `sync` | One push and pull with the server, in the foreground. Exits 1 when a store fails. |
 | `sync status` | Per store: local changes not sent yet, the last server sequence pulled, and when this device last pushed and pulled. Reads the local op logs only; no network. |

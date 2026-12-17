@@ -218,8 +218,12 @@ It is a **verbatim copy of the whole conversation**: your prompts, the
 assistant's replies, and full tool output — in practice that includes command
 output, file contents, and anything pasted into the chat. It is kept verbatim
 on purpose: it is the evidence a challenged memory resolves back to, and a
-reduction taken at copy time could never be improved on later. It stays on your
-machine, owner-readable only; nothing is transmitted.
+reduction taken at copy time could never be improved on later. It is kept
+owner-readable only. Without sync it never leaves your machine. When this
+machine syncs with a server (`engramdb remote attach`), every copy is uploaded
+to that server, which keeps it, unless the global config sets
+`[sync] transcripts = false` (the default is `true`); see
+[server.md](./server.md#connect-devices).
 
 The same run appends one line to the project's harvest ledger, recording where
 the copy landed and its size. The ledger is an append-only JSONL log at

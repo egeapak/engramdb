@@ -711,6 +711,10 @@ pub enum RemoteCommand {
     /// Replicate with a server: check it answers, write `[remote] url` to
     /// the global config, then run the first sync (every local memory is
     /// pushed, the server's are pulled).
+    ///
+    /// The transcript copies the SessionEnd hook keeps (whole conversations,
+    /// verbatim) are uploaded too, and the server keeps them, unless the
+    /// global config sets `[sync] transcripts = false` (default `true`).
     Attach {
         /// The server's URL (`https://memory.example.com`)
         url: String,
