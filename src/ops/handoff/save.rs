@@ -64,6 +64,9 @@ pub struct SaveInput {
     /// Record this machine's sync device id. Off on the network server,
     /// whose device is not the client's.
     pub record_device: bool,
+    /// For an automatic draft: the handoffs it would have continued
+    /// ([`HandoffMeta::draft_predecessors`]).
+    pub draft_predecessors: Vec<String>,
 }
 
 impl SaveInput {
@@ -81,6 +84,7 @@ impl SaveInput {
             visibility: None,
             embed_async: false,
             record_device: true,
+            draft_predecessors: Vec::new(),
         }
     }
 }
@@ -152,9 +156,28 @@ pub async fn save(
     }
 
     let hs = Handoffs::read(store).await?;
-    let (predecessors, source, skipped) =
+    let (mut predecessors, source, skipped) =
         resolve_predecessors(&hs, &input.predecessors, session, visibility)?;
     warnings.extend(skipped);
+    // A save that continues an automatic draft continues what the draft
+    // would have named too (plan D10), when those are still open and of
+    // this visibility: the draft itself named none, so it hid nothing.
+    let drafted: Vec<String> = predecessors
+        .iter()
+        .filter_map(|p| p.handoff.as_ref())
+        .filter(|h| h.origin == HandoffMeta::ORIGIN_AUTO)
+        .flat_map(|h| h.draft_predecessors.iter().cloned())
+        .collect();
+    for id in drafted {
+        if predecessors.iter().any(|p| p.id == id) {
+            continue;
+        }
+        if let Some(m) = hs.all.iter().find(|m| m.id == id) {
+            if hs.status(m) == HandoffStatus::Open && m.visibility == visibility {
+                predecessors.push(m);
+            }
+        }
+    }
     for p in &predecessors {
         check_visibility(p, visibility)?;
     }
@@ -176,6 +199,7 @@ pub async fn save(
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(str::to_string);
+    meta.draft_predecessors = input.draft_predecessors.clone();
     meta.device = if input.record_device {
         device_id()
     } else {

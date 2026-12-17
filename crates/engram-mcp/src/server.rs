@@ -2254,6 +2254,30 @@ impl EngramDbServer {
         } else {
             None
         };
+        // Plan D10: drafts for sessions that ended without a handoff, built
+        // before the load so it can offer them (a device only: the network
+        // server runs no hooks, so it has no such sessions).
+        if self.network.is_none() && may_record && ops::handoff::drafts_pending(&store, &config) {
+            match self
+                .build_engine_with(input.project.as_deref(), ModelUse::Embed)
+                .await
+            {
+                Ok(engine) => {
+                    if let Err(e) = ops::handoff::build_drafts(
+                        &store,
+                        Some(&engine),
+                        &config,
+                        self.registry.as_ref(),
+                        chrono::Utc::now(),
+                    )
+                    .await
+                    {
+                        tracing::warn!("handoff drafts not built: {e:#}");
+                    }
+                }
+                Err(e) => tracing::warn!("handoff drafts not built: {e}"),
+            }
+        }
         let mut result = ops::handoff::load(&store, &config, &query, ops::Surface::Mcp)
             .await
             .map_err(|e| handoff_error(ErrorCode::ValidationError, &e))?;

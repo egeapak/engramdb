@@ -347,6 +347,15 @@ The hooks steer the agent without writing a handoff for it:
   handoff, after enough work (see `Stop` above).
 - **Session end** writes only small markers: what a `/clear` hands to the
   next session, or that the session ended without a handoff.
+- **Automatic draft**: a session that really ended (not `/clear`, not
+  resume) with file edits and no handoff gets a draft, built later from its
+  transcript copy by the maintenance pass or before the next `handoff load`.
+  The draft holds the first prompt, the last assistant message, the files
+  edited and the commands that failed. It is always personal (never
+  committed), because nobody has reviewed it. It is labelled "automatic draft, not
+  reviewed", continues no handoff, and a save that continues it also
+  continues what that session had loaded. `[handoff] auto_draft = false`
+  turns it off.
 
 Every one of these fails open, like the other hooks.
 
