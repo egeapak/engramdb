@@ -504,7 +504,9 @@ jobs:
         # O_NOFOLLOW opens and the files they guard, `layout::tests::` that
         # the pinned layout digests hold on every target,
         # `daemon::client::` the spawn command and environment,
-        # `daemon::tests::` the daemon end to end, and
+        # `daemon::tests::` the daemon end to end, `sync::backup::` backup
+        # and restore (lock files are never copied: Windows `LockFileEx`
+        # blocks reads; the restore passes no model cache, so no model), and
         # `the_command_tree_builds_on_a_small_stack` that the CLI's debug
         # stack frames fit on every target. The concurrency test is
         # the cross-process write lock. Everything here uses only temp dirs —
@@ -518,7 +520,7 @@ jobs:
           cargo nextest run --workspace --all-features --locked
           -E 'test(daemon::transport) + test(paths::tests) + test(write_lock::tests)
           + test(volume::) + test(state_file::) + test(registry::) + test(harvest_state::)
-          + test(layout::tests::) + test(daemon::client::)
+          + test(layout::tests::) + test(daemon::client::) + test(sync::backup::)
           + (test(daemon::tests::)
              - test(=daemon::tests::daemon_loads_the_bundle_named_by_the_request_not_by_dir)
              - test(=daemon::tests::remote_embedding_end_to_end))
