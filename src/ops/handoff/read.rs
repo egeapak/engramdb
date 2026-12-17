@@ -285,6 +285,10 @@ pub struct LoadResult {
     /// No open handoff on the branch: `loaded` is the project's newest open
     /// one instead.
     pub fallback: bool,
+    /// How the pull before the load went; set by the front end, `None` when
+    /// sync is off or no pull ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<String>,
 }
 
 /// `handoff load`: one handoff by name or id, or the open handoffs of the
@@ -313,6 +317,7 @@ pub async fn load(
         loaded: None,
         candidates: Vec::new(),
         fallback: false,
+        sync: None,
     };
     let chosen: &Memory = if let Some(target) = &query.target {
         match hs.lookup(target) {

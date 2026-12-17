@@ -438,6 +438,7 @@ set edit:completion:arg-completer[engramdb] = {|@words|
             cand --dir 'Working directory (default: current directory)'
             cand --embedding-backend 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)'
             cand --all-branches 'Consider open handoffs of every branch'
+            cand --no-pull 'Do not pull this project''s store from the sync server first'
             cand --json 'Output as JSON'
             cand -q 'Suppress non-essential output'
             cand --quiet 'Suppress non-essential output'

@@ -84,6 +84,9 @@ impl OutputFormatter {
                     ids.join(", ")
                 );
             }
+            if let Some(sync) = &r.sync {
+                outln!(self, "  Sync: {}", sanitize_one_line(sync));
+            }
         }
         // A warning can quote a heading or a name from a file.
         for w in &r.warnings {
@@ -105,6 +108,9 @@ impl OutputFormatter {
             .as_deref()
             .map(|b| sanitize_one_line(b).into_owned())
             .unwrap_or_else(|| "(no branch)".to_string());
+        if let Some(sync) = &r.sync {
+            outln!(self, "Sync: {}", sanitize_one_line(sync));
+        }
         if !r.candidates.is_empty() {
             outln!(
                 self,
@@ -356,6 +362,7 @@ mod tests {
             }),
             candidates: vec![],
             fallback: true,
+            sync: None,
         };
         snap_formats("handoff_load", |f| f.print_handoff_loaded(&result));
         let several = LoadResult {
@@ -363,6 +370,7 @@ mod tests {
             loaded: None,
             candidates: list[..2].to_vec(),
             fallback: false,
+            sync: None,
         };
         snap_formats("handoff_load_choose", |f| f.print_handoff_loaded(&several));
     }

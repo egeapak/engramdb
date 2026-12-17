@@ -224,6 +224,10 @@ pub enum HandoffCommand {
         /// Session id (defaults to $CLAUDE_SESSION_ID / $MCP_SESSION_ID)
         #[arg(long = "session-id")]
         session_id: Option<String>,
+
+        /// Do not pull this project's store from the sync server first
+        #[arg(long)]
+        no_pull: bool,
     },
     /// List handoffs, newest first
     List {

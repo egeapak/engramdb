@@ -115,6 +115,10 @@ pub struct SaveResult {
     /// Ids of the learned memories, in input order.
     pub learned: Vec<String>,
     pub warnings: Vec<String>,
+    /// How the push after the save went (`synced`, `queued (…)`, `not
+    /// synced (…)`); set by the front end, `None` when sync is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<String>,
 }
 
 /// Save a handoff: check its sections, resolve and check its predecessors,
@@ -264,6 +268,7 @@ pub async fn save(
         other_open,
         learned,
         warnings,
+        sync: None,
     })
 }
 

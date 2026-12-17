@@ -2103,7 +2103,7 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__handoff__subcmd__load)
-            opts="-q -v -h --branch --all-branches --ancestry --session-id --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
+            opts="-q -v -h --branch --all-branches --ancestry --session-id --no-pull --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
