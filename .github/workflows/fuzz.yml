@@ -80,8 +80,20 @@ jobs:
         # error at all. On any failure the build is retried at one job: the
         # crates that finished are reused, so the retry pays only for what
         # was left. A real compile error fails the retry too, quickly.
+        #
+        # Two things kept this from working from 2026-11-23 to 2026-12-14:
+        # * `sudo --preserve-env` with no list is refused by the runner's
+        #   sudo ("preserving the entire environment is not supported") and
+        #   ignored, so CARGO_BUILD_JOBS never reached cargo: both attempts
+        #   built at 4 jobs. The variables are now passed by name through
+        #   `env` inside the scope.
+        # * A scope's default OOMPolicy is `stop`: one rustc killed by the
+        #   cap stopped the whole scope, cargo included ("Terminated", exit
+        #   143), so the retry died the same way. `OOMPolicy=continue` kills
+        #   only that rustc and lets cargo report it.
         env:
           CARGO_BUILD_JOBS: 3
+          CARGO_INCREMENTAL: 0
           MEM_CAP: 13G
         run: |
           (
@@ -93,16 +105,24 @@ jobs:
             done
           ) &
           sampler=$!
+          # $1 = job count; the rest is the command.
           capped() {
-            sudo --preserve-env systemd-run --scope --quiet \
-              -p MemoryMax="$MEM_CAP" -p MemorySwapMax=0 \
+            local jobs="$1"; shift
+            sudo systemd-run --scope --quiet \
+              -p MemoryMax="$MEM_CAP" -p MemorySwapMax=0 -p OOMPolicy=continue \
               --uid="$(id -u)" --gid="$(id -g)" \
-              -- env PATH="$PATH" HOME="$HOME" "$@"
+              -- env PATH="$PATH" HOME="$HOME" \
+                CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+                RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+                CARGO_TERM_COLOR="$CARGO_TERM_COLOR" \
+                CARGO_INCREMENTAL="$CARGO_INCREMENTAL" \
+                CARGO_BUILD_JOBS="$jobs" \
+                "$@"
           }
-          if ! capped cargo +nightly fuzz build; then
+          if ! capped "$CARGO_BUILD_JOBS" cargo +nightly fuzz build; then
             echo "::warning::fuzz build failed at $CARGO_BUILD_JOBS jobs (likely the $MEM_CAP memory cap); retrying at 1 job"
             sudo dmesg | grep -iE 'oom|killed process' | tail -5 || true
-            CARGO_BUILD_JOBS=1 capped cargo +nightly fuzz build
+            capped 1 cargo +nightly fuzz build
           fi
           kill "$sampler" || true
           free -m
