@@ -56,6 +56,12 @@ async fn poll_until_connectable(socket: &std::path::Path) {
 // ---------------------------------------------------------------------------
 
 fn daemon_lifecycle_benchmarks(c: &mut Criterion) {
+    // Point the data and config dirs at temp dirs (the `#[ctor]` in
+    // engram-test-support, linked by this reference): the daemon persists
+    // its request metrics into the global store, and the client reads the
+    // global config, both of which would otherwise be the user's real ones.
+    engram_test_support::arm();
+
     // Guard: skip if model is not staged.
     if BurnProvider::try_new().is_none() {
         eprintln!(
@@ -68,7 +74,14 @@ fn daemon_lifecycle_benchmarks(c: &mut Criterion) {
     let rt = runtime();
 
     // Spin up a shared daemon for the warm-path bench.
+    // The transport refuses a socket folder that is not 0700, and
+    // `TempDir::new()` creates it with the umask default.
     let tmp = TempDir::new().expect("failed to create temp dir");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("failed to make the socket dir private");
+    }
     let socket = tmp.path().join("bench.sock");
 
     rt.block_on(async {
@@ -84,10 +97,8 @@ fn daemon_lifecycle_benchmarks(c: &mut Criterion) {
     config.nli.enabled = false;
     config.rerank.enabled = false;
     // Point the client at our temp socket. Daemon settings come from the
-    // global config, which here is the real user's file — so override the
-    // socket through the env var (it outranks the global `socket_path`)
-    // rather than touching that file. This assumes the user has not set the
-    // global `[daemon].enabled = false`.
+    // global config, which is the armed temp config dir's (absent, so the
+    // defaults); the env var outranks the global `socket_path`.
     std::env::set_var("ENGRAMDB_DAEMON_SOCKET", &socket);
 
     let mut group = c.benchmark_group("daemon_lifecycle");
