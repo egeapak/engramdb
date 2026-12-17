@@ -35,8 +35,13 @@ burn = { version = "0.22.1", default-features = false, features = ["std", "flex"
 burn-flex = { version = "0.22.1", optional = true }
 
 [dev-dependencies]
+criterion.workspace = true
 # Kept for `examples/fearless_gelu.rs`.
 fearless_simd = "1.2.0"
+
+[[bench]]
+name = "models"
+harness = false
 
 [lints.rust]
 # `fearless_simd`'s `--cfg disable_dispatch_avx512` / `disable_dispatch_avx2`,

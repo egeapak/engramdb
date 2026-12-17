@@ -519,6 +519,8 @@ again unless the stated condition has changed.
 | `-C target-cpu=native` | Under 10% gain, and the binary cannot ship as a prebuilt artifact. | Never for release builds. |
 | `std::simd` | Nightly only. The repository is stable only. | When it is stable. |
 | Parallel scoring in `keyword_search_stems` | A few hundred µs at 5,000 memories, below the surrounding I/O. | Never. |
+| GELU in blocks of 32 values, to overlap the `erf`/`exp` chains of two vectors | 16% slower on `gelu/doc128x1536`. benchmarks.md. | With a new compiler, measured with the kernel bench. |
+| Reranker runs capped at 512 tokens instead of 2048 | Equal to pair by pair on one thread, slower on four. benchmarks.md. | If the team's split of a packed batch changes. |
 | Dashboard: OffscreenCanvas worker raster, per-disc opaque tints, patch canvas in 64-px steps, `will-change` | Slower, visibly different, or no change. Details in dashboard-performance.md. | With new browser numbers only. |
 
 ## How to measure
@@ -535,6 +537,8 @@ again unless the stated condition has changed.
 | Incremental `reindex` | `examples/reindex_incremental_bench.rs` | `cargo run --release --example reindex_incremental_bench` |
 | Graph and usage scoring (quality and latency) | `examples/graph_scoring_eval.rs` | `cargo run --profile eval --example graph_scoring_eval` |
 | Embedding model cost | `examples/embed_model_bench.rs` | see query-latency-profile.md R6 |
+| Inference kernels (int8 GEMM, attention, GELU, norms, quantization, a whole encoder pass), synthetic | `crates/engram-kernels/benches/kernels.rs` | `cargo bench -p engram-kernels --bench kernels`; see benchmarks.md |
+| Every local model end to end, and the `engw` encoder | `crates/engram-burn/benches/models.rs`, `crates/engram-infer/benches/encoder.rs` | `cargo bench -p engram-burn --no-default-features --bench models`, `cargo bench -p engram-infer --bench encoder` |
 | Dashboard handlers and layouts | `crates/engram-dashboard/benches/dashboard_graph.rs` | `cargo bench -p engram-dashboard --bench dashboard_graph` |
 | Dashboard page (paint, frames, toggles) | `crates/engram-dashboard/bench/browser/run.mjs`, `views.mjs` | see dashboard-performance.md "Rerun" |
 
