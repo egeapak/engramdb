@@ -165,7 +165,7 @@ left out of `query` unless `types` names it.
 - **gc** deletes a continued or closed handoff after `[handoff]
   keep_closed_days` (90), never one whose successor is still open.
 - With sync on, `handoff save` pushes the store at once and `handoff load`
-  pulls first (a second at most; `--no-pull` skips).
+  pulls first (2 s and 1 s at most; `--no-pull` skips the pull).
 
 New config section: `[handoff]`. See [claude-code.md](./users/claude-code.md)
 and [cli-reference.md](./users/cli-reference.md).
