@@ -32,10 +32,34 @@
 //! - A received op's file is never read as a local edit: an apply records
 //!   the memories it is about to write (`materialize_pending.json` beside
 //!   the log) before its ops are durable, and the scan first finishes an
-//!   apply that stopped ([`MemoryStore::materialize_pending_locked`]). On a
-//!   log from before that record existed, the first scan writes a live
-//!   memory with neither a file nor an index row from the fold instead of
-//!   sending a delete (it may be such an apply); later scans do not.
+//!   apply that stopped ([`MemoryStore::materialize_pending_locked`]).
+//!
+//! **New-owner mode.** The log records which checkout its last completed
+//! scan ran for (`materialize_pending.since`). The first scan of any other
+//! checkout (one that took the project over from a hosted copy or a moved
+//! checkout, or whose registry entry was repointed), and the first scan of
+//! a log from before that stamp, runs as a new owner's, because its files
+//! may be another working tree's older versions:
+//!
+//! 1. a live memory of the fold with no file is written from the fold,
+//!    never sent as a delete (row or not);
+//! 2. a committed shared file of a live memory that differs from the fold
+//!    and that git lists as clean becomes the memory's git baseline: not
+//!    sent, not overwritten (a remote change is patched into it by field);
+//! 3. only a git-modified or untracked one is a local edit and sent; when
+//!    git cannot answer (or the store is not in a git checkout), a
+//!    differing file is a baseline too, with a warning.
+//!
+//! Every other file follows the usual rules (a memory the fold does not
+//! know is sent as new; a personal file, which every checkout of the id
+//! shares, is a local edit when its row says so). A previous owner's git
+//! baselines and reflog position are forgotten first. The stamp is written
+//! only when the scan completes, so a crash runs it again. A local write
+//! in a checkout that has not run it runs it first.
+//!
+//! Declared: in a store outside git that mode keeps a differing file as a
+//! baseline even when it was a real edit made while sync was off; the
+//! edit replicates once the memory is edited again.
 //! - A local write can still leave the fold ahead of its file (a crash
 //!   between the op append and the file write); the scan sees an unchanged
 //!   row and file and does not repair that.
@@ -104,24 +128,52 @@ impl MemoryStore {
     }
 
     async fn scan_external_inner(&self, git: &GitProbe, full: bool) -> Result<ScanReport> {
+        if self.sync.is_none() {
+            return Ok(ScanReport::default());
+        }
+        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        self.scan_locked(git, full).await
+    }
+
+    /// The scan, under the write lock the caller holds.
+    pub(super) async fn scan_locked(&self, git: &GitProbe, full: bool) -> Result<ScanReport> {
         let Some(sync) = self.sync.clone() else {
             return Ok(ScanReport::default());
         };
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
         // Files an interrupted apply did not write are written first: the
         // gap between them and the fold is not a local edit (SS-1). Those
         // whose write failed again stay pending, and the scan leaves them
         // alone (their file is behind the fold, not edited).
         let still_pending = self.materialize_pending_locked().await?;
-        // Logs from before the pending record existed get one scan that
-        // writes, rather than deletes, live memories with no file and no
-        // row (see below); every later scan treats them as removed.
-        let legacy = {
+        // The first scan of this checkout as the log's owner (it took the
+        // project over, or the log predates the owner stamp) runs in
+        // new-owner mode; see the module docs.
+        let (new_owner, other_owner) = {
             let s = sync.clone();
-            tokio::task::spawn_blocking(move || s.predates_pending_record())
-                .await
-                .map_err(|e| StorageError::Validation(format!("op log: {e}")))??
+            let dir = self.project_dir.clone();
+            tokio::task::spawn_blocking(move || -> Result<(bool, bool)> {
+                if s.owner_settled(&dir)? {
+                    return Ok((false, false));
+                }
+                // The stamp names another checkout: its git baselines and
+                // reflog position describe another working tree.
+                let other = s.stamped_owner()?.is_some();
+                if other {
+                    s.forget_checkout_state()?;
+                }
+                Ok((true, other))
+            })
+            .await
+            .map_err(|e| StorageError::Validation(format!("op log: {e}")))??
         };
+        if other_owner {
+            tracing::info!(
+                "{}: first scan since this checkout became the one that syncs project {}",
+                self.project_dir.display(),
+                self.project_id
+            );
+        }
+        let full = full || new_owner;
         let mut report = ScanReport::default();
 
         // 1. Read every file.
@@ -212,6 +264,53 @@ impl MemoryStore {
                 changed.push(id.clone());
             }
         }
+        // New-owner mode: a committed shared file of a memory the fold holds
+        // live that differs from the fold may be an older version from git
+        // (this working tree never received the later changes). Only a file
+        // git lists as not clean (modified, added or untracked) is a local
+        // edit; a clean one becomes the memory's git baseline, neither sent
+        // nor overwritten. When git cannot answer, the file is a baseline
+        // too (warned): the direction that loses nothing.
+        let mut owner_baselined: Vec<String> = Vec::new();
+        if new_owner {
+            let differing: Vec<String> = sync.with_fold(|cache| {
+                let mut out = Vec::new();
+                for id in &changed {
+                    let Some(f) = found.get(id) else { continue };
+                    if !f.shared || !fold.live.contains_key(id) {
+                        continue;
+                    }
+                    if !crate::oplog::convert::write_ops(cache.state(), &f.memory)?.is_empty() {
+                        out.push(id.clone());
+                    }
+                }
+                Ok(out)
+            })?;
+            if !differing.is_empty() {
+                let in_git = self.project_id != paths::GLOBAL_PROJECT_ID
+                    && !paths::is_group_id(&self.project_id)
+                    && git_rule::git_dir_for(&self.project_dir).is_some();
+                let unclean = if in_git {
+                    git_rule::unclean_memory_ids(git, &self.project_dir).await
+                } else {
+                    None
+                };
+                if unclean.is_none() {
+                    tracing::warn!(
+                        "{}: git cannot say which of {} memory files that differ from the \
+                         op log were edited here; they are kept as they are and not sent \
+                         (edit one again to send it)",
+                        self.project_dir.display(),
+                        differing.len()
+                    );
+                }
+                for id in differing {
+                    if !unclean.as_ref().is_some_and(|u| u.contains(&id)) {
+                        owner_baselined.push(id);
+                    }
+                }
+            }
+        }
         // A live memory the fold cannot materialize (a newer binary's field
         // or value) still has this binary's older file: diffing that file
         // against the fold would send ops that undo the newer change on
@@ -233,14 +332,12 @@ impl MemoryStore {
         }
         changed.sort();
         let mut removed: Vec<String> = Vec::new();
-        // On a log from before the pending record existed, a live memory
-        // with no file and no index row may be a received memory whose
-        // apply was cut short then: it is written from the fold once, not
-        // sent as a delete (SS-1). After that one scan the pending record
-        // covers that case, and such a memory is a removal like any other
-        // (one deleted in a clone with sync off, or while sync was off,
-        // takes its row with it). Declared: that first scan brings back a
-        // memory deleted while the log was not attached.
+        // In new-owner mode a live memory with no file was never written in
+        // this working tree (it took the project over), or its apply was cut
+        // short before the pending record existed: it is written from the
+        // fold, never sent as a delete (SS-1). After that one scan such a
+        // memory is a removal like any other. Declared: that first scan
+        // brings back a memory deleted while the log was not attached.
         let mut unwritten: Vec<String> = Vec::new();
         for id in fold.live.keys() {
             if found.contains_key(id) || unparseable_ids.contains(id) || still_pending.contains(id)
@@ -255,7 +352,7 @@ impl MemoryStore {
             if matches!(sync.baseline(id)?, Some(Baseline::Absent)) {
                 continue; // git removed it earlier; still no tombstone
             }
-            if legacy && !rows.contains_key(id) {
+            if new_owner {
                 unwritten.push(id.clone());
                 continue;
             }
@@ -294,13 +391,13 @@ impl MemoryStore {
         } else {
             None
         };
-        let mut skip: HashSet<String> = HashSet::new();
+        let mut skip: HashSet<String> = owner_baselined.iter().cloned().collect();
         if let Some(git_dir) = &git_dir {
             let since = sync.reflog_position()?;
             let check = git_rule::reflog_check(git_dir, since.as_deref());
             let shared_changes: Vec<&String> = changed
                 .iter()
-                .filter(|id| found.get(*id).is_some_and(|f| f.shared))
+                .filter(|id| found.get(*id).is_some_and(|f| f.shared) && !skip.contains(*id))
                 .collect();
             let shared_removals: Vec<&String> = removed
                 .iter()
@@ -471,9 +568,12 @@ impl MemoryStore {
         } else if !report.is_empty() {
             self.update_manifest_stats().await?;
         }
-        if legacy {
+        // Only now is this checkout's first scan as owner complete: a crash
+        // before here runs it again in new-owner mode.
+        if new_owner {
             let s = sync.clone();
-            tokio::task::spawn_blocking(move || s.stamp_pending_record())
+            let dir = self.project_dir.clone();
+            tokio::task::spawn_blocking(move || s.stamp_owner(&dir))
                 .await
                 .map_err(|e| StorageError::Validation(format!("op log: {e}")))??;
         }

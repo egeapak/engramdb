@@ -500,7 +500,13 @@ async fn a_memory_written_before_sync_gets_a_create_on_its_first_write() {
         .read_family(engram_types::sync::Family::Memory)
         .unwrap()
         .ops;
-    assert_eq!(kinds(&ops), vec!["create"]);
+    // The first local write runs the checkout's first scan as the log's
+    // owner, which sends the memory as new; the update follows it.
+    assert_eq!(kinds(&ops).first().map(String::as_str), Some("create"));
+    assert_eq!(
+        sync.log().fold().unwrap().memories["old"].values()["summary"],
+        serde_json::json!("s")
+    );
 }
 
 #[tokio::test]

@@ -383,13 +383,17 @@ impl MemoryStore {
     /// (warned once per process; `doctor` names it): its writes are not
     /// replicated, and its shared files travel by git.
     ///
-    /// Ownership is settled by [`super::registry::claim_sync_owner`], under
-    /// the registry lock: a checkout with no entry registers itself, one
+    /// Ownership is settled by [`super::registry::claim_sync_owner`]: a
+    /// checkout with no entry owns the id (nothing is registered here), one
     /// whose registered path is gone or no longer a store takes the entry
-    /// over (the moved-checkout case: only the first clone to open does),
+    /// over under the registry lock (the moved-checkout case: only the
+    /// first clone to open does; a path on an unmounted drive is not gone),
     /// and a real checkout takes the entry over from a hosted copy
-    /// (`sync attach-project`), writing every memory of the fold into its
-    /// files. A registry that cannot be read leaves sync off (fail closed).
+    /// (`sync attach-project`). A checkout that took over runs its first
+    /// external-change scan in new-owner mode (`store::scan`), which writes
+    /// what it lacks from the fold and keeps git's older files as
+    /// baselines; nothing is written at open. A registry that cannot be
+    /// read leaves sync off (fail closed).
     async fn open_sync(
         project_id: &str,
         checkout: &Path,
@@ -400,7 +404,6 @@ impl MemoryStore {
         if sync::sync_options(project_id, &global).is_none() {
             return Ok(None);
         }
-        let mut took_over = None;
         if project_id != paths::GLOBAL_PROJECT_ID && !paths::is_group_id(project_id) {
             let file_registry;
             let backend: &dyn super::registry::RegistryBackend = match registry {
@@ -415,7 +418,13 @@ impl MemoryStore {
             };
             match super::registry::claim_sync_owner(backend, project_id, checkout).await {
                 Ok(SyncOwner::Owner) => {}
-                Ok(SyncOwner::TookOver(hosted)) => took_over = Some(hosted),
+                Ok(SyncOwner::TookOver(previous)) => tracing::warn!(
+                    "{} takes over syncing project {} from {}, which no longer syncs it; \
+                     the first scan here writes what this checkout lacks from the op log",
+                    checkout.display(),
+                    project_id,
+                    previous.display()
+                ),
                 Ok(SyncOwner::Other(owner)) => {
                     if sync::warn_second_checkout_once(project_id, checkout) {
                         tracing::warn!(
@@ -438,19 +447,6 @@ impl MemoryStore {
         let sync = tokio::task::spawn_blocking(move || sync::open_for(&id, &global))
             .await
             .map_err(|e| StorageError::Validation(format!("opening the op log: {e}")))??;
-        if let (Some(hosted), Some(sync)) = (took_over, sync.clone()) {
-            tracing::warn!(
-                "{} takes over syncing project {} from the hosted copy at {}; every memory \
-                 of the op log is written here, and the hosted copy is no longer synced \
-                 (remove it once you no longer need it)",
-                checkout.display(),
-                project_id,
-                hosted.display()
-            );
-            tokio::task::spawn_blocking(move || sync.mark_take_over())
-                .await
-                .map_err(|e| StorageError::Validation(format!("opening the op log: {e}")))??;
-        }
         Ok(sync)
     }
 

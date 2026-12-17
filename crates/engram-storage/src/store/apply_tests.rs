@@ -136,6 +136,9 @@ async fn seeded(ids: &[&str]) -> (Replica, Replica) {
         a.store.create(&memory(id)).await.unwrap();
     }
     exchange(&a, &b).await;
+    // `b` has written nothing itself yet: its first scan as the log's owner
+    // runs here, so the tests see the usual rules.
+    b.store.scan_external().await.unwrap();
     (a, b)
 }
 
@@ -702,22 +705,32 @@ async fn the_next_apply_finishes_one_cut_short() {
     assert!(b.store.get("second").await.is_ok());
 }
 
-/// With no pending record (a log from before it existed), a live memory
-/// with neither a file nor an index row was never written here: the scan
-/// writes it from the fold instead of sending a delete. One removed by hand
-/// (its row is there) is still a delete.
+/// A checkout's first scan as the log's owner (here: a log no scan has
+/// stamped yet) writes a live memory with no file from the fold, whether or
+/// not it has an index row, instead of sending a delete. After it, a file
+/// removed by hand is a delete.
 #[tokio::test]
-async fn a_live_memory_with_no_file_and_no_row_is_written_not_deleted() {
-    let (a, b) = seeded(&["by-hand"]).await;
+async fn a_new_owners_first_scan_writes_missing_files_instead_of_deleting() {
+    let (a, b) = (replica().await, replica().await);
+    a.store.create(&memory("by-hand")).await.unwrap();
+    b.store.apply_remote(&a.own_ops()).await.unwrap();
+    let sent = a.own_ops().len();
     a.store.create(&memory("unwritten")).await.unwrap();
-    let ops = a.own_ops().split_off(a.sent.get());
+    let ops = a.own_ops().split_off(sent);
     cut_short(&b, &ops);
     b.sync.clear_pending().unwrap();
     let dir = b.store.get_memories_dir(&Visibility::Shared).unwrap();
     std::fs::remove_file(dir.join("by-hand.md")).unwrap();
+    let own = b.own_ops().len();
+    let report = b.store.scan_external().await.unwrap();
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert_eq!(b.own_ops().len(), own, "the scan sent ops");
+    assert!(b.store.get("unwritten").await.is_ok());
+    assert!(b.store.get("by-hand").await.is_ok());
+
+    std::fs::remove_file(dir.join("by-hand.md")).unwrap();
     let report = b.store.scan_external().await.unwrap();
     assert_eq!(report.deleted, ["by-hand"]);
-    assert!(b.store.get("unwritten").await.is_ok());
 }
 
 // ---------------------------------------------------------------------------
@@ -784,27 +797,33 @@ async fn only_the_checkout_that_owns_the_id_attaches_the_op_log() {
 
 /// A git checkout of `remote` at `root/name`; `None` when git is missing.
 fn git_checkout(root: &Path, name: &str, remote: &str) -> Option<PathBuf> {
-    let git = |dir: &Path, args: &[&str]| {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-    };
     let dir = root.join(name);
     std::fs::create_dir_all(&dir).unwrap();
-    git(&dir, &["init", "-q"])?;
-    git(&dir, &["remote", "add", "origin", remote])?;
+    git_in(&dir, &["init", "-q"])?;
+    git_in(&dir, &["remote", "add", "origin", remote])?;
     Some(dir)
+}
+
+/// Run git in `dir`; `None` when it fails.
+fn git_in(dir: &Path, args: &[&str]) -> Option<std::process::Output> {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
 }
 
 /// A registered checkout that moved away: the first clone to open takes
 /// the entry over, and from then on it alone syncs (the moved one, opened
-/// at its new path, does not).
+/// at its new path, does not). The take-over writes nothing at open; a
+/// process that stops right after it (before any scan) leaves the next
+/// open to run the first scan as a new owner, which writes the memories
+/// this clone lacks instead of sending them as deletes.
 #[tokio::test]
 async fn a_moved_owner_is_replaced_by_the_first_clone_to_open() {
     std::env::set_var("ENGRAMDB_SYNC_ENABLED", "1");
@@ -818,11 +837,10 @@ async fn a_moved_owner_is_replaced_by_the_first_clone_to_open() {
         return;
     };
     let registry = crate::registry::FileRegistry::global().unwrap();
-    assert!(MemoryStore::init(&first, &registry)
-        .await
-        .unwrap()
-        .sync()
-        .is_some());
+    let owner = MemoryStore::init(&first, &registry).await.unwrap();
+    assert!(owner.sync().is_some());
+    owner.create(&memory("m")).await.unwrap();
+    drop(owner);
     assert!(MemoryStore::init(&second, &registry)
         .await
         .unwrap()
@@ -830,14 +848,26 @@ async fn a_moved_owner_is_replaced_by_the_first_clone_to_open() {
         .is_none());
     let moved = tmp.path().join("moved");
     std::fs::rename(&first, &moved).unwrap();
+    // The claim, then a stop before any scan.
     assert!(MemoryStore::open(&second).await.unwrap().sync().is_some());
     assert!(MemoryStore::open(&moved).await.unwrap().sync().is_none());
-    assert!(MemoryStore::open(&second).await.unwrap().sync().is_some());
+
+    let store = MemoryStore::open(&second).await.unwrap();
+    let sync = store.sync().unwrap().clone();
+    let report = store.scan_external().await.unwrap();
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert!(paths::memories_dir(&second).join("m.md").exists());
+    assert!(!sync.log().fold().unwrap().deleted.contains_key("m"));
+    // Settled: a file removed by hand now is a delete.
+    std::fs::remove_file(paths::memories_dir(&second).join("m.md")).unwrap();
+    assert_eq!(store.scan_external().await.unwrap().deleted, ["m"]);
 }
 
 /// A real checkout takes a project over from its hosted copy (`sync
-/// attach-project`): the registry points at the checkout, and every
-/// memory of the op log is written into its files, none sent as a delete.
+/// attach-project`). Its first scan writes what the checkout lacks from
+/// the fold, keeps a committed file that git lists as clean (an older
+/// version) as a baseline, neither sent nor overwritten, and sends only a
+/// file edited in the working tree.
 #[tokio::test]
 async fn a_checkout_takes_a_project_over_from_its_hosted_copy() {
     std::env::set_var("ENGRAMDB_SYNC_ENABLED", "1");
@@ -853,24 +883,112 @@ async fn a_checkout_takes_a_project_over_from_its_hosted_copy() {
     let hosted = MemoryStore::init(&hosted_dir, &registry).await.unwrap();
     assert_eq!(hosted.project_id, id);
     assert!(hosted.sync().is_some());
-    hosted.create(&memory("from-the-server")).await.unwrap();
+    for m in ["from-the-server", "older", "dirty"] {
+        hosted.create(&memory(m)).await.unwrap();
+    }
+    drop(hosted);
 
     let store = MemoryStore::init(&clone, &registry).await.unwrap();
-    assert!(store.sync().is_some(), "the checkout takes over");
+    let sync = store.sync().expect("the checkout takes over").clone();
+    // What git has: an older `older`, and `dirty` edited after its commit.
+    let dir = paths::memories_dir(&clone);
+    let mut older = memory("older");
+    older.summary = "old summary".into();
+    let older_text = memory_file::write_memory_file(&older).unwrap();
+    std::fs::write(dir.join("older.md"), &older_text).unwrap();
+    let dirty = memory("dirty");
+    std::fs::write(
+        dir.join("dirty.md"),
+        memory_file::write_memory_file(&dirty).unwrap(),
+    )
+    .unwrap();
+    git_in(&clone, &["add", "-A", ".engramdb/memories"]).unwrap();
+    git_in(&clone, &["commit", "-q", "-m", "memories"]).unwrap();
+    let mut edited = dirty.clone();
+    edited.content = "edited here".into();
+    std::fs::write(
+        dir.join("dirty.md"),
+        memory_file::write_memory_file(&edited).unwrap(),
+    )
+    .unwrap();
+
     let report = store.scan_external().await.unwrap();
     assert!(report.deleted.is_empty(), "{report:?}");
+    assert_eq!(report.git_skipped, ["older"], "{report:?}");
+    assert_eq!(report.replicated, ["dirty"], "{report:?}");
     assert_eq!(
         store.get("from-the-server").await.unwrap().summary,
         "summary of from-the-server"
     );
-    assert!(paths::memories_dir(&clone)
-        .join("from-the-server.md")
-        .exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("older.md")).unwrap(),
+        older_text,
+        "git's file was overwritten"
+    );
+    let fold = sync.log().fold().unwrap();
+    assert_eq!(
+        fold.memories["older"].values()["summary"],
+        serde_json::json!("summary of older"),
+        "git's older file was sent"
+    );
+    assert_eq!(
+        fold.memories["dirty"].values()["content"],
+        serde_json::json!("edited here")
+    );
     assert!(MemoryStore::open(&hosted_dir)
         .await
         .unwrap()
         .sync()
         .is_none());
+}
+
+/// Who syncs a project id: no entry means this checkout, with nothing
+/// written; a registered path on a drive that is not mounted keeps it; one
+/// that is gone is taken over.
+#[tokio::test]
+async fn the_sync_owner_claim() {
+    use crate::registry::{claim_sync_owner, Registry, RegistryEntry, SyncOwner};
+    let tmp = TempDir::new().unwrap();
+    let here = tmp.path().join("here");
+    std::fs::create_dir_all(&here).unwrap();
+    let empty = InMemoryRegistry::new();
+    assert_eq!(
+        claim_sync_owner(&empty, "p1", &here).await.unwrap(),
+        SyncOwner::Owner
+    );
+    assert!(empty.load().await.unwrap().projects.is_empty());
+
+    let entry = |path: &Path| Registry {
+        projects: vec![RegistryEntry {
+            project_id: "p1".into(),
+            project_path: path.to_string_lossy().into_owned(),
+            parent_project_id: None,
+            subscriptions: vec![],
+        }],
+        ..Default::default()
+    };
+    #[cfg(unix)]
+    {
+        let unplugged = PathBuf::from(format!(
+            "/mnt/engramdb-test-unplugged-{}/app",
+            std::process::id()
+        ));
+        let reg = InMemoryRegistry::with(entry(&unplugged));
+        assert_eq!(
+            claim_sync_owner(&reg, "p1", &here).await.unwrap(),
+            SyncOwner::Other(unplugged)
+        );
+    }
+    let deleted = tmp.path().join("deleted").join("app");
+    let reg = InMemoryRegistry::with(entry(&deleted));
+    assert_eq!(
+        claim_sync_owner(&reg, "p1", &here).await.unwrap(),
+        SyncOwner::TookOver(deleted)
+    );
+    assert_eq!(
+        Path::new(&reg.load().await.unwrap().projects[0].project_path),
+        here.canonicalize().unwrap()
+    );
 }
 
 /// A local write after an apply cut short reads the fold's version: it
@@ -908,8 +1026,9 @@ async fn a_local_write_after_an_apply_cut_short_keeps_the_received_change() {
 }
 
 /// A file edited by hand between an apply cut short and its repair is
-/// not overwritten: the repair leaves it to the scan, which sends the
-/// edit.
+/// not overwritten: the repair leaves it to the scan, which sends only
+/// what the hand edit changed (rebased on the version it was made from),
+/// so the received change is kept too.
 #[tokio::test]
 async fn a_hand_edit_made_before_the_repair_survives_it() {
     let (a, b) = seeded(&["m"]).await;
@@ -931,8 +1050,161 @@ async fn a_hand_edit_made_before_the_repair_survives_it() {
     )
     .unwrap();
     b.store.scan_external().await.unwrap();
-    assert_eq!(b.store.get("m").await.unwrap().content, "edited by hand");
+    let m = b.store.get("m").await.unwrap();
+    assert_eq!(m.content, "edited by hand");
+    assert_eq!(m.summary, "edited on a", "the received change was reverted");
     assert!(b.sync.pending().unwrap().is_none());
+    let fold = b.sync.log().fold().unwrap();
+    assert_eq!(
+        fold.memories["m"].values()["summary"],
+        serde_json::json!("edited on a")
+    );
+    assert_eq!(
+        fold.memories["m"].values()["content"],
+        serde_json::json!("edited by hand")
+    );
+    assert!(b.sync.edit_base("m").unwrap().is_none());
+}
+
+/// The same through a local write: the hand-edited file is rebased too.
+#[tokio::test]
+async fn a_local_write_after_a_skipped_repair_keeps_the_received_change() {
+    let (a, b) = seeded(&["m"]).await;
+    a.store
+        .update_with("m", |m| {
+            m.summary = "edited on a".into();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let ops = a.own_ops().split_off(a.sent.get());
+    cut_short(&b, &ops);
+    let dir = b.store.get_memories_dir(&Visibility::Shared).unwrap();
+    let mut by_hand = memory("m");
+    by_hand.content = "edited by hand".into();
+    std::fs::write(
+        dir.join("m.md"),
+        memory_file::write_memory_file(&by_hand).unwrap(),
+    )
+    .unwrap();
+    let m = b
+        .store
+        .update_with("m", |m| {
+            m.tags = vec!["local".into()];
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(m.summary, "edited on a");
+    assert_eq!(m.content, "edited by hand");
+    assert_eq!(m.tags, ["local"]);
+}
+
+/// A memory whose received version could not be written stays pending, and
+/// a local write of it is refused rather than diffing its stale file; a
+/// pending record that does not parse makes the next write repair every
+/// file instead of failing it.
+#[tokio::test]
+async fn a_still_pending_memory_refuses_a_local_write() {
+    let (a, b) = seeded(&["m", "other"]).await;
+    a.store
+        .update_with("m", |m| {
+            m.summary = "edited on a".into();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let ops = a.own_ops().split_off(a.sent.get());
+    cut_short(&b, &ops);
+    // As if the repair's write of `m` failed again.
+    b.sync
+        .replace_pending(&super::sync::Pending {
+            ids: ["m".to_string()].into(),
+            ..Default::default()
+        })
+        .unwrap();
+    // The write's own check, under the lock, with the record as a failed
+    // repair leaves it.
+    let err = {
+        let _lock = write_lock::acquire_write_lock(&b.store.project_id)
+            .await
+            .unwrap();
+        let s = b.sync.clone();
+        tokio::task::spawn_blocking(move || s.record_writes(&[memory("m")]))
+            .await
+            .unwrap()
+            .unwrap_err()
+    };
+    assert!(err.to_string().contains("memory m"), "{err}");
+    b.sync.clear_pending().unwrap();
+
+    std::fs::write(
+        b.sync.log().dir().join("materialize_pending.json"),
+        "{not json",
+    )
+    .unwrap();
+    b.store
+        .update_with("other", |m| {
+            m.content = "fine".into();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(b.sync.pending().unwrap().is_none());
+    assert_eq!(b.store.get("m").await.unwrap().summary, "edited on a");
+}
+
+/// A re-bootstrap keeps a memory whose id is a file name here but not on
+/// every system: it stays on this device, file and all, and is not pushed.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_rebootstrap_keeps_a_local_only_memory_and_its_file() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut store = MemoryStore::init(&project, &InMemoryRegistry::new())
+        .await
+        .unwrap();
+    let key: StoreKey = "p:shared".parse().unwrap();
+    let log = OpLog::open(
+        &tmp.path().join("oplog"),
+        key.clone(),
+        DeviceId::random(),
+        OplogOptions {
+            keep_unacked_local: true,
+            ..OplogOptions::default()
+        },
+    )
+    .unwrap();
+    let sync = StoreSync::unshared(log);
+    store.attach_sync(sync.clone());
+    store.create(&memory("con")).await.unwrap();
+    store.create(&memory("fine")).await.unwrap();
+    let server = OpLog::open(
+        &tmp.path().join("server"),
+        key,
+        DeviceId::random(),
+        OplogOptions::default(),
+    )
+    .unwrap();
+    let fine: Vec<Op> = sync
+        .log()
+        .read_family(Family::Memory)
+        .unwrap()
+        .ops
+        .into_iter()
+        .filter(|op| op.body.mem() == Some("fine"))
+        .collect();
+    server.append_received(&fine).unwrap();
+
+    let (outcome, unacked) = store
+        .rebootstrap_remote(server.snapshot().unwrap(), 1)
+        .await
+        .unwrap();
+    assert!(!outcome.deleted.contains(&"con".to_string()), "{outcome:?}");
+    assert!(store.get("con").await.is_ok());
+    assert!(unacked.iter().all(|op| op.body.mem() != Some("con")));
+    assert!(sync.log().fold().unwrap().memories.contains_key("con"));
 }
 
 /// Once a scan has run under the pending record, a live memory with no
