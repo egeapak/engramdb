@@ -143,7 +143,12 @@ pub struct PackedWeights {
     pub k: usize,
     pub n: usize,
     pub q: QParams,
-    pub isa: Isa,
+    /// The ISA the panels were packed for, checked against
+    /// [`Isa::available`] when packing. Private: [`qgemm`] dispatches on it
+    /// to `#[target_feature]` kernels, so a caller that could set it would
+    /// make safe code run instructions the CPU lacks. Read it with
+    /// [`PackedWeights::isa`].
+    isa: Isa,
     /// Σ_k w[k][n] per column, for the zero-point correction.
     pub col_sums: Vec<i32>,
     /// The bytes, in the kernel's layout (64-byte aligned; columns padded to a whole panel).
@@ -162,6 +167,29 @@ pub struct PerColumn {
 }
 
 impl PackedWeights {
+    /// The ISA these weights were packed for (always one of
+    /// [`Isa::available`]).
+    ///
+    /// ```
+    /// use engram_kernels::kernels::{qgemm::{Isa, PackedWeights}, quant::QParams};
+    /// let q = QParams { scale: 1.0, zero_point: 0 };
+    /// let w = PackedWeights::pack(&[0u8; 4], 2, 2, q, Isa::Scalar);
+    /// assert_eq!(w.isa(), Isa::Scalar);
+    /// ```
+    ///
+    /// The field cannot be changed after packing:
+    ///
+    /// ```compile_fail
+    /// use engram_kernels::kernels::{qgemm::{Isa, PackedWeights}, quant::QParams};
+    /// let q = QParams { scale: 1.0, zero_point: 0 };
+    /// let mut w = PackedWeights::pack(&[0u8; 4], 2, 2, q, Isa::Scalar);
+    /// w.isa = Isa::Scalar;
+    /// ```
+    #[inline]
+    pub fn isa(&self) -> Isa {
+        self.isa
+    }
+
     fn alloc_aligned(bytes: usize) -> Vec<Align64> {
         debug_assert!(bytes.is_multiple_of(64));
         vec![Align64([0u8; 64]); bytes / 64]

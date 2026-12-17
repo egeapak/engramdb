@@ -232,6 +232,8 @@ unsafe impl<T: Send> Sync for Shared<T> {}
 unsafe impl<T: Send> Send for Shared<T> {}
 
 impl<T> Shared<T> {
+    /// Keeps a pointer to `v` with no lifetime: every accessor is `unsafe`
+    /// and requires `v` to still be alive when it is called.
     pub fn new(v: &mut [T]) -> Self {
         Self {
             ptr: v.as_mut_ptr(),
@@ -261,7 +263,9 @@ impl<T> Shared<T> {
     ///
     /// # Safety
     ///
-    /// No member writes any part of it until the next barrier.
+    /// The buffer the `Shared` was made from is still alive (`Shared`
+    /// keeps no borrow of it), and no member writes any part of it until
+    /// the next barrier.
     #[inline]
     pub unsafe fn get(&self) -> &[T] {
         std::slice::from_raw_parts(self.ptr, self.len)
@@ -271,7 +275,9 @@ impl<T> Shared<T> {
     ///
     /// # Safety
     ///
-    /// No other member reads or writes them until the next barrier.
+    /// The buffer the `Shared` was made from is still alive (`Shared`
+    /// keeps no borrow of it), and no other member reads or writes them
+    /// until the next barrier.
     #[allow(clippy::mut_from_ref)]
     #[inline]
     pub unsafe fn part(&self, start: usize, end: usize) -> &mut [T] {
