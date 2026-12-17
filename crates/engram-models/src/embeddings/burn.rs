@@ -3,7 +3,7 @@
 //!
 //! It reads the ONNX export's weights from the model cache, with the
 //! model's own tokenizer settings and mean pooling. Measured agreement with
-//! ONNX Runtime (which EngramDB used before 0.11) and speed:
+//! ONNX Runtime (which EngramDB used in 0.9 and earlier) and speed:
 //! `docs/contributors/burn-inference.md`.
 //!
 //! The model id is `onnx/<name>` (`onnx/all-MiniLM-L12-v2-u8`): the id names

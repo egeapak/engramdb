@@ -785,7 +785,7 @@ pub enum EmbeddingBackend {
     /// embeddings.
     ///
     /// `"onnx"` is accepted as an alias: it named the same local-only choice
-    /// when the local engine was ONNX Runtime (before 0.11).
+    /// when the local engine was ONNX Runtime (in 0.9 and earlier).
     #[serde(alias = "onnx")]
     Burn,
 }
@@ -807,7 +807,7 @@ impl std::str::FromStr for EmbeddingBackend {
             "auto" => Ok(Self::Auto),
             "ollama" => Ok(Self::Ollama),
             // `onnx` named the local-only backend when the local engine was
-            // ONNX Runtime (before 0.11).
+            // ONNX Runtime (in 0.9 and earlier).
             "burn" | "onnx" => Ok(Self::Burn),
             // Back-compat: the old pure-Rust tract backend (removed in 0.9).
             // An existing config naming it resolves to `auto`.

@@ -8,7 +8,7 @@
 //!
 //! The model produces a short summary of the input text, which is then
 //! truncated to a few words for use as a title. Measured agreement with ONNX
-//! Runtime (used before 0.11) and speed: `docs/contributors/burn-inference.md`.
+//! Runtime (used in 0.9 and earlier) and speed: `docs/contributors/burn-inference.md`.
 
 use super::TitleGenerator;
 use anyhow::{Context, Result};

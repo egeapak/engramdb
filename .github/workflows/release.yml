@@ -75,6 +75,9 @@ jobs:
             echo "$manifest: $v"
             [ "$v" = "$tag_ver" ] || { echo "::error::$manifest ($v) != tag ($tag_ver)"; fail=1; }
           done
+          # The release body links this page; a tag without it ships a dead link.
+          notes="docs/release-notes-$cargo_ver.md"
+          [ -f "$notes" ] || { echo "::error::$notes is missing: write the release notes before tagging"; fail=1; }
           echo "version=$cargo_ver" >> "$GITHUB_OUTPUT"
           exit $fail
 
@@ -640,6 +643,7 @@ jobs:
 
   release:
     needs:
+      - version-check
       - build-arm
       - build-intel
       - build-linux
@@ -685,6 +689,9 @@ jobs:
         with:
           generate_release_notes: true
           body: |
+            **Release notes, with the upgrade steps:**
+            [docs/release-notes-${{ needs.version-check.outputs.version }}.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/release-notes-${{ needs.version-check.outputs.version }}.md)
+
             ### Optional: Local LoRA Fine-Tuning (`engram-train`)
 
             The separate `engram-train-*` archives provide an optional, 100%

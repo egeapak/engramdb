@@ -342,7 +342,7 @@ pub fn provider_info(provider: &str) -> Option<ProviderInfo> {
 /// (whichever backends are compiled in). `None` ⇒ unknown provider string
 /// (embeddings disabled). The ONE place the provider→spec table lives.
 ///
-/// Removed in 0.11 with ONNX Runtime, so now unknown (embeddings disabled,
+/// Removed in 0.10 with ONNX Runtime, so now unknown (embeddings disabled,
 /// reported by `doctor` and the config check): `all-minilm-l12-int8`,
 /// `all-minilm-l6-int8`, `all-minilm-l12-fp32`, `mxbai-embed-large-q`,
 /// `bge-large-en-q`, `gte-large-en-q`.

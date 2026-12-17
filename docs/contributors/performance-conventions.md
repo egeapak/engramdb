@@ -377,7 +377,7 @@ Push `&str` and `as_str()` instead. Arrow copies the bytes once anyway.
 ### 20. Keep the token caps of a model run
 
 Why: a run's working memory grows with the tokens in it. ONNX Runtime
-(before 0.11) kept its arena at the largest run it served, and one 64-chunk
+(in 0.9 and earlier) kept its arena at the largest run it served, and one 64-chunk
 request left the daemon at about 3.4 GiB per pool session. The local engine
 packs a batch without padding and splits it into runs of at most
 `MAX_TOKENS_PER_RUN` (2048) tokens: `crates/engram-burn/src/embed.rs`,

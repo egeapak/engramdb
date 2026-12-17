@@ -42,7 +42,7 @@ pub const RERANK_JINA_TURBO_Q: RerankModelSpec = RerankModelSpec {
 ///
 /// The fp32 registry models (`jina-reranker-v1-turbo-en`,
 /// `jina-reranker-v2-base-multilingual`, `bge-reranker-base`,
-/// `bge-reranker-v2-m3`) were selectable until 0.11; a config naming one now
+/// `bge-reranker-v2-m3`) were selectable in 0.9 and earlier; a config naming one now
 /// loads the default, with a warning.
 pub const RERANKERS: &[RerankModelSpec] = &[RERANK_JINA_TURBO_Q];
 

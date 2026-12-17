@@ -11,12 +11,12 @@ The **Homebrew formula lives in a separate tap repo**, not here.
 
 ## No runtime dependency
 
-Since 0.11 EngramDB runs every local model (embeddings, NLI, the reranker and
+Since 0.10 EngramDB runs every local model (embeddings, NLI, the reranker and
 T5 titles) on its own inference engine (`crates/engram-burn`). The binary needs
 no ONNX Runtime or other shared library at run time, so no package declares
-one. Packages from 0.10 declared `onnxruntime` as a dependency (Homebrew
-`depends_on "onnxruntime"`, Scoop `"depends": "onnxruntime"`); remove that line
-when you update a package to 0.11. A user who installed the runtime only for
+one. Packages for 0.9 and earlier declared `onnxruntime` as a dependency
+(Homebrew `depends_on "onnxruntime"`, Scoop `"depends": "onnxruntime"`); remove
+that line when you update a package to 0.10. A user who installed the runtime only for
 EngramDB can uninstall it.
 
 The models are downloaded on first use into the model cache, exactly as

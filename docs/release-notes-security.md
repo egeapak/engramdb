@@ -75,10 +75,6 @@ stays off for that project, unless the global file sets
 - **The daemon client checks who it talks to.** A daemon socket or pipe
   served by another user is refused; hooks and models then run in-process, and
   `doctor` reports it.
-- **ONNX Runtime search order.** The probe never asks the loader to search for
-  a bare library name (which on Windows and macOS includes the current
-  directory). A relative `ORT_DYLIB_PATH` must exist under the executable's
-  directory. See installation.md for the full order.
 - **`add --editor`** writes its draft to a private temp file (mode 0600) and
   deletes it on every exit path.
 - A spawned daemon starts in its own folder, not in the directory of the

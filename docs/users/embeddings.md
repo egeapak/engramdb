@@ -12,15 +12,15 @@ Every memory is embedded as one **metadata vector** (`"{title}. {summary}. tags:
 | `nomic-embed-text` | Ollama | 768 | Better quality, longer context support, slower. Needs a running Ollama. |
 | `mxbai-embed-large` | Ollama | 1024 | Best quality, biggest model, slowest. Needs a running Ollama. |
 
-0.11 removed the providers the local engine does not run: `all-minilm-l12-int8`, `all-minilm-l6-int8`, `all-minilm-l12-fp32`, `mxbai-embed-large-q`, `bge-large-en-q` and `gte-large-en-q`. A config that names one of them disables embeddings until you pick a provider above and run `engramdb reindex --embeddings-only`.
+0.10 removed the providers the local engine does not run: `all-minilm-l12-int8`, `all-minilm-l6-int8`, `all-minilm-l12-fp32`, `mxbai-embed-large-q`, `bge-large-en-q` and `gte-large-en-q`. A config that names one of them disables embeddings until you pick a provider above and run `engramdb reindex --embeddings-only`.
 
 ### Backends
 
 - **auto** (default) — the local model when the provider has one, else Ollama. If the local model fails to load, it falls back to Ollama too.
-- **burn** — the local engine only (`crates/engram-burn`): EngramDB's own Rust kernels, with nothing to install. Models cache to `<cache_dir>/engramdb/models/`; first use downloads them from Hugging Face. A provider with no local model disables embeddings rather than using a different model. `onnx`, the name of this backend before 0.11, still works.
+- **burn** — the local engine only (`crates/engram-burn`): EngramDB's own Rust kernels, with nothing to install. Models cache to `<cache_dir>/engramdb/models/`; first use downloads them from Hugging Face. A provider with no local model disables embeddings rather than using a different model. `onnx`, the name of this backend in 0.9 and earlier, still works.
 - **ollama** — calls a local Ollama instance on `http://localhost:11434`.
 
-Before 0.11 the local models ran on ONNX Runtime. The local engine reads the same model files from the same cache and records the same model fingerprint (`onnx/all-MiniLM-L12-v2-u8`), so a store built with 0.10 needs no reindex. The vectors are the same model's vectors up to quantization rounding (cosine 0.99 or more against ONNX Runtime's). To make every stored vector come from the local engine anyway, run `engramdb reindex --embeddings-only --force`. Details and measurements: [burn-inference.md](../contributors/burn-inference.md).
+In 0.9 and earlier the local models ran on ONNX Runtime. The local engine reads the same model files from the same cache and records the same model fingerprint (`onnx/all-MiniLM-L12-v2-u8`), so a store embedded with that model needs no reindex. The vectors are the same model's vectors up to quantization rounding (cosine 0.99 or more against ONNX Runtime's). To make every stored vector come from the local engine anyway, run `engramdb reindex --embeddings-only --force`. Details and measurements: [burn-inference.md](../contributors/burn-inference.md).
 
 Set `[embeddings]` in `config.toml` (see [configuration.md](./configuration.md)) or override per-invocation with `--embedding-backend` / `ENGRAMDB_EMBEDDING_BACKEND` (`auto` | `burn` | `ollama`).
 

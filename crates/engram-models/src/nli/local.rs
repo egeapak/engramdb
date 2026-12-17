@@ -4,7 +4,7 @@
 //! Downloads the model, its config and tokenizer from the HuggingFace Hub
 //! into the model cache, and classifies on a blocking thread (`spawn_blocking`)
 //! since inference is CPU-bound. Measured agreement with ONNX Runtime (used
-//! before 0.11) and speed: `docs/contributors/burn-inference.md`.
+//! in 0.9 and earlier) and speed: `docs/contributors/burn-inference.md`.
 
 use super::{NliProvider, NliResult};
 use anyhow::{Context, Result};
@@ -56,7 +56,7 @@ pub const DEFAULT_NLI_MODEL: NliModelSpec = NLI_DEBERTA_XSMALL_Q;
 /// the policy themselves (benchmarks and examples load by explicit name), so
 /// production code must reach them through `ops`.
 ///
-/// The fp32 `cross-encoder/nli-deberta-v3-xsmall` was listed until 0.11; the
+/// The fp32 `cross-encoder/nli-deberta-v3-xsmall` was listed in 0.9 and earlier; the
 /// local engine runs only the uint8 export.
 pub const ALL_NLI_SPECS: &[NliModelSpec] = &[NLI_DEBERTA_XSMALL_Q];
 
