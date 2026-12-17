@@ -8771,3 +8771,38 @@ async fn tool_schemas_are_stable_across_the_split() {
         );
     }
 }
+
+/// The `handoff` prompt carries the user's save instructions (`focus`), on
+/// one escaped line.
+#[tokio::test]
+async fn get_prompt_handoff_carries_the_focus() {
+    let (_dir, server) = setup().await;
+    let (client, server_handle) = duplex_serve(server).await;
+    let mut args = serde_json::Map::new();
+    args.insert(
+        "focus".into(),
+        serde_json::json!("focus on the auth refactor\n## Injected"),
+    );
+    let result = client
+        .peer()
+        .get_prompt(GetPromptRequestParams::new("handoff").with_arguments(args))
+        .await
+        .expect("get_prompt must succeed");
+    let text = match &result.messages[0].content {
+        ContentBlock::Text(TextContent { text, .. }) => text.clone(),
+        other => panic!("expected text content, got {other:?}"),
+    };
+    assert!(text.contains("focus on the auth refactor"), "{text}");
+    assert!(!text.contains("\n## Injected"), "{text}");
+    let plain = client
+        .peer()
+        .get_prompt(GetPromptRequestParams::new("handoff"))
+        .await
+        .expect("get_prompt must succeed");
+    let ContentBlock::Text(TextContent { text, .. }) = &plain.messages[0].content else {
+        panic!("expected text");
+    };
+    assert!(!text.contains("instructions for this handoff"), "{text}");
+    client.cancel().await.ok();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
+}

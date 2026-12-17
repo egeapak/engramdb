@@ -312,10 +312,18 @@ branch, HEAD and git status with it.
 - `/engram:handoff` asks the agent to reflect (as `/engram:reflect` does),
   write the handoff and save it with the `handoff_save` tool. A second save
   in the same session continues the first; a save in a session that loaded
-  a handoff continues that one.
+  a handoff continues that one. Text after the command says what to focus
+  on (`/engram:handoff focus on the auth refactor`); the `handoff` prompt
+  takes the same as its `focus` argument.
 - `/engram:resume` loads the open handoff of the current branch with
   `handoff_load`, shows what changed since it was saved, and asks you
   before it continues the work.
+
+If you used the handoff plugin's `/handoff:save`, bring its files in once
+with `engramdb handoff import`. `engramdb handoff tidy` lists open handoffs
+that look done (finished, merged, branch gone, superseded), and
+`engramdb handoff list --all-projects` shows the handoffs of every project
+on this machine.
 
 The MCP server also offers `handoff_list` and `handoff_close`, the
 `memory://handoff` resource (the open handoffs) and the `handoff` prompt.

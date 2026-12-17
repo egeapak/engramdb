@@ -4132,7 +4132,12 @@ impl ServerHandler for EngramDbServer {
                 Some::<&str>(
                     "Write a handoff for the next session, with this project's sections, and save it.",
                 ),
-                None,
+                Some(vec![PromptArgument::new("focus")
+                    .with_description(
+                        "What the handoff should centre on, in the user's words \
+                         (\"focus on the auth refactor\", \"skip lessons\").",
+                    )
+                    .with_required(false)]),
             ),
         ]);
         (result.ttl_ms, result.cache_scope) = cache_hints(&context, CacheScope::Public);
@@ -4281,6 +4286,22 @@ impl EngramDbServer {
                     soft = config.handoff.soft_max_lines,
                     max = config.handoff.max_lines,
                 );
+                // The user's save instructions (the plugin's `/handoff:save
+                // <focus>`): one line, escaped like any other text.
+                let focus = request
+                    .arguments
+                    .as_ref()
+                    .and_then(|args| args.get("focus"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| ops::harvest::defang_one_line(s, 500))
+                    .filter(|s| !s.trim().is_empty());
+                let prompt = match focus {
+                    Some(f) => format!(
+                        "{prompt}\n\nThe user's instructions for this handoff (what to \
+                         emphasize, include or leave out): {f}"
+                    ),
+                    None => prompt,
+                };
                 let mut result =
                     GetPromptResult::new(vec![PromptMessage::new_text(Role::User, prompt)]);
                 result.description = Some("Write and save a handoff".to_string());

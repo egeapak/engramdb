@@ -1,6 +1,6 @@
 # EngramDB Integration for Windsurf
 
-Connects Windsurf Cascade to EngramDB via MCP, an always-on Cascade rule, and an `engram-reflect` workflow.
+Connects Windsurf Cascade to EngramDB via MCP, an always-on Cascade rule, and workflows (`engram-reflect`, `engram-harvest`, `engram-handoff`, `engram-resume`).
 
 ## Installation
 
@@ -9,6 +9,6 @@ Connects Windsurf Cascade to EngramDB via MCP, an always-on Cascade rule, and an
    ```bash
    mkdir -p .windsurf/rules .windsurf/workflows
    cp plugins/windsurf/rules/engramdb.md .windsurf/rules/engramdb.md
-   cp plugins/windsurf/workflows/engram-reflect.md .windsurf/workflows/engram-reflect.md
+   cp plugins/windsurf/workflows/*.md .windsurf/workflows/
    ```
 3. Initialize the store in your project with `engramdb init`.
