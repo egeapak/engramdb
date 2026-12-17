@@ -442,6 +442,22 @@ queries 680 → 480 MiB, first query 2.5 → 0.33 s. Pool members share one
 copy of the weights (`EmbeddingProvider::share_weights`,
 `T5TitleGenerator::share`): 480 → 430 MiB.
 
+### 23b. Read the trained-model manifest from the memo, never per request
+
+`model_demands` (every daemon request, lease and `ProviderCache::get`)
+asks `engram_models::custom::active_custom_model` once per role it keys,
+so a model activated with `engramdb train` is picked up without a restart.
+The lookup is memoized per manifest stamp: with no manifest it resolves
+the data dir and fails one `stat`; with one, it `stat`s the manifest (and,
+for an active role, its load-failure record) and parses only after a
+rewrite. Never read or hash the weights on this path; only a load does.
+Measured with `cargo bench --bench model_demands` (bench profile, a busy
+4-core machine, embedding + reranker keyed): one lookup with no manifest
+0.86 µs; `provider_cache_key` 10.1 µs with no manifest, 12.2 µs with a
+manifest and nothing active, 14.5 µs with both roles active. About 2 µs
+per request for a user who never trained a model, against milliseconds of
+inference.
+
 ### 24. After touching the daemon's memory, run the footprint bench
 
 When you change `ProviderCache`, the daemon request path or any model
