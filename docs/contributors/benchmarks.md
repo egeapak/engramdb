@@ -13,7 +13,7 @@ kernel history and the ideas already rejected there, read
 
 | bench | what it times | needs models |
 |---|---|---|
-| `crates/engram-kernels/benches/kernels.rs` | int8 GEMM (the MiniLM projection and feed-forward shapes, plain and with GELU), weight packing, activation quantization, residual + layer norm and RMS norm, GELU, softmax, uint8 and f32 row dot products, attention (head size 32, and the biased general kernel with heads of 64), and a whole MiniLM-L12 encoder pass (query of 16 tokens, document of 128, packed batch of 4 × 64) | no: synthetic weights and inputs |
+| `crates/engram-kernels/benches/kernels.rs` | int8 GEMM (the MiniLM projection and feed-forward shapes, plain and with GELU), weight packing, activation quantization, residual + layer norm and RMS norm, GELU, softmax, uint8 and f32 row dot products (T5's tied output layer), attention (head size 32, and the biased general kernel with heads of 64), and a whole MiniLM-L12 encoder pass (query of 16 tokens, document of 128, packed batch of 4 × 64) | no: synthetic weights and inputs |
 | `crates/engram-burn/benches/models.rs` | every local model end to end, tokenization included: MiniLM-L12 query, document, batch of 16 and model load; NLI one pair and 8 pairs; reranker one query × 10 documents; T5 one title (up to 16 tokens) | yes |
 | `crates/engram-infer/benches/encoder.rs` | the `engw` encoder on MiniLM-L12: query, document, batch of 16, and the ONNX conversion | yes |
 
@@ -41,8 +41,14 @@ cargo bench -p engram-kernels --bench kernels -- attention --measurement-time 3
 ```
 
 `--no-default-features` on `engram-burn` leaves out the fp32 Burn reference
-path, as EngramDB builds the crate. The bench profile is the release profile
-(fat LTO), the profile that ships (performance-conventions.md rule 27).
+path, as EngramDB builds the crate.
+
+`cargo bench` and `cargo codspeed build` use `[profile.bench]`: `opt-level = 3`
+like release, but no LTO and 16 codegen units (fat LTO takes too long to link
+for iteration; see the comment in `Cargo.toml`). Fat LTO has changed how a
+kernel keeps its tile in registers before (`.claude/CLAUDE.md`), so confirm a
+result that depends on code generation (an attention tile, a GELU loop) with a
+`--release` build, as `burn_bench` / `embed_bench` do, before you believe it.
 
 ## CodSpeed
 
@@ -90,7 +96,7 @@ workflow with a filter if one becomes worth tracking.
 ## Baseline (2026-12-17)
 
 Intel Xeon (Sapphire Rapids, 4 vCPU cloud VM, AMX and AVX-512 VNNI active),
-release profile, median of Criterion's samples. The VM is noisy: treat
+`cargo bench` (the bench profile, above), median of Criterion's samples. The hotspot shares below come from a `--release` build. The VM is noisy: treat
 differences under 10% between runs as noise.
 
 ### Models, end to end
@@ -129,8 +135,8 @@ same model: see "Hotspots" below.
 | `elementwise/add_rms_norm/doc128x384` | 10.3 µs |
 | `elementwise/gelu/doc128x1536` | 169–185 µs |
 | `elementwise/softmax/12x128` | 1.1 µs |
-| `elementwise/dot_u8_rows/1000x384` | 74 µs |
-| `elementwise/dot_f32_rows/1000x384` | 59 µs |
+| `elementwise/dot_u8_rows/t5_lm_head` (32,128 × 512) | 3.9 ms |
+| `elementwise/dot_f32_rows/t5_lm_head` (32,128 × 512) | 3.5 ms |
 | `attention/minilm_12x32` query16 / doc128 | 30 µs / 434 µs |
 | `attention/biased_6x64` query16 / doc128 | 17 µs / 436 µs |
 | `encoder_pass/minilm_l12/query16` | 1.85 ms |
@@ -180,7 +186,18 @@ What each one is, and what is known about it:
    one thread, 0.3 s on four. `nli_parity`'s profile puts 34% in attention
    (with the relative-position bias) and 39% in stages the profile does not
    name yet. Naming those stages is the first step before optimizing it.
-6. **The team on four threads.** At four threads `engram-burn`'s MiniLM is
+6. **T5's output layer.** Each generated token scores the decoder state
+   against all 32,128 rows of the uint8 shared embedding table
+   (`dot_u8_rows_f32`): 3.9 ms on one thread, so about 60% of a 16-token
+   title (`t5_small/title16`, 104 ms). The uint8 kernel is slower than the
+   f32 one on four times as much data (3.5 ms), so it is bound by the
+   u8 → f32 conversions, not by memory. Its accumulators are 8 lanes wide
+   even at the AVX-512 tier, and the lane count fixes the summation order:
+   a wider or integer kernel changes the logits by rounding, which can flip a
+   near-tie in the argmax and change a title. That needs
+   `title::t5::tests::eval_titles_are_pinned` and `t5_parity` before and
+   after, and a declared output change if any title moves.
+7. **The team on four threads.** At four threads `engram-burn`'s MiniLM is
    15–23% slower than `engram-infer`'s on the same model and kernels (query
    0.95 vs 0.73 ms, document 5.5 vs 4.5 ms, batch of 16 157 vs 132 ms), while
    the two are equal on one thread. The difference is in how each crate

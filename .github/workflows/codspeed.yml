@@ -78,8 +78,8 @@ jobs:
             models-v1-
 
       - name: Stage missing models
-        # Only on a cache miss: the files the benches read, in the model
-        # cache's layout (the restored cache already has them).
+        # Downloads any file the benches read that the restored cache lacks
+        # (usually none), in the model cache's layout.
         run: .github/scripts/stage_bench_models.sh
 
       - name: Build the benchmarks

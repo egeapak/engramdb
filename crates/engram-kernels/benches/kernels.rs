@@ -205,21 +205,23 @@ fn bench_elementwise(c: &mut Criterion) {
         })
     });
 
-    // Similarity of one query against stored uint8 rows (the vector cache).
-    let d = HIDDEN;
-    let n = 1000;
+    // T5's tied output layer: the decoder state against every row of the
+    // shared embedding table (32,128 rows of 512), once per generated token
+    // (`EmbeddingTable::dot_rows` in engram-burn).
+    let d = 512;
+    let n = 32_128;
     let stored = bytes(n * d, 7919);
     let qv = floats(d, 31);
     let mut scores = vec![0f32; n];
     g.throughput(Throughput::Elements((n * d) as u64));
-    g.bench_function("dot_u8_rows/1000x384", |b| {
+    g.bench_function("dot_u8_rows/t5_lm_head", |b| {
         b.iter(|| {
             math::dot_u8_rows_f32(black_box(&stored), d, &qv, 0.01, 128, &mut scores);
             black_box(&scores);
         })
     });
     let stored_f = floats(n * d, 7919);
-    g.bench_function("dot_f32_rows/1000x384", |b| {
+    g.bench_function("dot_f32_rows/t5_lm_head", |b| {
         b.iter(|| {
             math::dot_f32_rows(black_box(&stored_f), d, &qv, &mut scores);
             black_box(&scores);
@@ -266,7 +268,7 @@ fn bench_attention(c: &mut Criterion) {
         });
 
         // The general kernel with a relative-position bias: DeBERTa's
-        // 6 heads of 64 (the NLI model) and T5's.
+        // 6 heads of 64 (the NLI model; T5-small has 8 heads of 64).
         let bias = (0..seq * seq)
             .map(|i| ((i * 7) % 13) as f32 / 10.0)
             .collect::<Vec<_>>();

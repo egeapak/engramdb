@@ -1,7 +1,7 @@
 //! Criterion (and CodSpeed) benchmarks of every local model, end to end
 //! (tokenization included), on the real model files.
 //!
-//! `cargo bench -p engram-burn --bench models`
+//! `cargo bench -p engram-burn --no-default-features --bench models`
 //!
 //! The models come from the EngramDB model cache
 //! (`ENGRAMDB_MODEL_CACHE_DIR`, else `~/.cache/engramdb/models`), staged as
@@ -114,6 +114,13 @@ fn bench_embed(c: &mut Criterion) {
         tokenizer_config: &paths[3],
         special_tokens_map: &paths[4],
     };
+    // `load` builds its team with `Team::default_threads()`, read from this
+    // variable: without it the `load` bench would time a pool of every core.
+    if std::env::var_os("ENGRAMDB_BURN_THREADS").is_none()
+        && std::env::var_os("ENGRAMDB_INFER_THREADS").is_none()
+    {
+        std::env::set_var("ENGRAMDB_BURN_THREADS", threads().to_string());
+    }
     let mut e = Embedder::load(&mf, 256, Pooling::Mean).expect("load MiniLM-L12");
     e.set_threads(threads());
     let corpus = corpus();

@@ -15,20 +15,29 @@ stage() {
   local repo="$1"
   shift
   local root="$cache/models--${repo//\//--}"
+  # The snapshot `refs/main` names (a commit hash after a real download),
+  # else `main`, the name a hand-staged cache uses.
+  local rev=main
   if [[ -f "$root/refs/main" ]]; then
-    echo "cached: $repo"
-    return
+    rev="$(tr -d '[:space:]' <"$root/refs/main")"
   fi
-  echo "downloading: $repo"
-  mkdir -p "$root/refs" "$root/snapshots/main"
-  local f
+  local snap="$root/snapshots/$rev"
+  local f fetched=0
   for f in "$@"; do
-    mkdir -p "$(dirname "$root/snapshots/main/$f")"
-    curl -sSfL --retry 4 -o "$root/snapshots/main/$f" \
+    [[ -f "$snap/$f" ]] && continue
+    echo "downloading: $repo $f"
+    mkdir -p "$(dirname "$snap/$f")"
+    curl -sSfL --retry 4 -o "$snap/$f.part" \
       "https://huggingface.co/$repo/resolve/main/$f"
+    mv "$snap/$f.part" "$snap/$f"
+    fetched=1
   done
-  # Written last: a failed download leaves no ref, so a rerun retries.
-  printf main >"$root/refs/main"
+  if [[ ! -f "$root/refs/main" ]]; then
+    mkdir -p "$root/refs"
+    printf %s "$rev" >"$root/refs/main"
+  fi
+  [[ $fetched == 0 ]] && echo "cached: $repo"
+  return 0
 }
 
 stage Xenova/all-MiniLM-L12-v2 onnx/model_uint8.onnx tokenizer.json config.json \
