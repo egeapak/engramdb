@@ -37,7 +37,7 @@ Arguments (optional): $ARGUMENTS
        --out ~/.cache/engramdb/train/rerank-lora.engw \
        --activate
      ```
-   - **Embeddings (improves retrieval recall; requires `engramdb daemon restart && engramdb reindex --embeddings-only` after activation):**
+   - **Embeddings (requires `engramdb reindex --embeddings-only` in each project after activation and after a rollback):**
      ```bash
      engramdb train embed \
        --base <path/to/minilm-l6.engw> \
@@ -48,6 +48,8 @@ Arguments (optional): $ARGUMENTS
        --activate
      ```
    If the self-eval gate reports `REJECT`, the model is registered as `"rejected"` and **not** activated unless the user explicitly passes `--force-activate`.
+
+   **What activation does.** `engramdb` reads `<data dir>/models/custom/manifest.toml` on every model lookup (one `stat` while it is unchanged) and uses the active version of each role in place of the built-in model: the reranker when `[rerank].enabled`, the NLI model when `[nli].enabled`, and the embedding model when the project's embeddings run on the local engine (`backend = "burn"`, or `auto` with a local model) and the trained model's width equals `[embeddings].dimensions` (never an Ollama provider). A running daemon or MCP session picks up an activation or rollback on its next request; no daemon restart is needed. The custom embedding model has its own id (`engw/custom/<base>@<sha256 prefix>…`), so after an activation or rollback `engramdb doctor` and the store warn that the vectors were embedded by another model until `engramdb reindex --embeddings-only` re-embeds them; the reranker and NLI need no reindex. A version that does not verify (digest mismatch, missing file, marked `rejected`, failed smoke check) is skipped with a warning and the built-in model is used. The base `.engw` files can be converted from the cached ONNX models with `cargo xtask engw` in a source checkout.
 
 4. **Roll back if needed**
    ```bash

@@ -228,7 +228,10 @@ archives, so `engramdb` itself stays small. `train prepare` builds
 leakage-free training and validation sets from your stores; `train embed`,
 `train rerank` and `train nli` train an adapter and, with `--val`, check it
 against the base model before activating it; `train status`, `activate` and
-`rollback` manage the versions. Plugins get the `/engram:train` command. See
+`rollback` manage the versions. An activated model is used at once by
+every front end (no daemon restart); activating or rolling back an embedding
+model changes the store's fingerprint, so run `engramdb reindex
+--embeddings-only` when asked. Plugins get the `/engram:train` command. See
 [cli-reference.md](./users/cli-reference.md#train--fine-tune-local-engw-models-with-lora).
 
 ### Memory relations

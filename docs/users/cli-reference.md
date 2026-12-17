@@ -1218,6 +1218,14 @@ Delegates verbatim to the optional standalone `engram-train` binary so `engramdb
 
 Install `engram-train` from the release assets (`engram-train-*`) or build it from source with `cargo build --release -p engram-train`. Run `engramdb train --help` for the full set of training flags and `--config` options.
 
+**Using an activated model.** `activate` (and `--activate`) records the version in `<data dir>/models/custom/manifest.toml` (`ENGRAMDB_CUSTOM_MODELS_DIR` overrides the directory). `engramdb` reads that manifest on every model lookup and, for each role with an active version that verifies, uses it instead of the built-in model:
+
+- `rerank` replaces `[rerank].model` whenever reranking is enabled.
+- `nli` replaces `[nli].model` whenever NLI is enabled (and the configured model passes the `[security]` model policy).
+- `embed` replaces the local embedding model when the project's embeddings run on the local engine (`backend = "burn"`, or `auto` with a local model) and the trained model's width equals `[embeddings].dimensions`. An Ollama provider is never replaced. The custom model has its own id (`engw/custom/<base>@<first 8 hex digits of the .engw SHA-256>[+<adapter digits>]`), recorded as the store's embedding fingerprint, so after an activation or a rollback `doctor` reports the model change until `engramdb reindex --embeddings-only` re-embeds the store. Vectors of the two models are never compared silently.
+
+A running daemon or MCP session sees an activation or rollback on its next request (the model is cached under the custom id, so the newly active one loads and the old one is unloaded when idle); no restart is needed. A version that does not verify (SHA-256 mismatch, missing or symlinked file, marked `rejected`, wrong width, failed smoke check) is skipped with a warning and the built-in model is used. The custom models run on the pure-Rust `engram-infer` engine; the `custom-models` build feature (on by default) compiles this in.
+
 ## `completions` — shell completions
 
 ```bash

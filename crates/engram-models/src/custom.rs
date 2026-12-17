@@ -19,7 +19,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokenizers::{Tokenizer, TruncationParams, TruncationStrategy};
 
-use crate::embeddings::{EmbeddingProvider, EngwEmbeddingProvider};
+use crate::embeddings::EngwEmbeddingProvider;
 use crate::nli::{NliProvider, NliResult};
 use crate::rerank::{RerankScore, Reranker};
 
@@ -57,6 +57,22 @@ struct VersionEntry {
     adapter_sha256: Option<String>,
     #[serde(default = "default_adapter_strength")]
     adapter_strength: f32,
+    /// `"active"` | `"inactive"` | `"rejected"` (written by `engram-train`).
+    /// A `rejected` entry is never loaded, even when a hand-edited manifest
+    /// names it as `active`.
+    #[serde(default)]
+    status: Option<String>,
+    /// The encoder width `engram-train` recorded: an embedding model's vector
+    /// width, checked against `[embeddings].dimensions` before the model is
+    /// used.
+    #[serde(default)]
+    hidden_size: Option<usize>,
+}
+
+impl VersionEntry {
+    fn rejected(&self) -> bool {
+        self.status.as_deref() == Some("rejected")
+    }
 }
 
 fn default_adapter_strength() -> f32 {
@@ -91,23 +107,47 @@ impl ResolvedCustomModel {
     /// or `engw/custom/minilm-l6@a1b2c3d4+e5f60708@0.500` when `adapter_strength != 1.0`).
     /// When `adapter_strength == 0.0`, the adapter is a no-op so the base ID is returned.
     pub fn fingerprint_model_id(&self) -> String {
-        let short: String = self.sha256.chars().take(8).collect();
-        if let Some(ref adapter_sha) = self.adapter_sha256 {
-            if self.adapter_strength == 0.0 {
-                return format!("engw/custom/{}@{short}", self.base_model);
-            }
-            let ashort: String = adapter_sha.chars().take(8).collect();
-            if (self.adapter_strength - 1.0).abs() <= f32::EPSILON {
-                format!("engw/custom/{}@{short}+{ashort}", self.base_model)
-            } else {
-                format!(
-                    "engw/custom/{}@{short}+{ashort}@{:.3}",
-                    self.base_model, self.adapter_strength
-                )
-            }
-        } else {
-            format!("engw/custom/{}@{short}", self.base_model)
+        format_model_id(
+            &self.base_model,
+            &self.sha256,
+            self.adapter_sha256.as_deref(),
+            self.adapter_strength,
+        )
+    }
+}
+
+/// The one formatting of a custom model's id, shared by the verified
+/// [`ResolvedCustomModel::fingerprint_model_id`] and the manifest-only
+/// [`active_custom_model_in`], so the id a load reports and the id a key or a
+/// fingerprint expects can only differ when the files do not match the
+/// manifest. Hex digests are lower-cased.
+fn format_model_id(
+    base_model: &str,
+    sha256: &str,
+    adapter_sha256: Option<&str>,
+    adapter_strength: f32,
+) -> String {
+    let short: String = sha256
+        .chars()
+        .take(8)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if let Some(adapter_sha) = adapter_sha256 {
+        if adapter_strength == 0.0 {
+            return format!("engw/custom/{base_model}@{short}");
         }
+        let ashort: String = adapter_sha
+            .chars()
+            .take(8)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if (adapter_strength - 1.0).abs() <= f32::EPSILON {
+            format!("engw/custom/{base_model}@{short}+{ashort}")
+        } else {
+            format!("engw/custom/{base_model}@{short}+{ashort}@{adapter_strength:.3}")
+        }
+    } else {
+        format!("engw/custom/{base_model}@{short}")
     }
 }
 
@@ -202,6 +242,13 @@ fn sha256_bytes_and_hex(bytes: &[u8]) -> ([u8; 32], String) {
 /// `"rerank"`, or `"nli"`) in `dir`. Returns `None` (logging a warning on
 /// corruption) so callers always fall back safely to stock weights.
 pub fn resolve_active_custom_model_in(dir: &Path, role: &str) -> Option<ResolvedCustomModel> {
+    let manifest = read_manifest(dir)?;
+    resolve_entry(dir, role, &manifest)
+}
+
+/// Reads and parses `<dir>/manifest.toml`. `None` when there is none (silent)
+/// or when it cannot be read, parsed or has another schema (warned).
+fn read_manifest(dir: &Path) -> Option<CustomManifest> {
     let manifest_raw_path = dir.join("manifest.toml");
     if fs::symlink_metadata(&manifest_raw_path).is_err() {
         return None;
@@ -257,6 +304,12 @@ pub fn resolve_active_custom_model_in(dir: &Path, role: &str) -> Option<Resolved
         );
         return None;
     }
+    Some(manifest)
+}
+
+/// The active entry of `role` in `manifest`, or `None` (warned when the
+/// manifest names an entry it does not hold, or a rejected one).
+fn active_entry<'m>(manifest: &'m CustomManifest, role: &str) -> Option<&'m VersionEntry> {
     let rm = manifest.roles.get(role)?;
     let active_id = rm.active.as_deref()?;
     let Some(entry) = rm.versions.iter().find(|v| v.id == active_id) else {
@@ -267,6 +320,20 @@ pub fn resolve_active_custom_model_in(dir: &Path, role: &str) -> Option<Resolved
         );
         return None;
     };
+    if entry.rejected() {
+        tracing::warn!(
+            role,
+            active_id,
+            "Active custom model version is marked rejected; falling back to stock weights"
+        );
+        return None;
+    }
+    Some(entry)
+}
+
+/// Reads and verifies the active entry of `role` in `manifest`.
+fn resolve_entry(dir: &Path, role: &str, manifest: &CustomManifest) -> Option<ResolvedCustomModel> {
+    let entry = active_entry(manifest, role)?;
 
     let engw_path = match safe_subpath(dir, &entry.engw_file) {
         Ok(p) => p,
@@ -406,21 +473,226 @@ pub fn resolve_active_custom_model(role: &str) -> Option<ResolvedCustomModel> {
     resolve_active_custom_model_in(&dir, role)
 }
 
-/// Loads the active custom embedding `.engw` (plus optional `.engl` LoRA adapter)
-/// from `dir`, runs a 1-input finite/unit-norm smoke check, and returns an
-/// [`EngwEmbeddingProvider`] whose `model_name()` encodes the base hash, adapter
-/// hash, and strength (triggering automatic `EmbeddingFingerprint` mismatch
-/// detection when switching vector spaces).
-pub async fn load_custom_embedding_provider_in(dir: &Path) -> Option<EngwEmbeddingProvider> {
-    let resolved = resolve_active_custom_model_in(dir, "embed")?;
-    let model_id = resolved.fingerprint_model_id();
+/// What the manifest says is active for a role, read **without** reading or
+/// hashing the weights: cheap enough to run on every provider lookup.
+///
+/// `model_id` is the id the loaded model reports
+/// ([`ResolvedCustomModel::fingerprint_model_id`]) when its files match the
+/// manifest, so it can key a cache entry and stand in a store's embedding
+/// fingerprint before anything is loaded. A load verifies the SHA-256 digests
+/// and refuses a model whose id differs from the one asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveCustomModel {
+    /// The manifest entry's `id` (for messages).
+    pub version_id: String,
+    /// The id the verified model reports: base model, the first 8 hex digits
+    /// of the `.engw` SHA-256 and, with an adapter, of the `.engl` SHA-256
+    /// and its strength.
+    pub model_id: String,
+    /// The encoder width the manifest records, when it records one.
+    pub hidden_size: Option<usize>,
+}
+
+/// The active entry of `role` (`"embed"`, `"rerank"`, `"nli"`) in
+/// `<dir>/manifest.toml`, checked without reading the weights: the entry
+/// exists and is not rejected, its digests are 64 hex digits, and its files
+/// are regular files (no symlink) within the size limits. `None` falls back to
+/// the built-in model; every reason but "no manifest" / "nothing active" is
+/// warned.
+pub fn active_custom_model_in(dir: &Path, role: &str) -> Option<ActiveCustomModel> {
+    let manifest = read_manifest(dir)?;
+    active_from_manifest(dir, role, &manifest)
+}
+
+fn active_from_manifest(
+    dir: &Path,
+    role: &str,
+    manifest: &CustomManifest,
+) -> Option<ActiveCustomModel> {
+    let entry = active_entry(manifest, role)?;
+    let is_digest = |d: &str| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_digest(&entry.sha256)
+        || entry
+            .adapter_sha256
+            .as_deref()
+            .is_some_and(|d| !is_digest(d))
+    {
+        tracing::warn!(
+            role,
+            version = %entry.id,
+            "Custom model manifest entry has a malformed SHA-256; falling back to stock weights"
+        );
+        return None;
+    }
+    if entry.adapter_file.is_some()
+        && (entry.adapter_sha256.is_none() || !entry.adapter_strength.is_finite())
+    {
+        tracing::warn!(
+            role,
+            version = %entry.id,
+            "Custom model manifest entry has an adapter without a digest or with a non-finite \
+             strength; falling back to stock weights"
+        );
+        return None;
+    }
+    let mut files = vec![
+        (&entry.engw_file, MAX_ENGW_BYTES),
+        (&entry.tokenizer_file, MAX_TOKENIZER_BYTES),
+    ];
+    if let Some(adapter) = &entry.adapter_file {
+        files.push((adapter, MAX_ADAPTER_BYTES));
+    }
+    for (rel, max) in files {
+        let ok = safe_subpath(dir, rel).and_then(|path| {
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.is_file() || meta.len() > max {
+                bail!(
+                    "{} is not a regular file within {max} bytes",
+                    path.display()
+                );
+            }
+            Ok(())
+        });
+        if let Err(e) = ok {
+            tracing::warn!(
+                role,
+                version = %entry.id,
+                error = %e,
+                "Custom model file unusable; falling back to stock weights"
+            );
+            return None;
+        }
+    }
+    Some(ActiveCustomModel {
+        version_id: entry.id.clone(),
+        model_id: format_model_id(
+            &entry.base_model,
+            &entry.sha256,
+            entry
+                .adapter_file
+                .as_ref()
+                .and(entry.adapter_sha256.as_deref()),
+            entry.adapter_strength,
+        ),
+        hidden_size: entry.hidden_size,
+    })
+}
+
+/// The manifest's identity on disk: a rewrite (`engram-train` writes it
+/// through a temp file and a rename) changes the inode, the size or the
+/// modification time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ManifestStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    dev: u64,
+}
+
+impl ManifestStamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+        }
+    }
+}
+
+type ActiveByRole = BTreeMap<String, ActiveCustomModel>;
+
+/// Per manifest directory: the stamp the manifest had and what was active
+/// in it then. A lookup costs one `stat` while the manifest is unchanged, so
+/// provider resolution can ask on every request and still pick up an
+/// `activate` / `rollback` on the next one.
+type Memo = std::sync::Mutex<BTreeMap<PathBuf, (ManifestStamp, Arc<ActiveByRole>)>>;
+
+fn memo() -> &'static Memo {
+    static MEMO: std::sync::OnceLock<Memo> = std::sync::OnceLock::new();
+    MEMO.get_or_init(Default::default)
+}
+
+/// [`active_custom_model_in`], memoized per manifest stamp (so the warnings
+/// for a broken manifest are logged once per change, not per request). No
+/// manifest costs one failed `stat`.
+pub fn active_custom_model_cached_in(dir: &Path, role: &str) -> Option<ActiveCustomModel> {
+    let meta = fs::symlink_metadata(dir.join("manifest.toml")).ok()?;
+    let stamp = ManifestStamp::of(&meta);
+    let mut memo = memo().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((seen, active)) = memo.get(dir) {
+        if *seen == stamp {
+            return active.get(role).cloned();
+        }
+    }
+    let active: ActiveByRole = match read_manifest(dir) {
+        Some(manifest) => manifest
+            .roles
+            .keys()
+            .filter_map(|r| Some((r.clone(), active_from_manifest(dir, r, &manifest)?)))
+            .collect(),
+        None => ActiveByRole::new(),
+    };
+    let found = active.get(role).cloned();
+    memo.insert(dir.to_path_buf(), (stamp, Arc::new(active)));
+    found
+}
+
+/// [`active_custom_model_cached_in`] for the default [`custom_models_dir`].
+pub fn active_custom_model(role: &str) -> Option<ActiveCustomModel> {
+    let dir = custom_models_dir().ok()?;
+    active_custom_model_cached_in(&dir, role)
+}
+
+/// Resolves and verifies the active model of `role` in `dir` and checks it is
+/// the one `expected_id` names ([`ActiveCustomModel::model_id`]): a manifest
+/// rewritten between the lookup and the load, or files that no longer match
+/// the manifest, give `None` (warned) instead of a model under another id.
+fn resolve_expected(dir: &Path, role: &str, expected_id: &str) -> Option<ResolvedCustomModel> {
+    let resolved = resolve_active_custom_model_in(dir, role)?;
+    let id = resolved.fingerprint_model_id();
+    if id != expected_id {
+        tracing::warn!(
+            role,
+            expected = expected_id,
+            found = %id,
+            "The active custom model changed while loading; falling back to stock weights"
+        );
+        return None;
+    }
+    Some(resolved)
+}
+
+/// Loads the custom embedding model `expected_id` names from `dir`
+/// (verified, smoke-checked, synchronously: safe to call from a blocking
+/// thread or a sync loader). `max_tokens` is the chunk window of the built-in
+/// model it replaces, so chunking does not change with the model.
+pub fn load_custom_embedding_provider_expected_in(
+    dir: &Path,
+    expected_id: &str,
+    max_tokens: usize,
+) -> Option<EngwEmbeddingProvider> {
+    let resolved = resolve_expected(dir, "embed", expected_id)?;
+    build_custom_embedding(&resolved, max_tokens)
+}
+
+fn build_custom_embedding(
+    resolved: &ResolvedCustomModel,
+    max_tokens: usize,
+) -> Option<EngwEmbeddingProvider> {
     let provider = match EngwEmbeddingProvider::from_engw_with_lora_bytes(
         &resolved.engw_bytes,
         resolved.adapter_bytes.as_deref(),
         resolved.adapter_strength,
         &resolved.tokenizer_bytes,
-        model_id,
-        DEFAULT_MAX_TOKENS,
+        resolved.fingerprint_model_id(),
+        max_tokens,
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -433,7 +705,7 @@ pub async fn load_custom_embedding_provider_in(dir: &Path) -> Option<EngwEmbeddi
         }
     };
     // Smoke-check 1 embedding for finite, non-zero unit-norm output.
-    match provider.embed("smoke check").await {
+    match provider.embed_one_sync("smoke check") {
         Ok(vec) => {
             let norm_sq: f32 = vec.iter().map(|x| x * x).sum();
             if !vec.is_empty() && vec.iter().all(|x| x.is_finite()) && norm_sq > 0.25 {
@@ -456,6 +728,25 @@ pub async fn load_custom_embedding_provider_in(dir: &Path) -> Option<EngwEmbeddi
             None
         }
     }
+}
+
+/// [`load_custom_embedding_provider_expected_in`] from [`custom_models_dir`].
+pub fn load_custom_embedding_provider_expected(
+    expected_id: &str,
+    max_tokens: usize,
+) -> Option<EngwEmbeddingProvider> {
+    let dir = custom_models_dir().ok()?;
+    load_custom_embedding_provider_expected_in(&dir, expected_id, max_tokens)
+}
+
+/// Loads the active custom embedding `.engw` (plus optional `.engl` LoRA adapter)
+/// from `dir`, runs a 1-input finite/unit-norm smoke check, and returns an
+/// [`EngwEmbeddingProvider`] whose `model_name()` encodes the base hash, adapter
+/// hash, and strength (triggering automatic `EmbeddingFingerprint` mismatch
+/// detection when switching vector spaces).
+pub async fn load_custom_embedding_provider_in(dir: &Path) -> Option<EngwEmbeddingProvider> {
+    let resolved = resolve_active_custom_model_in(dir, "embed")?;
+    build_custom_embedding(&resolved, DEFAULT_MAX_TOKENS)
 }
 
 /// Pure-Rust `engram-infer` cross-encoder reranker (`#![forbid(unsafe_code)]` kernel).
@@ -529,6 +820,24 @@ impl EngwReranker {
     /// runs a finite-output smoke check (with safe `None` fallback).
     pub fn try_load_custom_in(dir: &Path) -> Option<Arc<dyn Reranker>> {
         let resolved = resolve_active_custom_model_in(dir, "rerank")?;
+        Self::from_resolved(&resolved)
+    }
+
+    /// Loads the custom model `expected_id` names
+    /// ([`ActiveCustomModel::model_id`]) from `dir`; `None` (warned) when the
+    /// active model is another one or does not verify.
+    pub fn try_load_custom_expected_in(dir: &Path, expected_id: &str) -> Option<Arc<dyn Reranker>> {
+        let resolved = resolve_expected(dir, "rerank", expected_id)?;
+        Self::from_resolved(&resolved)
+    }
+
+    /// [`Self::try_load_custom_expected_in`] from [`custom_models_dir`].
+    pub fn try_load_custom_expected(expected_id: &str) -> Option<Arc<dyn Reranker>> {
+        let dir = custom_models_dir().ok()?;
+        Self::try_load_custom_expected_in(&dir, expected_id)
+    }
+
+    fn from_resolved(resolved: &ResolvedCustomModel) -> Option<Arc<dyn Reranker>> {
         match Self::from_engw_with_lora_bytes(
             &resolved.engw_bytes,
             resolved.adapter_bytes.as_deref(),
@@ -670,6 +979,27 @@ impl EngwNliProvider {
 
     pub fn try_load_custom_in(dir: &Path) -> Option<Arc<dyn NliProvider>> {
         let resolved = resolve_active_custom_model_in(dir, "nli")?;
+        Self::from_resolved(&resolved)
+    }
+
+    /// Loads the custom model `expected_id` names
+    /// ([`ActiveCustomModel::model_id`]) from `dir`; `None` (warned) when the
+    /// active model is another one or does not verify.
+    pub fn try_load_custom_expected_in(
+        dir: &Path,
+        expected_id: &str,
+    ) -> Option<Arc<dyn NliProvider>> {
+        let resolved = resolve_expected(dir, "nli", expected_id)?;
+        Self::from_resolved(&resolved)
+    }
+
+    /// [`Self::try_load_custom_expected_in`] from [`custom_models_dir`].
+    pub fn try_load_custom_expected(expected_id: &str) -> Option<Arc<dyn NliProvider>> {
+        let dir = custom_models_dir().ok()?;
+        Self::try_load_custom_expected_in(&dir, expected_id)
+    }
+
+    fn from_resolved(resolved: &ResolvedCustomModel) -> Option<Arc<dyn NliProvider>> {
         match Self::from_engw_with_lora_bytes(
             &resolved.engw_bytes,
             resolved.adapter_bytes.as_deref(),
@@ -802,6 +1132,7 @@ fn encode_pair_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embeddings::EmbeddingProvider;
     use engram_infer::{
         Activation, ClassifierHead, EmbeddingTable, Encoder, EncoderConfig, EncoderLayer, Linear,
         NormKind, NormWeights,
@@ -1039,5 +1370,131 @@ adapter_strength = 1.0
         );
         fs::write(dir.join("manifest.toml"), bad_manifest).unwrap();
         assert!(resolve_active_custom_model_in(dir, "embed").is_none());
+    }
+
+    /// Writes a 1-logit reranker and an `embed` encoder under `dir` and a
+    /// manifest naming them active; returns (rerank sha, embed sha).
+    fn write_rerank_and_embed(dir: &Path, embed_status: &str) -> (String, String) {
+        let rerank_ce = CrossEncoder {
+            encoder: tiny_encoder(),
+            head: ClassifierHead::new(
+                None,
+                Linear::new_f32(8, 1, vec![0.1; 8], Some(vec![0.2])),
+                1,
+            ),
+        };
+        let rerank_bytes = rerank_ce.to_engw(ModelKind::Bert);
+        let embed_bytes = tiny_encoder().to_engw(ModelKind::Bert);
+        let (rsha, esha) = (sha256_hex(&rerank_bytes), sha256_hex(&embed_bytes));
+        fs::create_dir_all(dir.join("m")).unwrap();
+        fs::write(dir.join("m/rerank.engw"), &rerank_bytes).unwrap();
+        fs::write(dir.join("m/embed.engw"), &embed_bytes).unwrap();
+        fs::write(dir.join("m/tokenizer.json"), TINY_TOK_JSON).unwrap();
+        let manifest = format!(
+            r#"
+schema_version = 1
+[roles.rerank]
+active = "r1"
+[[roles.rerank.versions]]
+id = "r1"
+base_model = "tiny"
+engw_file = "m/rerank.engw"
+tokenizer_file = "m/tokenizer.json"
+sha256 = "{rsha}"
+status = "active"
+
+[roles.embed]
+active = "e1"
+[[roles.embed.versions]]
+id = "e1"
+base_model = "tiny"
+engw_file = "m/embed.engw"
+tokenizer_file = "m/tokenizer.json"
+sha256 = "{esha}"
+hidden_size = 8
+status = "{embed_status}"
+"#
+        );
+        let tmp = dir.join("manifest.tmp");
+        fs::write(&tmp, manifest).unwrap();
+        fs::rename(&tmp, dir.join("manifest.toml")).unwrap();
+        (rsha, esha)
+    }
+
+    /// The manifest-only id is the id the verified model reports, so a cache
+    /// key and a store fingerprint computed without loading name the model
+    /// a load produces; a load asked for another id refuses.
+    #[tokio::test]
+    async fn manifest_only_id_matches_the_loaded_model_and_a_stale_id_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (rsha, esha) = write_rerank_and_embed(dir, "active");
+
+        let rerank = active_custom_model_in(dir, "rerank").expect("active rerank");
+        assert_eq!(rerank.model_id, format!("engw/custom/tiny@{}", &rsha[..8]));
+        assert_eq!(
+            rerank.model_id,
+            resolve_active_custom_model_in(dir, "rerank")
+                .unwrap()
+                .fingerprint_model_id()
+        );
+        assert!(EngwReranker::try_load_custom_expected_in(dir, &rerank.model_id).is_some());
+        assert!(
+            EngwReranker::try_load_custom_expected_in(dir, "engw/custom/tiny@00000000").is_none(),
+            "a key naming another version must not load this one"
+        );
+
+        let embed = active_custom_model_in(dir, "embed").expect("active embed");
+        assert_eq!(embed.hidden_size, Some(8));
+        let provider = load_custom_embedding_provider_expected_in(dir, &embed.model_id, 64)
+            .expect("custom embedding loads synchronously");
+        assert_eq!(
+            provider.model_id(),
+            format!("engw/custom/tiny@{}", &esha[..8])
+        );
+        // Pool members share the loaded weights and embed alike.
+        let member = provider.share_weights().expect("shares weights");
+        assert_eq!(member.model_id(), provider.model_id());
+        assert_eq!(
+            provider.embed_one_sync("hello rust").unwrap(),
+            member.embed("hello rust").await.unwrap()
+        );
+    }
+
+    /// A rejected entry is never loaded, even when a hand-edited manifest
+    /// names it active; a missing weight file is caught before any load.
+    #[test]
+    fn rejected_and_missing_entries_fall_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write_rerank_and_embed(dir, "rejected");
+        assert!(active_custom_model_in(dir, "embed").is_none());
+        assert!(resolve_active_custom_model_in(dir, "embed").is_none());
+        assert!(active_custom_model_in(dir, "rerank").is_some());
+
+        fs::remove_file(dir.join("m/rerank.engw")).unwrap();
+        assert!(active_custom_model_in(dir, "rerank").is_none());
+        assert!(active_custom_model_in(dir, "nli").is_none(), "no such role");
+    }
+
+    /// The memo answers from one `stat` and sees a rewrite (a rollback to
+    /// stock here) on the next lookup.
+    #[test]
+    fn the_memo_sees_a_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write_rerank_and_embed(dir, "active");
+        let first = active_custom_model_cached_in(dir, "rerank").expect("active");
+        assert_eq!(active_custom_model_cached_in(dir, "rerank"), Some(first));
+
+        let path = dir.join("manifest.toml");
+        let text = fs::read_to_string(&path)
+            .unwrap()
+            .replace("active = \"r1\"\n", "");
+        let tmpf = dir.join("manifest.tmp");
+        fs::write(&tmpf, text).unwrap();
+        fs::rename(&tmpf, &path).unwrap();
+        assert_eq!(active_custom_model_cached_in(dir, "rerank"), None);
+        assert!(active_custom_model_cached_in(dir, "embed").is_some());
     }
 }
