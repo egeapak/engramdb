@@ -4720,6 +4720,39 @@ async fn an_unknown_memory_type_is_offered_and_filterable() {
     assert!(msg.contains("handoff"), "{msg}");
 }
 
+/// DB-2: "By type" and "By status" count the live memories, like the
+/// headline: the fixture's one invalidated memory (a `context`) is in
+/// neither.
+#[tokio::test]
+async fn stats_by_type_and_status_count_live_memories_only() {
+    let fx = fixture().await;
+    let (s, v) = get_json(
+        &app(Some(fx.current.clone())),
+        &format!("/api/projects/{}/stats", fx.id),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["live"], 4);
+    assert_eq!(
+        v["by_type"],
+        serde_json::json!([
+            {"name": "decision", "count": 2},
+            {"name": "convention", "count": 1},
+            {"name": "hazard", "count": 1},
+        ])
+    );
+    let sum = |key: &str| -> u64 {
+        v[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["count"].as_u64().unwrap())
+            .sum()
+    };
+    assert_eq!(sum("by_type"), 4);
+    assert_eq!(sum("by_status"), 4);
+}
+
 /// DB-4: `kind=other` lists the relations of every kind this binary does
 /// not know, alone or next to known kinds, so the Relations tab's "Other
 /// kinds" chip can keep them while another kind is hidden.

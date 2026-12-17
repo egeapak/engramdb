@@ -803,6 +803,8 @@ struct StatsPage {
     live: usize,
     invalidated: usize,
     expired: usize,
+    /// `by_type`, `by_status`, `by_epistemic` and `by_scope` count the
+    /// `live` memories only.
     by_type: Vec<Count>,
     by_status: Vec<Count>,
     by_epistemic: Vec<Count>,
@@ -845,7 +847,16 @@ async fn project_stats(State(state): State<Arc<AppState>>, Path(id): Path<String
     let live_ids: std::collections::HashSet<&str> = live.iter().map(|e| e.id.as_str()).collect();
     let mut by_epistemic = BTreeMap::new();
     let mut by_scope = BTreeMap::new();
+    // By type and by status count the live memories, like the headline,
+    // by_scope and by_epistemic: `compute_stats` counts every index row,
+    // superseded and invalidated ones included.
+    let mut by_type = BTreeMap::new();
+    let mut by_status = BTreeMap::new();
     for e in &live {
+        *by_type.entry(wire(&e.type_)).or_insert(0) += 1;
+        *by_status
+            .entry(status_str(e.status).to_string())
+            .or_insert(0) += 1;
         *by_epistemic
             .entry(e.epistemic.as_str().to_string())
             .or_insert(0) += 1;
@@ -1059,14 +1070,8 @@ async fn project_stats(State(state): State<Arc<AppState>>, Path(id): Path<String
         live: live.len(),
         invalidated: all.len() - live.len(),
         expired: stats.expired,
-        by_type: counts(stats.by_type.iter().map(|(t, n)| (wire(t), *n)).collect()),
-        by_status: counts(
-            stats
-                .by_status
-                .iter()
-                .map(|(s, n)| (status_str(*s).to_string(), *n))
-                .collect(),
-        ),
+        by_type: counts(by_type),
+        by_status: counts(by_status),
         by_epistemic: counts(by_epistemic),
         by_scope: scope_counts(by_scope, &slots),
         oldest: stats.oldest,
