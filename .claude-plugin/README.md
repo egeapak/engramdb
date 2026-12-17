@@ -90,7 +90,8 @@ project's `.engramdb/config.toml`, where `[daemon]` is ignored.
 > `.engramdb/config.toml`. `engramdb harvest ledger prune --apply` deletes
 > what has accumulated; `engramdb harvest ledger export <session-id>`
 > restores one.
-- **PreCompact** — reminds the agent to store durable discoveries before context compaction
+- **PreCompact** — asks the compaction summary to keep durable discoveries and handoff notes
+- **Stop** — asks the agent once per session to save a handoff, after enough work
 
 ### Slash commands
 

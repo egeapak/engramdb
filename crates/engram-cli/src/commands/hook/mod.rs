@@ -86,6 +86,7 @@ pub fn hook_call(command: &crate::app::HookCommand) -> Option<HookCall> {
         HookCommand::PostToolUse => HookCall::PostToolUse,
         HookCommand::SessionEnd => HookCall::SessionEnd,
         HookCommand::PreCompact => HookCall::PreCompact,
+        HookCommand::Stop => HookCall::Stop,
         HookCommand::Unknown(_) => return None,
     })
 }
@@ -153,6 +154,7 @@ pub async fn execute_hook(
             Ok(None)
         }
         HookCall::PreCompact => pre_compact(input, dir),
+        HookCall::Stop => Ok(handoff::stop(input, dir).await),
     }
 }
 
@@ -180,6 +182,16 @@ pub async fn run_in_process(
     let output = execute_hook(call, dir, input, &env).await?;
     print_hook_output(output.as_deref());
     Ok(())
+}
+
+/// Whether the Stop hook can have anything to say in `dir`: an initialized
+/// store there, or a linked worktree whose main checkout has one.
+/// Checked before any registry or config work, because Stop fires at the end
+/// of every turn in every directory Claude Code runs in.
+pub fn stop_may_apply(dir: &Path) -> bool {
+    handoff::store_initialized(dir)
+        || engramdb::storage::detect_worktree_main(dir)
+            .is_some_and(|m| handoff::store_initialized(&m))
 }
 
 /// The session id of a hook event, for hook stats.
@@ -227,6 +239,7 @@ mod tests {
             HookCommand::PostToolUse,
             HookCommand::SessionEnd,
             HookCommand::PreCompact,
+            HookCommand::Stop,
         ]
         .iter()
         .map(|c| hook_call(c).expect("known hook has a call").name())
@@ -2900,6 +2913,10 @@ mod tests {
                 "hook_event_name": "PreCompact",
                 "trigger": "auto",
             }),
+            HookCall::Stop => serde_json::json!({
+                "hook_event_name": "Stop",
+                "stop_hook_active": false,
+            }),
         };
         for (k, val) in extra.as_object().unwrap() {
             v[k] = val.clone();
@@ -2973,6 +2990,7 @@ mod tests {
             HookCall::PostToolUse,
             HookCall::SessionEnd,
             HookCall::PreCompact,
+            HookCall::Stop,
         ];
         let mut g = Gen(0x5eed_0ff0_0dca_fe00);
         for call in &calls {

@@ -25,6 +25,8 @@ pub enum HookCommand {
     SessionEnd,
     /// Handle PreCompact hook events (store-your-memories reminder before compaction)
     PreCompact,
+    /// Handle Stop hook events (asks once per session to save a handoff; runs in-process only)
+    Stop,
     /// Catch-all for a hook event this binary does not know.
     ///
     /// The hook wiring in `.claude-plugin/plugin.json` and `settings.json` is

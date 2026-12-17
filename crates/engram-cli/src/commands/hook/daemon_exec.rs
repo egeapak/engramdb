@@ -347,6 +347,10 @@ pub enum Delegated {
 /// SessionEnd archive). That call is also missing from hook stats unless the
 /// daemon recorded it — a declared loss.
 pub async fn delegate_to_daemon(call: &HookCall, dir: &Path, input: &str) -> Delegated {
+    // A hook that is never sent (Stop): an older daemon could not parse it.
+    if !call.delegable() {
+        return Delegated::RunHere;
+    }
     let global = engramdb::storage::config::load_global_config_or_default().await;
     // A hook is a CLI invocation: `use_for_cli = false` ("the CLI never
     // contacts a daemon") keeps it in-process, like every other command.

@@ -439,6 +439,7 @@ fn supported_hook_subcommands_matches_cli() {
         "post-tool-use",
         "session-end",
         "pre-compact",
+        "stop",
     ] {
         assert!(
             names.iter().any(|n| n == expected),
@@ -447,7 +448,7 @@ fn supported_hook_subcommands_matches_cli() {
     }
     // The `external_subcommand` catch-all has no name of its own and must not
     // leak into the list.
-    assert_eq!(names.len(), 6, "unexpected hook subcommands: {names:?}");
+    assert_eq!(names.len(), 7, "unexpected hook subcommands: {names:?}");
 }
 
 /// Claude Code can give up on a hook and close its end of stdout before the

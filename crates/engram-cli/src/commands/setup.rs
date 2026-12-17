@@ -791,6 +791,19 @@ fn merge_hooks(settings: &mut Value, settings_path: &Path) -> Result<bool> {
         settings_path,
     )?;
 
+    changed |= ensure_hook_entry(
+        hooks,
+        "Stop",
+        json!({
+            "hooks": [{
+                "type": "command",
+                "command": "engramdb hook stop --dir ."
+            }]
+        }),
+        "engramdb hook stop",
+        settings_path,
+    )?;
+
     // --- Migrate away a stale MCP entry this tool used to write here ---
     changed |= remove_stale_mcp_server(settings);
 

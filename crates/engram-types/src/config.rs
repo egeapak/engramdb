@@ -1511,9 +1511,11 @@ pub struct HandoffConfig {
     /// Characters the session-start digest may take.
     pub digest_chars: usize,
     /// The save reminder: file edits in a session before the Stop hook asks
-    /// for a handoff.
+    /// for a handoff. `0` = edits never trigger it.
     pub nudge_min_edits: u32,
-    /// The save reminder: minutes a session ran before the Stop hook asks.
+    /// The save reminder: minutes since the session first started (a resume
+    /// keeps the first start) before the Stop hook asks. `0` = time never
+    /// triggers it.
     pub nudge_min_minutes: u32,
     /// The save reminder on or off.
     pub nudge: bool,
