@@ -94,6 +94,8 @@ pub async fn build_drafts(
     let Some(_lock) = handoff_state::try_draft_lock(dir) else {
         return Ok(report);
     };
+    // Under the lock, so no `done` line lands during the rewrite.
+    handoff_state::compact_ended(dir);
     let pending = handoff_state::ended_without_handoff(dir);
     if pending.is_empty() {
         return Ok(report);
