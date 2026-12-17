@@ -970,7 +970,10 @@ async fn serve_model_op(op: DaemonOp, providers: EngineProviders, ctx: &Ctx) -> 
                 match p.embed_batch(&refs).await {
                     Ok(vectors) => {
                         ctx.counters.incr_embed();
-                        DaemonResponse::Embedded { vectors }
+                        DaemonResponse::Embedded {
+                            vectors,
+                            model_id: Some(p.model_id()),
+                        }
                     }
                     Err(e) => DaemonResponse::Error {
                         message: format!("embed failed: {e}"),

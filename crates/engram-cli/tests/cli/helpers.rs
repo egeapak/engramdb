@@ -86,6 +86,9 @@ pub fn isolation_env(home: &Path, runtime: &Path) -> Vec<(&'static str, Option<O
         // not change what a test binds.
         ("ENGRAMDB_SERVER_LISTEN", None),
         ("ENGRAMDB_SERVER_DEFAULT_PORT", None),
+        // The trained-model manifest must come from the fixture's data dir,
+        // never a developer's own `engramdb train` models.
+        ("ENGRAMDB_CUSTOM_MODELS_DIR", None),
     ];
     for spec in engramdb::types::RemoteConfig::SETTINGS
         .iter()

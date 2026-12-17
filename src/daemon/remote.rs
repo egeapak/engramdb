@@ -72,7 +72,19 @@ impl EmbeddingProvider for RemoteEmbeddingProvider {
     async fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         let texts = texts.iter().map(|s| s.to_string()).collect();
         match self.ctx.send(DaemonOp::Embed { texts }).await? {
-            DaemonResponse::Embedded { vectors } => Ok(vectors),
+            DaemonResponse::Embedded { vectors, model_id } => match model_id {
+                // Vectors of another model than the one this provider
+                // reports would be stamped (fingerprint, `embed_sha256`)
+                // as this one's: refuse them. The caller treats it like any
+                // embed failure (no vectors written); the next resolve
+                // re-reads `Meta` and gets the new model.
+                Some(served) if served != self.model_id => Err(anyhow::anyhow!(
+                    "the daemon embedded with model {served}, not {}: the active \
+                     embedding model changed; retry",
+                    self.model_id
+                )),
+                _ => Ok(vectors),
+            },
             DaemonResponse::Error { message } => Err(anyhow::anyhow!(message)),
             other => Err(anyhow::anyhow!(
                 "unexpected daemon response: {}",

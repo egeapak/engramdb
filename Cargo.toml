@@ -207,6 +207,13 @@ harness = false
 name = "project_id"
 harness = false
 
+# What reading the trained-model manifest adds to the daemon's per-request
+# model keys (`ops::custom_models`).
+[[bench]]
+name = "model_demands"
+harness = false
+required-features = ["custom-models"]
+
 # Resident memory, not time: samples the daemon's RSS while projects are
 # opened, used and closed, and the MCP store path's RSS over open/close
 # cycles. Not Criterion; prints a table. `-- --check` exits 1 on a failed bound.

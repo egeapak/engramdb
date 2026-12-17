@@ -56,11 +56,12 @@ async fn protocol_roundtrip() {
 
     let resp = DaemonResponse::Embedded {
         vectors: vec![vec![0.1, 0.2], vec![0.3, 0.4]],
+        model_id: None,
     };
     write_msg(&mut bw, &resp).await.unwrap();
     let got: DaemonResponse = read_msg(&mut ar).await.unwrap().unwrap();
     match got {
-        DaemonResponse::Embedded { vectors } => assert_eq!(vectors.len(), 2),
+        DaemonResponse::Embedded { vectors, .. } => assert_eq!(vectors.len(), 2),
         other => panic!("unexpected {other:?}"),
     }
 }
@@ -243,6 +244,7 @@ async fn large_frame_reassembles_across_buffer_boundaries() {
     // ~ 20k floats ⇒ hundreds of KB of JSON, dwarfing the 8 KiB buffer.
     let big = DaemonResponse::Embedded {
         vectors: (0..2000).map(|i| vec![i as f32; 10]).collect(),
+        model_id: None,
     };
     let expected_len = 2000;
     tokio::spawn(async move {
@@ -253,7 +255,7 @@ async fn large_frame_reassembles_across_buffer_boundaries() {
         .unwrap()
         .unwrap()
     {
-        DaemonResponse::Embedded { vectors } => assert_eq!(vectors.len(), expected_len),
+        DaemonResponse::Embedded { vectors, .. } => assert_eq!(vectors.len(), expected_len),
         other => panic!("unexpected {other:?}"),
     }
 }
@@ -2786,4 +2788,51 @@ async fn the_model_sweeper_unloads_idle_models_without_a_daemon() {
         .await
         .expect("the sweeper stops on shutdown")
         .expect("the sweeper task does not panic");
+}
+
+/// The daemon picks its embedding model per request, so the model behind an
+/// `Embed` can differ from the one `Meta` named when the session resolved
+/// its providers (an activation or rollback of a trained model in between).
+/// The client refuses those vectors rather than stamping them with the
+/// other model's id; a matching id, or none (an older daemon), is accepted.
+#[tokio::test]
+async fn remote_embedding_refuses_vectors_of_another_model() {
+    let tmp = super::private_tempdir();
+    let socket = tmp.path().join("d.sock");
+    let served = std::sync::Arc::new(std::sync::Mutex::new(Some("model-b".to_string())));
+    let reply_with = std::sync::Arc::clone(&served);
+    spawn_recording_stub(socket.clone(), move |op| match op {
+        DaemonOp::Meta => Some(DaemonResponse::Meta {
+            dimensions: 2,
+            max_tokens: 128,
+            model_id: "model-b".to_string(),
+        }),
+        DaemonOp::Embed { .. } => Some(DaemonResponse::Embedded {
+            vectors: vec![vec![0.6, 0.8]],
+            model_id: reply_with.lock().unwrap().clone(),
+        }),
+        _ => Some(current_pong()),
+    });
+    wait_connectable(&socket).await;
+    let config = crate::types::EngramConfig::default();
+    let providers = super::remote_providers(
+        super::DaemonHandle::connect_existing(socket.clone()),
+        ModelSelection::from_config(&config, None),
+        &config,
+    )
+    .await
+    .expect("remote providers");
+    let emb = providers.embedding.expect("embedding");
+    assert_eq!(emb.model_id(), "model-b");
+    assert!(emb.embed("same model").await.is_ok());
+
+    *served.lock().unwrap() = Some("engw/custom/tiny@aaaaaaaa".to_string());
+    let err = emb.embed("activated meanwhile").await.unwrap_err();
+    assert!(
+        err.to_string().contains("engw/custom/tiny@aaaaaaaa"),
+        "{err}"
+    );
+
+    *served.lock().unwrap() = None;
+    assert!(emb.embed("an older daemon").await.is_ok());
 }
