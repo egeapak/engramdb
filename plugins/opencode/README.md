@@ -9,6 +9,6 @@ Connects OpenCode to EngramDB via `opencode.json` (MCP server), a TypeScript lif
    ```bash
    mkdir -p .opencode/plugins .opencode/commands
    cp plugins/opencode/plugins/engramdb.ts .opencode/plugins/engramdb.ts
-   cp commands/reflect.md commands/harvest.md commands/train.md .opencode/commands/
+   cp commands/reflect.md commands/harvest.md commands/handoff.md commands/resume.md commands/train.md .opencode/commands/
    ```
 3. Initialize the store in your project with `engramdb init`.

@@ -1,0 +1,47 @@
+---
+source: crates/engram-cli/src/output/handoff.rs
+expression: cap.transcript()
+---
+--- stdout ---
+{
+  "checked": 3,
+  "candidates": [
+    {
+      "handoff": {
+        "id": "01900003-0000-7000-8000-000000000000",
+        "name": "calm-reading-fern",
+        "title": "Work item 3",
+        "status": "open",
+        "branch": "feat/parser",
+        "saved_at": "2026-12-03T10:00:00Z",
+        "origin": "agent",
+        "session_id": "s1",
+        "device": null,
+        "task": null,
+        "open_tasks": 3,
+        "predecessors": [
+          "01900001-0000-7000-8000-000000000000"
+        ],
+        "successors": [],
+        "closed_at": null,
+        "closed_reason": null,
+        "visibility": "personal"
+      },
+      "signals": [
+        {
+          "name": "merged",
+          "reason": "the saved HEAD 0123456 is in main"
+        }
+      ],
+      "suggested_reason": "merged",
+      "age_days": 14,
+      "learnable": [
+        {
+          "section": "Key Decisions",
+          "text": "Keep the parser small"
+        }
+      ]
+    }
+  ]
+}
+--- stderr ---

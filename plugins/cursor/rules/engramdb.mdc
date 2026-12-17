@@ -14,3 +14,4 @@ This project uses EngramDB (`engramdb` MCP server) for persistent agent memory.
 - **Keep memories honest** — call `challenge` (with `source_file` when applicable) as soon as code or the user contradicts an existing memory; call `update` or `create` with `supersedes` when you know the replacement, and `verify` when confirmed.
 - **Cross-project scopes** — pass `project: "group:<name>"` for shared multi-repo knowledge or `project: "global"` for machine-wide preferences.
 - **Bound focused work** — call `task_current` when starting focused work and `task_complete` when it ships.
+- **Handoffs** — when you stop work another session will continue (the user says to wrap up, or before the context is cleared), save a handoff with `handoff_save` (pass `predecessors` with the handoff you loaded, or `no_predecessor: true`). When you pick up earlier work, load it with `handoff_load`, brief the user and ask before you continue. Close finished work with `handoff_close`.

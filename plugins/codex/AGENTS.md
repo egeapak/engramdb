@@ -9,3 +9,4 @@ This project uses EngramDB (`engramdb` MCP server) for persistent agent memory a
 - **Cross-project scopes** — pass `project: "group:<name>"` for related repos or `project: "global"` for machine-wide preferences.
 - **Task boundaries** — call `task_current` when starting focused work and `task_complete` when it ships.
 - **Local LoRA training** — run `engramdb train status|prepare|rerank|embed|rollback` (requires the optional `engram-train` binary). Keep datasets and `.engw` outputs outside git repositories.
+- **Handoffs** — when you stop work another session will continue (the user says to wrap up, or before the context is cleared), save a handoff with `handoff_save` (pass `predecessors` with the handoff you loaded, or `no_predecessor: true`). When you pick up earlier work, load it with `handoff_load`, brief the user and ask before you continue. Close finished work with `handoff_close`.

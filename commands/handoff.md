@@ -5,6 +5,11 @@ description: Save a handoff for the next session (what was done, what is next, w
 You are stopping work that another session will continue. Save an EngramDB
 handoff so that session can pick up where you left off.
 
+User instructions for this handoff (optional): $ARGUMENTS
+
+If instructions are given above, follow them: they say what to emphasize,
+include or leave out ("focus on the auth refactor", "skip lessons").
+
 1. **Reflect first.** Call `query` for the areas you touched, then `create`
    or `update` durable memories for decisions, conventions and hazards you
    found, as `/engram:reflect` does. A handoff is read once by the next

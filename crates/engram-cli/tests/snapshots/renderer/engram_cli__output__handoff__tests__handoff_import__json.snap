@@ -1,0 +1,30 @@
+---
+source: crates/engram-cli/src/output/handoff.rs
+expression: cap.transcript()
+---
+--- stdout ---
+{
+  "imported": [
+    {
+      "path": "/work/.claude/handoffs/fuzzy-sleeping-peach.md",
+      "id": "01900001-0000-7000-8000-000000000000",
+      "name": "fuzzy-sleeping-peach",
+      "closed": false
+    },
+    {
+      "path": "/work/.claude/handoffs/archive/old.md",
+      "id": "01900002-0000-7000-8000-000000000000",
+      "name": "brave-diving-otter",
+      "closed": true
+    }
+  ],
+  "already": 1,
+  "skipped": [
+    {
+      "path": "/work/.claude/handoffs/link.md",
+      "reason": "not a plain file (a symlink is not followed)"
+    }
+  ],
+  "dry_run": false
+}
+--- stderr ---

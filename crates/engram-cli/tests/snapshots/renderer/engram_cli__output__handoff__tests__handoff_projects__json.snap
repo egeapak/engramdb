@@ -1,0 +1,68 @@
+---
+source: crates/engram-cli/src/output/handoff.rs
+expression: cap.transcript()
+---
+--- stdout ---
+{
+  "projects": [
+    {
+      "project_id": "0123456789abcdef",
+      "path": "/work/parser",
+      "handoffs": [
+        {
+          "id": "01900004-0000-7000-8000-000000000000",
+          "name": "tidy-mapping-owl",
+          "title": "Work item 4",
+          "status": "open",
+          "branch": "feat/parser",
+          "saved_at": "2026-12-04T10:00:00Z",
+          "origin": "agent",
+          "session_id": "s1",
+          "device": null,
+          "task": null,
+          "open_tasks": 4,
+          "predecessors": [
+            "01900002-0000-7000-8000-000000000000",
+            "01900003-0000-7000-8000-000000000000"
+          ],
+          "successors": [],
+          "closed_at": null,
+          "closed_reason": null,
+          "visibility": "personal",
+          "flags": [
+            "stale",
+            "merged"
+          ],
+          "age_days": 40
+        },
+        {
+          "id": "01900001-0000-7000-8000-000000000000",
+          "name": "fuzzy-sleeping-peach",
+          "title": "Work item 1",
+          "status": "continued",
+          "branch": "feat/parser",
+          "saved_at": "2026-12-01T10:00:00Z",
+          "origin": "agent",
+          "session_id": "s1",
+          "device": null,
+          "task": null,
+          "open_tasks": 1,
+          "predecessors": [],
+          "successors": [],
+          "closed_at": null,
+          "closed_reason": null,
+          "visibility": "personal",
+          "flags": [],
+          "age_days": 43
+        }
+      ]
+    },
+    {
+      "project_id": "fedcba9876543210",
+      "path": "/work/broken",
+      "handoffs": [],
+      "error": "schema behind"
+    }
+  ]
+}
+--- stderr ---

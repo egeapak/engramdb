@@ -1,6 +1,6 @@
 # EngramDB Integration for OpenAI Codex CLI
 
-Wires EngramDB's MCP server, `AGENTS.md` memory directives, and Agent Skills (`engram-reflect`, `engram-harvest`, `engram-train`) into Codex CLI.
+Wires EngramDB's MCP server, `AGENTS.md` memory directives, and Agent Skills (`engram-reflect`, `engram-harvest`, `engram-handoff`, `engram-resume`, `engram-train`) into Codex CLI.
 
 ## Installation
 

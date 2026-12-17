@@ -1,6 +1,6 @@
 # EngramDB Plugin for Google Antigravity (CLI `agy` & App/IDE)
 
-Native Antigravity plugin bundling the `engramdb` MCP server (`mcp_config.json`), lifecycle hooks (`hooks.json`), an always-on rule (`rules/engramdb.md`), and Agent Skills (`engram-reflect`, `engram-harvest`, `engram-train`).
+Native Antigravity plugin bundling the `engramdb` MCP server (`mcp_config.json`), lifecycle hooks (`hooks.json`), an always-on rule (`rules/engramdb.md`), and Agent Skills (`engram-reflect`, `engram-harvest`, `engram-handoff`, `engram-resume`, `engram-train`).
 
 ## Prerequisites
 

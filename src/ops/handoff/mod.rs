@@ -13,24 +13,33 @@
 
 mod close;
 mod digest;
+mod discover;
 mod draft;
 pub mod git;
+mod import;
 pub mod names;
 mod read;
 mod save;
 pub mod sections;
+mod tidy;
 
 pub use close::{close, reopen, CloseResult};
 pub use digest::{
     digest, prompt_mentions, session_handoffs, Digest, DigestScope, LOAD_HINT, MIN_DIGEST_CHARS,
     SAVE_REMINDER,
 };
+pub use discover::{list_all_projects, DiscoveredHandoff, ProjectHandoffs};
 pub use draft::{build_drafts, drafts_pending, DraftReport, MAX_DRAFTS_PER_PASS};
+pub use import::{import, ImportReport, ImportedFile, SkippedFile};
 pub use read::{
     list, load, Ancestor, HandoffSummary, Handoffs, ListFilter, LoadQuery, LoadResult,
     LoadedHandoff, Lookup,
 };
-pub use save::{save, LearnedInput, PredecessorSource, Predecessors, SaveInput, SaveResult};
+pub use save::{
+    save, Imported, LearnedInput, PredecessorSource, Predecessors, SaveInput, SaveResult,
+    IMPORT_SHA256,
+};
+pub use tidy::{apply as tidy_apply, tidy, Learnable, Signal, TidyCandidate, TidyReport};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 

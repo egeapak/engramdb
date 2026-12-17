@@ -102,7 +102,10 @@ pub mod close_reason {
     pub const SUPERSEDED: &str = "superseded";
     /// The work was dropped.
     pub const ABANDONED: &str = "abandoned";
-    /// Every reason, in this order.
+    /// An archived file of the handoff plugin, brought in by `handoff
+    /// import`. Not one `handoff close` takes.
+    pub const ARCHIVED: &str = "archived";
+    /// Every reason `handoff close` takes, in this order.
     pub const ALL: [&str; 4] = [FINISHED, MERGED, SUPERSEDED, ABANDONED];
 }
 
