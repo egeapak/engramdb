@@ -63,6 +63,8 @@ This page gives the upgrade steps, the breaking changes and the highlights.
 | A `supersedes` id must name exactly one existing memory. | Use a full id or a unique prefix. An unknown or ambiguous entry now fails `create` / `update` before anything is written. |
 | A `decay_ttl` or `decay_half_life` above 1,000 years is refused. | Use a smaller value. |
 | The dashboard returns 400 for `layout_width` below 40. | Only scripts that call the dashboard API are affected. |
+| Upgrade every copy of EngramDB before the first handoff is saved. | Sync: upgrade the server and every device first; a device and a server on different sides of this release refuse to sync (`409 upgrade_required`) instead of losing data. Restart open sessions: an `engramdb serve` started before the upgrade runs the old code, which fails every `query` and `list` on a store that holds a handoff. |
+| No downgrade once a store holds a handoff. | An older EngramDB cannot read such a store. Delete the handoffs first if you must go back. |
 
 The global config file:
 
@@ -394,8 +396,10 @@ one memory set, and no local file moves. An alias cannot be removed.
 ## Other changes you may notice
 
 - **Memory types from a newer version are kept.** A memory whose type this
-  version does not know is read, listed and filtered by name, and its type
-  survives every write, instead of failing to load. New memories still need
+  version does not know (one a newer EngramDB wrote) is kept as it is: it is
+  read, listed and filtered by name, never deleted by `gc`, compressed,
+  consolidated, challenged or linked automatically, and never rewritten here
+  (`update` and the other write commands refuse it). New memories still need
   a known type.
 - **`rank` mode no longer returns an empty result** when nothing clears the
   threshold. It returns the best 3, marked `below_threshold: true`, with a

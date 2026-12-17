@@ -20,6 +20,7 @@ For developers hacking on EngramDB itself. To use EngramDB, go to [../users/](..
 14. [allocation-audit.md](./allocation-audit.md) — allocation, heap, RSS and CPU audit of the hot paths: the `alloc_profile` harness, every change kept or rejected with its numbers, struct sizes.
 15. [performance-conventions.md](./performance-conventions.md) — the performance rules for changing a hot path: what to do and not do, the ideas not to retry, how to measure, and a checklist.
 16. [sync-performance.md](./sync-performance.md) — the sync and network server budgets (server plan Phase 5): the harnesses, the results, the changes that reached them, and the limits still open.
+17. [benchmarks.md](./benchmarks.md) — the Criterion benches of the inference kernels and models, the CodSpeed workflow that runs them on every pull request, a baseline, and where inference time goes.
 
 The CI gate (`cargo fmt --all`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo nextest run --workspace --all-features`) is enforced — see [`.claude/CLAUDE.md`](../../.claude/CLAUDE.md) for the canonical version.
 

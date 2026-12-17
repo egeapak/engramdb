@@ -164,6 +164,10 @@ pub async fn plan_gc(
             }
             continue;
         }
+        // A newer binary's type: its rules are not ours to apply.
+        if !memory.type_.is_known() {
+            continue;
+        }
         if let Some(cutoff) = retention_cutoff {
             if memory.invalidated_at.is_some_and(|t| t < cutoff) {
                 candidates.push(GcCandidate {
@@ -254,7 +258,7 @@ pub async fn execute_gc_plan(
                 return memory.type_ == MemoryType::Handoff
                     && handoff_cutoff.is_some_and(|c| super::handoff::gc_due(memory, view, c));
             }
-            if memory.type_ == MemoryType::Handoff {
+            if memory.type_.keeps_own_lifecycle() {
                 return false;
             }
             if memory.updated_at != candidate.updated_at {

@@ -23,4 +23,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 tokenizers.workspace = true
+
+[[bench]]
+name = "encoder"
+harness = false

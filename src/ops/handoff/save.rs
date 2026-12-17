@@ -546,7 +546,7 @@ async fn save_learned(
 
 /// This machine's sync device id, when it has one. Never creates one: a
 /// machine that does not sync has no device to name.
-fn device_id() -> Option<String> {
+pub(super) fn device_id() -> Option<String> {
     let path = crate::storage::oplog::device_id_path().ok()?;
     if !path.exists() {
         return None;

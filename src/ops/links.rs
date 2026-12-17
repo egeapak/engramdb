@@ -501,6 +501,25 @@ async fn plan_link(store: &MemoryStore, params: LinkParams) -> Result<Plan> {
     };
 
     if params.kind == LinkKind::Supersedes {
+        // A handoff ends by being continued or closed, never superseded, and
+        // never supersedes; a newer binary's type is not rewritten here.
+        for (id, type_) in std::iter::once((&src.id, src.type_))
+            .chain(target.memory.as_ref().map(|t| (&t.id, t.type_)))
+        {
+            if type_ == crate::types::MemoryType::Handoff {
+                refuse!(
+                    "{id} is a handoff: handoffs are continued (`handoff save`) or closed \
+                     (`handoff close`), never part of a supersession"
+                );
+            }
+            if !type_.is_known() {
+                refuse!(
+                    "{id} has type {}, which this version does not know: it is not part of a \
+                     supersession here",
+                    type_.as_str()
+                );
+            }
+        }
         if dst_store.is_some() {
             refuse!(
                 "`supersedes` edges must stay within one store (superseded_by cannot name \
@@ -961,6 +980,12 @@ pub(crate) async fn release_superseded(
         .find(|(_, m)| m.supersedes.iter().any(|s| s == target_id))
         .map(|(id, _)| id);
     let mut reopened = false;
+    // Nothing to release (and no write, which a target this binary may not
+    // rewrite would refuse) unless the target names this source.
+    match store.get(target_id).await {
+        Ok(t) if t.superseded_by.as_deref() == Some(source_id) => {}
+        _ => return Ok(false),
+    }
     store
         .update_with(target_id, |m| {
             if m.superseded_by.as_deref() == Some(source_id) {

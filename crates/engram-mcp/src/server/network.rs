@@ -736,10 +736,13 @@ impl EngramDbServer {
     }
 
     /// The session a handoff tool acts for (plan D19): the `session_id`
-    /// argument EngramDB's PreToolUse hook fills in, else
-    /// [`call_session`](Self::call_session). On stdio that falls back to this
-    /// server's own id, which is one Claude Code session for the process's
-    /// life, so its own saves and loads still chain.
+    /// argument EngramDB's PreToolUse hook fills in, else the request's
+    /// session header, else on stdio a `CLAUDE_SESSION_ID` / `MCP_SESSION_ID`
+    /// from the server's environment. Never this server's own generated id,
+    /// which outlives `/clear`. Declared: an environment variable is fixed
+    /// when the server starts, so a harness that sets it and keeps the server
+    /// across a `/clear` names the earlier session; the hook's argument,
+    /// when installed, always wins.
     pub(super) fn handoff_session(&self, given: Option<String>) -> Option<String> {
         if let Some(given) = given
             .map(|s| s.trim().to_string())

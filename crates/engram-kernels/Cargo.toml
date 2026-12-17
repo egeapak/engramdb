@@ -14,6 +14,13 @@ path = "src/lib.rs"
 fearless_simd = "1.2.0"
 rayon.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "kernels"
+harness = false
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # arch_prctl, to ask the kernel for the AMX tile state.
 libc.workspace = true

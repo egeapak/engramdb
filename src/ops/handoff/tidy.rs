@@ -146,7 +146,15 @@ pub async fn candidates(
             if let Some(s) = repo.merged(m).await {
                 signals.push(s);
             }
-            if let Some(b) = branch {
+            // A handoff saved on another device may name a branch that was
+            // never pushed or fetched here: absent here proves nothing.
+            let here = super::save::device_id();
+            let other_device = m
+                .handoff
+                .as_ref()
+                .and_then(|h| h.device.as_deref())
+                .is_some_and(|d| here.as_deref() != Some(d));
+            if let Some(b) = branch.filter(|_| !other_device) {
                 if repo.branch_gone(b).await {
                     signals.push(Signal {
                         name: "branch-gone",
@@ -250,6 +258,17 @@ fn superseded(hs: &Handoffs, m: &Memory, base: Option<&str>) -> Option<Signal> {
         .iter()
         .filter(|o| o.id != m.id && o.created_at > m.created_at)
         .filter(|o| o.handoff.as_ref().and_then(|h| h.branch.as_deref()) == branch)
+        // Only a handoff someone chose to write, that is still open and has
+        // the same visibility, says the work moved on: an automatic draft
+        // names no predecessors by design, and a closed one or another
+        // person's shared one is about other work.
+        .filter(|o| {
+            o.visibility == m.visibility
+                && hs.status(o) == HandoffStatus::Open
+                && o.handoff
+                    .as_ref()
+                    .is_none_or(|h| h.origin != crate::types::HandoffMeta::ORIGIN_AUTO)
+        })
         .map(super::read::name_of)
         .collect();
     if newer.is_empty() {

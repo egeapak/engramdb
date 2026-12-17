@@ -22,12 +22,14 @@ pub(super) enum HandoffTool {
     Load,
 }
 
-/// The handoff tool `name` calls, for an MCP tool of any server name
-/// (`mcp__<server>__handoff_save`, the plugin's
-/// `mcp__plugin_engram_memory__handoff_save`, …).
+/// The handoff tool `name` calls: only EngramDB's own server names (the
+/// plugin's `mcp__plugin_engram_memory__` and the `mcp__engramdb__` entry
+/// `setup` writes), so PreToolUse never allows, and PostToolUse never
+/// records, another server's tool of the same name.
 pub(super) fn handoff_tool(name: &str) -> Option<HandoffTool> {
-    let rest = name.strip_prefix("mcp__")?;
-    let (_, tool) = rest.rsplit_once("__")?;
+    let tool = name
+        .strip_prefix("mcp__plugin_engram_memory__")
+        .or_else(|| name.strip_prefix("mcp__engramdb__"))?;
     match tool {
         "handoff_save" => Some(HandoffTool::Save),
         "handoff_load" => Some(HandoffTool::Load),
@@ -122,7 +124,13 @@ fn succeeded(event: &HookEvent<'_>, input: &str) -> bool {
             || r.get("is_error").and_then(|e| e.as_bool()) == Some(true)
     };
     match response {
-        serde_json::Value::Null | serde_json::Value::String(_) => false,
+        serde_json::Value::Null => false,
+        // A result flattened to its text: the tool's JSON payload on success,
+        // an error message otherwise.
+        serde_json::Value::String(text) => {
+            let t = text.trim_start();
+            !(t.is_empty() || t.starts_with("Error") || t.starts_with("MCP error"))
+        }
         serde_json::Value::Array(items) => !items.iter().any(is_error),
         other => !is_error(other),
     }
@@ -235,6 +243,18 @@ pub(super) async fn session_start_text(
     (!text.is_empty()).then_some(text)
 }
 
+/// Phrases that make a prompt about loading a handoff, not saving one.
+/// Kept narrow: "wrap up and write a handoff so we can continue tomorrow"
+/// is a save request.
+const LOAD_WORDS: [&str; 6] = [
+    "load the handoff",
+    "load a handoff",
+    "load handoff",
+    "resume the handoff",
+    "resume from the handoff",
+    "continue the handoff",
+];
+
 /// UserPromptSubmit: a save phrase adds the reminder; a load phrase injects
 /// the digest when this session has not been shown it. Whole phrases from
 /// `[handoff] save_phrases` / `load_phrases` only.
@@ -246,8 +266,13 @@ pub(super) async fn prompt_text(
     usage: &UsageSink<'_>,
 ) -> Option<String> {
     let cfg = &engine.config().handoff;
-    let save = ho::prompt_mentions(prompt, &cfg.save_phrases);
     let load = ho::prompt_mentions(prompt, &cfg.load_phrases);
+    // No save reminder for a slash command (`/engram:handoff` says what to do
+    // itself) or for a prompt that asks to load or resume one.
+    let save = !load
+        && !prompt.trim_start().starts_with('/')
+        && !ho::prompt_mentions(prompt, &LOAD_WORDS.map(String::from))
+        && ho::prompt_mentions(prompt, &cfg.save_phrases);
     if !save && !load {
         return None;
     }
@@ -311,8 +336,10 @@ pub(super) async fn session_end(event: &HookEvent<'_>, dir: &Path, store: Option
         }
         Some("resume") => {}
         _ => {
-            // A session that edited nothing has nothing to draft from.
-            if !record.saved && record.edits > 0 {
+            // A session that edited nothing has nothing to draft from, and
+            // one with no transcript (a harness other than Claude Code)
+            // never gets a copy to draft from.
+            if !record.saved && record.edits > 0 && event.transcript_path().is_some() {
                 if let Err(e) = handoff_state::record_ended_without_handoff(dir, session) {
                     tracing::debug!("handoff end marker write failed: {e}");
                 }
@@ -442,11 +469,10 @@ mod tests {
     }
 
     #[test]
-    fn handoff_tools_are_found_under_any_server_name() {
+    fn handoff_tools_are_found_under_engramdbs_server_names_only() {
         for name in [
             "mcp__plugin_engram_memory__handoff_save",
             "mcp__engramdb__handoff_save",
-            "mcp__my-server__handoff_save",
         ] {
             assert_eq!(handoff_tool(name), Some(HandoffTool::Save), "{name}");
         }
@@ -459,6 +485,8 @@ mod tests {
             "handoff_save",
             "Write",
             "mcp__x__y__handoff_saves",
+            "mcp__my-server__handoff_save",
+            "mcp__other__engramdb__handoff_save",
         ] {
             assert_eq!(handoff_tool(name), None, "{name}");
         }
@@ -694,9 +722,14 @@ mod tests {
         let d = dir.path();
         handoff_state::record_edit(d, "s-1").unwrap();
         let end = |s: &str, reason: &str| {
-            serde_json::json!({"session_id": s, "reason": reason}).to_string()
+            serde_json::json!({"session_id": s, "reason": reason, "transcript_path": "/t.jsonl"})
+                .to_string()
         };
         let e = end("s-1", "prompt_input_exit");
+        session_end(&HookEvent::parse(&e).unwrap(), d, None).await;
+        // No transcript (another harness): no copy will ever exist, no marker.
+        handoff_state::record_edit(d, "s-5").unwrap();
+        let e = serde_json::json!({"session_id": "s-5", "reason": "other"}).to_string();
         session_end(&HookEvent::parse(&e).unwrap(), d, None).await;
         handoff_state::record_saved(d, "s-2").unwrap();
         handoff_state::record_edit(d, "s-2").unwrap();

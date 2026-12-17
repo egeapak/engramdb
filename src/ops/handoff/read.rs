@@ -383,8 +383,15 @@ pub async fn load(
     .await;
     let ancestry = ancestry(&hs, chosen, query.ancestry);
 
+    // A fallback (no open handoff on this branch, so another branch's) is
+    // shown, not recorded: recorded, it would become this session's default
+    // predecessor, and a save here would mark another branch's work continued.
     let mut recorded = false;
-    if let Some(session) = query.session_id.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(session) = query
+        .session_id
+        .as_deref()
+        .filter(|s| !s.is_empty() && !result.fallback)
+    {
         if !chosen.loaded_by_sessions.iter().any(|s| s == session) {
             store
                 .update_with(&chosen.id, |m| {

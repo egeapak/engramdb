@@ -18,7 +18,10 @@ arrow-schema = "58"
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
 chrono = { version = "0.4", features = ["serde"] }
-criterion = { version = "0.8", features = ["html_reports", "async_tokio"] }
+# CodSpeed's drop-in layer over Criterion: a plain `cargo bench` runs
+# Criterion itself; `cargo codspeed` builds the same benches for CodSpeed
+# (`.github/workflows/codspeed.yml`).
+criterion = { package = "codspeed-criterion-compat", version = "6.1.0", features = ["html_reports", "async_tokio"] }
 ctor = "1"
 dirs = "7"
 futures-util = { version = "0.3", default-features = false }
