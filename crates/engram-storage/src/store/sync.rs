@@ -53,8 +53,9 @@ pub struct StoreSync {
     /// When the fold was last used, in ms since [`epoch`].
     used_ms: AtomicU64,
     /// The checkout (as its path was given) this process last saw stamped
-    /// as the log's owner, with the stamp file's size and mtime then
-    /// ([`Self::owner_settled`]): a local write re-checks it with one stat.
+    /// as the log's owner, with the stamp file's version then
+    /// ([`StampVersion`], [`Self::owner_settled`]): a local write re-checks
+    /// it with one stat.
     settled: Mutex<Option<(PathBuf, StampKey)>>,
 }
 
@@ -674,8 +675,9 @@ impl StoreSync {
 
     /// Whether `checkout` is the checkout the log's last completed
     /// external-change scan ran for ([`Self::stamp_owner`]), for the local
-    /// write path: answered from the cache while the stamp file's size
-    /// and mtime are unchanged (one stat), else from the file.
+    /// write path: answered from the cache while the stamp file's version
+    /// (size, mtime, and on Unix inode and ctime) is unchanged (one stat),
+    /// else from the file.
     pub fn owner_settled(&self, checkout: &Path) -> Result<bool> {
         let key = stamp_key(&self.pending_era_path());
         if let Some((path, k)) = self
@@ -708,6 +710,14 @@ impl StoreSync {
         *self.settled.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((checkout.to_path_buf(), key));
         Ok(())
+    }
+
+    /// Add `ids` to the pending record (a file write that failed): the
+    /// repair retries them, and a scan leaves them alone meanwhile.
+    pub fn add_pending(&self, ids: BTreeSet<String>) -> Result<()> {
+        let mut p = self.pending()?.unwrap_or_default();
+        p.ids.extend(ids);
+        self.replace_pending(&p)
     }
 
     /// Replace the pending record by `p` (what is still to write).
@@ -818,12 +828,34 @@ pub enum OwnerMode {
     TakeOver,
 }
 
-/// The stamp file's size and mtime, `None` when it cannot be read.
-type StampKey = Option<(u64, std::time::SystemTime)>;
+/// What identifies one version of the stamp file: its size and mtime, and
+/// on Unix its inode and ctime (a rewrite through a rename gets a new
+/// inode, and an in-place rewrite of the same size within the mtime's
+/// granularity still moves the ctime). `None` when it cannot be read.
+type StampKey = Option<StampVersion>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StampVersion {
+    len: u64,
+    mtime: std::time::SystemTime,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+}
 
 fn stamp_key(path: &Path) -> StampKey {
     let m = std::fs::symlink_metadata(path).ok()?;
-    Some((m.len(), m.modified().ok()?))
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Some(StampVersion {
+        len: m.len(),
+        mtime: m.modified().ok()?,
+        #[cfg(unix)]
+        ino: m.ino(),
+        #[cfg(unix)]
+        ctime: (m.ctime(), m.ctime_nsec()),
+    })
 }
 
 /// How a checkout's path is stamped and compared.

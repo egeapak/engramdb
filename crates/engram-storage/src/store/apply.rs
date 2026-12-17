@@ -449,10 +449,17 @@ impl MemoryStore {
                     } else {
                         Visibility::Shared
                     };
-                    match self
-                        .write_updated_file_listed(&a.id, &memory, old, Some(&mut listings))
-                        .await
-                    {
+                    #[cfg(test)]
+                    let injected = test_fail_writes::fails(&a.id);
+                    #[cfg(not(test))]
+                    let injected = false;
+                    let written = if injected {
+                        Err(StorageError::Validation("injected write failure".into()))
+                    } else {
+                        self.write_updated_file_listed(&a.id, &memory, old, Some(&mut listings))
+                            .await
+                    };
+                    match written {
                         Ok(digest) => {
                             digests.insert(a.id.clone(), digest);
                             out.written.push(memory);
@@ -463,7 +470,7 @@ impl MemoryStore {
                         Err(e) => {
                             tracing::warn!(
                                 "memory {}: the op log's version was not written ({e}); \
-                                 it is tried again on the next sync",
+                                 it is tried again before the next write, scan or sync",
                                 a.id
                             );
                             out.failed.push(a.id);
@@ -482,7 +489,7 @@ impl MemoryStore {
                         Err(e) => {
                             tracing::warn!(
                                 "memory {}: its file was not removed ({e}); it is tried \
-                                 again on the next sync",
+                                 again before the next write, scan or sync",
                                 a.id
                             );
                             out.failed.push(a.id);
@@ -490,6 +497,18 @@ impl MemoryStore {
                     }
                 }
             }
+        }
+
+        // Every file that failed is recorded pending, whichever path wrote
+        // it (an apply, a scan, a local write's neighbours): the repair
+        // retries it before the next write, scan or apply, and until then a
+        // scan leaves it alone instead of reading its missing or stale file
+        // as a local change.
+        if let (false, Some(sync)) = (out.failed.is_empty(), sync.clone()) {
+            let failed: std::collections::BTreeSet<String> = out.failed.iter().cloned().collect();
+            tokio::task::spawn_blocking(move || sync.add_pending(failed))
+                .await
+                .map_err(|e| StorageError::Validation(format!("op log pending files: {e}")))??;
         }
 
         if !out.written.is_empty() {
@@ -529,5 +548,30 @@ impl MemoryStore {
             self.update_manifest_stats().await?;
         }
         Ok(out)
+    }
+}
+
+/// Test-only fault injection: a memory id listed here fails its file write
+/// in [`MemoryStore::write_applied_locked`].
+#[cfg(test)]
+pub(crate) mod test_fail_writes {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    fn set() -> &'static Mutex<HashSet<String>> {
+        static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+        SET.get_or_init(Default::default)
+    }
+
+    pub(crate) fn fail(id: &str) {
+        set().lock().unwrap().insert(id.to_string());
+    }
+
+    pub(crate) fn heal(id: &str) {
+        set().lock().unwrap().remove(id);
+    }
+
+    pub(crate) fn fails(id: &str) -> bool {
+        set().lock().unwrap().contains(id)
     }
 }

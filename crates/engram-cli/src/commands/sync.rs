@@ -225,17 +225,31 @@ pub async fn run_sync(command: Option<SyncCommand>, formatter: &OutputFormatter)
         }
         Some(SyncCommand::Status) => {
             let global = load_global_config_or_default().await;
-            let stores = engramdb::sync::device::status(registry()?.as_ref(), &global).await?;
+            let registry = registry()?;
+            let stores = engramdb::sync::device::status(registry.as_ref(), &global).await?;
+            let unregistered = match std::env::current_dir() {
+                Ok(here) => {
+                    engramdb::sync::device::unregistered_store(registry.as_ref(), &here, &global)
+                        .await
+                }
+                Err(_) => None,
+            };
             if formatter.is_json() {
-                outln!(
-                    formatter,
-                    "{}",
-                    serde_json::json!({
-                        "remote": global.remote.url,
-                        "stores": stores,
-                    })
-                );
+                let mut out = serde_json::json!({
+                    "remote": global.remote.url,
+                    "stores": stores,
+                });
+                if let Some(id) = &unregistered {
+                    out["unregistered_here"] = serde_json::json!(id);
+                }
+                outln!(formatter, "{}", out);
                 return Ok(());
+            }
+            if let Some(id) = &unregistered {
+                formatter.print_warning(&format!(
+                    "project {id} in this directory is not registered, so sync is off for it \
+                     until it is: run `engramdb init` here"
+                ));
             }
             match &global.remote.url {
                 Some(url) => outln!(formatter, "Server: {url}"),
