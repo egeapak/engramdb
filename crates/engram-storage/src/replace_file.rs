@@ -177,6 +177,30 @@ mod tests {
 
     /// The case the module exists for: another handle (sharing delete, as
     /// every `std::fs` open does) holds the target while it is replaced.
+    /// The reader stays open for the whole call, so only the POSIX-semantics
+    /// rename can succeed: the retry would wait out its budget and fail.
+    #[cfg(windows)]
+    #[test]
+    fn replaces_a_file_a_reader_keeps_open_without_waiting() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("registry.json");
+        std::fs::write(&dest, "old").unwrap();
+        let mut reader = File::open(&dest).unwrap();
+        let started = std::time::Instant::now();
+        persist_replacing(temp_in(dir.path(), "new"), &dest).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+        let mut old = String::new();
+        reader.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "old", "the open handle still reads the replaced file");
+        drop(reader);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+    }
+
     #[cfg(windows)]
     #[test]
     fn replaces_a_file_another_handle_holds_open() {
