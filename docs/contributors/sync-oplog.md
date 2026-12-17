@@ -296,7 +296,10 @@ A store key that is not `global`, `p:<canonical project id>` or
   arrived long after it was made) is numbered again; a device that holds
   it already ignores it, because the fold is idempotent.
 - **Retention.** The maintenance full pass feeds the store, then compacts
-  the log and the feed (`SyncHub::compact`). The feed deletes its oldest
+  the log and the feed (`SyncHub::compact`). A store whose maintenance is
+  off (`[maintenance] enabled = false`, `ENGRAMDB_DISABLE_AUTO_MAINTENANCE`)
+  still gets this sync step (scan, numbering, compaction) alone, on the same
+  interval (`maintenance::sync_pass`). The feed deletes its oldest
   closed segments whose newest op *arrived* more than `keep_ops_days` ago
   (arrival, not HLC, so ops a long-offline device pushes are kept for the
   window), raising `floor` first. A pull after a sequence below `floor`

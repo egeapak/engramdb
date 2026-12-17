@@ -391,6 +391,69 @@ async fn the_feed_has_an_epoch_and_maintenance_numbers_what_it_missed() {
     );
 }
 
+/// SS-6: a store whose `[maintenance]` is off still has its sync step on
+/// the timer, so ops another process wrote are numbered for devices.
+#[tokio::test]
+async fn the_sync_step_runs_when_a_stores_maintenance_is_off() {
+    let _models = no_models();
+    engramdb::storage::config::set_security_profile(
+        engramdb::types::config::SecurityProfile::Server,
+    );
+    let registry: Arc<dyn RegistryBackend> = Arc::new(InMemoryRegistry::new());
+    let state = Arc::new(engram_mcp::server::NetworkState::new(registry, 16));
+    let hub = crate::sync::SyncHub::new(state.clone(), ProviderCache::new(), &Default::default())
+        .unwrap();
+    let store = StoreKey::project("00000000000000bb").unwrap();
+    let (_, ops) = create_ops(&store, "First");
+    let reply = hub
+        .push(
+            &store,
+            engramdb::types::sync_wire::PushBatch {
+                ops: ops.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let dir = engramdb::storage::paths::hosted_project_dir("00000000000000bb").unwrap();
+    std::fs::write(
+        dir.join(".engramdb/config.toml"),
+        "[maintenance]\nenabled = false\n",
+    )
+    .unwrap();
+    let (_, later) = create_ops(&store, "Written by another process");
+    engramdb::storage::oplog::OpLog::open(
+        &engramdb::storage::oplog::oplog_dir(&store).unwrap(),
+        store.clone(),
+        DEVICE,
+        Default::default(),
+    )
+    .unwrap()
+    .append_received(&later)
+    .unwrap();
+
+    let cache = ProviderCache::new();
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let mut schedule = crate::maintenance::Schedule::default();
+    let report = crate::maintenance::tick(&state, &cache, Some(&hub), &mut schedule, &rx).await;
+    assert!(
+        report
+            .sync_only
+            .iter()
+            .any(|s| s.contains("00000000000000bb")),
+        "{report:?}"
+    );
+    assert!(
+        !report.full.iter().any(|s| s.contains("00000000000000bb")),
+        "{report:?}"
+    );
+    let pulled = hub.pull(&store, reply.head, 100).await.unwrap();
+    assert_eq!(
+        pulled.ops.into_iter().map(|o| o.op).collect::<Vec<_>>(),
+        later
+    );
+}
+
 #[tokio::test]
 async fn blobs_are_stored_under_their_digest_and_served_back() {
     let f = fixture().await;

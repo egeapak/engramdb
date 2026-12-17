@@ -138,7 +138,11 @@ The settings you are most likely to change:
 | `daemon.idle_timeout_secs` | How long an unused model stays loaded (the server hosts its own models). |
 
 How often a store gets its maintenance pass is that store's own
-`[maintenance] interval_secs`, in its project config.
+`[maintenance] interval_secs`, in its project config. A store with
+`[maintenance] enabled = false` (or a server started with
+`ENGRAMDB_DISABLE_AUTO_MAINTENANCE`) still gets the sync part of the pass on
+that interval: changes made on the server machine outside the server reach
+devices, and old ops are removed from the feed.
 
 `[security]` switches default to *allow* on the server, because you reach every
 project through it. Set one to `false` to close it.
