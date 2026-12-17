@@ -497,10 +497,13 @@ impl MemoryStore {
             .is_none_or(|v| !manifest::schema_version_is_current(v));
         let normalizer_stale = loaded.as_ref().and_then(|m| m.normalizer.as_deref())
             != Some(engram_types::NORMALIZER_STAMP);
+        let ahead = stored
+            .as_deref()
+            .is_some_and(manifest::schema_version_is_ahead);
         SchemaState {
             stored,
             current: manifest::CURRENT_SCHEMA_VERSION,
-            needs_migration: schema_stale || normalizer_stale,
+            needs_migration: !ahead && (schema_stale || normalizer_stale),
         }
     }
 }

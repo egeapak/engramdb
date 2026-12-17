@@ -256,10 +256,20 @@ impl MemoryStore {
         dir: &Path,
         mut listings: Option<&mut Listings>,
     ) -> Result<()> {
-        let matches = match listings.as_deref_mut() {
-            Some(l) => l.find(dir, id).await?,
-            None => find_memory_files(dir, id).await?,
+        let found = match listings.as_deref_mut() {
+            Some(l) => l.find(dir, id).await,
+            None => find_memory_files(dir, id).await,
         };
+        let mut matches = match found {
+            Ok(found) => found,
+            // Several ids start with `id` and none is `id` itself.
+            Err(StorageError::AmbiguousId { .. }) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        // Every caller passes a full id, and the lookup also matches a
+        // prefix: deleting `abc` must not remove `abcd`'s file from a
+        // directory that has no `abc`.
+        matches.retain(|p| stem_id(p) == Some(id));
 
         if matches.is_empty() {
             return Err(StorageError::NotFound(id.to_string()));
