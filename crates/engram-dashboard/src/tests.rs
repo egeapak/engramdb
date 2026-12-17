@@ -2729,6 +2729,20 @@ async fn the_graph_has_nodes_edges_states_and_bounds() {
     assert_eq!(v["counts"]["proposed"], 2);
     assert_eq!(v["counts"]["proposed_contradictions"], 1);
     assert_eq!(v["counts"]["dangling"], 1);
+    // In one order whatever the index scan returned (it is the drawing's
+    // stacking): by source, far store, target, kind.
+    let order: Vec<(String, String, String, String)> = v["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let s = |k: &str| e[k].as_str().unwrap_or("").to_string();
+            (s("src"), s("dst_store"), s("dst"), s("kind"))
+        })
+        .collect();
+    let mut sorted = order.clone();
+    sorted.sort();
+    assert_eq!(order, sorted, "{v}");
 
     let node = v["nodes"]
         .as_array()

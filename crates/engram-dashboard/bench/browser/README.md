@@ -173,13 +173,18 @@ node bench/browser/checks.mjs --stores "$STORES" --bin "$BIN" \
 - The dashboard declares its icon (`favicon.svg`, linked from `index.html`),
   so a full Chrome no longer asks for `/favicon.ico` and logs a 404; the
   `--allow-missing-favicon` flag that dropped that one console error is gone.
-- The job is **not** part of `CI result` yet: the pixel checks (filters undo
-  < 0.05 %, copies < 0.2 %, theme round trip identical) have only been run on
-  developer machines. Six views pass with a debug binary and Chrome in about
-  a minute locally. Once it has been green on ten consecutive master runs, add
-  `frontend-browser` to `ci-result.needs`. If a pixel check proves unstable on
-  the runner, change its tolerance here with the measurement written down;
-  do not delete the check.
+- The job is part of `CI result`. Its one recurring failure on the runner
+  (`s60 full grid: FAIL relation`, the pointer at the pinned relation's middle
+  naming another relation) was the data, not the runner: `/graph` answered
+  edges in the index's row order, which differs between two reindexes of
+  the same files, and two Grid relations sharing a segment then stacked the
+  other way. `/graph` sorts its edges now; 30 freshly generated stores all
+  pass, where 7 of 16 failed before. If a pixel check proves unstable on the
+  runner, change its tolerance here with the measurement written down; do
+  not delete the check. A check that waits for the page must wait for what
+  the page does (a focus, `graphDebug.idle()`), not a fixed time: the
+  Overview review-refresh check waited 1100 ms and once read the page
+  mid-refresh on the runner.
 - A run on a machine with a full disk fails in `page.goto` ("browser has been
   closed"): Chrome cannot create its profile. That is the environment, not the
   page.
