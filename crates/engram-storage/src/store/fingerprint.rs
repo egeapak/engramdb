@@ -1,4 +1,4 @@
-//! The embedding-model fingerprint in the manifest, and checkout ownership.
+//! The embedding-model fingerprint in the store's index state, and checkout ownership.
 
 use super::*;
 
@@ -29,12 +29,11 @@ impl MemoryStore {
         super::registry::conflicting_checkout_path(&reg, &self.project_id, &self.project_dir)
     }
 
-    /// Read the persisted embedding-model fingerprint, if any. `None` on
-    /// legacy stores created before model tracking (treated as untracked).
+    /// Read the persisted embedding-model fingerprint of this machine's
+    /// index ([`crate::index_state`]), if any. `None` on stores never
+    /// stamped (treated as untracked).
     pub async fn embedding_fingerprint(&self) -> Result<Option<manifest::EmbeddingFingerprint>> {
-        let manifest_path = paths::project_dir(&self.project_dir).join("manifest.toml");
-        let manifest = manifest::load_manifest(&manifest_path).await?;
-        Ok(manifest.embedding)
+        Ok(self.index_state().await.and_then(|s| s.embedding))
     }
 
     /// Whether the store holds ANY embedding vectors (cheap `count_rows`).
@@ -50,9 +49,9 @@ impl MemoryStore {
     /// were produced with. Called after a successful full (re)embed.
     ///
     /// Acquires the per-project write lock: this is a load-modify-save of
-    /// `manifest.toml`, racing `update_manifest_stats` (which every mutating
+    /// the index state file, racing `update_manifest_stats` (which every mutating
     /// op runs under the lock). Without the lock, a concurrent `create`
-    /// could load the pre-stamp manifest and save over the fingerprint,
+    /// could load the pre-stamp state and save over the fingerprint,
     /// silently flipping the store back to Untracked right after a
     /// successful reindex.
     ///
@@ -66,11 +65,9 @@ impl MemoryStore {
     ) -> Result<()> {
         let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
 
-        let manifest_path = paths::project_dir(&self.project_dir).join("manifest.toml");
-        let mut manifest = manifest::load_manifest(&manifest_path).await?;
-        manifest.embedding = Some(fingerprint);
-        manifest::save_manifest(&manifest_path, &manifest).await?;
-        Ok(())
+        let (path, mut state) = self.index_state_for_update().await?;
+        state.embedding = Some(fingerprint);
+        crate::index_state::save(&path, &state).await
     }
 
     /// Stamp `fingerprint` only if the store has none yet; returns whether it
@@ -82,7 +79,7 @@ impl MemoryStore {
     /// chunk upsert, then stamps after them, and anything may stamp the store
     /// in between — a `reindex --embeddings-only` for a newly configured
     /// model, or a concurrent first embed. Acting on the stale answer wrote
-    /// the ingest's model over that newer stamp, so the manifest no longer
+    /// the ingest's model over that newer stamp, so the state no longer
     /// described the vectors. Lock rules as [`Self::set_embedding_fingerprint`].
     pub async fn stamp_embedding_fingerprint_if_unset(
         &self,
@@ -90,13 +87,12 @@ impl MemoryStore {
     ) -> Result<bool> {
         let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
 
-        let manifest_path = paths::project_dir(&self.project_dir).join("manifest.toml");
-        let mut manifest = manifest::load_manifest(&manifest_path).await?;
-        if manifest.embedding.is_some() {
+        let (path, mut state) = self.index_state_for_update().await?;
+        if state.embedding.is_some() {
             return Ok(false);
         }
-        manifest.embedding = Some(fingerprint);
-        manifest::save_manifest(&manifest_path, &manifest).await?;
+        state.embedding = Some(fingerprint);
+        crate::index_state::save(&path, &state).await?;
         Ok(true)
     }
 }

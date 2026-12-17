@@ -179,6 +179,8 @@ async fn a_backup_restores_into_an_empty_machine() {
 #[test]
 fn the_store_walk_leaves_out_the_index_and_the_feed() {
     assert!(skip_in_store(Path::new("lancedb")));
+    assert!(skip_in_store(Path::new("index_state.toml")));
+    assert!(!skip_in_store(Path::new("personal/index_state.toml")));
     assert!(skip_in_store(Path::new("oplog/feed")));
     assert!(!skip_in_store(Path::new("oplog")));
     assert!(!skip_in_store(Path::new("oplog/memory.jsonl")));

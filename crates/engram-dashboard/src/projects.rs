@@ -255,6 +255,8 @@ struct StoreFacts {
     worktree: bool,
     /// The id its store is keyed by (projects only).
     store_id: Option<String>,
+    /// The store's LanceDB directory; its index state file sits beside it.
+    index_dir: Option<PathBuf>,
     available: bool,
     reason: Option<String>,
     name: Option<String>,
@@ -299,6 +301,7 @@ fn probe_blocking(root: &Path, index: &IndexDir) -> StoreFacts {
             dir
         }
     };
+    f.index_dir = lance.clone();
     if lance.is_some_and(|d| !d.is_dir()) {
         f.reason = Some(
             "not indexed on this machine yet: run any engramdb command there to build it".into(),
@@ -320,9 +323,20 @@ async fn facts(root: PathBuf, index: IndexDir) -> StoreFacts {
             let engramdb_dir = paths::project_dir(&root);
             if let Ok(m) = manifest::load_manifest(&engramdb_dir.join("manifest.toml")).await {
                 f.name = Some(m.project);
-                f.memory_count = Some(m.stats.memory_count);
             }
-            f.schema = Some(MemoryStore::schema_state_at(&root).await);
+            // The count and the schema describe this machine's index: they
+            // come from the index state beside `lancedb/`, never from the
+            // committed manifest (ST-2). Read only, nothing created.
+            if let Some(state_path) = f
+                .index_dir
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|d| d.join(paths::INDEX_STATE_FILE))
+            {
+                let state = engramdb::storage::index_state::read(&state_path, &root).await;
+                f.memory_count = state.as_ref().map(|s| s.stats.memory_count);
+                f.schema = Some(MemoryStore::schema_state_at(&root, &state_path).await);
+            }
         }
         f
     };

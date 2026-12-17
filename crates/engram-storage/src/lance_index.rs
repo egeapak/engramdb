@@ -494,6 +494,10 @@ async fn ensure_named_table(
     }
 }
 
+/// Name of the memories table (a `<name>.lance` directory under the
+/// LanceDB directory).
+pub const MEMORIES_TABLE: &str = "memories";
+
 impl LanceIndex {
     /// Create or open a LanceIndex at the given path.
     pub async fn new(db_path: &Path, dimensions: usize) -> Result<Self> {
@@ -509,7 +513,7 @@ impl LanceIndex {
         let connection = Arc::new(connection);
         let mut store = Self {
             connection,
-            table_name: "memories".to_string(),
+            table_name: MEMORIES_TABLE.to_string(),
             chunks_table_name: "chunks".to_string(),
             dimensions,
             memories_schema_behind: false,
@@ -548,7 +552,7 @@ impl LanceIndex {
             .context("Failed to connect to LanceDB")?;
         let store = Self {
             connection: Arc::new(connection),
-            table_name: "memories".to_string(),
+            table_name: MEMORIES_TABLE.to_string(),
             chunks_table_name: "chunks".to_string(),
             dimensions,
             memories_schema_behind: false,

@@ -87,10 +87,20 @@ fn index_reads() -> (usize, usize, usize) {
     )
 }
 
-async fn manifest_stats(dir: &Path) -> (usize, Vec<String>) {
-    let m = manifest::load_manifest(&paths::project_dir(dir).join("manifest.toml"))
+/// Path of the index state file of the project store rooted at `dir`.
+fn index_state_of(dir: &Path) -> PathBuf {
+    paths::index_state_path(&crate::project_id::compute_project_id(dir)).unwrap()
+}
+
+/// The index state at `path`, which must exist.
+async fn load_state(path: &Path) -> Result<crate::index_state::IndexState> {
+    crate::index_state::load(path)
         .await
-        .unwrap();
+        .map(|s| s.expect("an index state file"))
+}
+
+async fn manifest_stats(dir: &Path) -> (usize, Vec<String>) {
+    let m = load_state(&index_state_of(dir)).await.unwrap();
     (m.stats.memory_count, m.stats.logical_scopes)
 }
 
@@ -125,8 +135,9 @@ async fn create_of_a_fresh_id_makes_one_probe() {
     );
 }
 
-/// The manifest is a committed file: a branch switch can change it under
-/// the index. The shortcut must notice and fall back to the scan.
+/// Recorded stats can drift from the index (an older binary sharing the
+/// data dir, a crash between the two writes). The shortcut must notice and
+/// fall back to the scan.
 #[tokio::test]
 async fn manifest_stats_fall_back_to_a_scan_when_the_count_disagrees() {
     let tmp = TempDir::new().unwrap();
@@ -136,11 +147,14 @@ async fn manifest_stats_fall_back_to_a_scan_when_the_count_disagrees() {
     first.logical = vec!["real.scope".into()];
     store.create(&first).await.unwrap();
 
-    // As after checking out a branch whose manifest says something else.
-    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
-    let mut m = manifest::load_manifest(&manifest_path).await.unwrap();
-    manifest::update_stats(&mut m, 7, vec!["stale.scope".into()]);
-    manifest::save_manifest(&manifest_path, &m).await.unwrap();
+    // As after another writer left the stats behind.
+    let state_path = index_state_of(tmp.path());
+    let mut m = load_state(&state_path).await.unwrap();
+    m.stats = manifest::ManifestStats {
+        memory_count: 7,
+        logical_scopes: vec!["stale.scope".into()],
+    };
+    crate::index_state::save(&state_path, &m).await.unwrap();
 
     let before = index_reads();
     let mut second = create_test_memory("drift-2", Visibility::Shared);
@@ -535,18 +549,15 @@ async fn schema_migration_on_open_backfills_decay_and_has_embedding() {
     store.create(&plain).await.unwrap();
 
     // Simulate a pre-migration store by downgrading the recorded version.
-    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
-    let mut m = manifest::load_manifest(&manifest_path).await.unwrap();
+    let state_path = index_state_of(tmp.path());
+    let mut m = load_state(&state_path).await.unwrap();
     m.schema_version = "0.1.0".to_string();
-    manifest::save_manifest(&manifest_path, &m).await.unwrap();
+    crate::index_state::save(&state_path, &m).await.unwrap();
 
     // Re-open → migration runs (reindex from files, vectors preserved).
     let store2 = MemoryStore::init(tmp.path(), &reg).await.unwrap();
     assert_eq!(
-        manifest::load_manifest(&manifest_path)
-            .await
-            .unwrap()
-            .schema_version,
+        load_state(&state_path).await.unwrap().schema_version,
         manifest::CURRENT_SCHEMA_VERSION,
         "migration must stamp the current schema version"
     );
@@ -574,10 +585,7 @@ async fn schema_migration_on_open_backfills_decay_and_has_embedding() {
     // Idempotent: opening again does not re-migrate.
     let _store3 = MemoryStore::init(tmp.path(), &reg).await.unwrap();
     assert_eq!(
-        manifest::load_manifest(&manifest_path)
-            .await
-            .unwrap()
-            .schema_version,
+        load_state(&state_path).await.unwrap().schema_version,
         manifest::CURRENT_SCHEMA_VERSION
     );
 }
@@ -613,18 +621,15 @@ async fn schema_migration_to_0_3_0_backfills_epistemic_columns() {
     store.create(&hazard_mem).await.unwrap();
 
     // Downgrade the recorded version to the pre-epistemic schema.
-    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
-    let mut m = manifest::load_manifest(&manifest_path).await.unwrap();
+    let state_path = index_state_of(tmp.path());
+    let mut m = load_state(&state_path).await.unwrap();
     m.schema_version = "0.2.0".to_string();
-    manifest::save_manifest(&manifest_path, &m).await.unwrap();
+    crate::index_state::save(&state_path, &m).await.unwrap();
 
     // Re-open → migration reindexes and stamps 0.3.0.
     let store2 = MemoryStore::init(tmp.path(), &reg).await.unwrap();
     assert_eq!(
-        manifest::load_manifest(&manifest_path)
-            .await
-            .unwrap()
-            .schema_version,
+        load_state(&state_path).await.unwrap().schema_version,
         manifest::CURRENT_SCHEMA_VERSION,
     );
 
@@ -874,14 +879,14 @@ async fn schema_migration_to_0_5_0_backfills_keyword_stems() {
     store.create(&mem).await.unwrap();
 
     // Downgrade both stamps to reproduce a genuine pre-0.5.0 store.
-    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
-    let mut m = manifest::load_manifest(&manifest_path).await.unwrap();
+    let state_path = index_state_of(tmp.path());
+    let mut m = load_state(&state_path).await.unwrap();
     m.schema_version = "0.4.0".to_string();
     m.normalizer = None;
-    manifest::save_manifest(&manifest_path, &m).await.unwrap();
+    crate::index_state::save(&state_path, &m).await.unwrap();
 
     let store2 = MemoryStore::init(tmp.path(), &reg).await.unwrap();
-    let after = manifest::load_manifest(&manifest_path).await.unwrap();
+    let after = load_state(&state_path).await.unwrap();
     assert_eq!(after.schema_version, manifest::CURRENT_SCHEMA_VERSION);
     assert_eq!(
         after.normalizer.as_deref(),
@@ -922,19 +927,15 @@ async fn stale_normalizer_stamp_triggers_reindex() {
         .unwrap();
 
     // Schema stays current; only the normalizer stamp is foreign.
-    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
-    let mut m = manifest::load_manifest(&manifest_path).await.unwrap();
+    let state_path = index_state_of(tmp.path());
+    let mut m = load_state(&state_path).await.unwrap();
     assert_eq!(m.schema_version, manifest::CURRENT_SCHEMA_VERSION);
     m.normalizer = Some("some-other-stemmer-v9".to_string());
-    manifest::save_manifest(&manifest_path, &m).await.unwrap();
+    crate::index_state::save(&state_path, &m).await.unwrap();
 
     let store2 = MemoryStore::init(tmp.path(), &reg).await.unwrap();
     assert_eq!(
-        manifest::load_manifest(&manifest_path)
-            .await
-            .unwrap()
-            .normalizer
-            .as_deref(),
+        load_state(&state_path).await.unwrap().normalizer.as_deref(),
         Some(engram_types::NORMALIZER_STAMP),
         "a foreign normalizer stamp must be regenerated, not left in place"
     );
@@ -1180,9 +1181,7 @@ async fn schema_migration_to_0_8_0_upgrades_a_real_0_7_0_store() {
         vec![vec![0.4f32; 384]],
         "vectors must survive a metadata-only migration"
     );
-    let m = manifest::load_manifest(&paths::project_dir(tmp.path()).join("manifest.toml"))
-        .await
-        .unwrap();
+    let m = load_state(&index_state_of(tmp.path())).await.unwrap();
     assert_eq!(m.schema_version, manifest::CURRENT_SCHEMA_VERSION);
 }
 
@@ -1435,11 +1434,11 @@ async fn downgrade_to_0_8_0(dir: &Path) {
     conn.drop_table(crate::edge_index::EDGES_TABLE, &[])
         .await
         .unwrap();
-    let manifest_path = paths::project_dir(dir).join("manifest.toml");
-    let mut m = manifest::load_manifest(&manifest_path).await.unwrap();
+    let state_path = index_state_of(dir);
+    let mut m = load_state(&state_path).await.unwrap();
     m.schema_version = "0.8.0".to_string();
     m.normalizer = Some(engram_types::NORMALIZER_STAMP.to_string());
-    manifest::save_manifest(&manifest_path, &m).await.unwrap();
+    crate::index_state::save(&state_path, &m).await.unwrap();
 }
 
 /// The 0.9.0 migration (edges), against a real 0.8.0 store whose files
@@ -1477,12 +1476,9 @@ async fn schema_migration_to_0_9_0_builds_edges_from_a_real_0_8_0_store() {
     }
 
     let store = MemoryStore::open(tmp.path()).await.unwrap();
-    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
+    let state_path = index_state_of(tmp.path());
     assert_eq!(
-        manifest::load_manifest(&manifest_path)
-            .await
-            .unwrap()
-            .schema_version,
+        load_state(&state_path).await.unwrap().schema_version,
         manifest::CURRENT_SCHEMA_VERSION
     );
     let edges = store.list_edges().await.unwrap();
@@ -1530,11 +1526,8 @@ async fn memories_table_version(dir: &Path) -> u64 {
     table.version().await.unwrap()
 }
 
-async fn schema_version_of(manifest_path: &Path) -> String {
-    manifest::load_manifest(manifest_path)
-        .await
-        .unwrap()
-        .schema_version
+async fn schema_version_of(state_path: &Path) -> String {
+    load_state(state_path).await.unwrap().schema_version
 }
 
 const EPISTEMIC_COLUMNS: [&str; 7] = [
@@ -1591,9 +1584,9 @@ async fn migration_from_0_2_0_backfills_the_seven_epistemic_columns() {
     }
 
     let store = MemoryStore::open(tmp.path()).await.unwrap();
-    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
+    let state_path = index_state_of(tmp.path());
     assert_eq!(
-        schema_version_of(&manifest_path).await,
+        schema_version_of(&state_path).await,
         manifest::CURRENT_SCHEMA_VERSION
     );
     let after = memories_columns(tmp.path()).await;
@@ -1686,14 +1679,14 @@ async fn migration_from_0_5_0_leaves_the_conversations_table_to_harvest() {
     let lance = paths::lancedb_dir(&project_id::compute_project_id(tmp.path())).unwrap();
     let table_dir = crate::conversation_index::ConversationIndex::table_path_in(&lance);
     let _ = std::fs::remove_dir_all(&table_dir);
-    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
-    let mut m = manifest::load_manifest(&manifest_path).await.unwrap();
+    let state_path = index_state_of(tmp.path());
+    let mut m = load_state(&state_path).await.unwrap();
     m.schema_version = "0.5.0".to_string();
-    manifest::save_manifest(&manifest_path, &m).await.unwrap();
+    crate::index_state::save(&state_path, &m).await.unwrap();
 
     let store = MemoryStore::open(tmp.path()).await.unwrap();
     assert_eq!(
-        schema_version_of(&manifest_path).await,
+        schema_version_of(&state_path).await,
         manifest::CURRENT_SCHEMA_VERSION
     );
     assert!(
@@ -1763,11 +1756,11 @@ async fn a_store_from_a_newer_binary_is_opened_without_reindex_or_restamp() {
             .await
             .unwrap();
     }
-    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
-    let mut m = manifest::load_manifest(&manifest_path).await.unwrap();
+    let state_path = index_state_of(tmp.path());
+    let mut m = load_state(&state_path).await.unwrap();
     m.schema_version = "0.99.0".to_string();
     m.normalizer = Some(engram_types::NORMALIZER_STAMP.to_string());
-    manifest::save_manifest(&manifest_path, &m).await.unwrap();
+    crate::index_state::save(&state_path, &m).await.unwrap();
     let version_before = memories_table_version(tmp.path()).await;
     MIGRATION_REBUILDS.store(0, std::sync::atomic::Ordering::SeqCst);
 
@@ -1780,7 +1773,7 @@ async fn a_store_from_a_newer_binary_is_opened_without_reindex_or_restamp() {
         0,
         "a newer store must not be rebuilt"
     );
-    assert_eq!(schema_version_of(&manifest_path).await, "0.99.0");
+    assert_eq!(schema_version_of(&state_path).await, "0.99.0");
     assert!(
         memories_columns(tmp.path())
             .await
@@ -1832,9 +1825,9 @@ async fn two_concurrent_opens_of_a_stale_store_both_succeed_and_agree() {
             );
         }
     }
-    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
+    let state_path = index_state_of(tmp.path());
     assert_eq!(
-        schema_version_of(&manifest_path).await,
+        schema_version_of(&state_path).await,
         manifest::CURRENT_SCHEMA_VERSION
     );
     assert!(memories_columns(tmp.path())
@@ -1858,15 +1851,9 @@ async fn a_stale_global_store_migrates_on_open() {
         .unwrap();
     drop(store);
     let lance = paths::global_lancedb_dir().unwrap();
-    let manifest_path =
-        paths::project_dir(&paths::global_store_dir().unwrap()).join("manifest.toml");
-    crate::test_support::downgrade_dropping_at(
-        &lance,
-        &manifest_path,
-        &["source_sessions"],
-        "0.6.0",
-    )
-    .await;
+    let state_path = paths::index_state_path(paths::GLOBAL_PROJECT_ID).unwrap();
+    crate::test_support::downgrade_dropping_at(&lance, &state_path, &["source_sessions"], "0.6.0")
+        .await;
     assert!(!memories_columns_at(&lance)
         .await
         .iter()
@@ -1874,7 +1861,7 @@ async fn a_stale_global_store_migrates_on_open() {
 
     let store = MemoryStore::open_global().await.unwrap();
     assert_eq!(
-        schema_version_of(&manifest_path).await,
+        schema_version_of(&state_path).await,
         manifest::CURRENT_SCHEMA_VERSION
     );
     assert!(memories_columns_at(&lance)
@@ -1901,15 +1888,9 @@ async fn a_stale_group_store_migrates_on_open() {
             .unwrap();
     }
     let lance = paths::group_lancedb_dir(&group_id).unwrap();
-    let manifest_path =
-        paths::project_dir(&paths::group_store_dir(&group_id).unwrap()).join("manifest.toml");
-    crate::test_support::downgrade_dropping_at(
-        &lance,
-        &manifest_path,
-        &["source_sessions"],
-        "0.6.0",
-    )
-    .await;
+    let state_path = paths::index_state_path(&group_id).unwrap();
+    crate::test_support::downgrade_dropping_at(&lance, &state_path, &["source_sessions"], "0.6.0")
+        .await;
     assert!(!memories_columns_at(&lance)
         .await
         .iter()
@@ -1917,7 +1898,7 @@ async fn a_stale_group_store_migrates_on_open() {
 
     let store = MemoryStore::open_group(&group_id).await.unwrap();
     assert_eq!(
-        schema_version_of(&manifest_path).await,
+        schema_version_of(&state_path).await,
         manifest::CURRENT_SCHEMA_VERSION
     );
     assert!(memories_columns_at(&lance)
@@ -2275,12 +2256,9 @@ async fn schema_migration_to_0_7_0_upgrades_a_real_0_6_0_store() {
 
     // The hot path: a plain open must upgrade it.
     let store = MemoryStore::open(tmp.path()).await.unwrap();
-    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
+    let state_path = index_state_of(tmp.path());
     assert_eq!(
-        manifest::load_manifest(&manifest_path)
-            .await
-            .unwrap()
-            .schema_version,
+        load_state(&state_path).await.unwrap().schema_version,
         manifest::CURRENT_SCHEMA_VERSION,
         "migration must stamp the current schema version"
     );
@@ -2320,10 +2298,7 @@ async fn schema_migration_to_0_7_0_upgrades_a_real_0_6_0_store() {
     // Idempotent: a second open does not re-migrate.
     let _store2 = MemoryStore::open(tmp.path()).await.unwrap();
     assert_eq!(
-        manifest::load_manifest(&manifest_path)
-            .await
-            .unwrap()
-            .schema_version,
+        load_state(&state_path).await.unwrap().schema_version,
         manifest::CURRENT_SCHEMA_VERSION
     );
     assert_eq!(
@@ -2346,8 +2321,8 @@ async fn current_store_does_not_remigrate() {
             .await
             .unwrap();
     }
-    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
-    let before = manifest::load_manifest(&manifest_path).await.unwrap();
+    let state_path = index_state_of(tmp.path());
+    let before = load_state(&state_path).await.unwrap();
     assert_eq!(
         before.normalizer.as_deref(),
         Some(engram_types::NORMALIZER_STAMP),
@@ -2355,7 +2330,7 @@ async fn current_store_does_not_remigrate() {
     );
 
     let store2 = MemoryStore::init(tmp.path(), &reg).await.unwrap();
-    let after = manifest::load_manifest(&manifest_path).await.unwrap();
+    let after = load_state(&state_path).await.unwrap();
     assert_eq!(after.schema_version, before.schema_version);
     assert_eq!(after.normalizer, before.normalizer);
     assert_eq!(store2.count().await.unwrap(), 1);
@@ -2380,18 +2355,15 @@ async fn schema_migration_runs_on_open_hot_path() {
             .await
             .unwrap();
     }
-    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
-    let mut m = manifest::load_manifest(&manifest_path).await.unwrap();
+    let state_path = index_state_of(tmp.path());
+    let mut m = load_state(&state_path).await.unwrap();
     m.schema_version = "0.1.0".to_string();
-    manifest::save_manifest(&manifest_path, &m).await.unwrap();
+    crate::index_state::save(&state_path, &m).await.unwrap();
 
     // Open via the hot path (NOT init) → migration must run.
     let store = MemoryStore::open(tmp.path()).await.unwrap();
     assert_eq!(
-        manifest::load_manifest(&manifest_path)
-            .await
-            .unwrap()
-            .schema_version,
+        load_state(&state_path).await.unwrap().schema_version,
         manifest::CURRENT_SCHEMA_VERSION,
         "open() must migrate a pre-migration store"
     );
@@ -2564,8 +2536,8 @@ async fn create_batch_refreshes_manifest_stats() {
         .collect();
     store.create_batch(&batch).await.unwrap();
 
-    let manifest_path = paths::project_dir(&store.project_dir).join("manifest.toml");
-    let manifest = manifest::load_manifest(&manifest_path).await.unwrap();
+    let state_path = index_state_of(&store.project_dir);
+    let manifest = load_state(&state_path).await.unwrap();
     assert_eq!(
         manifest.stats.memory_count, 7,
         "manifest stats must reflect the whole batch"
@@ -2641,8 +2613,8 @@ async fn test_reinit_preserves_config_and_embedding_fingerprint() {
         "re-init clobbered the user's config.toml"
     );
 
-    let manifest_path = project_dir.join(".engramdb/manifest.toml");
-    let manifest_after = manifest::load_manifest(&manifest_path).await.unwrap();
+    let state_path = index_state_of(project_dir);
+    let manifest_after = load_state(&state_path).await.unwrap();
     assert_eq!(
         manifest_after.embedding,
         Some(fingerprint),
@@ -2663,8 +2635,9 @@ async fn test_reinit_preserves_memories_and_manifest_metadata() {
     store.create(&memory).await.unwrap();
 
     let manifest_path = project_dir.join(".engramdb/manifest.toml");
+    let state_path = index_state_of(project_dir);
     let before = manifest::load_manifest(&manifest_path).await.unwrap();
-    assert_eq!(before.stats.memory_count, 1);
+    assert_eq!(load_state(&state_path).await.unwrap().stats.memory_count, 1);
 
     let store2 = MemoryStore::init(project_dir, &registry).await.unwrap();
 
@@ -2678,8 +2651,9 @@ async fn test_reinit_preserves_memories_and_manifest_metadata() {
         "re-init reset manifest created_at"
     );
     assert_eq!(
-        after.stats.memory_count, before.stats.memory_count,
-        "re-init reset manifest stats"
+        load_state(&state_path).await.unwrap().stats.memory_count,
+        1,
+        "re-init reset the index stats"
     );
     assert_eq!(after.project, before.project);
 }
@@ -4648,10 +4622,10 @@ async fn incremental_reindex_falls_back_when_the_derivation_stamp_is_stale() {
     store.reindex().await.unwrap();
 
     // Foreign normalizer: same bytes, different stems.
-    let manifest_path = paths::project_dir(&store.project_dir).join("manifest.toml");
-    let mut m = manifest::load_manifest(&manifest_path).await.unwrap();
+    let state_path = index_state_of(&store.project_dir);
+    let mut m = load_state(&state_path).await.unwrap();
     m.normalizer = Some("some-other-stemmer-v9".to_string());
-    manifest::save_manifest(&manifest_path, &m).await.unwrap();
+    crate::index_state::save(&state_path, &m).await.unwrap();
 
     let counts = store.reindex_incremental().await.unwrap();
     assert_eq!(
@@ -5161,10 +5135,10 @@ async fn open_read_only_reports_a_stale_schema_instead_of_migrating() {
         .create(&create_test_memory("ro-stale-1", Visibility::Shared))
         .await
         .unwrap();
-    let manifest_path = tmp.path().join(".engramdb").join("manifest.toml");
-    let mut m = manifest::load_manifest(&manifest_path).await.unwrap();
+    let state_path = index_state_of(tmp.path());
+    let mut m = load_state(&state_path).await.unwrap();
     m.schema_version = "0.1.0".to_string();
-    manifest::save_manifest(&manifest_path, &m).await.unwrap();
+    crate::index_state::save(&state_path, &m).await.unwrap();
     let before = machine_snapshot(tmp.path());
 
     let store = MemoryStore::open_read_only(tmp.path()).await.unwrap();
@@ -5175,7 +5149,7 @@ async fn open_read_only_reports_a_stale_schema_instead_of_migrating() {
     drop(store);
 
     assert_eq!(before, machine_snapshot(tmp.path()), "no migration ran");
-    let m = manifest::load_manifest(&manifest_path).await.unwrap();
+    let m = load_state(&state_path).await.unwrap();
     assert_eq!(m.schema_version, "0.1.0");
 }
 
@@ -5231,10 +5205,10 @@ async fn concurrent_opens_migrate_once() {
                 .unwrap();
         }
     }
-    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
-    let mut m = manifest::load_manifest(&manifest_path).await.unwrap();
+    let state_path = index_state_of(tmp.path());
+    let mut m = load_state(&state_path).await.unwrap();
     m.schema_version = "0.8.0".to_string();
-    manifest::save_manifest(&manifest_path, &m).await.unwrap();
+    crate::index_state::save(&state_path, &m).await.unwrap();
     MIGRATION_REBUILDS.store(0, std::sync::atomic::Ordering::SeqCst);
 
     let dir = tmp.path().to_path_buf();
@@ -5254,7 +5228,7 @@ async fn concurrent_opens_migrate_once() {
         1,
         "a stale store is rebuilt once, however many opens saw it stale"
     );
-    let m = manifest::load_manifest(&manifest_path).await.unwrap();
+    let m = load_state(&state_path).await.unwrap();
     assert_eq!(m.schema_version, manifest::CURRENT_SCHEMA_VERSION);
 }
 
@@ -5818,10 +5792,10 @@ async fn a_listing_finds_what_a_fresh_listing_finds() {
         .is_empty());
 }
 
-/// ST-2: `manifest.toml` is committed, the index is per machine. A manifest
-/// pulled from a teammate who already migrated says "current" over this
-/// machine's table that still lacks the new columns: the open must still
-/// rebuild, or every later write fails on the schema mismatch.
+/// ST-2: a stamp that says "current" over this machine's table that still
+/// lacks the new columns (an older binary sharing the data dir, a state
+/// seeded from a teammate's manifest): the open must still rebuild, or
+/// every later write fails on the schema mismatch.
 #[tokio::test]
 async fn a_current_stamp_over_a_table_missing_columns_still_migrates() {
     let tmp = TempDir::new().unwrap();
@@ -5857,6 +5831,291 @@ async fn a_current_stamp_over_a_table_missing_columns_still_migrates() {
     assert_eq!(store.get("pulled-1").await.unwrap().id, "pulled-1");
 }
 
+/// Write `.engramdb/manifest.toml` the way a 0.9 binary does: the shared
+/// fields plus that machine's index state.
+async fn write_old_manifest(
+    dir: &Path,
+    schema: Option<&str>,
+    normalizer: Option<&str>,
+    embedding: Option<&manifest::EmbeddingFingerprint>,
+    memory_count: usize,
+) -> PathBuf {
+    let mut text = String::new();
+    if let Some(v) = schema {
+        text.push_str(&format!("schema_version = \"{v}\"\n"));
+    }
+    if let Some(n) = normalizer {
+        text.push_str(&format!("normalizer = \"{n}\"\n"));
+    }
+    text.push_str(
+        "project = \"teammate\"\ncreated_at = \"2020-01-01T00:00:00Z\"\ndescription = \"d\"\n",
+    );
+    text.push_str(&format!(
+        "\n[stats]\nmemory_count = {memory_count}\nlogical_scopes = [\"personal.secret\"]\n"
+    ));
+    if let Some(fp) = embedding {
+        text.push_str(&format!(
+            "\n[embedding]\nmodel = \"{}\"\ndimensions = {}\n",
+            fp.model, fp.dimensions
+        ));
+    }
+    let path = paths::project_dir(dir).join("manifest.toml");
+    async_fs::write(&path, text).await.unwrap();
+    path
+}
+
+fn fingerprint(model: &str) -> manifest::EmbeddingFingerprint {
+    manifest::EmbeddingFingerprint {
+        model: model.to_string(),
+        dimensions: 384,
+        composition: None,
+    }
+}
+
+/// ST-2: the schema stamp is this machine's, not the committed file's. A
+/// manifest pulled from a teammate whose binary is newer says "99.0.0";
+/// this machine's index state says its table is behind, so the open
+/// migrates it anyway.
+#[tokio::test]
+async fn a_pulled_manifest_with_a_newer_stamp_does_not_skip_this_machines_migration() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    {
+        let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+        store
+            .create(&create_test_memory("pull-newer-1", Visibility::Shared))
+            .await
+            .unwrap();
+    }
+    downgrade_dropping(tmp.path(), &["source_sessions"], "0.6.0").await;
+    write_old_manifest(
+        tmp.path(),
+        Some("99.0.0"),
+        Some(engram_types::NORMALIZER_STAMP),
+        None,
+        1,
+    )
+    .await;
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert_eq!(
+        schema_version_of(&index_state_of(tmp.path())).await,
+        manifest::CURRENT_SCHEMA_VERSION
+    );
+    assert!(memories_columns(tmp.path())
+        .await
+        .contains(&"source_sessions".to_string()));
+    store
+        .create(&create_test_memory("pull-newer-2", Visibility::Shared))
+        .await
+        .unwrap();
+}
+
+/// ST-2: no write changes the committed manifest — personal ones
+/// included, whose count used to leak into git through `[stats]`.
+#[tokio::test]
+async fn memory_writes_do_not_change_the_committed_manifest() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
+    let before = async_fs::read(&manifest_path).await.unwrap();
+
+    let mut personal = create_test_memory("personal-st2-1", Visibility::Personal);
+    personal.logical = vec!["private.scope".into()];
+    store.create(&personal).await.unwrap();
+    store
+        .create(&create_test_memory("shared-st2-1", Visibility::Shared))
+        .await
+        .unwrap();
+    store
+        .set_embedding_fingerprint(fingerprint("m"))
+        .await
+        .unwrap();
+    store.delete("shared-st2-1").await.unwrap();
+    store.reindex().await.unwrap();
+
+    assert_eq!(async_fs::read(&manifest_path).await.unwrap(), before);
+    let text = String::from_utf8(before).unwrap();
+    assert!(!text.contains("private.scope"), "{text}");
+    assert!(!text.contains("schema_version"), "{text}");
+    let state = load_state(&index_state_of(tmp.path())).await.unwrap();
+    assert_eq!(state.stats.memory_count, 1);
+    assert_eq!(
+        state.stats.logical_scopes,
+        vec!["private.scope".to_string()]
+    );
+    assert_eq!(state.embedding, Some(fingerprint("m")));
+}
+
+/// ST-2 upgrade: a store indexed by an older binary has no index state.
+/// The first open seeds it from the committed manifest's fields, so it
+/// neither reindexes nor loses its fingerprint, and removes them from the
+/// committed file.
+#[tokio::test]
+async fn seeding_from_an_old_manifest_causes_no_reindex() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    {
+        let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+        store
+            .create(&create_test_memory("seed-1", Visibility::Shared))
+            .await
+            .unwrap();
+    }
+    let state_path = index_state_of(tmp.path());
+    async_fs::remove_file(&state_path).await.unwrap();
+    let manifest_path = write_old_manifest(
+        tmp.path(),
+        Some(manifest::CURRENT_SCHEMA_VERSION),
+        Some(engram_types::NORMALIZER_STAMP),
+        Some(&fingerprint("old-model")),
+        1,
+    )
+    .await;
+    let before = memories_table_version(tmp.path()).await;
+    MIGRATION_REBUILDS.store(0, std::sync::atomic::Ordering::SeqCst);
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert_eq!(
+        MIGRATION_REBUILDS.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(memories_table_version(tmp.path()).await, before);
+    let state = load_state(&state_path).await.unwrap();
+    assert_eq!(state.schema_version, manifest::CURRENT_SCHEMA_VERSION);
+    assert_eq!(state.embedding, Some(fingerprint("old-model")));
+    assert_eq!(
+        store.embedding_fingerprint().await.unwrap(),
+        Some(fingerprint("old-model"))
+    );
+    let committed = manifest::load_manifest(&manifest_path).await.unwrap();
+    assert!(!committed.has_legacy_index_fields());
+    assert_eq!(committed.project, "teammate");
+}
+
+/// ST-2 fresh clone: the committed fields describe another machine's
+/// index. A table this open creates is born current and untracked.
+#[tokio::test]
+async fn a_new_index_does_not_take_the_committed_fingerprint() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let id = {
+        let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+        store
+            .create(&create_test_memory("clone-1", Visibility::Shared))
+            .await
+            .unwrap();
+        store.project_id.clone()
+    };
+    // A machine that never indexed this checkout.
+    async_fs::remove_dir_all(paths::lancedb_dir(&id).unwrap())
+        .await
+        .unwrap();
+    async_fs::remove_file(index_state_of(tmp.path()))
+        .await
+        .unwrap();
+    write_old_manifest(
+        tmp.path(),
+        Some("0.1.0"),
+        None,
+        Some(&fingerprint("teammate-model")),
+        7,
+    )
+    .await;
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    let state = load_state(&index_state_of(tmp.path())).await.unwrap();
+    assert_eq!(state.schema_version, manifest::CURRENT_SCHEMA_VERSION);
+    assert_eq!(store.embedding_fingerprint().await.unwrap(), None);
+}
+
+/// ST-2: once this machine has its index state, a committed manifest an
+/// older binary wrote back (a teammate's, after a pull) is ignored and not
+/// rewritten (rewriting it on every open would make the two binaries
+/// rewrite the committed file in turn).
+#[tokio::test]
+async fn an_old_manifest_written_back_is_ignored_once_local_state_exists() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    {
+        let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+        store
+            .create(&create_test_memory("back-1", Visibility::Shared))
+            .await
+            .unwrap();
+        store
+            .set_embedding_fingerprint(fingerprint("mine"))
+            .await
+            .unwrap();
+    }
+    let manifest_path = write_old_manifest(
+        tmp.path(),
+        Some("0.1.0"),
+        None,
+        Some(&fingerprint("theirs")),
+        99,
+    )
+    .await;
+    let written = async_fs::read(&manifest_path).await.unwrap();
+    let before = memories_table_version(tmp.path()).await;
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert_eq!(
+        memories_table_version(tmp.path()).await,
+        before,
+        "an old stamp in the committed file must not trigger a rebuild"
+    );
+    assert_eq!(
+        store.embedding_fingerprint().await.unwrap(),
+        Some(fingerprint("mine"))
+    );
+    assert_eq!(store.index_state().await.unwrap().stats.memory_count, 1);
+    assert!(!store.schema_state().await.needs_migration);
+    assert_eq!(async_fs::read(&manifest_path).await.unwrap(), written);
+}
+
+/// ST-2: reads create nothing. A store with no index state yet is read
+/// through the committed manifest's old fields, and neither a read-only
+/// open nor its reads write the state file.
+#[tokio::test]
+async fn a_read_only_open_creates_no_index_state() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    {
+        let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+        store
+            .create(&create_test_memory("ro-st2-1", Visibility::Shared))
+            .await
+            .unwrap();
+    }
+    let state_path = index_state_of(tmp.path());
+    async_fs::remove_file(&state_path).await.unwrap();
+    write_old_manifest(
+        tmp.path(),
+        Some("0.1.0"),
+        Some(engram_types::NORMALIZER_STAMP),
+        Some(&fingerprint("old")),
+        1,
+    )
+    .await;
+    let before = machine_snapshot(tmp.path());
+
+    let store = MemoryStore::open_read_only(tmp.path()).await.unwrap();
+    let schema = store.schema_state().await;
+    assert_eq!(schema.stored.as_deref(), Some("0.1.0"));
+    assert!(schema.needs_migration);
+    assert_eq!(
+        store.embedding_fingerprint().await.unwrap(),
+        Some(fingerprint("old"))
+    );
+    assert_eq!(store.index_state().await.unwrap().stats.memory_count, 1);
+    drop(store);
+
+    assert!(!state_path.exists());
+    assert_eq!(before, machine_snapshot(tmp.path()));
+}
+
 /// ST-3: a store a newer binary migrated (schema stamp ahead, another
 /// normalizer) is neither rebuilt nor stamped back down by this binary.
 #[tokio::test]
@@ -5870,11 +6129,11 @@ async fn a_newer_binarys_store_is_not_rebuilt_or_stamped_down() {
             .await
             .unwrap();
     }
-    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
-    let mut m = manifest::load_manifest(&manifest_path).await.unwrap();
+    let state_path = index_state_of(tmp.path());
+    let mut m = load_state(&state_path).await.unwrap();
     m.schema_version = "99.0.0".to_string();
     m.normalizer = Some("a-newer-normalizer".to_string());
-    manifest::save_manifest(&manifest_path, &m).await.unwrap();
+    crate::index_state::save(&state_path, &m).await.unwrap();
     let before = memories_table_version(tmp.path()).await;
 
     let store = MemoryStore::open(tmp.path()).await.unwrap();
@@ -5883,7 +6142,7 @@ async fn a_newer_binarys_store_is_not_rebuilt_or_stamped_down() {
         before,
         "the open rebuilt a newer binary's index"
     );
-    let m = manifest::load_manifest(&manifest_path).await.unwrap();
+    let m = load_state(&state_path).await.unwrap();
     assert_eq!(m.schema_version, "99.0.0");
     assert_eq!(m.normalizer.as_deref(), Some("a-newer-normalizer"));
     assert!(!store.schema_state().await.needs_migration);
@@ -5986,13 +6245,13 @@ async fn a_newer_normalizer_stamp_is_not_rebuilt_or_stamped_down() {
             .await
             .unwrap();
     }
-    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
+    let state_path = index_state_of(tmp.path());
     let stamp = |n: Option<String>| {
-        let manifest_path = manifest_path.clone();
+        let state_path = state_path.clone();
         async move {
-            let mut m = manifest::load_manifest(&manifest_path).await.unwrap();
+            let mut m = load_state(&state_path).await.unwrap();
             m.normalizer = n;
-            manifest::save_manifest(&manifest_path, &m).await.unwrap();
+            crate::index_state::save(&state_path, &m).await.unwrap();
         }
     };
     let newer = format!("{base}-v{}", version + 1);
@@ -6000,13 +6259,13 @@ async fn a_newer_normalizer_stamp_is_not_rebuilt_or_stamped_down() {
     let before = memories_table_version(tmp.path()).await;
     MemoryStore::open(tmp.path()).await.unwrap();
     assert_eq!(memories_table_version(tmp.path()).await, before);
-    let m = manifest::load_manifest(&manifest_path).await.unwrap();
+    let m = load_state(&state_path).await.unwrap();
     assert_eq!(m.normalizer.as_deref(), Some(newer.as_str()));
 
     stamp(Some(format!("{base}-v{}", version.saturating_sub(1)))).await;
     MemoryStore::open(tmp.path()).await.unwrap();
     assert!(memories_table_version(tmp.path()).await > before);
-    let m = manifest::load_manifest(&manifest_path).await.unwrap();
+    let m = load_state(&state_path).await.unwrap();
     assert_eq!(
         m.normalizer.as_deref(),
         Some(engram_types::NORMALIZER_STAMP)
@@ -6031,8 +6290,8 @@ async fn a_newer_binarys_store_missing_a_column_is_not_rebuilt() {
     let before = memories_table_version(tmp.path()).await;
     MemoryStore::open(tmp.path()).await.unwrap();
     assert_eq!(memories_table_version(tmp.path()).await, before);
-    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
-    assert_eq!(schema_version_of(&manifest_path).await, "99.0.0");
+    let state_path = index_state_of(tmp.path());
+    assert_eq!(schema_version_of(&state_path).await, "99.0.0");
 }
 
 /// ST-4: a personal directory where the prefix itself is ambiguous is not

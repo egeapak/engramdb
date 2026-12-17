@@ -46,6 +46,17 @@ This page gives the upgrade steps, the breaking changes and the highlights.
 8. **Nothing else is manual.**
    - Each store migrates its schema (0.5.0 → 0.9.0) on first open. This
      rebuilds the index from the memory files in seconds and keeps vectors.
+   - **`manifest.toml` no longer records this machine's index.** The schema
+     stamp, the embedding fingerprint and the memory count (which included
+     personal memories) move to `index_state.toml` beside the store's
+     `lancedb/` in the data directory, which is not committed. The first open
+     moves them (no reindex) and removes them from `.engramdb/manifest.toml`:
+     commit that one-time change. A pulled manifest can no longer skip this
+     machine's schema migration, teammates on different embedding backends no
+     longer see "model changed, reindex" after every pull, and personal writes
+     no longer change a committed file. An older EngramDB still reads the new
+     manifest; it rebuilds its index once (seconds) and writes its fields back,
+     which 0.10 ignores.
    - A running 0.9.0 daemon is asked to shut down and is replaced.
    - The first query downloads the reranker model (see below).
 
