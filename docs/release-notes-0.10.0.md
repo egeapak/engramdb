@@ -233,8 +233,9 @@ every front end (no daemon restart), machine-wide: every project whose
 model runs on the local engine, and the global and group stores, use it.
 Activating or rolling back an embedding model changes each store's
 fingerprint, so run `engramdb reindex --embeddings-only` in every project
-(and `--project global` / `group:<name>` for shared stores) when `doctor`
-asks. A build without the new default `custom-models` feature ignores
+(and `engramdb reindex --embeddings-only --global` for the global store)
+when `doctor` asks. Group stores keep their old vectors until reindexed;
+`doctor` reports the drift. A build without the new default `custom-models` feature ignores
 activated models. Plugins get the `/engram:train` command. See
 [cli-reference.md](./users/cli-reference.md#train--fine-tune-local-engw-models-with-lora).
 
