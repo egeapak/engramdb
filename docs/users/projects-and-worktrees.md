@@ -8,14 +8,24 @@ For project `xyz` (a hypothetical 16-char ID):
 
 ```
 <project>/.engramdb/
-  manifest.toml             # project name, embedding fingerprint
+  manifest.toml             # project name, description, creation time, parent link
   config.toml               # optional overrides
   memories/                 # TOML-frontmatter markdown, one file per memory
 
 <global_data_dir>/projects/xyz/
   lancedb/                  # vector index (metadata + embeddings)
+  index_state.toml          # this machine's index: schema stamp, embedding fingerprint, counts
   personal/memories/        # personal-visibility memories (not in project tree)
 ```
+
+`.engramdb/` is meant to be committed, so `manifest.toml` holds only what every
+checkout shares. What describes this machine's index (which schema version it
+was built at, which embedding model made its vectors, how many memories it
+holds, personal ones included) is in `index_state.toml` beside `lancedb/`, and
+never in git. A manifest written by an EngramDB older than 0.10 also carried
+those fields; the first command run with 0.10 moves them into
+`index_state.toml` (no reindex) and removes them from `manifest.toml`. If a
+teammate on an older version writes them back, 0.10 ignores them.
 
 The registry lives at `<global_data_dir>/registry.toml`.
 
