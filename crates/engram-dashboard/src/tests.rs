@@ -4832,3 +4832,28 @@ fn review_controls_and_kind_chips_cover_unknown_kinds() {
     );
 }
 
+/// DB-5: the writable open runs off the runtime workers under a bound; one
+/// that does not finish in time is a 409 `unavailable`, not a stuck worker.
+#[tokio::test]
+async fn the_writable_open_is_bounded() {
+    let fx = fixture().await;
+    let loc = crate::projects::locate(&fx.id, Some(&fx.current))
+        .await
+        .unwrap();
+    // A bound nothing can meet: the open runs on a blocking thread, so the
+    // request answers when the bound passes.
+    let e = crate::writes::open_writable_within(&loc, std::time::Duration::ZERO)
+        .await
+        .err()
+        .expect("times out");
+    let r = axum::response::IntoResponse::into_response(e);
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    // Like a read probe, the timed-out key is refused for a while without
+    // starting another open over the same (hung) path.
+    let e = crate::writes::open_writable_within(&loc, crate::writes::WRITE_OPEN_TIMEOUT)
+        .await
+        .err()
+        .expect("refused while the timed-out open may still run");
+    let r = axum::response::IntoResponse::into_response(e);
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+}
