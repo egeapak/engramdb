@@ -351,6 +351,17 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install
 
+      - name: Add swap for the fat-LTO link
+        # Without swap the runner was shut down (exit 143) twice during the
+        # final fat-LTO link of `engramdb`, most likely out of memory (the
+        # runner has 16 GB). Swap can only slow that one step down.
+        run: |
+          sudo fallocate -l 16G /swapfile-release
+          sudo chmod 600 /swapfile-release
+          sudo mkswap /swapfile-release
+          sudo swapon /swapfile-release
+          free -m
+
       - name: Build release binary
         # `--bin engramdb` resolves via workspace `default-members` (see build-arm).
         run: cargo build --release --bin engramdb --locked

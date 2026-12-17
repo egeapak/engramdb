@@ -608,6 +608,9 @@ fn clamp_nan_to_lo(v: f32, lo: f32, hi: f32) -> f32 {
     }
 }
 
+// aarch64 always takes the NEON path, so only x86_64's `Tier::Base` and the
+// other targets call this.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline]
 fn quantize_rows_scalar(
     x: &[f32],
