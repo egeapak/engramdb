@@ -4674,3 +4674,128 @@ async fn doctor_names_unparseable_files() {
         bad[0]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Values a newer binary wrote (review DB-1..DB-4) and the bounded write open
+// (DB-5)
+// ---------------------------------------------------------------------------
+
+/// DB-1: a type this binary does not know (storage keeps it) is offered by
+/// the type facet, and filtering by it lists its memories instead of a 400.
+/// A name no row holds and no type has is still a 400, whose message names
+/// every known type, `handoff` included.
+#[tokio::test]
+async fn an_unknown_memory_type_is_offered_and_filterable() {
+    let fx = fixture().await;
+    let store = MemoryStore::open(&fx.dir).await.unwrap();
+    let runbook = MemoryType::from_stored("runbook").expect("a storable name");
+    assert!(!runbook.is_known());
+    let r = memory(runbook, "From a newer binary", &["ops"], &[]);
+    store.create(&r).await.unwrap();
+
+    let app = app(Some(fx.current.clone()));
+    let base = format!("/api/projects/{}/memories", fx.id);
+    let (s, v) = get_json(&app, &base).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(
+        v["facets"]["types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "runbook" && t["count"] == 1),
+        "{v}"
+    );
+    let (s, v) = get_json(&app, &format!("{base}?kind=runbook")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["matched"], 1, "{v}");
+    assert_eq!(v["items"][0]["id"], r.id.as_str());
+    // Known and unknown together, and a known one in any case.
+    let (s, v) = get_json(&app, &format!("{base}?kind=runbook,HAZARD")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["matched"], 2, "{v}");
+
+    let (s, v) = get_json(&app, &format!("{base}?kind=nosuchtype")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("handoff"), "{msg}");
+}
+
+/// DB-4: `kind=other` lists the relations of every kind this binary does
+/// not know, alone or next to known kinds, so the Relations tab's "Other
+/// kinds" chip can keep them while another kind is hidden.
+#[tokio::test]
+async fn relations_kind_other_lists_unknown_kinds() {
+    use engramdb::types::Link;
+    let fx = fixture().await;
+    let store = MemoryStore::open(&fx.dir).await.unwrap();
+    let m1 = memory(MemoryType::Decision, "Refined", &["storage"], &[]);
+    let mut m2 = memory(MemoryType::Decision, "Refines it", &["storage"], &[]);
+    let mut l = Link::new(
+        m1.id.clone(),
+        LinkKind::Other(Box::new("refines".into())),
+        LinkOrigin::Human,
+    );
+    l.status = LinkStatus::Proposed;
+    m2.links.push(l);
+    let mut l = Link::new(m1.id.clone(), LinkKind::RelatedTo, LinkOrigin::Human);
+    l.status = LinkStatus::Confirmed;
+    m2.links.push(l);
+    for m in [&m1, &m2] {
+        store.create(m).await.unwrap();
+    }
+
+    let app = app(Some(fx.current.clone()));
+    let base = format!("/api/projects/{}/relations", fx.id);
+    let kinds = |v: &serde_json::Value| -> Vec<String> {
+        let mut k: Vec<String> = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["kind"].as_str().unwrap().to_string())
+            .collect();
+        k.sort();
+        k.dedup();
+        k
+    };
+    let (s, v) = get_json(&app, &base).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(kinds(&v).contains(&"refines".to_string()), "{v}");
+    let (s, v) = get_json(&app, &format!("{base}?kind=related_to")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(kinds(&v), ["related_to"]);
+    let (s, v) = get_json(&app, &format!("{base}?kind=related_to,other")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(kinds(&v), ["refines", "related_to"]);
+    let (s, v) = get_json(&app, &format!("{base}?kind=other")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(kinds(&v), ["refines"]);
+    // The matrix follows the kind filter too.
+    assert_eq!(v["matrix"]["relations"], 1, "{}", v["matrix"]);
+    let (s, v) = get_json(&app, &format!("{base}?kind=refines")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+}
+
+/// DB-3: the review controls offer no buttons for a kind this version does
+/// not know (the server refuses to review it), and the Relations tab has a
+/// chip for those kinds (DB-4).
+#[test]
+fn review_controls_and_kind_chips_cover_unknown_kinds() {
+    let review = asset_text("js/views/review.js");
+    let gate = review
+        .find("if (!KINDS.includes(edge.kind))")
+        .expect("reviewControls checks the kind against KINDS");
+    let buttons = review
+        .find("function showChoices")
+        .expect("the buttons are built in showChoices");
+    assert!(gate < buttons, "the kind check comes before any button");
+    let relations = asset_text("js/views/relations.js");
+    assert!(
+        relations.contains("const CHIPS = [...KINDS, OTHER];"),
+        "the kind chips include one for unknown kinds"
+    );
+    assert_eq!(
+        quoted_after(relations, "const OTHER = ").as_deref(),
+        Some(crate::relations::OTHER_KINDS)
+    );
+}
+

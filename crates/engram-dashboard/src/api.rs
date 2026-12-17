@@ -388,6 +388,21 @@ struct MemoryPage {
     usage_lines_skipped: u64,
 }
 
+/// One `kind=` value of `/memories` as the stored type name it matches: a
+/// type this binary knows (any case), else a name some row holds verbatim.
+fn type_filter(name: &str, all: &[IndexFilterable]) -> Result<String, ApiError> {
+    match parse_memory_type(name) {
+        Ok(t) => Ok(wire(&t)),
+        Err(e) => {
+            if all.iter().any(|row| wire(&row.type_) == name) {
+                Ok(name.to_string())
+            } else {
+                Err(ApiError::bad_request(e.to_string()))
+            }
+        }
+    }
+}
+
 fn is_zero(v: &u64) -> bool {
     *v == 0
 }
@@ -407,15 +422,18 @@ async fn list_memories(
     let now = Utc::now();
 
     // Validate every filter up front: a typo is a 400, never "no results".
+    // A type is matched by its stored name, so a type this binary does not
+    // know (a newer binary's, kept by storage as `MemoryType::Other`) can
+    // be filtered too: the type facet offers it. A name that is neither
+    // known nor held by any row is the 400.
     let kinds = q
         .get("kind")
         .map(|k| {
             k.split(',')
-                .map(|s| parse_memory_type(s.trim()))
-                .collect::<anyhow::Result<Vec<_>>>()
+                .map(|s| type_filter(s.trim(), &all))
+                .collect::<Result<Vec<_>, _>>()
         })
-        .transpose()
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        .transpose()?;
     let epistemic = q
         .get("epistemic")
         .map(|k| {
@@ -465,7 +483,7 @@ async fn list_memories(
     let matched: Vec<&IndexFilterable> = all
         .iter()
         .filter(admitted)
-        .filter(|e| kinds.as_ref().is_none_or(|k| k.contains(&e.type_)))
+        .filter(|e| kinds.as_ref().is_none_or(|k| k.contains(&wire(&e.type_))))
         .filter(|e| epistemic.as_ref().is_none_or(|k| k.contains(&e.epistemic)))
         .filter(|e| {
             top_scopes.as_ref().is_none_or(|ls| {
