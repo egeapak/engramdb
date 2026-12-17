@@ -192,7 +192,7 @@ fn write_memo(dir: &Path, memo: &Path, text: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     std::io::Write::write_all(&mut tmp, text.as_bytes())?;
-    tmp.persist(memo).map_err(|e| e.error)?;
+    engram_storage::replace_file::persist_replacing(tmp, memo).map_err(|e| e.error)?;
     Ok(())
 }
 
