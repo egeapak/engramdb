@@ -36,6 +36,20 @@ before; no package ships them.
    engramdb doctor          # the "Embedding model" check must pass
    ```
 
+5. Docker, **first tagged release only**: the `docker-publish` job creates
+   the `ghcr.io/<owner>/engramdb` package, and GitHub creates a new package
+   **private**. Until it is made public, `docker pull ghcr.io/egeapak/engramdb`
+   and the compose file fail with `denied` for everyone else. Make it public
+   once: GitHub → your profile → Packages → `engramdb` → Package settings →
+   Danger Zone → Change visibility → Public. Then check from a machine that is
+   not logged in to ghcr.io:
+
+   ```
+   docker logout ghcr.io; docker pull ghcr.io/egeapak/engramdb:latest
+   ```
+
+   Later releases push to the same package and keep its visibility.
+
 ## Upgrades and the shared daemon
 
 A daemon that keeps running across an upgrade is the previous release's binary,

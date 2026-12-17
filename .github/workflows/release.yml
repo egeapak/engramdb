@@ -758,3 +758,18 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      # A package ghcr.io creates is private, and the token cannot change
+      # that. Say so where the person who tagged the release will look.
+      - name: Remind to make the package public
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          {
+            echo "### ghcr.io/${OWNER}/engramdb"
+            echo
+            echo "If this is the first release with an image, the package is private:"
+            echo "make it public once (Package settings → Change visibility → Public),"
+            echo "or \`docker pull\` fails with \`denied\` for everyone else."
+            echo "See packaging/README.md, Publishing checklist."
+          } >> "$GITHUB_STEP_SUMMARY"
