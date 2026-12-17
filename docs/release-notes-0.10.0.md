@@ -229,9 +229,13 @@ leakage-free training and validation sets from your stores; `train embed`,
 `train rerank` and `train nli` train an adapter and, with `--val`, check it
 against the base model before activating it; `train status`, `activate` and
 `rollback` manage the versions. An activated model is used at once by
-every front end (no daemon restart); activating or rolling back an embedding
-model changes the store's fingerprint, so run `engramdb reindex
---embeddings-only` when asked. Plugins get the `/engram:train` command. See
+every front end (no daemon restart), machine-wide: every project whose
+model runs on the local engine, and the global and group stores, use it.
+Activating or rolling back an embedding model changes each store's
+fingerprint, so run `engramdb reindex --embeddings-only` in every project
+(and `--project global` / `group:<name>` for shared stores) when `doctor`
+asks. A build without the new default `custom-models` feature ignores
+activated models. Plugins get the `/engram:train` command. See
 [cli-reference.md](./users/cli-reference.md#train--fine-tune-local-engw-models-with-lora).
 
 ### Memory relations

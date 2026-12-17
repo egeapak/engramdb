@@ -39,6 +39,8 @@ jobs:
       # The workspace version, which is what `engramdb --version` must print.
       # For a tag it was just checked equal to the tag.
       version: ${{ steps.versions.outputs.version }}
+      # The release whose notes page the release body links (no -rc suffix).
+      notes_version: ${{ steps.versions.outputs.notes_version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Assert tag matches manifest and workspace versions
@@ -76,13 +78,17 @@ jobs:
             [ "$v" = "$tag_ver" ] || { echo "::error::$manifest ($v) != tag ($tag_ver)"; fail=1; }
           done
           # The release body links this page; a tag without it ships a dead link.
-          notes="docs/release-notes-$cargo_ver.md"
+          # A pre-release (0.10.0-rc.1) links the notes of the release it
+          # leads to.
+          notes_ver="${cargo_ver%%-*}"
+          notes="docs/release-notes-$notes_ver.md"
           [ -f "$notes" ] || { echo "::error::$notes is missing: write the release notes before tagging"; fail=1; }
           echo "version=$cargo_ver" >> "$GITHUB_OUTPUT"
+          echo "notes_version=$notes_ver" >> "$GITHUB_OUTPUT"
           exit $fail
 
-  # No release ships a dependency with a known RustSec advisory or a yanked
-  # version. audit.yml runs the same check on master pushes and weekly, but
+  # No release ships a dependency with a known RustSec advisory (a yanked
+  # version only warns: deny.toml sets `yanked = "warn"`). audit.yml runs the same check on master pushes and weekly, but
   # it is not a gate: a tag on a commit whose audit is red would publish.
   # Gates `release` only, so a dry run still builds everything and shows
   # the audit's result beside the builds.
@@ -756,7 +762,7 @@ jobs:
           generate_release_notes: true
           body: |
             **Release notes, with the upgrade steps:**
-            [docs/release-notes-${{ needs.version-check.outputs.version }}.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/release-notes-${{ needs.version-check.outputs.version }}.md)
+            [docs/release-notes-${{ needs.version-check.outputs.notes_version }}.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/release-notes-${{ needs.version-check.outputs.notes_version }}.md)
 
             ### Optional: Local LoRA Fine-Tuning (`engram-train`)
 
