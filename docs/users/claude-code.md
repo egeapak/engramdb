@@ -62,7 +62,7 @@ engramdb setup --global --dry-run
 engramdb setup --global --no-plugin
 ```
 
-`setup --global` without `--no-plugin` first tries to install the plugin by running `claude plugin add engramdb`. That command is not the documented plugin install (Option A uses `/plugin install engram@engramdb` inside a session), so expect it to fail. When the `claude` command is missing or the install fails, `setup` prints why and writes the hooks to `~/.claude/settings.json` and the MCP entry to `~/.claude.json` itself. `--no-plugin` skips the attempt. Project scope never tries the plugin.
+`setup --global` without `--no-plugin` first tries to install the plugin by running `claude plugin marketplace add egeapak/engramdb` and then `claude plugin install engram@engramdb` (the command-line form of Option A). The install counts only when it exits successfully and Claude Code's `~/.claude/plugins/installed_plugins.json` then lists the plugin. When the `claude` command is missing or the install fails, `setup` prints why and writes the hooks to `~/.claude/settings.json` and the MCP entry to `~/.claude.json` itself. `--no-plugin` skips the attempt. Project scope never tries the plugin.
 
 Both scopes also:
 - create or update `ENGRAM.md` (the directive file the agent reads) in the `.claude/` directory of the table above,
