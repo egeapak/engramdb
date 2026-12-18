@@ -8,7 +8,7 @@
 //! vectors already in memory.
 //!
 //! **Same output.** Lance's flat search computes each row's distance with
-//! `DistanceType::arrow_batch_func` (lance `compute_distance`), sorts by
+//! `DistanceType::batch` (lance `compute_distance`), sorts by
 //! `(_distance, _rowid)` and keeps the first `k`. This module calls the same
 //! distance function on the same vectors and sorts by the same key, so the
 //! chunks it returns, and their distances, are bit-identical. A table with a

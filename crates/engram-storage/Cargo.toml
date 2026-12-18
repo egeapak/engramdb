@@ -21,12 +21,12 @@ engram-types = { path = "../engram-types" }
 
 lancedb.workspace = true
 arrow-array.workspace = true
-arrow-buffer = "58"
-arrow-ipc = "58"
+arrow-buffer = "59"
+arrow-ipc = "59"
 arrow-schema.workspace = true
 # The distance kernel Lance's flat search uses (`row_cache`'s vector side calls
 # the same function, so its results are bit-identical). Same version as lancedb's.
-lance-linalg = "=14.0.2"
+lance-linalg = "=15.0.0"
 
 serde.workspace = true
 serde_json.workspace = true
@@ -67,7 +67,7 @@ libc.workspace = true
 # Windows-only: clear tempfile's FILE_ATTRIBUTE_TEMPORARY before the rename in
 # `replace_file.rs` (already in the tree through tempfile).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 engram-test-support = { path = "../engram-test-support" }

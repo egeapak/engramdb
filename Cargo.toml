@@ -13,8 +13,8 @@ default-members = [".", "crates/*"]
 # workspace and member features are additive.
 [workspace.dependencies]
 anyhow = "1"
-arrow-array = "58"
-arrow-schema = "58"
+arrow-array = "59"
+arrow-schema = "59"
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -26,7 +26,7 @@ ctor = "1"
 dirs = "7"
 futures-util = { version = "0.3", default-features = false }
 hf-hub = { version = "0.5", default-features = false, features = ["rustls-tls", "ureq"] }
-lancedb = { version = "0.41", default-features = false }
+lancedb = { version = "0.42", default-features = false }
 libc = "0.2"
 rayon = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
@@ -136,7 +136,7 @@ libc.workspace = true
 # Windows-only: the daemon client's named-pipe owner check (server process ->
 # token user SID). Already in the dependency tree via tokio et al.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_System_Pipes",
@@ -331,7 +331,9 @@ codegen-units = 16
 # matching names in `Cargo.lock`, so a new `lance-*` / `datafusion-*` /
 # `arrow-*` crate from an upgrade is built at `3` until it is added here.
 # Checked against `Cargo.lock` again at lancedb 0.41 (lance 14), which added
-# `lance-jsonb`. `lance-linalg`, `lance-index` and `sqlparser_derive` (a proc
+# `lance-jsonb`, and at lancedb 0.42 (lance 15), which added
+# `lance-datafusion-exec` and `lance-table-runtime` and removed
+# `lance-arrow-scalar` / `lance-arrow-stats`. `lance-linalg`, `lance-index` and `sqlparser_derive` (a proc
 # macro) are the matching names deliberately left out.
 [profile.release.package.arrow]
 opt-level = "z"
@@ -425,15 +427,13 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.lance-arrow]
 opt-level = "z"
-[profile.release.package.lance-arrow-scalar]
-opt-level = "z"
-[profile.release.package.lance-arrow-stats]
-opt-level = "z"
 [profile.release.package.lance-bitpacking]
 opt-level = "z"
 [profile.release.package.lance-core]
 opt-level = "z"
 [profile.release.package.lance-datafusion]
+opt-level = "z"
+[profile.release.package.lance-datafusion-exec]
 opt-level = "z"
 [profile.release.package.lance-datagen]
 opt-level = "z"
@@ -458,6 +458,8 @@ opt-level = "z"
 [profile.release.package.lance-select]
 opt-level = "z"
 [profile.release.package.lance-table]
+opt-level = "z"
+[profile.release.package.lance-table-runtime]
 opt-level = "z"
 [profile.release.package.lance-tokenizer]
 opt-level = "z"
