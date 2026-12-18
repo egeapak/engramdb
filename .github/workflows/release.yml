@@ -107,7 +107,8 @@ jobs:
   # Release binaries must come from a commit the test suite passed on: a tag
   # can point at any commit (including one that never went through a PR), so
   # run the same suite CI runs (`--all-features`, ci.yml `test`) before
-  # anything is published (the builds run beside it; `release` needs it). The binaries below use default features, which differ from
+  # anything is published (the builds run beside it; `release` needs it).
+  # The binaries below use default features, which differ from
   # `--all-features` only by features that tests and reference checks use.
   #
   # Toolchain: every job runs `rustup toolchain install` with no argument, so
