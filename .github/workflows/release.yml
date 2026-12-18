@@ -106,8 +106,8 @@ jobs:
 
   # Release binaries must come from a commit the test suite passed on: a tag
   # can point at any commit (including one that never went through a PR), so
-  # run the same suite CI runs (`--all-features`, ci.yml `test`) before any
-  # build starts. The binaries below use default features, which differ from
+  # run the same suite CI runs (`--all-features`, ci.yml `test`) before
+  # anything is published (the builds run beside it; `release` needs it). The binaries below use default features, which differ from
   # `--all-features` only by features that tests and reference checks use.
   #
   # Toolchain: every job runs `rustup toolchain install` with no argument, so
@@ -189,8 +189,8 @@ jobs:
     runs-on: macos-15
     # Thin LTO on macOS only. This runner has 7 GB of RAM, and the fat-LTO
     # link of `engramdb` needs about 10 GB in one rustc: it swapped up to
-    # 4 GB and the build took 107 minutes (fat LTO on the 15 GB Intel
-    # runner: 83-88 minutes). With thin LTO the link peaks at about 4.4 GB
+    # 4 GB and the build took 107 minutes (in a test on the 15 GB
+    # `macos-15-intel` runner, fat LTO took 83-88 minutes). With thin LTO the link peaks at about 4.4 GB
     # and the build takes 25 minutes (arm64) and 35 (Intel cross). The cost,
     # measured 2026-12-18: the binary is 37% (arm64) and 27% (Intel) larger;
     # on Linux, queries and embedding were unchanged and `reindex

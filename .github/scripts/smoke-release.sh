@@ -5,8 +5,9 @@
 #   smoke-release.sh <path-to-engramdb> [<expected-version>]
 #
 # Why this exists. The release profile is `panic = "abort"` and is built with
-# fat LTO (thin LTO on macOS, see release.yml's build-arm), and the local inference engine (crates/engram-burn) picks its
-# kernels at run time from the CPU it runs on. A dev-profile test on one CI
+# fat LTO (thin LTO on macOS, see release.yml's build-arm), and the local
+# inference engine (crates/engram-burn) picks its kernels at run time from
+# the CPU it runs on. A dev-profile test on one CI
 # runner sees neither. So release.yml runs this script against every release
 # binary, on its own target's runner.
 #
