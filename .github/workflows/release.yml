@@ -106,8 +106,9 @@ jobs:
 
   # Release binaries must come from a commit the test suite passed on: a tag
   # can point at any commit (including one that never went through a PR), so
-  # run the same suite CI runs (`--all-features`, ci.yml `test`) before any
-  # build starts. The binaries below use default features, which differ from
+  # run the same suite CI runs (`--all-features`, ci.yml `test`) before
+  # anything is published (the builds run beside it; `release` needs it).
+  # The binaries below use default features, which differ from
   # `--all-features` only by features that tests and reference checks use.
   #
   # Toolchain: every job runs `rustup toolchain install` with no argument, so
@@ -185,7 +186,7 @@ jobs:
   # binary. The price is a cold build per target; the LTO release build redoes
   # the expensive part anyway.
   build-arm:
-    needs: [version-check, test]
+    needs: [version-check]
     runs-on: macos-15
     # The fat-LTO link alone runs over an hour on this runner: the whole
     # build took 88 and 90+ minutes (arm64) and 75-82 (Intel) in the 0.10.0
@@ -244,7 +245,7 @@ jobs:
   # Intel Mac (`x86_64-apple-darwin`) is an ordinary cross build from the
   # arm64 runner; Rosetta runs its smoke test.
   build-intel:
-    needs: [version-check, test]
+    needs: [version-check]
     runs-on: macos-15
     # The fat-LTO link alone runs over an hour on this runner: the whole
     # build took 88 and 90+ minutes (arm64) and 75-82 (Intel) in the 0.10.0
@@ -305,7 +306,7 @@ jobs:
             engramdb-x86_64-apple-darwin.tar.gz.sha256
 
   build-linux:
-    needs: [version-check, test]
+    needs: [version-check]
     # Pinned, not ubuntu-latest: the binary needs the glibc of the
     # runner it was built on, and ubuntu-latest's (2.43) is newer than the
     # Docker image's Debian trixie (2.41) and the glibc 2.39 that docs/users/installation.md promises.
@@ -352,7 +353,7 @@ jobs:
   # Ampere or Graviton VM). Native, not cross-compiled: the smoke run below
   # has to load every model on an ARM CPU, with its NEON integer kernels.
   build-linux-arm:
-    needs: [version-check, test]
+    needs: [version-check]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
@@ -553,7 +554,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    needs: [version-check, test]
+    needs: [version-check]
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -626,7 +627,7 @@ jobs:
   # fine-tuning over indexed EngramDB projects. Built separately from
   # `engramdb` (excluded from default-members; zero LanceDB/ONNX Runtime).
   build-train-arm:
-    needs: [version-check, test]
+    needs: [version-check]
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -664,7 +665,7 @@ jobs:
             engram-train-aarch64-apple-darwin.tar.gz.sha256
 
   build-train-intel:
-    needs: [version-check, test]
+    needs: [version-check]
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -708,7 +709,7 @@ jobs:
             engram-train-x86_64-apple-darwin.tar.gz.sha256
 
   build-train-linux:
-    needs: [version-check, test]
+    needs: [version-check]
     # Pinned, not ubuntu-latest: the binary needs the glibc of the
     # runner it was built on, and ubuntu-latest's (2.43) is newer than the
     # Docker image's Debian trixie (2.41) and the glibc 2.39 that docs/users/installation.md promises.
@@ -753,7 +754,7 @@ jobs:
             engram-train-x86_64-unknown-linux-gnu.tar.gz.sha256
 
   build-train-linux-arm:
-    needs: [version-check, test]
+    needs: [version-check]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
@@ -795,7 +796,7 @@ jobs:
             engram-train-aarch64-unknown-linux-gnu.tar.gz.sha256
 
   build-train-windows:
-    needs: [version-check, test]
+    needs: [version-check]
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -836,6 +837,9 @@ jobs:
     needs:
       - version-check
       - audit
+      # The builds do not wait for `test` (it would add its ~10-19 minutes
+      # in front of the slowest build); nothing is published until it passed.
+      - test
       - build-arm
       - build-intel
       - build-linux
