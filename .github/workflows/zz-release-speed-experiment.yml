@@ -12,11 +12,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: intel-native-x86, runner: macos-15-intel, target: x86_64-apple-darwin }
-          - { name: intel-cross-arm, runner: macos-15-intel, target: aarch64-apple-darwin }
-          - { name: arm-native-arm-baseline, runner: macos-15, target: aarch64-apple-darwin }
+          - { name: thin-arm, runner: macos-15, target: aarch64-apple-darwin }
+          - { name: thin-intel-cross, runner: macos-15, target: x86_64-apple-darwin }
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_PROFILE_RELEASE_LTO: thin
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,21 +34,5 @@ jobs:
           ls -l target/${{ matrix.target }}/release/engramdb
           shasum -a 256 target/${{ matrix.target }}/release/engramdb
       - name: Smoke run (native target only)
-        if: matrix.name != 'intel-cross-arm'
+        if: matrix.name == 'thin-arm'
         run: bash .github/scripts/smoke-release.sh target/${{ matrix.target }}/release/engramdb "0.10.0"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.name == 'intel-cross-arm'
-        with:
-          name: cross-arm
-          path: target/aarch64-apple-darwin/release/engramdb
-  smoke-cross-arm:
-    needs: mac
-    if: always()
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: cross-arm
-      - run: chmod +x engramdb && bash .github/scripts/smoke-release.sh ./engramdb "0.10.0"
