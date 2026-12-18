@@ -187,17 +187,10 @@ jobs:
   build-arm:
     needs: [version-check]
     runs-on: macos-15
-    # Thin LTO on macOS only. This runner has 7 GB of RAM, and the fat-LTO
-    # link of `engramdb` needs about 10 GB in one rustc: it swapped up to
-    # 4 GB and the build took 107 minutes (in a test on the 15 GB
-    # `macos-15-intel` runner, fat LTO took 83-88 minutes). With thin LTO the link peaks at about 4.4 GB
-    # and the build takes 25 minutes (arm64) and 35 (Intel cross). The cost,
-    # measured 2026-12-18: the binary is 37% (arm64) and 27% (Intel) larger;
-    # on Linux, queries and embedding were unchanged and `reindex
-    # --index-only` about 13% slower. Linux and Windows keep fat LTO.
-    env:
-      CARGO_PROFILE_RELEASE_LTO: thin
-    timeout-minutes: 90
+    # The fat-LTO link alone runs over an hour on this runner: the whole
+    # build took 88 and 90+ minutes (arm64) and 75-82 (Intel) in the 0.10.0
+    # dry runs, so 90 left no margin.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -227,7 +220,7 @@ jobs:
       - name: Run the built binary
         # The binary that is about to be published has to start, report its
         # version, and get through every model-loading command on this
-        # target's CPU, with this profile's `panic = "abort"` and thin LTO.
+        # target's CPU, with this profile's `panic = "abort"` and fat LTO.
         # See the script's header.
         shell: bash
         env:
@@ -253,10 +246,10 @@ jobs:
   build-intel:
     needs: [version-check]
     runs-on: macos-15
-    # Thin LTO on macOS only: see build-arm.
-    env:
-      CARGO_PROFILE_RELEASE_LTO: thin
-    timeout-minutes: 90
+    # The fat-LTO link alone runs over an hour on this runner: the whole
+    # build took 88 and 90+ minutes (arm64) and 75-82 (Intel) in the 0.10.0
+    # dry runs, so 90 left no margin.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -290,7 +283,7 @@ jobs:
       - name: Run the built binary
         # The binary that is about to be published has to start, report its
         # version, and get through every model-loading command on this
-        # target's CPU, with this profile's `panic = "abort"` and thin LTO.
+        # target's CPU, with this profile's `panic = "abort"` and fat LTO.
         # See the script's header.
         shell: bash
         env:
@@ -843,8 +836,8 @@ jobs:
     needs:
       - version-check
       - audit
-      # The builds do not wait for `test` (it would add its ~10 minutes in
-      # front of the slowest build); nothing is published until it passed.
+      # The builds do not wait for `test` (it would add its ~10-19 minutes
+      # in front of the slowest build); nothing is published until it passed.
       - test
       - build-arm
       - build-intel
