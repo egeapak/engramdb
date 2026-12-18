@@ -37,7 +37,7 @@ sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "net", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "net", "process", "signal"] }
 toml = "1"
 tracing = "0.1"
 uuid = { version = "1", features = ["v7", "serde"] }
@@ -134,7 +134,8 @@ rustix = { workspace = true, features = ["process"] }
 libc.workspace = true
 
 # Windows-only: the daemon client's named-pipe owner check (server process ->
-# token user SID). Already in the dependency tree via tokio et al.
+# token user SID). Other crates in the tree still use older windows-sys
+# majors, so a Windows build compiles more than one copy.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
@@ -333,8 +334,9 @@ codegen-units = 16
 # Checked against `Cargo.lock` again at lancedb 0.41 (lance 14), which added
 # `lance-jsonb`, and at lancedb 0.42 (lance 15), which added
 # `lance-datafusion-exec` and `lance-table-runtime` and removed
-# `lance-arrow-scalar` / `lance-arrow-stats`. `lance-linalg`, `lance-index` and `sqlparser_derive` (a proc
-# macro) are the matching names deliberately left out.
+# `lance-arrow-scalar` / `lance-arrow-stats`. `lance-linalg`, `lance-index`
+# and `sqlparser_derive` (a proc macro) are the matching names deliberately
+# left out.
 [profile.release.package.arrow]
 opt-level = "z"
 [profile.release.package.arrow-arith]

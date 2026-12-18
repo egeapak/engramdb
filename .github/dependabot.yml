@@ -25,8 +25,8 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
     ignore:
-      # The arrow major must match what lancedb requires (`^58` as of 0.37,
-      # and still in 0.39).
+      # The arrow major must match what lancedb requires (`^58` from 0.37
+      # to 0.41, `^59` from 0.42).
       # Moving it independently forks the arrow types at the lancedb boundary
       # and does not compile — see docs/contributors/architecture.md.
       - dependency-name: "arrow*"
