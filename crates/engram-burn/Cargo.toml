@@ -11,11 +11,16 @@ name = "engram_burn"
 path = "src/lib.rs"
 
 [features]
-default = ["fp32-reference"]
+default = []
 # The fp32 model on Burn's tensor API: the reference the uint8 path is
-# tested against. EngramDB runs only the uint8 models and builds this crate
-# without it: Flex pulls in `gemm-f16`, which does not build for ARM Linux
-# targets without the `fp16` CPU feature.
+# checked against (the examples with `MODEL_FILE=onnx/model.onnx` and
+# `experiments/inference-engines`; CI compiles it through `--all-features`). EngramDB runs only
+# the uint8 models. Off by default: the release build (`cargo build --release
+# --bin engramdb` at the workspace root) builds every default member together,
+# so a default feature here was turned on for the shipped binary too and
+# linked Burn, Flex and `gemm` into it (1.8 MB). Flex also pulls in
+# `gemm-f16`, which does not build for ARM Linux targets without the `fp16`
+# CPU feature.
 fp32-reference = ["dep:burn", "dep:burn-flex"]
 
 [dependencies]
