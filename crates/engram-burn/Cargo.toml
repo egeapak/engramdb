@@ -13,7 +13,8 @@ path = "src/lib.rs"
 [features]
 default = []
 # The fp32 model on Burn's tensor API: the reference the uint8 path is
-# tested against (`--all-features`, as CI runs the tests). EngramDB runs only
+# checked against (the examples with `MODEL_FILE=onnx/model.onnx` and
+# `experiments/inference-engines`; CI compiles it through `--all-features`). EngramDB runs only
 # the uint8 models. Off by default: the release build (`cargo build --release
 # --bin engramdb` at the workspace root) builds every default member together,
 # so a default feature here was turned on for the shipped binary too and

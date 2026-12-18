@@ -402,6 +402,20 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      # release.yml builds `--bin engramdb` at the workspace root, which
+      # builds every default member together, so a default feature of a
+      # leaf crate reaches the shipped binary. engram-burn's
+      # `fp32-reference` (Burn, Flex, gemm: 1.8 MB) did until PR 246. The
+      # same graph must not name `burn` again.
+      - name: Release binary has no Burn
+        run: |
+          if cargo tree -e normal --locked -i burn >/dev/null 2>&1; then
+            cargo tree -e normal --locked -i burn
+            echo "::error::burn is in the default-members build graph (the release binary would link it)"
+            exit 1
+          fi
+          echo "OK: burn is not in the release build graph"
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
@@ -790,8 +804,8 @@ jobs:
           # (`engram_burn::kernels::math::tier`: AVX-512, AVX2 or the
           # baseline, so the sse4.2 and sse2 legs run the same burn copy).
           # Its unit tests need no model.
-          # `fp32-reference` keeps the Burn reference tests in this run (the
-          # feature is off by default, as the shipped binary builds it).
+          # `fp32-reference` (off by default, as the shipped binary builds
+          # it) keeps the fp32 reference code compiling under these flags.
           cargo nextest run -p engram-kernels -p engram-burn -p engram-infer -p engram-dashboard --lib --locked --features engram-burn/fp32-reference
 
       - name: Upload the JUnit report
