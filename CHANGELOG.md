@@ -34,11 +34,19 @@ code-review fixes are described in
   data directory. The first open moves them; commit that one-time change
   (#236, #238).
 - A store that holds a handoff cannot be opened by an older EngramDB.
-  Upgrade every copy, the server included, before the first handoff is saved
-  (#224, #225).
-- `rank` mode returns the best 3 results, marked `below_threshold`, instead
-  of an empty list. Set `[retrieval] rank_fallback = 0` for the old behavior
+  Upgrade every copy, the server included, before the first handoff is
+  saved. A session that ends with edits and no handoff gets an automatic
+  draft, which is a handoff too: set `[handoff] auto_draft = false` until
+  every copy is upgraded. A device and a server on different sides of this
+  release refuse to sync (`409 upgrade_required`). Restart open Claude Code
+  sessions after the upgrade (#224, #225, #232).
+- When nothing clears the threshold, `rank` mode returns the best 3
+  results, marked `below_threshold`, instead of an empty list. Set `[retrieval] rank_fallback = 0` for the old behavior
   (#133).
+- The dashboard API returns 400 for `layout_width` below 40 (#154).
+- If you run `engramdb setup` by hand instead of the plugin, run it again
+  to get the new `Stop` and `PostToolUseFailure` hooks and matchers (#133,
+  #231).
 - `--format json` output and MCP results keep the field order instead of
   sorting keys (#160, #162).
 
@@ -92,7 +100,7 @@ code-review fixes are described in
 - The reranker (`jina-turbo-q`, quantized) is on by default at `top_n = 10`
   (#80).
 - The daemon unloads models that no session uses, keeps its files in one
-  private folder, and starts with a minimal environment (#132, #139, #154).
+  private folder, and starts with a minimal environment (#132, #139, #141, #154).
 - Daemon protocol 7. An older daemon is replaced; a newer one is left alone
   (#141, #211).
 - Projects on unplugged drives stay registered, and a missing registration
@@ -102,14 +110,14 @@ code-review fixes are described in
   #115, #167, #168, #200, #222, #223).
 - The release binary leaves out Burn (#246).
 - LanceDB 0.42 (Lance 15, Arrow 59), rmcp 3, Rust 1.100.1 pinned in
-  `rust-toolchain.toml` (#124, #148, #160, #240).
+  `rust-toolchain.toml` (#124, #148, #154, #160, #162, #186, #240).
 
 ### Fixed
 
 - `engramdb serve` answers Claude Code's handshake before its slow startup
   work, so a cold start no longer leaves a session without MCP tools (#128).
 - An unknown hook name or unknown hook flags exit 0 instead of blocking every
-  prompt (#101).
+  prompt (#101, #154).
 - A stale daemon heals itself, and a failed daemon start is logged (#79,
   #92).
 - Two memory-file round-trip bugs found by fuzzing (#82).

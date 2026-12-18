@@ -171,8 +171,9 @@ this in its global config before `remote attach`:
 ```toml
 [sync]
 transcripts = false
-``` `engramdb sync status`
-shows what is not sent yet; `engramdb sync verify` compares every store with
+```
+
+`engramdb sync status` shows what is not sent yet; `engramdb sync verify` compares every store with
 the server's copy. A project that has no checkout on this machine can be
 replicated with `engramdb sync attach-project <id>`.
 
