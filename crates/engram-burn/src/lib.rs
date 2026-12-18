@@ -13,7 +13,7 @@
 //! The uint8 forward pass runs on this crate's own kernels and thread team
 //! ([`bert`], [`team`]); Burn's tensor API (Flex backend) runs the fp32
 //! reference path the tests compare against. That path is behind the
-//! `fp32-reference` feature (on by default): Burn's Flex backend pulls in
+//! `fp32-reference` feature (off by default; the tests run with it): Burn's Flex backend pulls in
 //! `gemm-f16`, which does not build for ARM Linux targets without the
 //! `fp16` CPU feature, and EngramDB itself only runs the uint8 models.
 //!

@@ -99,10 +99,13 @@ own vectors differ between batch sizes (see "Agreement" below).
   softmax inside (`kernels/attention.rs`, register-blocked for head size 32).
 - **fp32 path**: `model.onnx` runs on Burn's tensor API (Flex backend). It
   is the reference that checks the architecture against ONNX Runtime
-  (cosine 1.000000). It is behind the crate's `fp32-reference` feature (on
-  by default), and `engram-models` depends on the crate without it: Flex
+  (cosine 1.000000). It is behind the crate's `fp32-reference` feature (off
+  by default; `--all-features` turns it on for the tests), and `engram-models` depends on the crate without it: Flex
   pulls in `gemm-f16`, which does not build for ARM Linux targets without
-  the `fp16` CPU feature, and EngramDB only runs the uint8 models.
+  the `fp16` CPU feature, and EngramDB only runs the uint8 models. It must
+  stay off by default: the release build compiles every workspace default
+  member together, so a default feature of this crate reaches the shipped
+  binary (it did until 0.10.0 and added 1.8 MB of Burn code).
 
 ## Agreement with ONNX Runtime
 
