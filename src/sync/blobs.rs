@@ -57,7 +57,7 @@ pub fn store_blob(sha256: &str, bytes: &[u8]) -> anyhow::Result<bool> {
     let mut tmp = tempfile::Builder::new().prefix(".blob.").tempfile_in(dir)?;
     std::io::Write::write_all(tmp.as_file_mut(), bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(&path).map_err(|e| e.error)?;
+    crate::storage::replace_file::persist_replacing(tmp, &path).map_err(|e| e.error)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

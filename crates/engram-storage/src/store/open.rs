@@ -558,33 +558,50 @@ impl MemoryStore {
     }
 
     /// Where this store's on-disk schema stands against this binary's, read
-    /// from `manifest.toml` without changing anything — what
+    /// from this machine's index state without changing anything — what
     /// [`Self::migrate_schema_if_needed`] would act on, for a caller that must
     /// only report it ([`Self::open_read_only`]).
+    ///
+    /// With no index state (none written yet, a stripped committed manifest
+    /// and no state file) the version is unknown and the store is reported
+    /// behind only when its open handle saw the memories table lack a column
+    /// this binary writes, which reads nothing more.
     pub async fn schema_state(&self) -> SchemaState {
-        Self::schema_state_at(&self.project_dir).await
+        let state = match self.index_state_path() {
+            Ok(path) => crate::index_state::read(&path, &self.project_dir).await,
+            Err(_) => None,
+        };
+        match state {
+            Some(state) => schema_state_of(Some(state)),
+            None => SchemaState {
+                needs_migration: self.lance_index.memories_schema_was_behind(),
+                ..SchemaState::unknown()
+            },
+        }
     }
 
-    /// [`Self::schema_state`] for the store rooted at `project_dir`, without
-    /// opening it: a listing of every store on the machine reads this per row
-    /// and must not connect to each LanceDB to do so.
-    pub async fn schema_state_at(project_dir: &Path) -> SchemaState {
-        let manifest_path = paths::project_dir(project_dir).join("manifest.toml");
-        let loaded = manifest::load_manifest(&manifest_path).await.ok();
-        let stored = loaded.as_ref().map(|m| m.schema_version.clone());
-        let schema_stale = stored
-            .as_deref()
-            .is_none_or(|v| !manifest::schema_version_is_current(v));
-        let normalizer_stale =
-            manifest::normalizer_is_stale(loaded.as_ref().and_then(|m| m.normalizer.as_deref()));
-        let ahead = stored
-            .as_deref()
-            .is_some_and(manifest::schema_version_is_ahead);
-        SchemaState {
-            stored,
-            current: manifest::CURRENT_SCHEMA_VERSION,
-            needs_migration: !ahead && (schema_stale || normalizer_stale),
-        }
+    /// [`Self::schema_state`] for the store rooted at `project_dir` whose
+    /// index state file is `index_state_path`, without opening it: a
+    /// listing of every store on the machine reads this per row and must not
+    /// connect to each LanceDB to do so. Creates nothing. With no index
+    /// state it is [`SchemaState::unknown`]: nothing says the store is behind.
+    pub async fn schema_state_at(project_dir: &Path, index_state_path: &Path) -> SchemaState {
+        schema_state_of(crate::index_state::read(index_state_path, project_dir).await)
+    }
+}
+
+fn schema_state_of(state: Option<crate::index_state::IndexState>) -> SchemaState {
+    let Some(state) = state else {
+        return SchemaState::unknown();
+    };
+    let stored = state.schema_version;
+    let schema_stale = !manifest::schema_version_is_current(&stored);
+    let normalizer_stale = manifest::normalizer_is_stale(state.normalizer.as_deref());
+    let ahead = manifest::schema_version_is_ahead(&stored);
+    SchemaState {
+        stored: Some(stored),
+        current: manifest::CURRENT_SCHEMA_VERSION,
+        needs_migration: !ahead && (schema_stale || normalizer_stale),
     }
 }
 

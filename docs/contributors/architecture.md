@@ -96,7 +96,9 @@ If you put logic in `crates/engram-cli/src/commands/add.rs` instead of `src/ops/
 
 - the project's `.engramdb/` directory,
 - a single LanceDB table holding **both** metadata-for-filtering and vectors,
-- the manifest with the embedding fingerprint,
+- the committed manifest (project identity only) and this machine's index
+  state beside `lancedb/` (`index_state.toml`: schema and normalizer stamps,
+  the embedding fingerprint, the stats; `crate::index_state`),
 - the advisory file lock for per-project write serialization.
 
 ### One table, not two
@@ -192,7 +194,7 @@ vs unknown, compress carrying edges, the contradiction verdicts — is in
 
 ## The model-fingerprint invariant
 
-Every store records a fingerprint of the embedding model it was built with: `model_id()` + `dimensions`, stored in `.engramdb/manifest.toml`. The fingerprint table and the provider resolver **both derive from one map**, `provider_specs(provider_str)` in `src/ops/mod.rs`. Adding a new provider requires updating exactly one place — see [`.claude/CLAUDE.md`](../../.claude/CLAUDE.md) for the silent-vector-corruption footgun this prevents.
+Every store records a fingerprint of the embedding model it was built with: `model_id()` + `dimensions`, stored in the store's `index_state.toml` beside `lancedb/` (per machine, never committed; before 0.10 it was in `.engramdb/manifest.toml`). The fingerprint table and the provider resolver **both derive from one map**, `provider_specs(provider_str)` in `src/ops/mod.rs`. Adding a new provider requires updating exactly one place — see [`.claude/CLAUDE.md`](../../.claude/CLAUDE.md) for the silent-vector-corruption footgun this prevents.
 
 ## Provider caching
 

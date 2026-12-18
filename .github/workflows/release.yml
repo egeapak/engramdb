@@ -408,8 +408,10 @@ jobs:
   # the archives hold and that the smoke run tested. Pushed to
   # ghcr.io/<owner>/engramdb only for a tag; a workflow_dispatch dry run
   # builds the images and pushes nothing.
-  # Build the multi-arch image from the release binaries and check that it
-  # starts. It pushes nothing: `docker-publish` pushes after the release exists.
+  # Build the multi-arch image from the release binaries once, check that
+  # both platforms start and that amd64 serves and becomes ready, and keep
+  # the built OCI layout as an artifact. It pushes nothing: `docker-publish`
+  # pushes that same layout after the release exists.
   docker:
     needs: [version-check, build-linux, build-linux-arm]
     runs-on: ubuntu-latest
@@ -429,10 +431,30 @@ jobs:
           tar xzf engramdb-aarch64-unknown-linux-gnu.tar.gz -C dist/arm64
           file dist/*/engramdb
 
-      # The runtime stage runs apt-get and useradd for arm64 too.
+      # The runtime stage runs apt-get and useradd for arm64 too, and the
+      # arm64 check below runs the image.
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      # The labels are part of the image config, so they are set here, where
+      # the image is built and checked; `docker-publish` adds nothing to it.
+      - name: Image labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/engramdb
+          # The same tags as `docker-publish`, so the version label reads
+          # `0.10.0`, not `v0.10.0`.
+          flavor: latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      # Built once, into an OCI layout (one image index, both platforms).
+      # The checks below run images copied out of this file, and
+      # `docker-publish` pushes this file as it is, so the published image
+      # is byte for byte the one checked here (its index digest is compared
+      # after the push).
       - name: Build both images
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -440,18 +462,95 @@ jobs:
           file: packaging/docker/Dockerfile
           build-args: BINARY_SOURCE=prebuilt
           platforms: linux/amd64,linux/arm64
-          push: false
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=oci,dest=${{ runner.temp }}/engramdb-image.tar
 
-      - name: Check the amd64 image starts and reports its version
+      - name: Load each platform into Docker
+        run: |
+          set -euo pipefail
+          command -v skopeo >/dev/null || { sudo apt-get update && sudo apt-get install -y skopeo; }
+          tar -xOf "$RUNNER_TEMP/engramdb-image.tar" index.json | jq .
+          for arch in amd64 arm64; do
+            skopeo copy --override-os linux --override-arch "$arch" \
+              "oci-archive:$RUNNER_TEMP/engramdb-image.tar" \
+              "docker-daemon:engramdb-check:$arch"
+          done
+          docker image inspect -f '{{.Architecture}}' engramdb-check:amd64 | grep -Fxq amd64
+          docker image inspect -f '{{.Architecture}}' engramdb-check:arm64 | grep -Fxq arm64
+
+      - name: Check both images start and report their version
+        # arm64 runs under QEMU (registered by setup-qemu-action above).
         env:
           VERSION: ${{ needs.version-check.outputs.version }}
         run: |
-          docker buildx build -f packaging/docker/Dockerfile \
-            --build-arg BINARY_SOURCE=prebuilt --platform linux/amd64 \
-            --load -t engramdb-check .
-          out=$(docker run --rm engramdb-check --version)
-          echo "$out"
-          case "$out" in *"$VERSION"*) ;; *) echo "::error::image reports '$out', expected $VERSION"; exit 1 ;; esac
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            out=$(docker run --rm --platform "linux/$arch" "engramdb-check:$arch" --version)
+            echo "$arch: $out"
+            case "$out" in *"$VERSION"*) ;; *) echo "::error::$arch image reports '$out', expected $VERSION"; exit 1 ;; esac
+          done
+
+      - name: Check the amd64 image serves and becomes ready
+        # Started the way docs/users/server.md starts it (named volumes, the
+        # image's own command `serve --listen` on 0.0.0.0:7443), so the
+        # non-root user, the 0700 volume directories and the HEALTHCHECK are
+        # exercised together. Readiness needs no model. The health interval
+        # is shortened so the image's own check runs within the wait.
+        run: |
+          set -euo pipefail
+          docker run -d --name engramdb-server \
+            -p 127.0.0.1:7443:7443 \
+            -v engramdb-data:/data -v engramdb-config:/config -v engramdb-models:/models \
+            --health-interval 2s \
+            engramdb-check:amd64
+          code=
+          for _ in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: localhost' http://127.0.0.1:7443/readyz || true)
+            [ "$code" = 200 ] && break
+            sleep 2
+          done
+          if [ "$code" != 200 ]; then
+            echo "::error::/readyz answered '$code' after 120 s"
+            exit 1
+          fi
+          echo "/readyz: 200"
+          status=
+          for _ in $(seq 1 30); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' engramdb-server)
+            [ "$status" = healthy ] && break
+            sleep 2
+          done
+          if [ "$status" != healthy ]; then
+            echo "::error::the image's HEALTHCHECK reports '$status' after 60 s"
+            exit 1
+          fi
+          echo "HEALTHCHECK: healthy"
+          user=$(docker exec engramdb-server id -u)
+          [ "$user" = 10001 ] || { echo "::error::the server runs as uid $user, expected 10001"; exit 1; }
+          modes=$(docker exec engramdb-server stat -c '%n %a %u' /data /config /models)
+          echo "$modes"
+          if printf '%s\n' "$modes" | grep -vq ' 700 10001$'; then
+            echo "::error::a volume directory is not 0700 and owned by uid 10001"
+            exit 1
+          fi
+
+      - name: Server logs
+        if: always()
+        run: |
+          docker logs engramdb-server 2>&1 || true
+          docker inspect -f '{{json .State.Health}}' engramdb-server 2>/dev/null | jq . || true
+          docker rm -f engramdb-server >/dev/null 2>&1 || true
+
+      # The name must not start with `engram`: the `release` job downloads
+      # `engram*` into the release assets.
+      - name: Keep the checked image for docker-publish
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docker-image-oci
+          path: ${{ runner.temp }}/engramdb-image.tar
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
 
   build-windows:
     needs: [version-check, test]
@@ -812,8 +911,14 @@ jobs:
   # moves only for a version without a pre-release suffix (flavor latest=auto).
   # A new package on ghcr.io is private until it is made public once in its
   # package settings.
+  # Pushes the OCI layout the `docker` job built and checked, unchanged:
+  # no rebuild, so the base image, the apt-get layer and the binaries are
+  # the ones that were started there. `skopeo copy --all --preserve-digests`
+  # copies the image index, both platform images and the attestations as
+  # they are, and fails rather than re-encode anything; the step then
+  # compares the pushed index's digest with the one in the file.
   docker-publish:
-    needs: [version-check, release]
+    needs: [version-check, docker, release]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -821,28 +926,10 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: 'engramdb-*-unknown-linux-gnu'
-          merge-multiple: true
-
-      - name: Lay out the binaries by Docker architecture
-        run: |
-          mkdir -p dist/amd64 dist/arm64
-          tar xzf engramdb-x86_64-unknown-linux-gnu.tar.gz -C dist/amd64
-          tar xzf engramdb-aarch64-unknown-linux-gnu.tar.gz -C dist/arm64
-
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Log in to the GitHub container registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          name: docker-image-oci
+          path: ${{ runner.temp }}
 
       - name: Image name and tags
         id: meta
@@ -854,16 +941,29 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
 
-      - name: Build and push the images
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: packaging/docker/Dockerfile
-          build-args: BINARY_SOURCE=prebuilt
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+      - name: Push the checked image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          command -v skopeo >/dev/null || { sudo apt-get update && sudo apt-get install -y skopeo; }
+          archive="$RUNNER_TEMP/engramdb-image.tar"
+          want=$(tar -xOf "$archive" index.json | jq -r '.manifests[0].digest')
+          echo "checked image: $want"
+          printf '%s' "$TOKEN" | skopeo login ghcr.io -u "$ACTOR" --password-stdin
+          [ -n "$TAGS" ] || { echo "::error::no image tags for $GITHUB_REF"; exit 1; }
+          while IFS= read -r ref; do
+            [ -n "$ref" ] || continue
+            skopeo copy --all --preserve-digests "oci-archive:$archive" "docker://$ref"
+            got="sha256:$(skopeo inspect --raw "docker://$ref" | sha256sum | cut -d' ' -f1)"
+            if [ "$got" != "$want" ]; then
+              echo "::error::$ref is $got, the checked image is $want"
+              exit 1
+            fi
+            echo "$ref: $got"
+          done <<< "$TAGS"
 
       # A package ghcr.io creates is private, and the token cannot change
       # that. Say so where the person who tagged the release will look.

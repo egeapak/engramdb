@@ -130,7 +130,7 @@ fn write_atomic(parent_dir: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
     tmp.write_all(bytes).context("write temp file")?;
     tmp.flush().context("flush temp file")?;
     tmp.as_file().sync_all().context("sync temp file")?;
-    tmp.persist(target)
+    crate::replace_file::persist_replacing(tmp, target)
         .map_err(|e| anyhow::anyhow!("persist {}: {}", target.display(), e.error))?;
     Ok(())
 }

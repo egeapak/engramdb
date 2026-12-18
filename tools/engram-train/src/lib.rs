@@ -7,3 +7,4 @@ pub mod ingest;
 pub mod lora;
 pub mod manifest;
 pub mod prepare;
+pub mod replace_file;

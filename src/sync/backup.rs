@@ -718,16 +718,19 @@ fn store_ids(data: &Path) -> Result<BTreeSet<String>> {
 }
 
 /// Inside a store's directory: the LanceDB directory (its tables are dumped
-/// apart), a server's numbered feed, and lock files (empty; the backup holds
-/// the store's own `write.lock`, which Windows does not let another handle
-/// read, and the lock code creates them again).
+/// apart), the index state that describes it (`index_state.toml`: the
+/// restore rebuilds the derived tables, and the open that creates them
+/// writes a new one; a copied one would claim vectors the restored machine
+/// does not have), a server's numbered feed, and lock files (empty; the
+/// backup holds the store's own `write.lock`, which Windows does not let
+/// another handle read, and the lock code creates them again).
 fn skip_in_store(rel: &Path) -> bool {
     if is_lock_file(rel) {
         return true;
     }
     let mut parts = rel.components().map(|c| c.as_os_str());
     match (parts.next(), parts.next(), parts.next()) {
-        (Some(a), None, None) => a == "lancedb",
+        (Some(a), None, None) => a == "lancedb" || a == paths::INDEX_STATE_FILE,
         (Some(a), Some(b), None) => a == "oplog" && b == "feed",
         _ => false,
     }
@@ -751,8 +754,9 @@ fn existing_destinations(src: &Path, dst: &Path, out: &mut Vec<PathBuf>) -> Resu
     Ok(())
 }
 
+/// `*.lock`, and the op log's and feed's lock files, which are named `lock`.
 fn is_lock_file(rel: &Path) -> bool {
-    rel.extension().is_some_and(|e| e == "lock")
+    rel.extension().is_some_and(|e| e == "lock") || rel.file_name().is_some_and(|n| n == "lock")
 }
 
 fn merge(into: &mut CopyStats, s: CopyStats) {

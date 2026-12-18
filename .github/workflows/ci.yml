@@ -476,16 +476,39 @@ jobs:
       - name: Build (full workspace, all features)
         run: cargo nextest run --workspace --all-features --locked --no-run
 
+      - name: Show the kernels this runner can run
+        # `Isa::available()` is what the kernel tests below compare with the
+        # scalar reference, so the log says which kernels a run covered
+        # (macos-latest is Apple silicon: Neon and NeonDot `udot`; an M1
+        # host has no i8mm, so NeonI8mm is covered by `kernels-arm` below).
+        run: cargo run -p engram-kernels --example isa --locked
+
+      - name: Test the integer and float kernels against the scalar reference
+        # The qgemm tests run every kernel `Isa::available()` lists and
+        # compare its integers with the scalar kernel; the burn and infer lib
+        # tests need no model (model tests skip without one, and
+        # ENGRAMDB_TEST_REQUIRE_MODELS is not set here). A filter over the
+        # build above rather than `-p ... --lib`, so nothing is rebuilt
+        # with other features. Before the next test step, whose JUnit report
+        # is the one uploaded (each run overwrites it).
+        run: >-
+          cargo nextest run --workspace --all-features --locked
+          -E 'kind(lib) & (package(engram-kernels) + package(engram-infer) + package(engram-burn))'
+
       - name: Test platform-gated IPC and filesystem code
         # `daemon::transport` exercises the Unix-socket/named-pipe transports
         # (bind/yield/reclaim/permissions), `paths::tests` the platform dir
         # resolution, `write_lock::tests` the fs4 advisory-lock semantics,
         # `volume::` the unplugged-drive check (its Windows tests exist only
         # here), `state_file::` / `registry::` / `harvest_state::` the
-        # O_NOFOLLOW opens and the files they guard, `layout::tests::` that
+        # O_NOFOLLOW opens and the files they guard,
+        # `replace_file::` the rename over a file a reader holds open (storage
+        # and engram-train copies), `layout::tests::` that
         # the pinned layout digests hold on every target,
         # `daemon::client::` the spawn command and environment,
-        # `daemon::tests::` the daemon end to end, and
+        # `daemon::tests::` the daemon end to end, `sync::backup::` backup
+        # and restore (lock files are never copied: Windows `LockFileEx`
+        # blocks reads; the restore passes no model cache, so no model), and
         # `the_command_tree_builds_on_a_small_stack` that the CLI's debug
         # stack frames fit on every target. The concurrency test is
         # the cross-process write lock. Everything here uses only temp dirs —
@@ -499,7 +522,8 @@ jobs:
           cargo nextest run --workspace --all-features --locked
           -E 'test(daemon::transport) + test(paths::tests) + test(write_lock::tests)
           + test(volume::) + test(state_file::) + test(registry::) + test(harvest_state::)
-          + test(layout::tests::) + test(daemon::client::)
+          + test(replace_file::)
+          + test(layout::tests::) + test(daemon::client::) + test(sync::backup::)
           + (test(daemon::tests::)
              - test(=daemon::tests::daemon_loads_the_bundle_named_by_the_request_not_by_dir)
              - test(=daemon::tests::remote_embedding_end_to_end))
@@ -607,26 +631,20 @@ jobs:
       # the generator of the deterministic dashboard stores (an example of the
       # core crate; model-free). Built here, with the same features as the
       # archive, because this job already has every dependency compiled in
-      # this profile. The three steps are
-      # `continue-on-error`: `frontend-browser` is not a required job yet, so
-      # nothing it needs may fail this one, which is required. If they fail,
-      # `frontend-browser` fails at its download step and says why.
+      # this profile.
       - name: Build the dashboard store generator
-        continue-on-error: true
         run: >-
           cargo build --locked --all-features
           -p engram-cli --bin engramdb
           -p engramdb --example dashboard_bench_store
 
       - name: Pack the binary and the generator for the browser checks
-        continue-on-error: true
         # A tarball, because upload-artifact drops the executable bit.
         run: >-
           tar -C target/debug -cf dashboard-browser-bins.tar
           engramdb examples/dashboard_bench_store
 
       - name: Upload them
-        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dashboard-browser-bins
@@ -761,6 +779,11 @@ jobs:
           # lld and then silently links all three legs with BFD.
           RUSTFLAGS: ${{ matrix.flags }} -C link-arg=-fuse-ld=lld
         run: |
+          # Which integer kernels the qgemm tests below compare with the
+          # scalar one (`Isa::available()`: AVX-512 VNNI, AVX-VNNI and AMX
+          # only when this runner's CPU has them) and the float tier this
+          # leg forced.
+          cargo run -p engram-kernels --example isa --locked
           cargo nextest run -p engramdb --lib --locked \
             -E 'test(ops::compress::tests::dot_unit) + test(ops::compress::tests::similar_pairs)'
           # The Burn engine's float kernels honour the same knobs
@@ -780,6 +803,57 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+  # The ARM integer kernels against the scalar reference. `ubuntu-24.04-arm`
+  # is Neoverse N2, which has i8mm, so `Isa::available()` there lists Neon,
+  # NeonDot (`udot`) and NeonI8mm (`ummla`) and the qgemm tests compare each
+  # with the scalar kernel (`check-cross`'s macOS leg covers Apple's Neon and
+  # NeonDot). Without this job those kernels first ran in the release smoke
+  # script, which only checks that `query` finds a memory. The `isa` example
+  # prints what the runner had, so a run on a host without i8mm is visible in
+  # the log. Only the three leaf inference crates are built (no lance, so no
+  # protoc); engram-burn without `fp32-reference`, whose `gemm-f16` does not
+  # build for ARM Linux without the `fp16` target feature, and which EngramDB
+  # does not ship.
+  kernels-arm:
+    name: Kernels (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install lld linker
+        # .cargo/config.toml sets -C link-arg=-fuse-ld=lld for aarch64-unknown-linux-gnu.
+        run: sudo apt-get update && sudo apt-get install -y lld
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Install nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: nextest
+
+      - name: Show the kernels this runner can run
+        run: cargo run -p engram-kernels --example isa --locked
+
+      - name: Test the kernels against the scalar reference
+        run: |
+          cargo nextest run -p engram-kernels -p engram-infer --lib --locked
+          cargo nextest run -p engram-burn --no-default-features --lib --locked
+
+      - name: Upload the JUnit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-kernels-arm
+          path: target/nextest/ci/junit.xml
+          retention-days: 7
+          if-no-files-found: warn
+
   # The dashboard's interaction and accessibility checks in a real browser
   # (crates/engram-dashboard/bench/browser/checks.mjs): the accessible list,
   # keyboard walk, hover hit testing, click, relation pin, display filters,
@@ -787,22 +861,22 @@ jobs:
   # both drawing surfaces (Plain on canvas, Grid on SVG). Nothing else in CI
   # runs the frontend; the Rust tests read it as text.
   #
-  # NOT REQUIRED YET, on purpose: this job is not in `ci-result.needs`, so a
-  # failure here shows as a failed check but does not fail `CI result`. The
-  # pixel comparisons have only been run on developer machines (they pass
-  # there with a debug binary and Chrome); whether they hold under this
-  # runner's software rasteriser and Chrome version is what the first runs
-  # will show. After ten consecutive green master runs, add `frontend-browser`
-  # to `ci-result.needs` (one line) and delete this paragraph. If a pixel
-  # check is unstable here, fix its tolerance in checks.mjs with the
-  # measurement recorded in bench/browser/README.md; do not delete the check.
+  # Required (in `ci-result.needs`). Its one recurring failure, the Grid
+  # relation pin on `s60`, was not the runner: `/graph` answered edges in
+  # the index's row order, which a fresh store's reindex writes in a
+  # different order run to run, so the stacking of two relations sharing a
+  # segment (and the relations table's first row) changed. `/graph` now
+  # sorts its edges. If a pixel check is unstable here, fix its tolerance in
+  # checks.mjs with the measurement recorded in bench/browser/README.md; do
+  # not delete the check. A check that waits must wait for a signal the page
+  # gives (a focus, `graphDebug.idle()`), not a fixed time.
   #
   # No browser download: the runner image ships Google Chrome, and the driver
   # is `playwright-core`, pinned with a lockfile in bench/browser. Stores are
   # generated in this job (not shipped from the build job) because a store's
   # id is derived from its absolute path.
   frontend-browser:
-    name: Frontend (headless browser checks, not required yet)
+    name: Frontend (headless browser checks)
     needs: test-build
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -1043,10 +1117,8 @@ jobs:
   # check as passing. Anything other than success (failure, cancelled, or a
   # shard skipped because its build failed) fails it.
   #
-  # Every job in this file is listed below, with one declared exception:
-  # `frontend-browser`, which is informational until it has proven stable on
-  # this runner (see its comment). A new job belongs in this list unless it
-  # says, like that one, why not.
+  # Every job in this file is listed below. A new job belongs in this list
+  # unless it says why not.
   ci-result:
     name: CI result
     if: always()
@@ -1056,12 +1128,14 @@ jobs:
       - fuzz-check
       - formatter-output
       - frontend
+      - frontend-browser
       - deny
       - check
       - check-cross
       - test-build
       - test
       - simd-levels
+      - kernels-arm
       - coverage
     runs-on: ubuntu-latest
     timeout-minutes: 5

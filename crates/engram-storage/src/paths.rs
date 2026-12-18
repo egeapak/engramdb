@@ -415,6 +415,30 @@ pub fn group_lancedb_dir(group_id: &str) -> Result<PathBuf> {
         .join("lancedb"))
 }
 
+/// The per-machine data directory of a store: `projects/<id>/` for a
+/// project, `global/` for the global store, `groups/<id>/` for a group. It
+/// holds the store's `lancedb/` and everything else that describes this
+/// machine's copy rather than the shared memories.
+pub fn store_data_dir(store_id: &str) -> Result<PathBuf> {
+    if store_id == GLOBAL_PROJECT_ID {
+        global_store_dir()
+    } else if is_group_id(store_id) {
+        group_store_dir(store_id)
+    } else {
+        Ok(global_data_dir()?.join("projects").join(store_id))
+    }
+}
+
+/// Name of the file, beside a store's `lancedb/`, that records the state of
+/// this machine's index (schema and normalizer stamps, the embedding
+/// fingerprint, the memory count). See [`crate::index_state`].
+pub const INDEX_STATE_FILE: &str = "index_state.toml";
+
+/// Path of a store's [`INDEX_STATE_FILE`] (see [`store_data_dir`]).
+pub fn index_state_path(store_id: &str) -> Result<PathBuf> {
+    Ok(store_data_dir(store_id)?.join(INDEX_STATE_FILE))
+}
+
 /// Compute a stable group ID from a human-readable group name.
 ///
 /// The ID is 16 characters (matching the project ID width) but carries a

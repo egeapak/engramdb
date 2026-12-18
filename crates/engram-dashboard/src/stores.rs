@@ -126,15 +126,11 @@ impl ReadStore {
         e
     }
 
-    /// The memory count the manifest records (kept current by every write),
-    /// to tell an empty store from one whose index is being rebuilt.
+    /// The memory count this machine's index state records (kept current by
+    /// every write), to tell an empty store from one whose index is being
+    /// rebuilt. Reads only; creates nothing.
     pub async fn manifest_memory_count(&self) -> Option<usize> {
-        engramdb::storage::manifest::load_manifest(
-            &engramdb::storage::paths::project_dir(self.root()).join("manifest.toml"),
-        )
-        .await
-        .ok()
-        .map(|m| m.stats.memory_count)
+        self.inner.index_state().await.map(|s| s.stats.memory_count)
     }
 
     /// Every indexed memory, invalidated ones included (the caller filters).

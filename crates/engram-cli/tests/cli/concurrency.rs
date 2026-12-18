@@ -8,15 +8,15 @@ use crate::helpers::*;
 use regex::Regex;
 use tempfile::TempDir;
 
-fn schema_version(manifest: &str) -> String {
+fn schema_version(state: &str) -> String {
     Regex::new(r#"(?m)^schema_version\s*=\s*"([^"]*)""#)
         .unwrap()
-        .captures(manifest)
-        .expect("manifest has a schema_version")[1]
+        .captures(state)
+        .expect("index state has a schema_version")[1]
         .to_string()
 }
 
-/// Two `list` processes opening a store whose manifest is behind both
+/// Two `list` processes opening a store whose index state is behind both
 /// succeed, list the same memories, and leave the store stamped current.
 #[test]
 fn two_processes_opening_a_stale_store_agree() {
@@ -25,16 +25,23 @@ fn two_processes_opening_a_stale_store_agree() {
     let mut ids = seed_store(tmp.path());
     ids.sort();
 
-    let manifest_path = tmp.path().join(".engramdb").join("manifest.toml");
-    let manifest = std::fs::read_to_string(&manifest_path).unwrap();
-    let current = schema_version(&manifest);
+    // This machine's index state, in the data dir (not the committed
+    // manifest, which records no schema version).
+    let state_path = data_dir()
+        .join("projects")
+        .join(engramdb::storage::project_id::compute_project_id(
+            tmp.path(),
+        ))
+        .join(engramdb::storage::paths::INDEX_STATE_FILE);
+    let state = std::fs::read_to_string(&state_path).unwrap();
+    let current = schema_version(&state);
     let stale = Regex::new(r#"(?m)^schema_version\s*=\s*"[^"]*""#)
         .unwrap()
-        .replace(&manifest, r#"schema_version = "0.6.0""#)
+        .replace(&state, r#"schema_version = "0.6.0""#)
         .into_owned();
-    std::fs::write(&manifest_path, stale).unwrap();
+    std::fs::write(&state_path, stale).unwrap();
     assert_eq!(
-        schema_version(&std::fs::read_to_string(&manifest_path).unwrap()),
+        schema_version(&std::fs::read_to_string(&state_path).unwrap()),
         "0.6.0"
     );
 
@@ -68,7 +75,7 @@ fn two_processes_opening_a_stale_store_agree() {
     }
 
     assert_eq!(
-        schema_version(&std::fs::read_to_string(&manifest_path).unwrap()),
+        schema_version(&std::fs::read_to_string(&state_path).unwrap()),
         current,
         "the store must end stamped current"
     );

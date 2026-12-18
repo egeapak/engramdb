@@ -895,10 +895,11 @@ async fn a_store_with_a_genuinely_old_table_answers_409_not_400() {
     let (s, v) = get_json(&app, &format!("{base}/memories")).await;
     assert_eq!(s, StatusCode::CONFLICT, "listing needs the columns: {v}");
     // Still not migrated.
-    let m =
-        engramdb::storage::manifest::load_manifest(&fx.dir.join(".engramdb").join("manifest.toml"))
-            .await
-            .unwrap();
+    let state_path = engramdb::storage::paths::index_state_path(&fx.id).unwrap();
+    let m = engramdb::storage::index_state::load(&state_path)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(m.schema_version, "0.2.0");
 }
 
@@ -1051,12 +1052,13 @@ async fn doctor_reports_a_healthy_store() {
 #[tokio::test]
 async fn stores_are_cached_and_a_stale_schema_is_reported_not_fixed() {
     let fx = fixture().await;
-    let manifest_path = fx.dir.join(".engramdb").join("manifest.toml");
-    let mut m = engramdb::storage::manifest::load_manifest(&manifest_path)
+    let state_path = engramdb::storage::paths::index_state_path(&fx.id).unwrap();
+    let mut m = engramdb::storage::index_state::load(&state_path)
         .await
+        .unwrap()
         .unwrap();
     m.schema_version = "0.1.0".into();
-    engramdb::storage::manifest::save_manifest(&manifest_path, &m)
+    engramdb::storage::index_state::save(&state_path, &m)
         .await
         .unwrap();
 
@@ -1069,10 +1071,38 @@ async fn stores_are_cached_and_a_stale_schema_is_reported_not_fixed() {
         assert_eq!(v["schema"]["stored"], "0.1.0");
     }
     assert_eq!(state.stores.open_count().await, 1);
-    let m = engramdb::storage::manifest::load_manifest(&manifest_path)
+    let m = engramdb::storage::index_state::load(&state_path)
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(m.schema_version, "0.1.0", "the dashboard never migrates");
+}
+
+/// ST-2 review: a store with a table but no index state (a stripped
+/// committed manifest, nothing seeded on this machine yet) reads as an
+/// unknown schema, not as behind: no 409 `schema_behind`, nothing created.
+#[tokio::test]
+async fn a_store_without_index_state_reads_as_unknown_not_behind() {
+    let fx = fixture().await;
+    let state_path = engramdb::storage::paths::index_state_path(&fx.id).unwrap();
+    std::fs::remove_file(&state_path).unwrap();
+
+    let app = app(Some(fx.current.clone()));
+    let (s, v) = get_json(&app, "/api/projects").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let me = find(&v, &fx.id);
+    assert_eq!(me["schema"]["needs_migration"], false, "{me}");
+    assert!(me["schema"]["stored"].is_null(), "{me}");
+
+    let base = format!("/api/projects/{}", fx.id);
+    for path in ["stats", "memories"] {
+        let (s, v) = get_json(&app, &format!("{base}/{path}")).await;
+        assert_eq!(s, StatusCode::OK, "{path}: {v}");
+        if path == "stats" {
+            assert_eq!(v["schema"]["needs_migration"], false, "{v}");
+        }
+    }
+    assert!(!state_path.exists(), "the dashboard creates no index state");
 }
 
 #[tokio::test]
@@ -2729,6 +2759,20 @@ async fn the_graph_has_nodes_edges_states_and_bounds() {
     assert_eq!(v["counts"]["proposed"], 2);
     assert_eq!(v["counts"]["proposed_contradictions"], 1);
     assert_eq!(v["counts"]["dangling"], 1);
+    // In one order whatever the index scan returned (it is the drawing's
+    // stacking): by source, far store, target, kind.
+    let order: Vec<(String, String, String, String)> = v["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let s = |k: &str| e[k].as_str().unwrap_or("").to_string();
+            (s("src"), s("dst_store"), s("dst"), s("kind"))
+        })
+        .collect();
+    let mut sorted = order.clone();
+    sorted.sort();
+    assert_eq!(order, sorted, "{v}");
 
     let node = v["nodes"]
         .as_array()

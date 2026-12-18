@@ -1227,7 +1227,7 @@ pub fn set_global_keys(section: &str, keys: &[(&str, Option<&str>)]) -> Result<(
         std::fs::set_permissions(tmp.path(), meta.permissions())?;
     }
     tmp.as_file().sync_all()?;
-    tmp.persist(&path).map_err(|e| e.error)?;
+    crate::replace_file::persist_replacing(tmp, &path).map_err(|e| e.error)?;
     if let Ok(d) = std::fs::File::open(&dir) {
         let _ = d.sync_all();
     }

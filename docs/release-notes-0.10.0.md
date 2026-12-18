@@ -46,6 +46,28 @@ This page gives the upgrade steps, the breaking changes and the highlights.
 8. **Nothing else is manual.**
    - Each store migrates its schema (0.5.0 → 0.9.0) on first open. This
      rebuilds the index from the memory files in seconds and keeps vectors.
+   - **`manifest.toml` no longer records this machine's index.** The schema
+     stamp, the embedding fingerprint and the memory count (which included
+     personal memories) move to `index_state.toml` beside the store's
+     `lancedb/` in the data directory, which is not committed. The first open
+     moves them (no reindex) and removes them from `.engramdb/manifest.toml`:
+     commit that one-time change. A pulled manifest can no longer skip this
+     machine's schema migration, teammates on different embedding backends no
+     longer see "model changed, reindex" after every pull, and personal writes
+     no longer change a committed file. An older EngramDB still reads the new
+     manifest; it rebuilds its index once (seconds) and writes its fields back,
+     which 0.10 ignores.
+     **Restart your Claude Code sessions after upgrading.** A 0.9 MCP
+     server that is still running (one per open session) writes `schema_version =
+     "0.1.0"` and its counts back into `manifest.toml` on every memory write
+     until it exits, and the next 0.9 command that opens the store rebuilds
+     its index once more. 0.10 ignores those fields and does not remove them
+     again, so after the restart discard that change
+     (`git checkout .engramdb/manifest.toml`) rather than committing it.
+     If the store has no recorded embedding model after the upgrade (a
+     teammate committed the new manifest before you upgraded), run
+     `engramdb reindex --embeddings-only` once; see the troubleshooting
+     guide.
    - A running 0.9.0 daemon is asked to shut down and is replaced.
    - The first query downloads the reranker model (see below).
 
