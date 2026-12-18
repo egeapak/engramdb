@@ -2210,7 +2210,7 @@ impl LanceIndex {
     /// cannot be read.
     ///
     /// The same rows, distances and order as Lance's flat search: the same
-    /// distance function (`DistanceType::arrow_batch_func`) over the same
+    /// distance function (`DistanceType::batch`) over the same
     /// vectors, the `restrict_to` filter applied before the top-`k` (Lance
     /// prefilters), rows with no vector left out, and ties broken by
     /// `_rowid`. Pinned by `cached_vector_search_matches_lance`.
@@ -2259,9 +2259,9 @@ impl LanceIndex {
         // CPU work, on the blocking pool like Lance's own distance step.
         let nearest = tokio::task::spawn_blocking(move || -> Result<Vec<(String, f32)>> {
             let key = Float32Array::from(query);
-            let distances =
-                lance_linalg::distance::DistanceType::L2.arrow_batch_func()(&key, &rows.vectors)
-                    .context("Failed to compute chunk distances")?;
+            let distances = lance_linalg::distance::DistanceType::L2
+                .batch(&key, &rows.vectors)
+                .context("Failed to compute chunk distances")?;
             let allowed: Option<Vec<bool>> =
                 allowed.map(|set| rows.ids.iter().map(|id| set.contains(id)).collect());
             let mut candidates: Vec<(f32, u64, u32)> = (0..rows.memory.len())

@@ -167,7 +167,7 @@ on the server child and `heaptrack` with a `line-tables-only` build.
 - **The vector cache** (`engram_storage::vector_cache`) keeps each chunks
   table's vectors, `_rowid`s and memory ids, keyed like the row cache
   (table URI, table directory inode, Lance version). A query computes the
-  distances with `lance_linalg`'s `DistanceType::L2.arrow_batch_func`,
+  distances with `lance_linalg`'s `DistanceType::L2.batch`,
   the function Lance's flat search calls (`lance-index`
   `vector::flat::compute_distance`; for dimensions above 16 each vector's
   distance is computed on its own, so it does not depend on the batch),
