@@ -1,0 +1,141 @@
+# Changelog
+
+This file lists the notable changes of each release. Each release also has a
+page with the upgrade steps and the full detail. Numbers in parentheses are
+pull requests.
+
+## [0.10.0] - 2026-12-18
+
+Upgrade steps, breaking changes and the full detail:
+[docs/release-notes-0.10.0.md](./docs/release-notes-0.10.0.md). The November
+code-review fixes are described in
+[release-notes-review-fixes.md](./docs/release-notes-review-fixes.md) and
+[release-notes-security.md](./docs/release-notes-security.md).
+
+### Breaking
+
+- ONNX Runtime is no longer used. Every local model runs on EngramDB's own
+  inference engine, and only the models that engine runs are offered. A
+  config that names a removed model turns that model off, and `doctor`
+  reports it (#181, #184).
+- `[daemon]` and `[security]` are read only from the global config file. The
+  new `[server]`, `[remote]`, `[sync]` and `[dashboard]` sections are global
+  too. A copy in a project config is ignored, with a warning (#132, #154,
+  #201).
+- `allow_cross_project_writes` defaults to `false`. MCP `projects_link` and
+  `projects_unlink` outside the session's own project need the cross-project
+  gates (#154).
+- `[nli].model` must be the built-in model, unless the global config sets
+  `[security] allow_custom_model_repos = true` (#154).
+- A `supersedes` id must name exactly one memory, and a decay above 1,000
+  years is refused (#154).
+- `manifest.toml` now holds only the project's identity. The schema stamp,
+  the embedding fingerprint and the counts move to `index_state.toml` in the
+  data directory. The first open moves them; commit that one-time change
+  (#236, #238).
+- A store that holds a handoff cannot be opened by an older EngramDB.
+  Upgrade every copy, the server included, before the first handoff is saved
+  (#224, #225).
+- `rank` mode returns the best 3 results, marked `below_threshold`, instead
+  of an empty list. Set `[retrieval] rank_fallback = 0` for the old behavior
+  (#133).
+- `--format json` output and MCP results keep the field order instead of
+  sorting keys (#160, #162).
+
+### Added
+
+- **Handoffs.** A session saves a note for the next one (`handoff save`,
+  `load`, `list`, `close`, `reopen`, `tidy`, `import`), with MCP tools, a
+  resource, a prompt and the `/engram:handoff` and `/engram:resume`
+  commands. Hooks steer saves and loads, the `Stop` hook asks once to save,
+  and a session that ends with edits and no handoff gets an automatic draft
+  (#224–#234).
+- **Self-hosted server.** `engramdb serve --listen <addr>` runs one MCP
+  server for every store on the machine, with `/healthz`, `/readyz`, an
+  all-stores query and a maintenance timer (#203, #207, #222, #223).
+- **Sync between machines.** `remote attach` / `detach`, `sync`,
+  `sync status`, `sync verify` and `sync attach-project`. The daemon syncs in
+  the background. Memories, harvest reviews, usage counts, hook statistics,
+  transcript copies, curated summaries, group subscriptions and project
+  aliases replicate (#204, #206, #208–#217).
+- **Backup and restore.** `sync backup --out`, `sync restore --from` and
+  `sync restore --until <time>` (#219–#221).
+- **Packaging.** A Docker image (`ghcr.io/egeapak/engramdb`, amd64 and
+  arm64), a systemd unit and reverse-proxy guides (#218, #237, #238).
+- **Global settings layer.** Every global key can be set by a flag, an
+  `ENGRAMDB_*` variable or the global file, and `doctor` shows where each
+  value came from (#201).
+- **Dashboard.** `engramdb dashboard` shows every store on the machine, with
+  a memory graph, usage metrics and an opt-in review of proposed relations.
+  `--public-origin` runs it behind a reverse proxy (#147, #205).
+- **Memory relations.** Typed edges between memories (`contradicts`,
+  `supports`, `related_to`, `duplicates`, `derived_from`, `supersedes`,
+  `continues`, `learned`), automatic proposals from NLI and similarity, and
+  `--expand-links` on queries (#147).
+- **Per-memory usage metrics.** `stats --memory <id>` and
+  `stats --top N --by fetched|injected|returned` (#147).
+- **Harvest.** Mine, keep, index and search past Claude Code sessions
+  (`engramdb harvest`, `/engram:harvest`) (#95).
+- **`engramdb train`.** Local LoRA fine-tuning of the embedding, reranker and
+  NLI models with the optional `engram-train` binary. An activated model is
+  used at runtime (#191, #236).
+- **Plugins for other agents:** Antigravity, Cursor, Codex CLI, Gemini CLI,
+  OpenCode, VS Code / GitHub Copilot and Windsurf (#191, #233).
+- `projects discover` (#105) and content-addressed index currency checks in
+  `doctor`, `stats` and `reindex --dry-run` (#116).
+- Hooks run in the shared daemon when one is running, and hook call
+  statistics are kept (#141). UserPromptSubmit classifies the prompt with an
+  embedding model and also searches the agent's previous message (#136).
+
+### Changed
+
+- The reranker (`jina-turbo-q`, quantized) is on by default at `top_n = 10`
+  (#80).
+- The daemon unloads models that no session uses, keeps its files in one
+  private folder, and starts with a minimal environment (#132, #139, #154).
+- Daemon protocol 7. An older daemon is replaced; a newer one is left alone
+  (#141, #211).
+- Projects on unplugged drives stay registered, and a missing registration
+  is restored at session start (#149).
+- YAML memory files are read with `serde-saphyr` (#142).
+- Faster bulk paths, queries, hooks and all-stores queries (#102, #110,
+  #115, #167, #168, #200, #222, #223).
+- The release binary leaves out Burn (#246).
+- LanceDB 0.42 (Lance 15, Arrow 59), rmcp 3, Rust 1.100.1 pinned in
+  `rust-toolchain.toml` (#124, #148, #160, #240).
+
+### Fixed
+
+- `engramdb serve` answers Claude Code's handshake before its slow startup
+  work, so a cold start no longer leaves a session without MCP tools (#128).
+- An unknown hook name or unknown hook flags exit 0 instead of blocking every
+  prompt (#101).
+- A stale daemon heals itself, and a failed daemon start is logged (#79,
+  #92).
+- Two memory-file round-trip bugs found by fuzzing (#82).
+- A malformed memory file is reported and never loses its index row or
+  vectors (#154).
+- Sync never deletes memories after an interrupted apply, from a second
+  clone, or after a re-clone or restore onto a fresh checkout (#236, #241).
+- A Windows race when two processes rewrite the registry (#238).
+- Many fixes from the November and December code reviews (#154, #163–#174,
+  #234, #236, #238, #241).
+
+### Security
+
+- Memory text that MCP returns is marked and escaped, so stored text cannot
+  pose as harness instructions (#154).
+- Model files are checked against SHA-256 digests (#154).
+- The HTTP transport refuses browser requests (#124).
+- Sync checks every received id before it becomes a file name (#236).
+- Per-store data folders and the daemon folder are owner-only (#132, #154).
+
+## Earlier releases
+
+See the GitHub releases:
+[0.9.0](https://github.com/egeapak/engramdb/releases/tag/v0.9.0),
+[0.8.0](https://github.com/egeapak/engramdb/releases/tag/v0.8.0),
+[0.7.0](https://github.com/egeapak/engramdb/releases/tag/v0.7.0), and
+[all releases](https://github.com/egeapak/engramdb/releases).
+
+[0.10.0]: https://github.com/egeapak/engramdb/compare/v0.9.0...v0.10.0

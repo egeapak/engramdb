@@ -426,6 +426,26 @@ two machines is two projects on the server. `engramdb projects alias <from>
 once, and from then on serves `<from>` from `<to>`. Both machines then share
 one memory set, and no local file moves. An alias cannot be removed.
 
+What does not sync, on purpose:
+
+- **Only one clone of a project syncs per machine.** Two clones of one
+  repository on the same machine share one project id. Only the clone that
+  the registry names for that id syncs; the other one opens with sync off,
+  and `engramdb doctor` warns about it under "Checkout identity". A project
+  with no registry entry does not sync until `init` or a session start
+  registers it. See [server.md](./users/server.md).
+- **A project syncs all of its memories or none.** A project store holds its
+  shared and personal memories in one log. So a project syncs only when
+  `[sync] shared` and `[sync] personal` are both on and its
+  `[sync.projects."<id>"] shared` is not `"git-only"`. Otherwise the project
+  does not sync at all (warned once). The global store and groups are not
+  affected.
+- **Only the server applies `auto_promote` and `auto_consolidate`.** With a
+  remote attached, a device's maintenance only suggests, so two devices never
+  merge the same memories into two facts. The server reads these settings
+  from its own copy of the project's config
+  (`hosted/<id>/.engramdb/config.toml` in its data directory).
+
 ## Other changes you may notice
 
 - **Memory types from a newer version are kept.** A memory whose type this
@@ -495,7 +515,7 @@ one memory set, and no local file moves. An alias cannot be removed.
 - ONNX Runtime, `ort` and `fastembed` are gone. The local models run on
   EngramDB's own kernels; `engram-train` (optional, separate binary) uses
   Burn 0.22.
-- LanceDB 0.31 → 0.41 (Lance 14, Arrow 58).
+- LanceDB 0.31 → 0.42 (Lance 15, Arrow 59, DataFusion 55).
 - rmcp 3.
 - Rust toolchain pinned in `rust-toolchain.toml` (1.100.1).
 

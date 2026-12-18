@@ -315,6 +315,8 @@ Comprehensive docs live in [`docs/`](./docs/), organized by audience:
 - [`docs/agents/`](./docs/agents/) — MCP tool reference and workflows for AI agents using engramdb.
 - [`docs/contributors/`](./docs/contributors/) — architecture, code organization, testing conventions, extension recipes.
 
+What changed in each release: [`CHANGELOG.md`](./CHANGELOG.md).
+
 ## Contributing
 
 Contributions are welcome. Please open an issue to discuss significant changes before submitting a PR.
