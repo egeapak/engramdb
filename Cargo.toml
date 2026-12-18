@@ -289,6 +289,9 @@ opt-level = 3
 # is wrong about the binary, because `reindex` is dominated by TOML parsing and
 # Snowball stemming rather than by arithmetic. Measure the workload, not the
 # kernel.
+# The macOS release jobs override `lto` to "thin" (CARGO_PROFILE_RELEASE_LTO in
+# .github/workflows/release.yml, build-arm): the fat-LTO link needs ~10 GB in
+# one rustc and the 7 GB macOS runner swapped for over an hour.
 [profile.release]
 lto = true
 opt-level = 3
