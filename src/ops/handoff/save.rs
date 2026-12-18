@@ -415,8 +415,26 @@ fn resolve_predecessors<'a>(
             let saved_by = |m: &&Memory| {
                 m.handoff.as_ref().and_then(|h| h.session_id.as_deref()) == Some(session)
             };
-            // `all` is newest first.
-            if let Some(last) = hs.all.iter().find(saved_by) {
+            // `all` is newest first. The session's newest save of this
+            // visibility; a newer one of the other visibility (an automatic
+            // draft is personal; `[handoff] visibility` may be shared) is
+            // skipped with a note, like a loaded one below, rather than
+            // refusing the whole save. With none, the loads decide.
+            let newest = hs.all.iter().find(saved_by);
+            if let Some(m) = newest.filter(|m| m.visibility != visibility) {
+                skipped.push(format!(
+                    "this session's last handoff {:?} is {}, so this {} one does not continue it",
+                    name_of(m),
+                    m.visibility.as_str(),
+                    visibility.as_str()
+                ));
+            }
+            let last = hs
+                .all
+                .iter()
+                .filter(saved_by)
+                .find(|m| m.visibility == visibility);
+            if let Some(last) = last {
                 out.push(last);
                 PredecessorSource::SessionSave
             } else {

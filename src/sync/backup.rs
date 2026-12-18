@@ -524,6 +524,21 @@ pub async fn restore_with(
             .len();
     }
 
+    // The restored checkouts' working trees are not the ones their logs last
+    // scanned (a fresh clone at the same path keeps its own committed
+    // `.engramdb/`): the first scan of each runs as a take-over, never
+    // sending a missing file as a delete or an older file as a revert.
+    for s in &manifest.stores {
+        let Ok(key) = store_key_of(&s.id) else {
+            continue;
+        };
+        let dir = oplog::oplog_dir_in(&dirs.data, &key);
+        if dir.is_dir() {
+            crate::storage::store::sync::mark_owner_replaced_in(&dir)
+                .with_context(|| format!("store {} ({RESTORE_AGAIN})", s.id))?;
+        }
+    }
+
     if let Some(until) = until {
         report.rewound =
             rewind_stores(&manifest, &dirs.data, registry, until, &mut report.warnings).await?;

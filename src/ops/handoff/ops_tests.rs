@@ -1040,3 +1040,63 @@ async fn marker_repair_skips_a_pair_of_different_visibility() {
     assert_eq!(health.missing.len(), 1);
     assert!(!store.get(&p.id).await.unwrap().successors.contains(&s.id));
 }
+
+/// The session's own last save of the other visibility (an automatic draft
+/// is personal) is skipped with a warning, never a refused save.
+#[tokio::test]
+async fn a_last_save_of_the_other_visibility_is_skipped() {
+    let (_d, store) = store().await;
+    let personal = save_one(&store, input("draft", Some("s1"), Predecessors::None)).await;
+    let mut shared = input("shared", Some("s1"), Predecessors::Default);
+    shared.visibility = Some(Visibility::Shared);
+    let r = save_one(&store, shared).await;
+    assert_eq!(r.predecessor_source, PredecessorSource::None);
+    assert!(r.continues.is_empty());
+    assert!(
+        r.warnings.iter().any(|w| w.contains("personal")),
+        "{:?}",
+        r.warnings
+    );
+    assert!(store.get(&personal.id).await.unwrap().successors.is_empty());
+}
+
+/// A load without a name leaves out open drafts older than `max_age_days`
+/// that nobody loaded; one still loads by name.
+#[tokio::test]
+async fn a_load_leaves_out_stale_drafts() {
+    let (d, store) = store().await;
+    let cfg = EngramConfig::default();
+    let mut ids = Vec::new();
+    for what in ["d1", "d2"] {
+        let r = save_one(&store, input(what, None, Predecessors::None)).await;
+        store
+            .update_with(&r.id, |m| {
+                m.created_at = chrono::Utc::now() - chrono::Duration::days(60);
+                m.handoff.as_mut().unwrap().origin = crate::types::HandoffMeta::ORIGIN_AUTO.into();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        ids.push(r.id);
+    }
+    let q = LoadQuery {
+        branch: Some("feat".into()),
+        no_git: true,
+        git_dir: Some(d.path().to_path_buf()),
+        ..Default::default()
+    };
+    let r = load(&store, &cfg, &q, Surface::Cli).await.unwrap();
+    assert!(r.loaded.is_none() && r.candidates.is_empty(), "{r:?}");
+    let fresh = save_one(&store, input("fresh", None, Predecessors::None)).await;
+    let r = load(&store, &cfg, &q, Surface::Cli).await.unwrap();
+    assert_eq!(r.loaded.unwrap().summary.id, fresh.id);
+    let by_name = LoadQuery {
+        target: Some(ids[0].clone()),
+        ..q
+    };
+    assert!(load(&store, &cfg, &by_name, Surface::Cli)
+        .await
+        .unwrap()
+        .loaded
+        .is_some());
+}

@@ -671,3 +671,27 @@ async fn a_released_fold_is_rebuilt_from_the_log() {
     assert!(s.ops().len() > before);
     s.assert_fold_matches_files().await;
 }
+
+/// A device cannot replicate only some of a project store's memories, so
+/// only one of `shared` / `personal`, or `git-only`, keeps the project
+/// store off; the global store and groups do not depend on them.
+#[test]
+fn a_project_store_syncs_only_with_both_kinds_and_no_git_only() {
+    use super::sync::sync_options;
+    let pid = "0123456789abcdef";
+    let mut g = engram_types::GlobalConfig::default();
+    g.sync.enabled = Some(true);
+    assert!(sync_options(pid, &g).is_some());
+    g.sync.personal = false;
+    assert!(sync_options(pid, &g).is_none());
+    assert!(sync_options(paths::GLOBAL_PROJECT_ID, &g).is_some());
+    g.sync.personal = true;
+    g.sync.shared = false;
+    assert!(sync_options(pid, &g).is_none());
+    g.sync.shared = true;
+    let project: engram_types::settings::SyncProjectConfig =
+        toml::from_str("shared = \"git-only\"").unwrap();
+    g.sync.projects.insert(pid.to_string(), project);
+    assert!(sync_options(pid, &g).is_none());
+    assert!(sync_options("fedcba9876543210", &g).is_some());
+}

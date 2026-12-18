@@ -714,6 +714,13 @@ impl StoreSync {
         Ok(settled)
     }
 
+    /// Make the next scan of the checkout the stamp names a take-over
+    /// ([`mark_owner_replaced_in`]): its working tree is not the one the
+    /// log's git state describes.
+    pub fn mark_owner_replaced(&self) -> Result<bool> {
+        mark_owner_replaced_in(self.log.dir())
+    }
+
     /// Record that an external-change scan of `checkout` ran to the end
     /// with this log attached: later scans there are not a new owner's.
     pub fn stamp_owner(&self, checkout: &Path) -> Result<()> {
@@ -827,6 +834,41 @@ const PENDING_FILE: &str = "materialize_pending.json";
 /// The checkout the log's last completed external-change scan ran for
 /// ([`StoreSync::stamp_owner`]; `1` from the binary before it named one).
 const PENDING_ERA_FILE: &str = "materialize_pending.since";
+
+/// What [`mark_owner_replaced_in`] appends to the stamp, followed by the
+/// time in nanoseconds: no canonical checkout path holds it, so the stamp
+/// names no checkout, and each mark is new text, so the take-over it starts
+/// forgets the previous working tree's state even when an earlier mark of
+/// the same checkout already did (`materialize_pending.forgot`).
+const REPLACED_MARK: &str = "\treplaced ";
+
+/// Make the next external-change scan of the op log in `log_dir` a
+/// take-over ([`OwnerMode::TakeOver`]) even in the checkout its stamp
+/// names, because that checkout's working tree may not be the one the log
+/// last scanned: it was cloned again at the same path, or restored from a
+/// backup. A settled scan would read every file the new working tree lacks
+/// as a delete and every older file as an edit, and send both to every
+/// replica; a take-over writes the first from the fold and keeps git-clean
+/// ones of the second as git baselines. Durable (the stamp file), so a
+/// scan cut short runs as a take-over again; the scan's own stamp ends it.
+/// An upgrade stamp (`1`) is marked too. Does nothing with no stamp (that
+/// first scan is a new owner's already) or a stamp marked already. Returns
+/// whether it changed the stamp.
+pub fn mark_owner_replaced_in(log_dir: &Path) -> Result<bool> {
+    let path = log_dir.join(PENDING_ERA_FILE);
+    let Some(text) = state_file::read_state_file(&path)? else {
+        return Ok(false);
+    };
+    let stamp = text.trim_end_matches('\n');
+    if stamp.is_empty() || stamp.contains(REPLACED_MARK) {
+        return Ok(false);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    state_file::write_state_file(&path, &format!("{stamp}{REPLACED_MARK}{nanos}\n"))?;
+    Ok(true)
+}
 
 /// The owner stamp whose checkout state a take-over already dropped
 /// ([`StoreSync::forget_checkout_state_once`]).
@@ -1154,7 +1196,9 @@ pub fn store_key(project_id: &str) -> Result<StoreKey> {
 /// set, and always in a server process (it applies every device's ops).
 /// Then a project store needs `[sync] shared` or `personal`, the global
 /// store `[sync] global`, a group `[sync] groups`, and a project its
-/// `[sync.projects."<id>"] enabled` (default on).
+/// `[sync.projects."<id>"] enabled` (default on). On a device a project
+/// store also needs both `shared` and `personal` and no `git-only`: its log
+/// cannot replicate only some of its memories, so it stays off (warned).
 pub fn sync_options(project_id: &str, global: &engram_types::GlobalConfig) -> Option<OplogOptions> {
     let server = crate::config::security_profile() == engram_types::SecurityProfile::Server;
     let sync = &global.sync;
@@ -1166,7 +1210,20 @@ pub fn sync_options(project_id: &str, global: &engram_types::GlobalConfig) -> Op
     } else if paths::is_group_id(project_id) {
         sync.groups
     } else {
-        (sync.shared || sync.personal) && sync.projects.get(project_id).is_none_or(|p| p.enabled)
+        let project = sync.projects.get(project_id);
+        let on = (sync.shared || sync.personal) && project.is_none_or(|p| p.enabled);
+        // One store's log carries its shared and personal memories alike,
+        // and a push does not filter by visibility, so a device cannot
+        // honour "only one kind" or `git-only`: it keeps the store off
+        // rather than send what the settings say to keep (fail closed).
+        let git_only =
+            project.is_some_and(|p| p.shared == engram_types::settings::SharedSync::GitOnly);
+        if on && !server && (!(sync.shared && sync.personal) || git_only) {
+            warn_partial_kinds_once(project_id, git_only);
+            false
+        } else {
+            on
+        }
     };
     if !kind_on {
         return None;
@@ -1179,6 +1236,28 @@ pub fn sync_options(project_id: &str, global: &engram_types::GlobalConfig) -> Op
         // otherwise fold them into the snapshot, where nothing sends them).
         keep_unacked_local: !server,
     })
+}
+
+/// Warn, once per project and process, that a project store does not sync
+/// because the settings ask for only some of its memories.
+fn warn_partial_kinds_once(project_id: &str, git_only: bool) {
+    static WARNED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let first = WARNED
+        .get_or_init(Default::default)
+        .lock()
+        .map(|mut seen| seen.insert(project_id.to_string()))
+        .unwrap_or(false);
+    if first {
+        let why = if git_only {
+            format!("[sync.projects.\"{project_id}\"] shared = \"git-only\"")
+        } else {
+            "[sync] shared and personal differ".to_string()
+        };
+        tracing::warn!(
+            "project {project_id} does not sync: {why}, and this version replicates a \
+             project's shared and personal memories together or not at all"
+        );
+    }
 }
 
 /// Whether the "sync is off in this second checkout" warning has not been

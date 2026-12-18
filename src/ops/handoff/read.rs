@@ -149,7 +149,7 @@ impl Handoffs {
                 .cloned()
                 .collect(),
             closed_at: m.closed_at,
-            closed_reason: m.closed_reason.clone(),
+            closed_reason: m.closed_at.and(m.closed_reason.clone()),
             visibility: m.visibility.as_str(),
         }
     }
@@ -333,10 +333,16 @@ pub async fn load(
             }
         }
     } else {
+        // An automatic draft nobody loaded within `max_age_days` is left
+        // out of the choice (the digest stops showing it at the same age):
+        // drafts of short sessions would otherwise pile up as open
+        // handoffs and turn every load into a list. It still loads by name.
+        let stale_draft = super::digest_cutoff(config, Utc::now());
         let open: Vec<&Memory> = hs
             .all
             .iter()
             .filter(|m| hs.status(m) == HandoffStatus::Open)
+            .filter(|m| !super::is_stale_draft(m, stale_draft))
             .collect();
         let on_branch: Vec<&Memory> = open
             .iter()

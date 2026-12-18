@@ -63,9 +63,11 @@ Code: `crates/engram-storage/src/store/sync.rs` (`StoreSync`),
   fold ahead of the file. The next write of that memory diffs against the
   fold, so nothing is appended twice. A batch write whose ops are appended
   before one of its file writes fails does the same. The external-change
-  scan (Phase 1.3) reconciles files with the fold. `[sync] shared`/`personal` and `[sync.projects."<id>"] shared =
-  "git-only"` decide what is pushed (Phase 3); the log holds every memory of
-  the store.
+  scan (Phase 1.3) reconciles files with the fold. `[sync] shared`/`personal` cannot select part of a project store: a push
+  does not filter by visibility. On a device a project store with only one
+  of them on, or with `[sync.projects."<id>"] shared = "git-only"`, opens
+  with no log (`store::sync::sync_options`, warned once), so nothing it was
+  told to keep is sent; the log holds every memory of the store.
 
 ## Materializing and applying (Phase 1.2)
 
