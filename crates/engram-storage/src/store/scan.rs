@@ -72,6 +72,14 @@
 //! when the scan completes, so a crash runs it again; a local write in a
 //! checkout that has not run it runs it first.
 //!
+//! The same checkout runs its next scan as a take-over when its working
+//! tree may have been replaced: the HEAD reflog no longer continues from
+//! the position the last scan recorded (cloned again at the same path, a
+//! backup restored onto a fresh clone, or an expired reflog), or a restore
+//! marked it (`sync::mark_owner_replaced_in`). A settled scan there would
+//! send every file the new tree lacks as a delete and every older file as
+//! a revert.
+//!
 //! Declared: such a first scan restores, rather than deletes, a memory
 //! whose file was removed by hand before it (the safe direction: a delete
 //! is final on every replica, a restored file can be deleted again).
@@ -154,14 +162,44 @@ impl MemoryStore {
         // whose write failed again stay pending, and the scan leaves them
         // alone (their file is behind the fold, not edited).
         let still_pending = self.materialize_pending_locked().await?;
+        let in_git =
+            self.project_id != paths::GLOBAL_PROJECT_ID && !paths::is_group_id(&self.project_id);
+        let git_dir = if in_git {
+            git_rule::git_dir_for(&self.project_dir)
+        } else {
+            None
+        };
         // The first scan of this checkout as the log's owner runs in
         // new-owner mode; see the module docs. Read from the stamp file on
         // every scan (another process may have stamped another checkout).
         let mode = {
             let s = sync.clone();
             let dir = self.project_dir.clone();
+            let git_dir = git_dir.clone();
             tokio::task::spawn_blocking(move || -> Result<OwnerMode> {
-                let mode = s.owner_mode(&dir)?;
+                let mut mode = s.owner_mode(&dir)?;
+                // The checkout the log last scanned, but a HEAD reflog that
+                // no longer continues from the position that scan recorded:
+                // the working tree was cloned again at this path (or the
+                // reflog was expired). Its files are not the ones the log's
+                // git state describes, so missing and older files must not
+                // become deletes and reverts on every replica.
+                if mode == OwnerMode::Settled {
+                    if let Some(git_dir) = &git_dir {
+                        let since = s.reflog_position()?;
+                        let check = git_rule::reflog_check(git_dir, since.as_deref());
+                        if since.is_some() && check.position.is_some() && check.moved.is_none() {
+                            tracing::warn!(
+                                "{}: the HEAD reflog does not continue from the last scan \
+                                 (cloned again, or the reflog was expired); this scan runs \
+                                 as a new owner's and sends no deletes",
+                                dir.display()
+                            );
+                            s.mark_owner_replaced()?;
+                            mode = s.owner_mode(&dir)?;
+                        }
+                    }
+                }
                 // A take-over: the previous checkout's git baselines, edit
                 // bases and reflog position describe another working tree.
                 if mode == OwnerMode::TakeOver {
@@ -279,9 +317,7 @@ impl MemoryStore {
         // overwritten; a modified or untracked one is a local edit. Outside
         // git, or when git cannot answer, the usual rules apply (an edit).
         let mut owner_baselined: Vec<String> = Vec::new();
-        let in_git =
-            self.project_id != paths::GLOBAL_PROJECT_ID && !paths::is_group_id(&self.project_id);
-        if take_over && in_git && git_rule::git_dir_for(&self.project_dir).is_some() {
+        if take_over && git_dir.is_some() {
             let differing: Vec<String> = sync.with_fold(|cache| {
                 let mut out = Vec::new();
                 for id in &changed {
@@ -381,11 +417,6 @@ impl MemoryStore {
         removed.sort();
 
         // 3. The git rule, for committed shared files of a project store.
-        let git_dir = if in_git {
-            git_rule::git_dir_for(&self.project_dir)
-        } else {
-            None
-        };
         let mut skip: HashSet<String> = owner_baselined.iter().cloned().collect();
         if let Some(git_dir) = &git_dir {
             let since = sync.reflog_position()?;

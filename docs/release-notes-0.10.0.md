@@ -85,7 +85,7 @@ This page gives the upgrade steps, the breaking changes and the highlights.
 | A `supersedes` id must name exactly one existing memory. | Use a full id or a unique prefix. An unknown or ambiguous entry now fails `create` / `update` before anything is written. |
 | A `decay_ttl` or `decay_half_life` above 1,000 years is refused. | Use a smaller value. |
 | The dashboard returns 400 for `layout_width` below 40. | Only scripts that call the dashboard API are affected. |
-| Upgrade every copy of EngramDB before the first handoff is saved. | Sync: upgrade the server and every device first; a device and a server on different sides of this release refuse to sync (`409 upgrade_required`) instead of losing data. Restart open sessions: an `engramdb serve` started before the upgrade runs the old code, which fails every `query` and `list` on a store that holds a handoff. |
+| Upgrade every copy of EngramDB before the first handoff is saved. A session that ends with file edits and no handoff gets an **automatic draft**, which is a handoff too: set `[handoff] auto_draft = false` in each project until every copy is upgraded. | Sync: upgrade the server and every device first; a device and a server on different sides of this release refuse to sync (`409 upgrade_required`) instead of losing data. Restart open sessions: an `engramdb serve` started before the upgrade runs the old code, which fails every `query` and `list` on a store that holds a handoff. |
 | No downgrade once a store holds a handoff. | An older EngramDB cannot read such a store. Delete the handoffs first if you must go back. |
 
 The global config file:
@@ -184,6 +184,9 @@ left out of `query` unless `types` names it.
   - A session that really ended with file edits and no handoff gets an
     **automatic draft** (personal, labelled as not reviewed), built later
     from its transcript copy. `[handoff] auto_draft = false` turns it off.
+  A load without a name leaves out drafts nobody loaded within
+  `[handoff] max_age_days` (30), and `gc` deletes a draft that is still
+  open and was never loaded after `keep_closed_days`.
 - **Relations:** two new directed kinds, `continues` (the handoff chain) and
   `learned` (a handoff to a memory its session learned).
 - **gc** deletes a continued or closed handoff after `[handoff]

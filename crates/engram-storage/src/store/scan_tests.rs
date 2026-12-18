@@ -457,6 +457,74 @@ async fn a_take_over_does_not_write_back_another_branchs_memory() {
     assert_eq!(find_memory_files(&dir, &n.id).await.unwrap().len(), 1);
 }
 
+/// The checkout the log last scanned, cloned again at the same path: its
+/// HEAD reflog no longer continues from the last scan's position, so the
+/// scan runs as a take-over. A memory the new tree lacks (received, never
+/// committed) is written from the fold, never sent as a delete, and a
+/// git-clean older file is a git baseline, never a revert. A restore marks
+/// its logs the same way (`mark_owner_replaced_in`).
+#[tokio::test]
+async fn a_checkout_cloned_again_at_the_same_path_sends_no_deletes_or_reverts() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.edit(&id, |m| m.summary = "summary B".into()).await;
+    assert_eq!(f.scan().await.replicated, vec![id.clone()]);
+    let n = memory("never committed");
+    f.store.create(&n).await.unwrap();
+    assert!(f.scan().await.is_empty());
+
+    let old = f.tmp.path().join("old-clone");
+    std::fs::rename(f.project(), &old).unwrap();
+    git_in(
+        f.tmp.path(),
+        &[
+            "clone",
+            "-q",
+            old.to_str().unwrap(),
+            f.project().to_str().unwrap(),
+        ],
+    );
+
+    let report = f.scan().await;
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert!(report.replicated.is_empty(), "{report:?}");
+    assert_eq!(report.git_skipped, vec![id.clone()], "{report:?}");
+    assert_eq!(f.folded(&id).summary, "summary B");
+    assert!(f.folded(&n.id).summary == "never committed");
+    let dir = paths::memories_dir(&f.project());
+    assert_eq!(find_memory_files(&dir, &n.id).await.unwrap().len(), 1);
+    // The take-over stamped this checkout: the next scan is settled.
+    assert_eq!(
+        f.sync.owner_mode(&f.project()).unwrap(),
+        super::sync::OwnerMode::Settled
+    );
+    assert!(f.scan().await.is_empty());
+}
+
+/// A restore marks a settled stamp so the next scan is a take-over, once.
+#[tokio::test]
+async fn a_marked_stamp_makes_the_next_scan_a_take_over() {
+    let f = fixture().await;
+    assert!(!super::sync::mark_owner_replaced_in(f.sync.log().dir()).unwrap());
+    f.scan().await;
+    assert_eq!(
+        f.sync.owner_mode(&f.project()).unwrap(),
+        super::sync::OwnerMode::Settled
+    );
+    assert!(super::sync::mark_owner_replaced_in(f.sync.log().dir()).unwrap());
+    assert!(!super::sync::mark_owner_replaced_in(f.sync.log().dir()).unwrap());
+    assert_eq!(
+        f.sync.owner_mode(&f.project()).unwrap(),
+        super::sync::OwnerMode::TakeOver
+    );
+    f.scan().await;
+    assert_eq!(
+        f.sync.owner_mode(&f.project()).unwrap(),
+        super::sync::OwnerMode::Settled
+    );
+}
+
 #[tokio::test]
 async fn without_git_a_checkout_replicates() {
     let Some((f, id)) = committed().await else {

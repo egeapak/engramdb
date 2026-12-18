@@ -48,7 +48,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::storage::{MemoryStore, SuccessorView};
-use crate::types::{Memory, MemoryType};
+use crate::types::{EngramConfig, Memory, MemoryType};
 
 /// Where a handoff stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +85,9 @@ pub fn status(m: &Memory, live: impl Fn(&str) -> bool) -> HandoffStatus {
 
 /// Whether gc may delete handoff `m` (plan D5): it is continued or closed,
 /// none of its live successors is open, and it was continued (its newest
-/// live successor's `created_at`) or closed before `cutoff`.
+/// live successor's `created_at`) or closed before `cutoff`; or it is an
+/// automatic draft (origin `auto`) still open, never loaded, and drafted
+/// before `cutoff`.
 ///
 /// `view` holds `m`'s successors and which ids are live, read under the
 /// write lock that deletes, so a successor saved or closed since planning
@@ -98,7 +100,15 @@ pub fn gc_due(m: &Memory, view: &SuccessorView, cutoff: DateTime<Utc>) -> bool {
     }
     let live = |id: &str| view.live.contains(id);
     if status(m, live) == HandoffStatus::Open {
-        return false;
+        // An automatic draft nobody continued, loaded or closed within
+        // `keep_closed_days` of being drafted: drafts of short sessions
+        // would otherwise stay open forever.
+        return m
+            .handoff
+            .as_ref()
+            .is_some_and(|h| h.origin == crate::types::HandoffMeta::ORIGIN_AUTO)
+            && m.loaded_by_sessions.is_empty()
+            && m.created_at < cutoff;
     }
     let mut since = m.closed_at;
     for s in m.successors.iter().filter(|s| live(s)) {
@@ -111,6 +121,26 @@ pub fn gc_due(m: &Memory, view: &SuccessorView, cutoff: DateTime<Utc>) -> bool {
         since = since.max(Some(succ.created_at));
     }
     since.is_some_and(|t| t < cutoff)
+}
+
+/// Whether `m` is an automatic draft (origin `auto`) still open and saved
+/// before `cutoff`: nobody loaded or continued it in that time.
+pub fn is_stale_draft(m: &Memory, cutoff: Option<DateTime<Utc>>) -> bool {
+    m.handoff
+        .as_ref()
+        .is_some_and(|h| h.origin == crate::types::HandoffMeta::ORIGIN_AUTO)
+        && m.closed_at.is_none()
+        && m.successors.is_empty()
+        && cutoff.is_some_and(|c| m.created_at < c)
+}
+
+/// The instant before which an open handoff is too old for the digest and
+/// for a load without a target: `[handoff] max_age_days` (0 = no limit).
+pub fn digest_cutoff(config: &EngramConfig, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let days = config.handoff.max_age_days;
+    (days > 0)
+        .then(|| crate::ops::parsing::days_before(now, u64::from(days)))
+        .flatten()
 }
 
 /// A [`SuccessorView`] over memories already loaded (gc's plan): every one
@@ -354,6 +384,16 @@ mod tests {
         assert!(gc_due(&c, &view_of([&c].into_iter()), cutoff));
         c.closed_at = Some(Utc::now());
         assert!(!gc_due(&c, &view_of([&c].into_iter()), cutoff));
+        // An automatic draft still open: due once drafted before the
+        // cutoff and never loaded.
+        let mut e = handoff("e", long_ago);
+        e.handoff.as_mut().unwrap().origin = crate::types::HandoffMeta::ORIGIN_AUTO.into();
+        assert!(gc_due(&e, &view_of([&e].into_iter()), cutoff));
+        e.loaded_by_sessions.push("s1".into());
+        assert!(!gc_due(&e, &view_of([&e].into_iter()), cutoff));
+        let mut f = handoff("f", Utc::now());
+        f.handoff.as_mut().unwrap().origin = crate::types::HandoffMeta::ORIGIN_AUTO.into();
+        assert!(!gc_due(&f, &view_of([&f].into_iter()), cutoff));
         // Not a handoff: never by this rule.
         let mut d = Memory::new(MemoryType::Context, "d", "x", Provenance::human());
         d.closed_at = Some(long_ago);

@@ -500,7 +500,24 @@ pub async fn maintain_store(
         &paths::project_dir(dir).join("config.toml"),
     )
     .await;
-    match crate::ops::task::promote_reconfirmed_memories(store, &full_config).await {
+    let on_server =
+        crate::storage::config::security_profile() == crate::types::SecurityProfile::Server;
+    // With sync on, the automatic lifecycle writes (promotion, consolidation)
+    // are the server's alone (server plan §2.3): every device deciding the
+    // same cluster on its own would replicate one new fact per device, and
+    // promotion would follow each device's partial usage. A device still
+    // reports the suggestions.
+    let lifecycle_writes = on_server || store.sync().is_none();
+    let promote_config;
+    let promote_config = if lifecycle_writes {
+        &full_config
+    } else {
+        let mut c = full_config.clone();
+        c.epistemic.auto_promote = false;
+        promote_config = c;
+        &promote_config
+    };
+    match crate::ops::task::promote_reconfirmed_memories(store, promote_config).await {
         Ok(promo) => {
             for (id, summary, sessions) in &promo.suggestions {
                 tracing::info!(
@@ -523,8 +540,6 @@ pub async fn maintain_store(
     // with an engine (a draft without vectors would be reported by doctor),
     // and never on the network server: it runs no hooks, and an `ended`
     // file on its host belongs to a device there.
-    let on_server =
-        crate::storage::config::security_profile() == crate::types::SecurityProfile::Server;
     if let (Some(engine), false) = (engine, on_server) {
         match crate::ops::handoff::build_drafts(
             store,
@@ -548,7 +563,7 @@ pub async fn maintain_store(
     }
 
     if let Some(engine) = engine {
-        let apply = full_config.epistemic.auto_consolidate;
+        let apply = full_config.epistemic.auto_consolidate && lifecycle_writes;
         match crate::ops::compress::consolidation_pass(store, engine, &full_config, apply).await {
             Ok(cons) => {
                 for cluster in &cons.clusters {
