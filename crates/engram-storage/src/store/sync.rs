@@ -835,9 +835,12 @@ const PENDING_FILE: &str = "materialize_pending.json";
 /// ([`StoreSync::stamp_owner`]; `1` from the binary before it named one).
 const PENDING_ERA_FILE: &str = "materialize_pending.since";
 
-/// What [`mark_owner_replaced_in`] appends to the stamp: no canonical
-/// checkout path ends with it, so the stamp names no checkout.
-const REPLACED_SUFFIX: &str = "\treplaced";
+/// What [`mark_owner_replaced_in`] appends to the stamp, followed by the
+/// time in nanoseconds: no canonical checkout path holds it, so the stamp
+/// names no checkout, and each mark is new text, so the take-over it starts
+/// forgets the previous working tree's state even when an earlier mark of
+/// the same checkout already did (`materialize_pending.forgot`).
+const REPLACED_MARK: &str = "\treplaced ";
 
 /// Make the next external-change scan of the op log in `log_dir` a
 /// take-over ([`OwnerMode::TakeOver`]) even in the checkout its stamp
@@ -848,18 +851,22 @@ const REPLACED_SUFFIX: &str = "\treplaced";
 /// replica; a take-over writes the first from the fold and keeps git-clean
 /// ones of the second as git baselines. Durable (the stamp file), so a
 /// scan cut short runs as a take-over again; the scan's own stamp ends it.
-/// Does nothing with no stamp or an upgrade stamp (`1`): that first scan is
-/// a new owner's already. Returns whether it changed the stamp.
+/// An upgrade stamp (`1`) is marked too. Does nothing with no stamp (that
+/// first scan is a new owner's already) or a stamp marked already. Returns
+/// whether it changed the stamp.
 pub fn mark_owner_replaced_in(log_dir: &Path) -> Result<bool> {
     let path = log_dir.join(PENDING_ERA_FILE);
     let Some(text) = state_file::read_state_file(&path)? else {
         return Ok(false);
     };
     let stamp = text.trim_end_matches('\n');
-    if stamp.is_empty() || stamp == "1" || stamp.ends_with(REPLACED_SUFFIX) {
+    if stamp.is_empty() || stamp.contains(REPLACED_MARK) {
         return Ok(false);
     }
-    state_file::write_state_file(&path, &format!("{stamp}{REPLACED_SUFFIX}\n"))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    state_file::write_state_file(&path, &format!("{stamp}{REPLACED_MARK}{nanos}\n"))?;
     Ok(true)
 }
 

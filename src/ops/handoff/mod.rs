@@ -123,14 +123,13 @@ pub fn gc_due(m: &Memory, view: &SuccessorView, cutoff: DateTime<Utc>) -> bool {
     since.is_some_and(|t| t < cutoff)
 }
 
-/// Whether `m` is an automatic draft (origin `auto`) still open and saved
-/// before `cutoff`: nobody loaded or continued it in that time.
+/// Whether `m` is an automatic draft (origin `auto`) nobody loaded, saved
+/// before `cutoff`. The caller judges openness from live ids.
 pub fn is_stale_draft(m: &Memory, cutoff: Option<DateTime<Utc>>) -> bool {
     m.handoff
         .as_ref()
         .is_some_and(|h| h.origin == crate::types::HandoffMeta::ORIGIN_AUTO)
-        && m.closed_at.is_none()
-        && m.successors.is_empty()
+        && m.loaded_by_sessions.is_empty()
         && cutoff.is_some_and(|c| m.created_at < c)
 }
 

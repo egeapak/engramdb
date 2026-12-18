@@ -107,6 +107,25 @@ fn position_of(bytes: &[u8]) -> String {
     format!("{}\t{}", bytes.len(), String::from_utf8_lossy(last))
 }
 
+/// Where the entries after `since`'s last line start in `bytes`, when that
+/// line is still a line of the reflog (older entries were expired).
+fn expired_position(bytes: &[u8], since: &str) -> Option<usize> {
+    let (_, line) = since.split_once('\t')?;
+    if line.is_empty() {
+        return None;
+    }
+    let mut start = 0;
+    let mut found = None;
+    for piece in bytes.split_inclusive(|b| *b == b'\n') {
+        let end = start + piece.len();
+        if piece.strip_suffix(b"\n").unwrap_or(piece) == line.as_bytes() {
+            found = Some(end);
+        }
+        start = end;
+    }
+    found
+}
+
 /// Read the HEAD reflog of `git_dir` past `since` (the position recorded at
 /// the last scan). When the reflog no longer ends at that position with
 /// that line (it was expired or rewritten), the new entries cannot be told
@@ -131,7 +150,12 @@ pub fn reflog_check(git_dir: &Path, since: Option<&str>) -> ReflogCheck {
     let at = since
         .split_once('\t')
         .and_then(|(len, _)| len.parse::<usize>().ok())
-        .filter(|len| *len <= bytes.len() && position_of(&bytes[..*len]) == since);
+        .filter(|len| *len <= bytes.len() && position_of(&bytes[..*len]) == since)
+        // `git reflog expire` (run by `git gc`) drops the oldest entries
+        // and keeps the recent tail: when the line the last scan ended at
+        // is still there, the reflog continues from it. Each line holds
+        // two object ids and a timestamp, so a match is that entry.
+        .or_else(|| expired_position(&bytes, since));
     let Some(at) = at else {
         return ReflogCheck {
             moved: None,
@@ -399,5 +423,18 @@ mod tests {
             reflog_check(&tmp.path().join("none"), Some("0\tx")).moved,
             None
         );
+        // Expired entries at the front, the last scan's line still there:
+        // the reflog continues from it.
+        let fourth = reflog_check(tmp.path(), Some(&position_of(rewritten.as_bytes())));
+        let expired = format!(
+            "{}{}{}",
+            line('c', "commit: z"),
+            line('d', "commit: w"),
+            line('e', "checkout: moving from d to e")
+        );
+        std::fs::write(logs.join("HEAD"), &expired).unwrap();
+        let after = reflog_check(tmp.path(), fourth.position.as_deref());
+        assert_eq!(after.moved, Some(true));
+        assert_eq!(after.prev_head.as_deref(), Some("e".repeat(40).as_str()));
     }
 }

@@ -506,8 +506,17 @@ pub async fn maintain_store(
     // are the server's alone (server plan §2.3): every device deciding the
     // same cluster on its own would replicate one new fact per device, and
     // promotion would follow each device's partial usage. A device still
-    // reports the suggestions.
-    let lifecycle_writes = on_server || store.sync().is_none();
+    // reports the suggestions. With no `[remote] url` there is no server,
+    // so the device applies them. Declared: the server reads these switches
+    // from its hosted copy's own `.engramdb/config.toml`, which a device's
+    // project config does not reach.
+    let lifecycle_writes = on_server
+        || store.sync().is_none()
+        || crate::storage::config::load_global_config_or_default()
+            .await
+            .remote
+            .url
+            .is_none();
     let promote_config;
     let promote_config = if lifecycle_writes {
         &full_config
