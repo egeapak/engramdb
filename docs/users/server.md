@@ -86,7 +86,10 @@ docker run -d --name engramdb --restart unless-stopped \
 
 Or with Compose: [`packaging/docker/compose.yaml`](../../packaging/docker/compose.yaml).
 
-- The image runs as uid 10001, not root.
+- The image runs as uid 10001, not root. It is distroless
+  (`gcr.io/distroless/cc-debian13`): it holds the `engramdb` binary, glibc
+  and CA certificates, and no shell or package manager. Run any command
+  without a shell: `docker exec engramdb engramdb doctor`.
 - Three volumes: `/data` (every store, op log and transcript copy), `/config`
   (the registry `registry.json`, which the server writes, and the optional
   global `config.toml`) and `/models` (the model cache, so a new container
@@ -96,8 +99,9 @@ Or with Compose: [`packaging/docker/compose.yaml`](../../packaging/docker/compos
 - Inside the container the server listens on `0.0.0.0:7443`
   (`ENGRAMDB_SERVER_LISTEN`). Publish the port on loopback only, as above,
   unless a proxy container on the same Docker network reaches it.
-- The health check asks `/readyz`. When you move the listen port with
-  `ENGRAMDB_SERVER_LISTEN`, set `ENGRAMDB_HEALTH_PORT` to the same port.
+- The health check runs `engramdb health`, which asks `/readyz`. When you
+  move the listen port with `ENGRAMDB_SERVER_LISTEN`, set
+  `ENGRAMDB_HEALTH_PORT` to the same port.
 - Every setting comes from an `ENGRAMDB_*` variable or from `/config/config.toml`.
   Flags go after the command: `docker run … ghcr.io/egeapak/engramdb serve --listen --fan-in-max-stores 200`.
 

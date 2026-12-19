@@ -2366,6 +2366,29 @@ plain\:"Plain text output without colors"))' \
 '--help[Print help (see more with '\''--help'\'')]' \
 && ret=0
 ;;
+(health)
+_arguments "${_arguments_options[@]}" : \
+'--host=[Host or IP address of the server]:HOST:_default' \
+'--port=[Port of the server \[default\: \`ENGRAMDB_HEALTH_PORT\`, else 7443\]]:PORT:_default' \
+'--timeout-secs=[Seconds to wait for the answer]:TIMEOUT_SECS:_default' \
+'(--json)--format=[Output format]:FORMAT:((pretty\:"Human-friendly colored output with formatting"
+json\:"JSON output for programmatic parsing"
+plain\:"Plain text output without colors"))' \
+'--dir=[Working directory (default\: current directory)]:DIR:_files' \
+'--embedding-backend=[Embedding backend\: auto, burn, or ollama ("onnx" is an alias of burn)]:EMBEDDING_BACKEND:_default' \
+'--json[Output as JSON]' \
+'-q[Suppress non-essential output]' \
+'--quiet[Suppress non-essential output]' \
+'-v[Verbose output]' \
+'--verbose[Verbose output]' \
+'--no-color[No colored output]' \
+'--in-process[Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1]' \
+'--spawn-daemon[Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)]' \
+'--no-maintenance[Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
 (dashboard)
 _arguments "${_arguments_options[@]}" : \
 '--port=[Port to listen on \[config\: dashboard.port; env\: ENGRAMDB_DASHBOARD_PORT; default\: 7341, or a free port when taken; 0\: any free port\]]:PORT:_default' \
@@ -3349,6 +3372,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(health)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (dashboard)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -3498,6 +3525,7 @@ _engramdb_commands() {
 'gc:Run garbage collection on low-relevance memories' \
 'compress:List compression candidates (actual compression requires MCP mode)' \
 'serve:Start the MCP server (stdio, or a network server with --listen)' \
+'health:Check that a network server (\`serve --listen\`) is ready' \
 'dashboard:Open a local, read-only web dashboard of every store on this machine' \
 'daemon:Run the shared embedding daemon (normally auto-spawned by MCP)' \
 'completions:Generate shell completions' \
@@ -4069,6 +4097,11 @@ _engramdb__subcmd__harvest__subcmd__summary_commands() {
     local commands; commands=()
     _describe -t commands 'engramdb harvest summary commands' commands "$@"
 }
+(( $+functions[_engramdb__subcmd__health_commands] )) ||
+_engramdb__subcmd__health_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb health commands' commands "$@"
+}
 (( $+functions[_engramdb__subcmd__help_commands] )) ||
 _engramdb__subcmd__help_commands() {
     local commands; commands=(
@@ -4097,6 +4130,7 @@ _engramdb__subcmd__help_commands() {
 'gc:Run garbage collection on low-relevance memories' \
 'compress:List compression candidates (actual compression requires MCP mode)' \
 'serve:Start the MCP server (stdio, or a network server with --listen)' \
+'health:Check that a network server (\`serve --listen\`) is ready' \
 'dashboard:Open a local, read-only web dashboard of every store on this machine' \
 'daemon:Run the shared embedding daemon (normally auto-spawned by MCP)' \
 'completions:Generate shell completions' \
@@ -4372,6 +4406,11 @@ _engramdb__subcmd__help__subcmd__harvest__subcmd__show_commands() {
 _engramdb__subcmd__help__subcmd__harvest__subcmd__summary_commands() {
     local commands; commands=()
     _describe -t commands 'engramdb help harvest summary commands' commands "$@"
+}
+(( $+functions[_engramdb__subcmd__help__subcmd__health_commands] )) ||
+_engramdb__subcmd__help__subcmd__health_commands() {
+    local commands; commands=()
+    _describe -t commands 'engramdb help health commands' commands "$@"
 }
 (( $+functions[_engramdb__subcmd__help__subcmd__help_commands] )) ||
 _engramdb__subcmd__help__subcmd__help_commands() {
