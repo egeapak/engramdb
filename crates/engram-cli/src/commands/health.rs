@@ -28,11 +28,13 @@ pub fn run_health(args: &HealthArgs, formatter: &OutputFormatter) -> Result<()> 
         None => port_from_env(std::env::var("ENGRAMDB_HEALTH_PORT").ok().as_deref())?,
     };
     let timeout = Duration::from_secs(args.timeout_secs.max(1));
-    let status = readyz_status(&args.host, port, timeout)?;
+    // `[::1]` and `::1` both name the IPv6 loopback.
+    let host = args.host.trim_start_matches('[').trim_end_matches(']');
+    let status = readyz_status(host, port, timeout)?;
     if status != 200 {
         bail!(
-            "not ready: {}:{port} answered {status} on /readyz",
-            args.host
+            "not ready: {} answered {status} on /readyz",
+            display_addr(host, port)
         );
     }
     outln!(formatter, "ready");
@@ -51,8 +53,18 @@ fn port_from_env(value: Option<&str>) -> Result<u16> {
     }
 }
 
+/// `host:port`, with an IPv6 address in brackets (`[::1]:7443`).
+fn display_addr(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 /// Send `GET /readyz` to `host:port` and return the answer's status code.
 fn readyz_status(host: &str, port: u16, timeout: Duration) -> Result<u16> {
+    let addr_text = display_addr(host, port);
     let addrs: Vec<_> = (host, port)
         .to_socket_addrs()
         .with_context(|| format!("cannot resolve {host}"))?
@@ -70,7 +82,7 @@ fn readyz_status(host: &str, port: u16, timeout: Duration) -> Result<u16> {
     }
     let Some(mut stream) = stream else {
         return Err(match last_err {
-            Some(e) => anyhow::Error::new(e).context(format!("cannot connect to {host}:{port}")),
+            Some(e) => anyhow::Error::new(e).context(format!("cannot connect to {addr_text}")),
             None => anyhow::anyhow!("{host} resolves to no address"),
         });
     };
@@ -80,21 +92,21 @@ fn readyz_status(host: &str, port: u16, timeout: Duration) -> Result<u16> {
     // always accepted.
     stream
         .write_all(b"GET /readyz HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .with_context(|| format!("cannot send the request to {host}:{port}"))?;
+        .with_context(|| format!("cannot send the request to {addr_text}"))?;
 
     let mut answer = Vec::with_capacity(256);
     let mut buf = [0u8; 256];
     while answer.len() < MAX_ANSWER_BYTES && !answer.contains(&b'\n') {
         let n = stream
             .read(&mut buf)
-            .with_context(|| format!("no answer from {host}:{port}"))?;
+            .with_context(|| format!("no answer from {addr_text}"))?;
         if n == 0 {
             break;
         }
         answer.extend_from_slice(&buf[..n]);
     }
     parse_status(&answer)
-        .with_context(|| format!("{host}:{port} did not answer with an HTTP status line"))
+        .with_context(|| format!("{addr_text} did not answer with an HTTP status line"))
 }
 
 /// The status code of an HTTP/1.x status line (`HTTP/1.1 200 OK`).
@@ -184,6 +196,13 @@ mod tests {
         assert_eq!(port_from_env(Some(" 8443 ")).unwrap(), 8443);
         assert!(port_from_env(Some("http")).is_err());
         assert!(port_from_env(Some("70000")).is_err());
+    }
+
+    #[test]
+    fn health_brackets_ipv6_addresses_in_messages() {
+        assert_eq!(display_addr("127.0.0.1", 7443), "127.0.0.1:7443");
+        assert_eq!(display_addr("localhost", 7443), "localhost:7443");
+        assert_eq!(display_addr("::1", 7443), "[::1]:7443");
     }
 
     #[test]

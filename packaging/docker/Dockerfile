@@ -47,7 +47,9 @@ FROM bin-${BINARY_SOURCE} AS bin
 
 # ---- the directories the runtime image needs ---------------------------
 # The runtime image has no shell, so they are made here and copied in.
-FROM debian:trixie-slim AS dirs
+# Directories have no architecture: build the stage on the build machine,
+# so an arm64 image needs no emulation for it.
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS dirs
 RUN mkdir -p /out/data /out/config /out/models /out/home/engramdb \
  && chown 10001:10001 /out/data /out/config /out/models /out/home/engramdb \
  && chmod 0700 /out/data /out/config /out/models /out/home/engramdb \

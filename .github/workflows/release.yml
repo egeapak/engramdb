@@ -532,7 +532,7 @@ jobs:
           user=$(docker top engramdb-server -eo pid,uid,comm | awk '$3 == "engramdb" { print $2; exit }')
           [ "$user" = 10001 ] || { echo "::error::the server runs as uid '$user', expected 10001"; exit 1; }
           modes=$(docker run --rm -v engramdb-data:/data -v engramdb-config:/config -v engramdb-models:/models \
-            busybox:1.37 stat -c '%n %a %u' /data /config /models)
+            busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028 stat -c '%n %a %u' /data /config /models)
           echo "$modes"
           if printf '%s\n' "$modes" | grep -vq ' 700 10001$'; then
             echo "::error::a volume directory is not 0700 and owned by uid 10001"
