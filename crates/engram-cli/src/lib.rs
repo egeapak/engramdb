@@ -359,6 +359,7 @@ fn is_exempt_command(command: &Command) -> bool {
             | Command::Setup(app::SetupArgs { .. })
             | Command::Daemon { .. }
             | Command::Dashboard(app::DashboardArgs { .. })
+            | Command::Health(app::HealthArgs { .. })
             | Command::Train(app::TrainArgs { .. })
             | Command::Remote { .. }
             | Command::Sync { .. }
@@ -449,6 +450,12 @@ async fn run_auto_maintenance(
 pub async fn run(cli: Cli) -> Result<()> {
     // Start of the hook-latency clock (see `commands::hook::record_hook_stats`).
     let started = std::time::Instant::now();
+    // A container health check runs every few seconds: it reads no config,
+    // registry or store, and starts no maintenance pass.
+    if let Command::Health(args) = &cli.command {
+        let formatter = OutputFormatter::new(cli.format, cli.json, cli.no_color);
+        return commands::run_health(args, &formatter);
+    }
     init_tracing();
 
     // The `[remote]`/`[sync]` flags apply to every config read of this
@@ -1050,6 +1057,8 @@ pub async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
+        // Handled before any project work, at the top of `run`.
+        Command::Health(args) => commands::run_health(&args, &formatter),
         Command::Completions { shell } => {
             commands::run_completions(shell);
             Ok(())

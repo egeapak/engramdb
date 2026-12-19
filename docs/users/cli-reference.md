@@ -24,6 +24,7 @@ These apply to every subcommand. They may appear before or after it (`engramdb -
 All commands exit `0` on success and non-zero on error, so they can gate scripts and CI:
 
 - `doctor` (and `doctor store` / `doctor validate`) exits non-zero when any check fails — advisory findings render as warnings and don't affect the exit code.
+- `health` exits non-zero when the server is not ready or does not answer.
 - `migrate` and `rollback` exit non-zero when the store is missing or when any per-file migration error occurred.
 
 ## `init` — initialize a store
@@ -551,6 +552,25 @@ The server refuses two kinds of request with `403`:
 | `--allow-custom-model-repos[=BOOL]` | `security.allow_custom_model_repos` (default `false`). |
 
 A bare boolean flag means `true`; `=false` (or `0`, `no`, `off`) turns it off.
+
+## `health` — is a network server ready
+
+```bash
+engramdb health                         # asks 127.0.0.1:7443
+engramdb health --host 10.0.0.5 --port 8443
+```
+
+Sends `GET /readyz` to a server started with `serve --listen` and exits `0`
+when it answers `200` (it prints `ready`), `1` otherwise: no connection, a
+`503` while the server is still opening its stores, or an answer that is not
+HTTP. It reads no config file, registry or store. The Docker image's
+`HEALTHCHECK` runs it, so the image needs no shell or HTTP client.
+
+| Flag | Meaning |
+|------|---------|
+| `--host <HOST>` | Host name or IP address of the server (default `127.0.0.1`). |
+| `--port <PORT>` | Port of the server. Default: `ENGRAMDB_HEALTH_PORT`, else `7443`. |
+| `--timeout-secs <SECS>` | Seconds to wait for the connection and for the answer (default `5`). |
 
 ## `dashboard` — local web dashboard
 

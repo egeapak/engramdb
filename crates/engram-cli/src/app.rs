@@ -1075,6 +1075,13 @@ pub enum Command {
         server: crate::server_args::ServeServerArgs,
     },
 
+    /// Check that a network server (`serve --listen`) is ready
+    ///
+    /// Asks `GET /readyz` on the server and exits 0 when it answers 200,
+    /// 1 otherwise. Made for container health checks: it reads no config,
+    /// store or registry, and needs no shell or HTTP client in the image.
+    Health(HealthArgs),
+
     /// Open a local, read-only web dashboard of every store on this machine
     ///
     /// Serves on 127.0.0.1, opens your browser signed in, and prints the
@@ -1793,6 +1800,23 @@ pub struct CompressArgs {
     /// Operate on the global (cross-project) memory store instead of the current project
     #[arg(long)]
     pub global: bool,
+}
+
+// Arguments of `engramdb health`. A plain comment, not a doc comment: the
+// `Command::Health` variant's doc is the help text.
+#[derive(Args)]
+pub struct HealthArgs {
+    /// Host or IP address of the server
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+
+    /// Port of the server [default: `ENGRAMDB_HEALTH_PORT`, else 7443]
+    #[arg(long)]
+    pub port: Option<u16>,
+
+    /// Seconds to wait for the answer
+    #[arg(long, default_value_t = 5)]
+    pub timeout_secs: u64,
 }
 
 // Arguments of `engramdb dashboard`. A plain comment, not a doc

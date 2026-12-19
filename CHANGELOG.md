@@ -4,6 +4,19 @@ This file lists the notable changes of each release. Each release also has a
 page with the upgrade steps and the full detail. Numbers in parentheses are
 pull requests.
 
+## [Unreleased]
+
+### Added
+
+- `engramdb health` asks a network server's `/readyz` and exits 0 when it is
+  ready. The Docker image's health check runs it.
+
+### Changed
+
+- The Docker image is distroless (`gcr.io/distroless/cc-debian13`): no shell
+  or package manager, about 60 MB compressed instead of 80 MB. It still runs
+  as uid 10001 with the same volumes, so existing volumes keep working.
+
 ## [0.10.0] - 2026-12-18
 
 Upgrade steps, breaking changes and the full detail:
@@ -146,4 +159,5 @@ See the GitHub releases:
 [0.7.0](https://github.com/egeapak/engramdb/releases/tag/v0.7.0), and
 [all releases](https://github.com/egeapak/engramdb/releases).
 
+[Unreleased]: https://github.com/egeapak/engramdb/compare/v0.10.0...HEAD
 [0.10.0]: https://github.com/egeapak/engramdb/compare/v0.9.0...v0.10.0

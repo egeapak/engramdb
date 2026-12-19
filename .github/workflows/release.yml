@@ -526,9 +526,13 @@ jobs:
             exit 1
           fi
           echo "HEALTHCHECK: healthy"
-          user=$(docker exec engramdb-server id -u)
-          [ "$user" = 10001 ] || { echo "::error::the server runs as uid $user, expected 10001"; exit 1; }
-          modes=$(docker exec engramdb-server stat -c '%n %a %u' /data /config /models)
+          # The image has no shell or coreutils: read the server's uid from
+          # the host's process table, and the volume modes from a helper
+          # container that mounts the same volumes.
+          user=$(docker top engramdb-server -eo pid,uid,comm | awk '$3 == "engramdb" { print $2; exit }')
+          [ "$user" = 10001 ] || { echo "::error::the server runs as uid '$user', expected 10001"; exit 1; }
+          modes=$(docker run --rm -v engramdb-data:/data -v engramdb-config:/config -v engramdb-models:/models \
+            busybox:1.37 stat -c '%n %a %u' /data /config /models)
           echo "$modes"
           if printf '%s\n' "$modes" | grep -vq ' 700 10001$'; then
             echo "::error::a volume directory is not 0700 and owned by uid 10001"
