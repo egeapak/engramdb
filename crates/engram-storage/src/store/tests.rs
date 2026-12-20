@@ -1,3 +1,6 @@
+// The LanceDB fixtures below are unused when LMDB is the active backend.
+#![cfg_attr(feature = "store-lmdb", allow(dead_code))]
+
 use super::*;
 use crate::registry::InMemoryRegistry;
 use engram_types::{Memory, MemoryType, Provenance, Visibility};
@@ -105,6 +108,8 @@ async fn manifest_stats(dir: &Path) -> (usize, Vec<String>) {
     (m.stats.memory_count, m.stats.logical_scopes)
 }
 
+// Counts LanceDB queries and table versions; LMDB reads are key lookups.
+#[cfg(not(feature = "store-lmdb"))]
 /// A single create used to cost a prefix `LIKE` probe, a chunk probe and
 /// a full `logical` column scan for the manifest: three O(N) reads for an
 /// id that cannot have a row, chunks or anything else yet.
@@ -136,6 +141,8 @@ async fn create_of_a_fresh_id_makes_one_probe() {
     );
 }
 
+// Counts LanceDB queries and table versions; LMDB reads are key lookups.
+#[cfg(not(feature = "store-lmdb"))]
 /// Recorded stats can drift from the index (an older binary sharing the
 /// data dir, a crash between the two writes). The shortcut must notice and
 /// fall back to the scan.
@@ -168,6 +175,8 @@ async fn manifest_stats_fall_back_to_a_scan_when_the_count_disagrees() {
     );
 }
 
+// Counts LanceDB queries and table versions; LMDB reads are key lookups.
+#[cfg(not(feature = "store-lmdb"))]
 /// `create` then a chunk upsert commits the memories table twice (the
 /// row, then its `has_embedding` flag).
 #[tokio::test]
@@ -180,7 +189,7 @@ async fn create_with_chunks_commits_the_row_once() {
         .await
         .unwrap();
 
-    let v0 = store.lance_index.memories_version().await.unwrap();
+    let v0 = store.index.memories_version().await.unwrap();
     let m = create_test_memory("cwc-1", Visibility::Shared);
     store
         .create_with_chunks(
@@ -190,7 +199,7 @@ async fn create_with_chunks_commits_the_row_once() {
         )
         .await
         .unwrap();
-    let v1 = store.lance_index.memories_version().await.unwrap();
+    let v1 = store.index.memories_version().await.unwrap();
     assert_eq!(v1 - v0, 1, "one memories-table commit");
 
     assert!(has_embedding_flag(&store, "cwc-1").await);
@@ -206,7 +215,7 @@ async fn create_with_chunks_commits_the_row_once() {
         .upsert_chunks("cwc-2", vec![vec![0.5; 384]])
         .await
         .unwrap();
-    let v2 = store.lance_index.memories_version().await.unwrap();
+    let v2 = store.index.memories_version().await.unwrap();
     assert_eq!(v2 - v1, 2);
 
     // No chunks: plain create.
@@ -215,6 +224,8 @@ async fn create_with_chunks_commits_the_row_once() {
     assert!(!has_embedding_flag(&store, "cwc-3").await);
 }
 
+// Counts LanceDB queries and table versions; LMDB reads are key lookups.
+#[cfg(not(feature = "store-lmdb"))]
 /// Existing behavior the probe change must keep: re-creating an id under
 /// the other visibility removes the old file and keeps its vectors' flag.
 #[tokio::test]
@@ -456,7 +467,7 @@ async fn export_chunks_batch_matches_per_memory_reads() {
 
 async fn has_embedding_flag(store: &MemoryStore, id: &str) -> bool {
     store
-        .lance_index
+        .index
         .list_for_filtering()
         .await
         .unwrap()
@@ -487,7 +498,7 @@ async fn nonfinite_decay_floor_degrades_instead_of_failing_the_batch() {
     healthy.decay = Some(engram_types::Decay::linear(chrono::Duration::days(30)));
     store.create(&healthy).await.unwrap();
 
-    let entries = store.lance_index.list_for_filtering().await.unwrap();
+    let entries = store.index.list_for_filtering().await.unwrap();
     assert_eq!(entries.len(), 2, "both rows must survive");
     let get = |id: &str| entries.iter().find(|e| e.id == id).unwrap();
     assert!(
@@ -563,7 +574,7 @@ async fn schema_migration_on_open_backfills_decay_and_has_embedding() {
         "migration must stamp the current schema version"
     );
 
-    let entries = store2.lance_index.list_for_filtering().await.unwrap();
+    let entries = store2.index.list_for_filtering().await.unwrap();
     let decayed = entries.iter().find(|e| e.id == "mig-decayed").unwrap();
     assert!(
         matches!(decayed.decay, engram_types::CompactDecay::Linear { .. }),
@@ -634,7 +645,7 @@ async fn schema_migration_to_0_3_0_backfills_epistemic_columns() {
         manifest::CURRENT_SCHEMA_VERSION,
     );
 
-    let entries = store2.lance_index.list_for_filtering().await.unwrap();
+    let entries = store2.index.list_for_filtering().await.unwrap();
     let debug_row = entries.iter().find(|e| e.id == "mig3-debug").unwrap();
     assert_eq!(
         debug_row.epistemic,
@@ -680,7 +691,7 @@ async fn epistemic_columns_roundtrip_through_index() {
     });
     store.create(&memory).await.unwrap();
 
-    let entries = store.lance_index.list_for_filtering().await.unwrap();
+    let entries = store.index.list_for_filtering().await.unwrap();
     let row = entries.iter().find(|e| e.id == "epi-idx").unwrap();
     assert_eq!(row.epistemic, Epistemic::Observation);
     assert_eq!(row.verified_at, memory.verified_at);
@@ -696,7 +707,7 @@ async fn epistemic_columns_roundtrip_through_index() {
     );
 
     // The displayable projection carries valid_from.
-    let filterable = store.lance_index.list_filterable().await.unwrap();
+    let filterable = store.index.list_filterable().await.unwrap();
     let frow = filterable.iter().find(|e| e.id == "epi-idx").unwrap();
     assert_eq!(frow.valid_from, memory.valid_from);
 }
@@ -726,7 +737,7 @@ async fn invalidate_with_closes_and_reopens_window() {
     let reread = store.get("inv-1").await.unwrap();
     assert_eq!(reread.invalidated_at, Some(now));
     let row = store
-        .lance_index
+        .index
         .list_for_filtering()
         .await
         .unwrap()
@@ -814,7 +825,7 @@ async fn delete_chunks_batch_clears_has_embedding_flag() {
     }
 
     store
-        .lance_index
+        .index
         .delete_chunks_batch(&["hb-1".to_string(), "hb-2".to_string()])
         .await
         .unwrap();
@@ -895,7 +906,7 @@ async fn schema_migration_to_0_5_0_backfills_keyword_stems() {
         "the normalizer stamp is recorded alongside the schema version"
     );
 
-    let entries = store2.lance_index.list_for_filtering().await.unwrap();
+    let entries = store2.index.list_for_filtering().await.unwrap();
     let row = entries.iter().find(|e| e.id == "mig5-stems").unwrap();
     let stored = row
         .keyword_stems
@@ -940,7 +951,7 @@ async fn stale_normalizer_stamp_triggers_reindex() {
         Some(engram_types::NORMALIZER_STAMP),
         "a foreign normalizer stamp must be regenerated, not left in place"
     );
-    let entries = store2.lance_index.list_for_filtering().await.unwrap();
+    let entries = store2.index.list_for_filtering().await.unwrap();
     assert!(
         entries
             .iter()
@@ -958,7 +969,7 @@ async fn stale_normalizer_stamp_triggers_reindex() {
 
 /// The row's recorded digest for `id`, or `None` when unknown.
 async fn row_digest(store: &MemoryStore, id: &str) -> Option<crate::digest::FileDigest> {
-    let digests = store.lance_index.list_digests().await.unwrap();
+    let digests = store.index.list_digests().await.unwrap();
     let row = digests.into_iter().find(|d| d.memory_id == id)?;
     Some(crate::digest::FileDigest {
         sha256: row.content_sha256?,
@@ -1103,7 +1114,7 @@ async fn reindex_backfills_content_digest_from_disk() {
     // Simulate a row that predates the column by clearing it in place.
     let mut entry = IndexEntry::without_digest(&store.get("cd-rx").await.unwrap());
     entry.has_embedding = false;
-    store.lance_index.upsert(&entry).await.unwrap();
+    store.index.upsert(&entry).await.unwrap();
     assert_eq!(row_digest(&store, "cd-rx").await, None, "cleared");
 
     store.reindex().await.unwrap();
@@ -1148,6 +1159,8 @@ async fn content_digest_follows_winner_of_duplicate_id_resolution() {
     );
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// The 0.8.0 migration against a store whose Arrow schema genuinely lacks
 /// the columns: they appear, are populated from the `.md` files, vectors
 /// survive, and the stamp advances.
@@ -1315,6 +1328,8 @@ async fn deleting_chunks_removes_the_digest_too() {
     );
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// A chunks table written before 0.8.0 has no `embed_sha256` column at all.
 /// The migration must add it in place — the vectors cannot be rebuilt from
 /// anything, so recreating the table would destroy exactly what the
@@ -1442,6 +1457,8 @@ async fn downgrade_to_0_8_0(dir: &Path) {
     crate::index_state::save(&state_path, &m).await.unwrap();
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// The 0.9.0 migration (edges), against a real 0.8.0 store whose files
 /// already carry `supersedes` / `superseded_by`: a plain open creates the
 /// table AND mirrors those fields into it, so inbound queries work at
@@ -1544,6 +1561,8 @@ const EPISTEMIC_COLUMNS: [&str; 7] = [
     "watch_paths",
 ];
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// The 0.3.0 migration against a table that really lacks the seven
 /// epistemic columns (the stamp-only twin above keeps every column, so it
 /// never exercises the case that breaks). The columns come back with the
@@ -1598,7 +1617,7 @@ async fn migration_from_0_2_0_backfills_the_seven_epistemic_columns() {
         assert!(after.iter().any(|c| c == col), "{col} not backfilled");
     }
 
-    let entries = store.lance_index.list_for_filtering().await.unwrap();
+    let entries = store.index.list_for_filtering().await.unwrap();
     let debug_row = entries.iter().find(|e| e.id == "mig2r-debug").unwrap();
     assert_eq!(debug_row.epistemic, Epistemic::Observation);
     assert_eq!(debug_row.generality, Generality::Project);
@@ -1614,7 +1633,7 @@ async fn migration_from_0_2_0_backfills_the_seven_epistemic_columns() {
         Some("2026-03-01T00:00:00Z".parse().unwrap())
     );
     assert_eq!(watched_row.invalidated_at, None);
-    let filterable = store.lance_index.list_filterable().await.unwrap();
+    let filterable = store.index.list_filterable().await.unwrap();
     assert_eq!(
         filterable
             .iter()
@@ -1625,6 +1644,8 @@ async fn migration_from_0_2_0_backfills_the_seven_epistemic_columns() {
     );
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// The 0.5.0 migration against a table that really lacks `keyword_stems`.
 /// Only the schema axis is stale here (`downgrade_dropping` stamps the
 /// current normalizer), so the version gate alone has to trigger it.
@@ -1656,7 +1677,7 @@ async fn migration_from_0_4_0_backfills_keyword_stems() {
         .await
         .iter()
         .any(|c| c == "keyword_stems"));
-    let entries = store.lance_index.list_for_filtering().await.unwrap();
+    let entries = store.index.list_for_filtering().await.unwrap();
     let row = entries.iter().find(|e| e.id == "mig4r-stems").unwrap();
     assert_eq!(
         row.keyword_stems.as_deref().expect("stems backfilled"),
@@ -1703,6 +1724,8 @@ async fn migration_from_0_5_0_leaves_the_conversations_table_to_harvest() {
     );
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// A store a newer binary wrote (a later stamp, a column this binary does
 /// not know) is opened as it is: no rebuild, no restamp, no new table
 /// version — a rebuild here would drop the newer binary's column.
@@ -1792,6 +1815,8 @@ async fn a_store_from_a_newer_binary_is_opened_without_reindex_or_restamp() {
     );
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// Two opens racing on a store that really lacks a column (not just a
 /// stale stamp): both succeed, and the rows and vectors are what they were.
 /// `concurrent_opens_migrate_once` covers the rebuild count.
@@ -1840,6 +1865,8 @@ async fn two_concurrent_opens_of_a_stale_store_both_succeed_and_agree() {
         .any(|c| c == "source_sessions"));
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// The global store migrates on `open_global` like a project store: a
 /// table that really lacks a column is rebuilt and stamped, vectors kept.
 #[tokio::test]
@@ -1876,6 +1903,8 @@ async fn a_stale_global_store_migrates_on_open() {
     assert!(has_embedding_flag(&store, "global-stale").await);
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// The same for a group store, through `open_group`.
 #[tokio::test]
 async fn a_stale_group_store_migrates_on_open() {
@@ -1913,6 +1942,8 @@ async fn a_stale_group_store_migrates_on_open() {
     assert!(has_embedding_flag(&store, "group-stale").await);
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// A real merge conflict in a hidden block must not cost the memory its
 /// row, its vectors or its edges on ANY reindex — full, incremental, or the
 /// schema migration's forced rebuild — and every one must report it.
@@ -1993,6 +2024,8 @@ async fn reindex_keeps_row_vectors_and_edges_of_a_conflicted_file() {
     assert_eq!(async_fs::read_to_string(&path).await.unwrap(), conflicted);
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// When the edges of an unparseable file cannot be read, a full reindex
 /// refuses before clearing anything: its whole-table edge rebuild would
 /// otherwise delete the rows that file owns.
@@ -2157,6 +2190,8 @@ fn md_files(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// The `.md` is on disk before the edges are synced, so a failed edge
 /// write must not fail the create: failing it made a retried create write
 /// the memory twice.
@@ -2178,6 +2213,8 @@ async fn create_succeeds_once_when_the_edges_table_cannot_be_written() {
     assert!(store.list_ids().await.unwrap().contains(&"w-c".to_string()));
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 #[tokio::test]
 async fn update_succeeds_when_the_edges_table_cannot_be_written() {
     use engram_types::{Link, LinkKind, LinkOrigin};
@@ -2196,6 +2233,8 @@ async fn update_succeeds_when_the_edges_table_cannot_be_written() {
     assert_eq!(got.links.len(), 1, "the link is in the file");
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// `reindex` is the documented repair for edge-table drift, so it must
 /// rebuild a table that will not open (it used to fail with "Table
 /// 'edges' exists but could not be loaded").
@@ -2207,6 +2246,8 @@ async fn reindex_rebuilds_an_edges_table_that_will_not_open() {
     assert_eq!(store.list_edges().await.unwrap().len(), 1);
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 #[tokio::test]
 async fn delete_succeeds_when_edge_rows_cannot_be_removed() {
     let tmp = TempDir::new().unwrap();
@@ -2223,6 +2264,8 @@ async fn delete_succeeds_when_edge_rows_cannot_be_removed() {
     );
 }
 
+// Builds a LanceDB fixture of an older schema.
+#[cfg(not(feature = "store-lmdb"))]
 /// The 0.7.0 schema migration (harvest provenance), against a store whose
 /// table really was written by the previous version: the memories survive
 /// intact, the `source_sessions` column appears, vectors are preserved, and
@@ -2252,7 +2295,7 @@ async fn schema_migration_to_0_7_0_upgrades_a_real_0_6_0_store() {
     // against it fails, which is exactly what would happen to every pin
     // scan if the migration did not run.
     {
-        let old = LanceIndex::new(
+        let old = crate::backend::lance::memories::LanceIndex::new(
             &paths::lancedb_dir(&project_id::compute_project_id(tmp.path())).unwrap(),
             384,
         )
@@ -2571,7 +2614,7 @@ async fn test_init_creates_structure() {
     assert!(!project_dir.join(".engramdb/lancedb").exists());
 
     // LanceDB should be in the global data directory
-    assert!(paths::lancedb_dir(&store.project_id).unwrap().exists());
+    assert!(crate::backend::index_dir(&paths::lancedb_dir(&store.project_id).unwrap()).exists());
 
     // Check files
     assert!(project_dir.join(".engramdb/manifest.toml").exists());
@@ -3468,7 +3511,7 @@ async fn test_reindex_rebuilds_from_files() {
     assert_eq!(store.count().await.unwrap(), 2);
 
     // Clear LanceDB to simulate corruption
-    store.lance_index.clear().await.unwrap();
+    store.index.clear().await.unwrap();
     assert_eq!(store.count().await.unwrap(), 0);
 
     // Reindex
@@ -3685,7 +3728,7 @@ async fn test_check_staleness_detects_mismatch() {
     store.create(&memory).await.unwrap();
 
     // Delete LanceDB entry but leave the .md file
-    store.lance_index.clear().await.unwrap();
+    store.index.clear().await.unwrap();
 
     let result = store
         .check_staleness(&IndexConfig::default())
@@ -4029,7 +4072,7 @@ async fn test_global_init_creates_structure() {
     assert!(global_dir.join(".engramdb/memories").exists());
     assert!(global_dir.join(".engramdb/manifest.toml").exists());
     assert!(global_dir.join(".engramdb/config.toml").exists());
-    assert!(paths::global_lancedb_dir().unwrap().exists());
+    assert!(crate::backend::index_dir(&paths::global_lancedb_dir().unwrap()).exists());
 }
 
 #[tokio::test]
@@ -4149,7 +4192,7 @@ async fn test_group_init_open_roundtrip() {
     assert!(group_dir.join(".engramdb").exists());
     assert!(group_dir.join(".engramdb/memories").exists());
     assert!(group_dir.join(".engramdb/manifest.toml").exists());
-    assert!(paths::group_lancedb_dir(&group_id).unwrap().exists());
+    assert!(crate::backend::index_dir(&paths::group_lancedb_dir(&group_id).unwrap()).exists());
 
     let memory = create_test_memory("group-mem-001", Visibility::Shared);
     store.create(&memory).await.unwrap();
@@ -4480,11 +4523,7 @@ async fn incremental_reindex_refreshes_a_stale_has_embedding_flag() {
         .await
         .unwrap();
     // Force the mirror stale, as a half-committed chunk write would.
-    store
-        .lance_index
-        .set_has_embedding(id, false)
-        .await
-        .unwrap();
+    store.index.set_has_embedding(id, false).await.unwrap();
 
     let counts = store.reindex_incremental().await.unwrap();
     assert_eq!(counts.skipped, 0, "a stale flag is work, not a skip");
@@ -4994,7 +5033,15 @@ fn tree_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, (u64, std::
             };
             // Directories are entries too: creating an empty one is a
             // side effect the file list alone would miss.
-            out.insert(path.clone(), (meta.len(), meta.modified().unwrap()));
+            // LMDB's `lock.mdb` is its reader table: every read, a
+            // read-only one too, takes a slot in it (plan, "Opens that must
+            // not write"). Its existence counts; its bytes and time do not.
+            let stamp = if path.file_name().is_some_and(|n| n == "lock.mdb") {
+                (0, std::time::SystemTime::UNIX_EPOCH)
+            } else {
+                (meta.len(), meta.modified().unwrap())
+            };
+            out.insert(path.clone(), stamp);
             if meta.is_dir() {
                 walk(&path, out);
             }
@@ -5193,7 +5240,7 @@ async fn open_read_only_creates_nothing_for_missing_stores() {
     );
     assert_eq!(before, machine_snapshot(tmp.path()));
     let id = project_id::compute_project_id(tmp.path());
-    assert!(!paths::lancedb_dir(&id).unwrap().exists());
+    assert!(!crate::backend::index_dir(&paths::lancedb_dir(&id).unwrap()).exists());
 }
 
 /// Several processes opening a stale store at once (every session's
@@ -5266,10 +5313,13 @@ async fn the_memories_table_never_disappears_during_a_reindex() {
         tokio::spawn(async move {
             let mut looks = 0usize;
             while !done.load(std::sync::atomic::Ordering::SeqCst) {
-                let index = LanceIndex::open_existing(&lance_path, 384)
-                    .await
-                    .expect("the index opens")
-                    .expect("the memories table exists at every instant");
+                let index = crate::backend::MemoryIndex::open_existing(
+                    &crate::backend::index_dir(&lance_path),
+                    384,
+                )
+                .await
+                .expect("the index opens")
+                .expect("the memories table exists at every instant");
                 index.count().await.expect("the table is readable");
                 looks += 1;
             }
@@ -5802,6 +5852,8 @@ async fn a_listing_finds_what_a_fresh_listing_finds() {
         .is_empty());
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// ST-2: a stamp that says "current" over this machine's table that still
 /// lacks the new columns (an older binary sharing the data dir, a state
 /// seeded from a teammate's manifest): the open must still rebuild, or
@@ -5882,6 +5934,8 @@ fn fingerprint(model: &str) -> manifest::EmbeddingFingerprint {
     }
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// ST-2: the schema stamp is this machine's, not the committed file's. A
 /// manifest pulled from a teammate whose binary is newer says "99.0.0";
 /// this machine's index state says its table is behind, so the open
@@ -5958,6 +6012,8 @@ async fn memory_writes_do_not_change_the_committed_manifest() {
     assert_eq!(state.embedding, Some(fingerprint("m")));
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// ST-2 upgrade: a store indexed by an older binary has no index state.
 /// The first open seeds it from the committed manifest's fields, so it
 /// neither reindexes nor loses its fingerprint, and removes them from the
@@ -6019,7 +6075,7 @@ async fn a_new_index_does_not_take_the_committed_fingerprint() {
         store.project_id.clone()
     };
     // A machine that never indexed this checkout.
-    async_fs::remove_dir_all(paths::lancedb_dir(&id).unwrap())
+    async_fs::remove_dir_all(crate::backend::index_dir(&paths::lancedb_dir(&id).unwrap()))
         .await
         .unwrap();
     async_fs::remove_file(index_state_of(tmp.path()))
@@ -6040,6 +6096,8 @@ async fn a_new_index_does_not_take_the_committed_fingerprint() {
     assert_eq!(store.embedding_fingerprint().await.unwrap(), None);
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// ST-2: once this machine has its index state, a committed manifest an
 /// older binary wrote back (a teammate's, after a pull) is ignored and not
 /// rewritten (rewriting it on every open would make the two binaries
@@ -6186,6 +6244,8 @@ async fn an_empty_table_without_state_is_seeded_as_new() {
     assert_eq!(store.embedding_fingerprint().await.unwrap(), None);
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// ST-3: a store a newer binary migrated (schema stamp ahead, another
 /// normalizer) is neither rebuilt nor stamped back down by this binary.
 #[tokio::test]
@@ -6299,6 +6359,8 @@ async fn exact_id_writes_never_touch_a_longer_id_in_the_other_directory() {
     assert_eq!(store.get("abcd").await.unwrap().id, "abcd");
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// ST-3, the normalizer axis: a stamp of this normalizer with a newer `-vN`
 /// (a newer binary regenerated the stems) is neither rebuilt nor stamped
 /// down; an older one is rebuilt.
@@ -6342,6 +6404,8 @@ async fn a_newer_normalizer_stamp_is_not_rebuilt_or_stamped_down() {
     );
 }
 
+// Builds or breaks a LanceDB table as its fixture.
+#[cfg(not(feature = "store-lmdb"))]
 /// A store a newer binary migrated is never rebuilt, even when its table
 /// lacks a column this binary writes (a future release may drop one: a
 /// rebuild here would loop with the newer binary's).

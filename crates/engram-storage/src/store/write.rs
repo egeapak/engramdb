@@ -181,7 +181,7 @@ impl MemoryStore {
         // An equality probe, not the prefix `LIKE`: the question is about
         // this one whole id.
         let id_preexisting = self
-            .lance_index
+            .index
             .id_exists(&memory.id)
             .await
             .map_err(StorageError::index("id probe"))?;
@@ -218,20 +218,20 @@ impl MemoryStore {
                 // Chunks before the row: the row is then born with the flag
                 // set, and a crash in between is the recoverable direction
                 // (see `create_with_chunks`).
-                self.lance_index
+                self.index
                     .write_chunks(&memory.id, chunks, embed_sha256.as_deref())
                     .await
                     .map_err(StorageError::index("upsert_chunks"))?;
                 true
             }
             None if id_preexisting => self
-                .lance_index
+                .index
                 .has_chunks(&memory.id)
                 .await
                 .map_err(StorageError::index("has_chunks"))?,
             None => false,
         };
-        self.lance_index
+        self.index
             .upsert(&entry)
             .await
             .map_err(StorageError::index("upsert"))?;
@@ -349,7 +349,7 @@ impl MemoryStore {
         // already-embedded memory silently drops out of semantic ranking
         // (R3). Fresh IDs are absent from this set, giving `false`.
         let with_chunks = self
-            .lance_index
+            .index
             .memory_ids_with_chunks(&ids)
             .await
             .map_err(StorageError::index("memory_ids_with_chunks"))?;
@@ -370,7 +370,7 @@ impl MemoryStore {
             })
             .collect();
 
-        self.lance_index
+        self.index
             .upsert_batch(&entries)
             .await
             .map_err(StorageError::index("upsert_batch"))?;
@@ -572,7 +572,7 @@ impl MemoryStore {
         }
 
         if !entries.is_empty() {
-            self.lance_index
+            self.index
                 .upsert_batch(&entries)
                 .await
                 .map_err(StorageError::index("upsert_batch"))?;
@@ -766,11 +766,11 @@ impl MemoryStore {
         // `false`: silently clearing the flag would drop a still-embedded memory
         // from `has_embedding`-gated semantic ranking (R3) until the next reindex.
         entry.has_embedding = self
-            .lance_index
+            .index
             .has_chunks(&memory.id)
             .await
             .map_err(StorageError::index("has_chunks"))?;
-        self.lance_index
+        self.index
             .upsert(&entry)
             .await
             .map_err(StorageError::index("upsert"))?;
@@ -912,11 +912,11 @@ impl MemoryStore {
             self.delete_files_in_both_dirs(id).await?;
         }
 
-        self.lance_index
+        self.index
             .delete_batch(&to_delete)
             .await
             .map_err(StorageError::index("delete_batch"))?;
-        self.lance_index
+        self.index
             .delete_chunks_batch(&to_delete)
             .await
             .map_err(StorageError::index("delete_chunks_batch"))?;
@@ -948,11 +948,11 @@ impl MemoryStore {
         self.delete_files_in_both_dirs(full_id).await?;
 
         // Delete from LanceDB (metadata + chunks)
-        self.lance_index
+        self.index
             .delete(full_id)
             .await
             .map_err(StorageError::index("delete"))?;
-        self.lance_index
+        self.index
             .delete_chunks(full_id)
             .await
             .map_err(StorageError::index("delete_chunks"))?;

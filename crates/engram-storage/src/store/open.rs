@@ -59,9 +59,9 @@ impl MemoryStore {
         }
 
         // Create global LanceDB directory
-        let lance_path = paths::lancedb_dir(&project_id)?;
-        paths::ensure_private_parent(&lance_path)?;
-        async_fs::create_dir_all(&lance_path).await?;
+        let index_path = crate::backend::index_dir(&paths::lancedb_dir(&project_id)?);
+        paths::ensure_private_parent(&index_path)?;
+        async_fs::create_dir_all(&index_path).await?;
 
         // Load config to get embedding dimensions
         let config = match load_config(&config_path).await {
@@ -77,7 +77,7 @@ impl MemoryStore {
         };
 
         // Initialize LanceIndex with configured dimensions
-        let lance_index = LanceIndex::new(&lance_path, config.embeddings.dimensions)
+        let index = MemoryIndex::new(&index_path, config.embeddings.dimensions)
             .await
             .map_err(StorageError::index("init"))?;
 
@@ -108,7 +108,7 @@ impl MemoryStore {
         let store = Self {
             project_dir: dir.to_path_buf(),
             project_id,
-            lance_index,
+            index,
             sync,
         };
         // Release the init lock before migrating: the schema migration runs a
@@ -352,16 +352,17 @@ impl MemoryStore {
         what: &'static str,
         lock: Option<write_lock::WriteLockGuard>,
     ) -> Result<Self> {
-        paths::ensure_private_parent(lance_path)?;
-        async_fs::create_dir_all(lance_path).await?;
-        let lance_index = LanceIndex::new(lance_path, config.embeddings.dimensions)
+        let index_path = crate::backend::index_dir(lance_path);
+        paths::ensure_private_parent(&index_path)?;
+        async_fs::create_dir_all(&index_path).await?;
+        let index = MemoryIndex::new(&index_path, config.embeddings.dimensions)
             .await
             .map_err(StorageError::index(what))?;
         let sync = Self::open_sync(&project_id, &project_dir, None).await?;
         let store = Self {
             project_dir,
             project_id,
-            lance_index,
+            index,
             sync,
         };
         drop(lock);
@@ -539,20 +540,23 @@ impl MemoryStore {
     ) -> Result<Self> {
         let config_path = paths::project_dir(&project_dir).join("config.toml");
         let config: engram_types::EngramConfig = load_config_or_default(&config_path).await;
-        let lance_index = LanceIndex::open_existing(lance_path, config.embeddings.dimensions)
-            .await
-            .map_err(StorageError::index("open"))?
-            .ok_or_else(|| {
-                StorageError::Validation(format!(
-                    "{} has not been indexed on this machine yet: run any engramdb \
+        let index = MemoryIndex::open_existing(
+            &crate::backend::index_dir(lance_path),
+            config.embeddings.dimensions,
+        )
+        .await
+        .map_err(StorageError::index("open"))?
+        .ok_or_else(|| {
+            StorageError::Validation(format!(
+                "{} has not been indexed on this machine yet: run any engramdb \
                      command there (or `engramdb reindex`) to build its index",
-                    project_dir.display()
-                ))
-            })?;
+                project_dir.display()
+            ))
+        })?;
         Ok(Self {
             project_dir,
             project_id,
-            lance_index,
+            index,
             sync: None,
         })
     }
@@ -574,7 +578,7 @@ impl MemoryStore {
         match state {
             Some(state) => schema_state_of(Some(state)),
             None => SchemaState {
-                needs_migration: self.lance_index.memories_schema_was_behind(),
+                needs_migration: self.index.memories_schema_was_behind(),
                 ..SchemaState::unknown()
             },
         }

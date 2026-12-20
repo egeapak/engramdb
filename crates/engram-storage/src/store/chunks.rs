@@ -11,7 +11,7 @@ impl MemoryStore {
     /// available) — see [`Self::reindex`] for the vector-preserving path.
     pub async fn clear_chunks(&self) -> Result<()> {
         let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
-        self.lance_index
+        self.index
             .clear_chunks()
             .await
             .map_err(StorageError::index("clear_chunks"))
@@ -22,7 +22,7 @@ impl MemoryStore {
     /// under an unchanged model. See `LanceIndex::clear_chunks_keeping`.
     pub async fn clear_chunks_keeping(&self, keep: &[String]) -> Result<()> {
         let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
-        self.lance_index
+        self.index
             .clear_chunks_keeping(keep)
             .await
             .map_err(StorageError::index("clear_chunks_keeping"))
@@ -31,7 +31,7 @@ impl MemoryStore {
     /// The vector width of the on-disk chunks table, or `None` when the
     /// table doesn't exist yet. See `LanceIndex::chunks_table_dimensions`.
     pub async fn chunks_table_dimensions(&self) -> Result<Option<usize>> {
-        self.lance_index
+        self.index
             .chunks_table_dimensions()
             .await
             .map_err(StorageError::index("chunks schema read"))
@@ -50,7 +50,7 @@ impl MemoryStore {
     /// which the retrieval engine drives.
     pub async fn upsert_chunks(&self, memory_id: &str, chunks: Vec<Vec<f32>>) -> Result<()> {
         let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
-        self.lance_index
+        self.index
             .upsert_chunks(memory_id, chunks, None)
             .await
             .map_err(StorageError::index("upsert_chunks"))
@@ -104,7 +104,7 @@ impl MemoryStore {
             }
             Err(e) => return Err(e),
         }
-        self.lance_index
+        self.index
             .upsert_chunks(memory_id, chunks, embed_sha256.as_deref())
             .await
             .map_err(StorageError::index("upsert_chunks"))?;
@@ -150,7 +150,7 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
 
-        self.lance_index
+        self.index
             .upsert_chunks_batch(&fresh)
             .await
             .map_err(StorageError::index("upsert_chunks_batch"))?;
@@ -200,7 +200,7 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
 
-        self.lance_index
+        self.index
             .upsert_chunks_batch(&fresh)
             .await
             .map_err(StorageError::index("upsert_chunks_batch"))?;
@@ -210,7 +210,7 @@ impl MemoryStore {
     /// Whether the chunks table holds any row for `id`.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn has_chunks_for(&self, id: &str) -> Result<bool> {
-        self.lance_index
+        self.index
             .has_chunks(id)
             .await
             .map_err(StorageError::index("has_chunks"))
@@ -222,7 +222,7 @@ impl MemoryStore {
     /// a write path's commits from outside this crate.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn memories_version_for_test(&self) -> Result<u64> {
-        self.lance_index
+        self.index
             .memories_version()
             .await
             .map_err(StorageError::index("memories_version"))
@@ -230,7 +230,7 @@ impl MemoryStore {
 
     #[cfg(any(test, feature = "test-support"))]
     pub async fn null_keyword_stems_for_test(&self, ids: &[String]) -> Result<()> {
-        self.lance_index
+        self.index
             .null_keyword_stems_for_test(ids)
             .await
             .map_err(StorageError::index("null_keyword_stems"))
@@ -247,7 +247,7 @@ impl MemoryStore {
         &self,
         entry: &crate::index::IndexEntry,
     ) -> Result<()> {
-        self.lance_index
+        self.index
             .upsert(entry)
             .await
             .map_err(StorageError::index("upsert"))
@@ -257,7 +257,7 @@ impl MemoryStore {
     ///
     /// See `LanceIndex::list_digests`.
     pub async fn index_digests(&self) -> Result<Vec<crate::index::IndexDigest>> {
-        self.lance_index
+        self.index
             .list_digests()
             .await
             .map_err(StorageError::index("list_digests"))
@@ -333,7 +333,7 @@ impl MemoryStore {
     /// Every embedded memory's `embed_sha256` (schema v0.8.0), keyed by memory
     /// id. See `LanceIndex::list_embed_digests`.
     pub async fn embed_digests(&self) -> Result<HashMap<String, Option<String>>> {
-        self.lance_index
+        self.index
             .list_embed_digests()
             .await
             .map_err(StorageError::index("list_embed_digests"))
@@ -342,7 +342,7 @@ impl MemoryStore {
     /// Delete all embedding chunks for a memory.
     pub async fn delete_chunks(&self, memory_id: &str) -> Result<()> {
         let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
-        self.lance_index
+        self.index
             .delete_chunks(memory_id)
             .await
             .map_err(StorageError::index("delete_chunks"))
@@ -350,7 +350,7 @@ impl MemoryStore {
 
     /// List all distinct memory_ids present in the chunks table.
     pub async fn list_chunk_memory_ids(&self) -> Result<Vec<String>> {
-        self.lance_index
+        self.index
             .list_chunk_memory_ids()
             .await
             .map_err(StorageError::index("list_chunk_memory_ids"))
@@ -361,7 +361,7 @@ impl MemoryStore {
     /// Empty when the memory was never embedded. Used to relocate vectors
     /// during worktree consolidation so migrated memories stay searchable.
     pub async fn export_chunks(&self, memory_id: &str) -> Result<Vec<Vec<f32>>> {
-        self.lance_index
+        self.index
             .chunks_for_memory(memory_id)
             .await
             .map_err(StorageError::index("chunks_for_memory"))
@@ -377,7 +377,7 @@ impl MemoryStore {
         ids: &[S],
     ) -> Result<HashMap<String, Vec<Vec<f32>>>> {
         let refs: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
-        self.lance_index
+        self.index
             .chunks_for_memories(&refs)
             .await
             .map_err(StorageError::index("chunks_for_memories"))
@@ -395,7 +395,7 @@ impl MemoryStore {
         limit: usize,
         restrict_to: Option<&[String]>,
     ) -> Result<Vec<VectorMatch>> {
-        self.lance_index
+        self.index
             .vector_search(query, limit, restrict_to)
             .await
             .map_err(StorageError::index("vector_search"))

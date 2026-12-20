@@ -136,6 +136,7 @@ pub(crate) fn to_expr(filter: &IndexFilter) -> Option<DfExpr> {
 }
 
 #[cfg(test)]
+#[cfg_attr(feature = "store-lmdb", allow(unused_imports))]
 mod tests {
     use super::*;
     use crate::registry::InMemoryRegistry;
@@ -246,6 +247,8 @@ mod tests {
 
     /// On a real table, both renderings select exactly the rows
     /// [`IndexFilter::matches`] keeps, for every filter shape.
+    // SQL is LanceDB's; LMDB evaluates `IndexFilter::matches` itself.
+    #[cfg(not(feature = "store-lmdb"))]
     #[tokio::test]
     async fn renderings_select_what_matches_keeps() {
         let tmp = tempfile::TempDir::new().unwrap();

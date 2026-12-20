@@ -52,7 +52,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 
+#[cfg(not(feature = "store-lmdb"))]
 use crate::backend::lance::telemetry::stats_events;
+#[cfg(feature = "store-lmdb")]
+use crate::backend::lmdb::telemetry_api::stats_events;
 use crate::paths::{global_data_dir, global_lancedb_dir, lancedb_dir, GLOBAL_PROJECT_ID};
 use crate::telemetry::collector::{EventRow, StatsCollector};
 

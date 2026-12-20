@@ -39,7 +39,7 @@ impl MemoryStore {
     /// Whether the store holds ANY embedding vectors (cheap `count_rows`).
     /// See `LanceIndex::has_any_chunks`.
     pub async fn has_any_chunks(&self) -> Result<bool> {
-        self.lance_index
+        self.index
             .has_any_chunks()
             .await
             .map_err(StorageError::index("chunk count"))

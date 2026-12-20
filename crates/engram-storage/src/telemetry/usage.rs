@@ -719,6 +719,8 @@ mod tests {
         assert_eq!(top_memories(&view, 1, UsageSort::Fetched).len(), 1);
     }
 
+    // Reads the LanceDB table directly.
+    #[cfg(not(feature = "store-lmdb"))]
     /// A newer binary's line (unknown kind and surface) survives a drain
     /// instead of being deleted as unreadable.
     #[tokio::test]

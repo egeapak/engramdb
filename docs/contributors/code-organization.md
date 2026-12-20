@@ -75,6 +75,7 @@ re-exported from it).
 │   ├── conversations.rs # ConversationIndex: the conversations table
 │   └── telemetry/       # the telemetry tables: stats_events, hook_events, memory_events +
 │                        #   memory_usage, daemon_metrics; the shared per-store connection
+├── backend/mod.rs       # MemoryIndex (the active backend's index, chosen by feature) and index_dir
 ├── backend/lmdb/        # the LMDB backend (feature `store-lmdb`, off by default; crate-private)
 │   ├── env.rs           # the environment registry (the one unsafe open), read/write transactions,
 │   │                    #   map growth, layout versions, the generation counter
@@ -86,6 +87,8 @@ re-exported from it).
 │   ├── edges.rs         # the derived edges table: rows per owner + an `edge_ends` index by end
 │   ├── conversations.rs # LmdbConversationIndex: the harvest index (two int8 vectors, model id, width)
 │   ├── telemetry.rs     # LmdbTelemetry: usage events + rollup, hook, stats, daemon metrics
+│   ├── store_api.rs     # LanceIndex-named calls LmdbIndex answers for MemoryStore (no-ops, SQL refused)
+│   ├── telemetry_api.rs # the backend::lance::telemetry functions over LmdbTelemetry, handle cache
 │   ├── parity_tests.rs  # LmdbIndex against LanceIndex on the same rows and vectors
 │   ├── harvest_parity_tests.rs # edges and the harvest index against their Lance versions
 │   └── telemetry_parity_tests.rs # the telemetry tables against their Lance versions

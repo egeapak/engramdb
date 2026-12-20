@@ -502,8 +502,14 @@ impl LmdbIndex {
         .await
     }
 
+    /// Every row's filtering projection, every column.
+    pub(crate) async fn list_for_filtering(&self) -> Result<Vec<IndexForFiltering>> {
+        self.list_for_filtering_projected(FilterProjection::Full)
+            .await
+    }
+
     /// Every row's filtering projection.
-    pub(crate) async fn list_for_filtering(
+    pub(crate) async fn list_for_filtering_projected(
         &self,
         proj: FilterProjection,
     ) -> Result<Vec<IndexForFiltering>> {
@@ -667,7 +673,7 @@ impl LmdbIndex {
 
     /// Null a row's keyword stems (the shape of a row written before stems
     /// were stored). Test fixtures only.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) async fn null_keyword_stems_for_test(&self, ids: &[String]) -> Result<()> {
         let ids = ids.to_vec();
         self.blocking(move |this| {

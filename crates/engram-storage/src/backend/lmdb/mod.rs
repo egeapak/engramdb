@@ -23,7 +23,9 @@ pub(crate) mod env;
 pub(crate) mod memories;
 pub(crate) mod rows;
 pub(crate) mod spec;
+mod store_api;
 pub(crate) mod telemetry;
+pub(crate) mod telemetry_api;
 pub(crate) mod vectors;
 
 #[cfg(test)]
@@ -36,3 +38,11 @@ mod process_tests;
 mod telemetry_parity_tests;
 #[cfg(test)]
 mod tests;
+
+/// A store's `db/` folder, beside its `lancedb/` folder.
+pub(crate) fn db_dir_beside(lancedb_dir: &std::path::Path) -> std::path::PathBuf {
+    match lancedb_dir.parent() {
+        Some(parent) => parent.join("db"),
+        None => std::path::PathBuf::from("db"),
+    }
+}

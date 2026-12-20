@@ -196,22 +196,11 @@ impl MemoryStore {
         &self,
         ids: &[String],
     ) -> Result<Vec<IndexForFiltering>> {
-        use lancedb::expr::{col, is_in, lit};
-        let mut out = Vec::new();
-        for chunk in ids.chunks(500) {
-            let expr = is_in(col("id"), chunk.iter().map(lit).collect());
-            // No caller of this reads the stems.
-            out.extend(
-                self.lance_index
-                    .list_for_filtering_where_expr_projected(
-                        expr,
-                        crate::index::FilterProjection::NoStems,
-                    )
-                    .await
-                    .map_err(StorageError::index("list_for_filtering_by_ids"))?,
-            );
-        }
-        Ok(out)
+        // No caller of this reads the stems.
+        self.index
+            .list_for_filtering_by_ids(ids, crate::index::FilterProjection::NoStems)
+            .await
+            .map_err(StorageError::index("list_for_filtering_by_ids"))
     }
 
     /// List all memories with filterable/displayable columns (12 of 14).
@@ -219,14 +208,14 @@ impl MemoryStore {
     /// Omits `provenance_source` and `confidence` which no caller reads.
     /// The filterable rows of one memory type, filtered in the index.
     pub async fn list_filterable_of_type(&self, type_: MemoryType) -> Result<Vec<IndexFilterable>> {
-        self.lance_index
+        self.index
             .list_filterable_of_type(type_)
             .await
             .map_err(StorageError::index("list_filterable_of_type"))
     }
 
     pub async fn list_filterable(&self) -> Result<Vec<IndexFilterable>> {
-        self.lance_index
+        self.index
             .list_filterable()
             .await
             .map_err(StorageError::index("list_filterable"))
@@ -238,7 +227,7 @@ impl MemoryStore {
     /// Use this for the retrieval pipeline where full metadata is loaded
     /// later via `get()` for surviving entries only.
     pub async fn list_for_filtering(&self) -> Result<Vec<IndexForFiltering>> {
-        self.lance_index
+        self.index
             .list_for_filtering()
             .await
             .map_err(StorageError::index("list_for_filtering"))
@@ -253,7 +242,7 @@ impl MemoryStore {
         &self,
         predicate: Option<String>,
     ) -> Result<Vec<IndexForFiltering>> {
-        self.lance_index
+        self.index
             .list_for_filtering_where(predicate)
             .await
             .map_err(StorageError::index("list_for_filtering_where"))
@@ -267,7 +256,7 @@ impl MemoryStore {
         predicate: Option<String>,
         proj: crate::index::FilterProjection,
     ) -> Result<Vec<IndexForFiltering>> {
-        self.lance_index
+        self.index
             .list_for_filtering_where_projected(predicate, proj)
             .await
             .map_err(StorageError::index("list_for_filtering_where"))
@@ -282,8 +271,8 @@ impl MemoryStore {
         filter: &engram_types::IndexFilter,
         proj: crate::index::FilterProjection,
     ) -> Result<Vec<IndexForFiltering>> {
-        self.lance_index
-            .list_for_filtering_where_projected(crate::index_filter::to_sql(filter), proj)
+        self.index
+            .list_for_filtering_matching(filter, proj)
             .await
             .map_err(StorageError::index("list_for_filtering_where"))
     }
@@ -291,7 +280,7 @@ impl MemoryStore {
     /// Every filtering row from the process's row cache, or `None` when the
     /// cache is off. See `LanceIndex::list_for_filtering_cached`.
     pub async fn list_for_filtering_cached(&self) -> Result<Option<Vec<IndexForFiltering>>> {
-        self.lance_index
+        self.index
             .list_for_filtering_cached()
             .await
             .map_err(StorageError::index("list_for_filtering_cached"))
@@ -300,7 +289,7 @@ impl MemoryStore {
     /// The rows that watch at least one path (the PostToolUse hook's read).
     /// See `LanceIndex::list_watched`.
     pub async fn list_watched(&self) -> Result<Vec<crate::index::WatchedEntry>> {
-        self.lance_index
+        self.index
             .list_watched()
             .await
             .map_err(StorageError::index("list_watched"))
@@ -308,12 +297,12 @@ impl MemoryStore {
 
     /// [`Self::list_for_filtering_where`] driven by a type-safe expression.
     /// See `LanceIndex::list_for_filtering_where_expr`. Tests only.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "store-lmdb")))]
     pub(crate) async fn list_for_filtering_where_expr(
         &self,
         predicate: lancedb::expr::DfExpr,
     ) -> Result<Vec<IndexForFiltering>> {
-        self.lance_index
+        self.index
             .list_for_filtering_where_expr(predicate)
             .await
             .map_err(StorageError::index("list_for_filtering_where_expr"))
@@ -323,7 +312,7 @@ impl MemoryStore {
     /// `LanceIndex::create_scalar_indexes`. Best-effort: a scalar index only
     /// changes predicate speed, never which rows match.
     pub async fn create_scalar_indexes(&self) -> Result<Vec<String>> {
-        self.lance_index
+        self.index
             .create_scalar_indexes()
             .await
             .map_err(StorageError::index("create_scalar_indexes"))
@@ -332,7 +321,7 @@ impl MemoryStore {
     /// Build the FM substring index on `tags`. See
     /// `LanceIndex::create_tag_search_index`.
     pub async fn create_tag_search_index(&self) -> Result<bool> {
-        self.lance_index
+        self.index
             .create_tag_search_index()
             .await
             .map_err(StorageError::index("create_tag_search_index"))
@@ -340,7 +329,7 @@ impl MemoryStore {
 
     /// List lightweight metadata summaries for all memories (7 columns).
     pub async fn list_summary(&self) -> Result<Vec<IndexSummary>> {
-        self.lance_index
+        self.index
             .list_summary()
             .await
             .map_err(StorageError::index("list_summary"))
@@ -374,7 +363,7 @@ impl MemoryStore {
     /// Not the files — see [`Self::list_file_ids`] when the question is what
     /// exists on disk.
     pub async fn list_ids(&self) -> Result<Vec<String>> {
-        self.lance_index
+        self.index
             .list_ids()
             .await
             .map_err(StorageError::index("list_ids"))
@@ -383,7 +372,7 @@ impl MemoryStore {
     /// List every memory in this store that cites a source session
     /// (schema v0.7.0). See `LanceIndex::list_source_session_links`.
     pub async fn list_source_session_links(&self) -> Result<Vec<crate::index::SourceSessionLink>> {
-        self.lance_index
+        self.index
             .list_source_session_links()
             .await
             .map_err(StorageError::index("source-session scan"))
@@ -396,7 +385,7 @@ impl MemoryStore {
     /// window expires — a write-heavy session degrades scans several-fold
     /// within a single window, see `docs/contributors/query-latency-profile.md`.
     pub async fn fragmentation(&self) -> Result<crate::index::Fragmentation> {
-        self.lance_index
+        self.index
             .fragmentation()
             .await
             .map_err(StorageError::index("stats"))
@@ -410,7 +399,7 @@ impl MemoryStore {
     /// with readers (version pruning keeps the lancedb-default 7 days of
     /// versions). Callers should treat failures as non-fatal.
     pub async fn optimize(&self) -> Result<crate::index::IndexOptimizeStats> {
-        self.lance_index
+        self.index
             .optimize()
             .await
             .map_err(StorageError::index("optimize"))
@@ -423,14 +412,14 @@ impl MemoryStore {
     /// from [`Self::list_summary`], which decodes six columns this does not
     /// need.
     pub async fn count_by_type(&self) -> Result<HashMap<MemoryType, usize>> {
-        self.lance_index
+        self.index
             .count_by_type()
             .await
             .map_err(StorageError::index("count_by_type"))
     }
 
     pub async fn count(&self) -> Result<usize> {
-        self.lance_index
+        self.index
             .count()
             .await
             .map_err(StorageError::index("count"))

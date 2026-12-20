@@ -17,7 +17,7 @@
 //! ID matching supports prefix matching for convenience (e.g., "abcd" matches
 //! "abcd1234-5678-..."), with ambiguity detection.
 
-use super::backend::lance::memories::LanceIndex;
+use super::backend::MemoryIndex;
 use super::error::{Result, StorageError};
 use super::registry::RegistryBackend;
 use super::{manifest, memory_file, paths, project_id, registry, write_lock};
@@ -154,7 +154,7 @@ pub struct MemoryStore {
     /// Unique identifier for this project
     pub project_id: String,
     /// Unified LanceDB index (metadata + optional vectors)
-    lance_index: LanceIndex,
+    index: MemoryIndex,
     /// The store's op log, when sync is on for it ([`sync`]). Only writable
     /// opens attach one.
     sync: Option<std::sync::Arc<sync::StoreSync>>,
@@ -216,7 +216,7 @@ impl MemoryStore {
                 "injected chunk-probe failure"
             )));
         }
-        self.lance_index
+        self.index
             .has_chunks(id)
             .await
             .map_err(StorageError::index("has_chunks"))
@@ -310,7 +310,7 @@ impl MemoryStore {
     /// ambiguous.
     pub async fn resolve_id(&self, id: &str) -> Result<String> {
         let matches = self
-            .lance_index
+            .index
             .find_ids_by_prefix(id)
             .await
             .map_err(StorageError::index("prefix search"))?;
@@ -627,7 +627,7 @@ impl MemoryStore {
                 .flat_map(|(_, memory, _)| crate::index::edges::edges_of(memory)),
         );
         if !entries_batch.is_empty() {
-            self.lance_index
+            self.index
                 .upsert_batch(&entries_batch)
                 .await
                 .map_err(StorageError::index("upsert"))?;
@@ -689,7 +689,7 @@ impl MemoryStore {
     async fn update_manifest_stats_after(&self, added: usize, new_scopes: &[String]) -> Result<()> {
         let (path, mut state) = self.index_state_for_update().await?;
         let rows = self
-            .lance_index
+            .index
             .count()
             .await
             .map_err(StorageError::index("count"))?;
@@ -713,7 +713,7 @@ impl MemoryStore {
         mut state: crate::index_state::IndexState,
     ) -> Result<()> {
         let (memory_count, scope_set) = self
-            .lance_index
+            .index
             .count_and_logical_scopes()
             .await
             .map_err(StorageError::index("stats scan"))?;

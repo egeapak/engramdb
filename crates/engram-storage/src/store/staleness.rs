@@ -173,7 +173,7 @@ impl MemoryStore {
 
     /// Row count, as an index error rather than a tier failure.
     async fn lance_count(&self) -> Result<usize> {
-        self.lance_index
+        self.index
             .count()
             .await
             .map_err(StorageError::index("count"))

@@ -593,3 +593,114 @@ fn search(
     }
     Ok(out)
 }
+
+/// The public handle, under the name and calls LanceDB's has
+/// ([`crate::index::conversations::ConversationIndex`]), when this backend
+/// is the active one.
+#[derive(Clone)]
+pub struct ConversationIndex(LmdbConversationIndex);
+
+/// The `db/` folder of a **root** project's store.
+fn root_db_dir(root_project_id: &str) -> Result<std::path::PathBuf> {
+    Ok(super::db_dir_beside(&crate::paths::lancedb_dir(
+        root_project_id,
+    )?))
+}
+
+impl ConversationIndex {
+    /// Opens (creating if absent) the index of a **root** project id.
+    pub async fn open(root_project_id: &str, dimensions: usize) -> Result<Self> {
+        Self::open_at(&root_db_dir(root_project_id)?, dimensions).await
+    }
+
+    /// Whether this project already has a harvest index. Creates nothing.
+    pub fn exists(root_project_id: &str) -> bool {
+        root_db_dir(root_project_id).is_ok_and(|d| LmdbConversationIndex::exists_at(&d))
+    }
+
+    /// Where the index sits for a store whose `lancedb/` folder is
+    /// `lancedb_dir`: the environment folder beside it, which
+    /// `paths::holds_irreplaceable_data` must recognise without opening it.
+    pub fn table_path_in(lancedb_dir: &Path) -> std::path::PathBuf {
+        super::db_dir_beside(lancedb_dir).join(CONVERSATIONS.dir)
+    }
+
+    /// [`Self::open`] against an explicit `db/` folder.
+    pub async fn open_at(db_dir: &Path, dimensions: usize) -> Result<Self> {
+        LmdbConversationIndex::open_at(db_dir, dimensions)
+            .await
+            .map(Self)
+    }
+
+    /// Opens an existing index at its own width; `None` when there is none.
+    pub async fn open_existing_at(db_dir: &Path) -> Result<Option<Self>> {
+        Ok(LmdbConversationIndex::open_existing_at(db_dir)
+            .await?
+            .map(Self))
+    }
+
+    /// [`Self::open_existing_at`] for a **root** project id.
+    pub async fn open_existing(root_project_id: &str) -> Result<Option<Self>> {
+        Self::open_existing_at(&root_db_dir(root_project_id)?).await
+    }
+
+    /// Drops every row and the recorded width and model.
+    pub async fn drop_table(&self) -> Result<()> {
+        self.0.drop_table().await
+    }
+
+    /// `(session_id, summary)` of every row with a curated summary.
+    pub async fn curated_summaries(&self) -> Result<Vec<(String, String)>> {
+        self.0.curated_summaries().await
+    }
+
+    /// The vector width.
+    pub fn dimensions(&self) -> usize {
+        self.0.dimensions()
+    }
+
+    /// The embedding model id the vectors were made with, when recorded.
+    pub async fn stored_model(&self) -> Result<Option<String>> {
+        self.0.stored_model().await
+    }
+
+    /// Records the embedding model id.
+    pub async fn record_model(&self, model: &str) -> Result<()> {
+        self.0.record_model(model).await
+    }
+
+    /// Writes one session's row.
+    pub async fn upsert(&self, row: &ConversationRow) -> Result<()> {
+        self.0.upsert(row).await
+    }
+
+    /// The digest hash of a session's row.
+    pub async fn digest_sha(&self, session_id: &str) -> Result<Option<String>> {
+        self.0.digest_sha(session_id).await
+    }
+
+    /// One session's row.
+    pub async fn fetch(&self, session_id: &str) -> Result<Option<ConversationRow>> {
+        self.0.fetch(session_id).await
+    }
+
+    /// Deletes one session's row; whether there was one.
+    pub async fn delete(&self, session_id: &str) -> Result<bool> {
+        self.0.delete(session_id).await
+    }
+
+    /// How many rows.
+    pub async fn count(&self) -> Result<usize> {
+        self.0.count().await
+    }
+
+    /// The nearest sessions to `query`; see the Lance handle's `search`.
+    pub async fn search(
+        &self,
+        query: &[f32],
+        limit: usize,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<ConversationHit>> {
+        self.0.search(query, limit, since).await
+    }
+}

@@ -287,7 +287,7 @@ impl MemoryStore {
         };
         if !applied.is_empty() {
             let rows: HashMap<String, Option<String>> = self
-                .lance_index
+                .index
                 .list_digests()
                 .await
                 .map_err(StorageError::index("list_digests"))?
@@ -537,7 +537,7 @@ impl MemoryStore {
         if !out.written.is_empty() {
             let ids: Vec<&str> = out.written.iter().map(|m| m.id.as_str()).collect();
             let with_chunks = self
-                .lance_index
+                .index
                 .memory_ids_with_chunks(&ids)
                 .await
                 .map_err(StorageError::index("memory_ids_with_chunks"))?;
@@ -550,18 +550,18 @@ impl MemoryStore {
                 entry.has_embedding = with_chunks.contains(&m.id);
                 entries.push(entry);
             }
-            self.lance_index
+            self.index
                 .upsert_batch(&entries)
                 .await
                 .map_err(StorageError::index("upsert_batch"))?;
             self.sync_edges_locked(&out.written).await?;
         }
         if !out.deleted.is_empty() {
-            self.lance_index
+            self.index
                 .delete_batch(&out.deleted)
                 .await
                 .map_err(StorageError::index("delete_batch"))?;
-            self.lance_index
+            self.index
                 .delete_chunks_batch(&out.deleted)
                 .await
                 .map_err(StorageError::index("delete_chunks_batch"))?;
