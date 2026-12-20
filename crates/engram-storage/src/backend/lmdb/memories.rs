@@ -1227,28 +1227,25 @@ fn stored_width(txn: &RoTxn<'_>, dbs: Dbs) -> heed::Result<Option<usize>> {
 }
 
 /// The cache key of an environment's `what`: its folder and the folder's
-/// identity (inode and birth time on Unix: a store deleted and created again
-/// at the same path starts its generation over). `None` where the identity
-/// cannot be read (the caches are then not used).
+/// identity (inode and birth time on Unix, birth time elsewhere: a store
+/// deleted and created again at the same path starts its generation over).
+/// `None` where the identity cannot be read (the caches are then not used).
 fn cache_key(path: &Path, what: &str) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let born = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
     #[cfg(unix)]
-    {
+    let identity = {
         use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(path).ok()?;
-        let born = meta
-            .created()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
-        Some(format!(
-            "{}#lmdb-{what}#{}.{born}",
-            path.display(),
-            meta.ino()
-        ))
-    }
+        format!("{}.{}", meta.ino(), born.unwrap_or(0))
+    };
+    // No inode in std on Windows: the folder's creation time alone tells a
+    // re-created environment (which restarts its generation) from the old
+    // one, and without it there is no safe key.
     #[cfg(not(unix))]
-    {
-        let _ = (path, what);
-        None
-    }
+    let identity = born?.to_string();
+    Some(format!("{}#lmdb-{what}#{identity}", path.display()))
 }
