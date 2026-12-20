@@ -730,9 +730,10 @@ fn a_marked_environment_is_compacted_at_the_next_open_nobody_else_holds() {
     assert!(marker.is_file());
     drop(lock);
 
-    // Nobody else: the open compacts, the rows are all there. Retried: a
-    // child another test spawns holds a copy of this process's `open.lock`
-    // descriptors between its fork and its exec.
+    // Nobody else: the open compacts, the rows are all there. Retried: under
+    // `cargo test` on Linux (not nextest), a child another test spawns holds
+    // a copy of this process's `open.lock` descriptors between its fork and
+    // its exec.
     let mut env = None;
     for _ in 0..50 {
         let (opened, _) = LmdbEnv::open_writable(&db, &INDEX).unwrap();

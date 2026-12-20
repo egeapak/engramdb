@@ -596,6 +596,28 @@ jobs:
           + test(=concurrency::concurrent_adds_from_separate_processes_all_persist)
           + test(=app::tests::the_command_tree_builds_on_a_small_stack)'
 
+      - name: Build (full workspace, default features, LanceDB)
+        # `--all-features` turns on `store-lmdb`, so the steps above run on
+        # LMDB. The default build, which still ships LanceDB until the plan's
+        # phase 3, gets the same platform filter below.
+        run: cargo nextest run --workspace --locked --no-run
+
+      - name: Test platform-gated IPC and filesystem code (LanceDB)
+        # The filter of the step above, on the default features: backups and
+        # restores of the LanceDB tables under Windows `LockFileEx`, index
+        # writes while a reader holds the files, the daemon end to end.
+        run: >-
+          cargo nextest run --workspace --locked
+          -E 'test(daemon::transport) + test(paths::tests) + test(write_lock::tests)
+          + test(volume::) + test(state_file::) + test(registry::) + test(harvest_state::)
+          + test(replace_file::)
+          + test(layout::tests::) + test(daemon::client::) + test(sync::backup::)
+          + (test(daemon::tests::)
+             - test(=daemon::tests::daemon_loads_the_bundle_named_by_the_request_not_by_dir)
+             - test(=daemon::tests::remote_embedding_end_to_end))
+          + test(=concurrency::concurrent_adds_from_separate_processes_all_persist)
+          + test(=app::tests::the_command_tree_builds_on_a_small_stack)'
+
       - name: Test the CLI snapshots (macOS)
         # Tier 2 spawns the binary; its fixture already forces offline mode
         # and an empty model cache, so it is model-free. A difference here
@@ -798,9 +820,8 @@ jobs:
   # writers and readers, map growth under another process, compaction under
   # another holder). The shipped default build still uses LanceDB until the
   # plan's phase 3, so this job runs the whole suite and clippy on the
-  # default features, which leave `store-lmdb` off. Linux only: LanceDB is
-  # the backend every release before this one shipped and tested on all
-  # three targets, and nothing here changes its platform code.
+  # default features, which leave `store-lmdb` off. On macOS and Windows,
+  # `check-cross` runs its platform filter on the default features too.
   test-lance:
     name: Test (LanceDB backend)
     runs-on: ubuntu-latest
@@ -833,6 +854,15 @@ jobs:
           restore-keys: |
             models-v1-
             onnx-models-v1-
+
+      - name: The default features leave LMDB off
+        # If a dependency ever turned `store-lmdb` on, this job would run
+        # LMDB a second time and LanceDB nowhere.
+        run: |
+          if cargo tree --workspace --locked -e features -i engram-storage | grep -q 'store-lmdb'; then
+            echo "::error::store-lmdb is on in the default build"
+            exit 1
+          fi
 
       - name: Clippy (default features, LanceDB)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

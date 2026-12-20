@@ -71,6 +71,18 @@ fn child() {
             })
             .unwrap();
         }
+        // Holds a read transaction on a store index until killed.
+        "hung-index-reader" => {
+            let env = LmdbEnv::open_read_only_with(&db, &super::spec::INDEX, &options)
+                .unwrap()
+                .unwrap();
+            env.read("child hang", |_, _| {
+                say(READY);
+                std::thread::sleep(Duration::from_secs(600));
+                Ok(())
+            })
+            .unwrap();
+        }
         // Reads in short transactions while the parent grows the map past
         // this process's own, until the parent writes `stop`.
         "reader" => {
@@ -347,7 +359,8 @@ fn no_compaction_while_another_process_has_the_environment_open_without_the_open
     assert!(marker.is_file());
     kill(child);
 
-    // Retried: a child another test spawns holds a copy of this process's
+    // Retried: under `cargo test` on Linux (many tests in one process, not
+    // nextest), a child another test spawns holds a copy of this process's
     // `open.lock` descriptors between its fork and its exec, which makes
     // the lock busy for that moment (the next open compacts then).
     for _ in 0..50 {
@@ -386,12 +399,27 @@ async fn a_writer_killed_mid_stream_leaves_a_whole_index() {
     let db = tmp.path().join("db");
     // Created here, so the child only writes.
     drop(LmdbIndex::new(&db, CRASH_DIMS).await.unwrap());
-    for round in 0..3u64 {
+    let mut rng = super::parity_tests::Rng(0x5eed);
+    let mut last = 0;
+    for round in 0..8u64 {
+        // A reader killed with its transaction open, every other round: its
+        // slot is freed by the next writable open, and pins nothing after.
+        if round % 2 == 1 {
+            let (reader, mut out) = spawn("hung-index-reader", &db, super::env::START_MAP_SIZE, "");
+            wait_for(&mut out, READY);
+            kill(reader);
+        }
         let tag = round.to_string();
-        let (child, mut out) = spawn("index-writer", &db, super::env::START_MAP_SIZE, &tag);
+        let (mut child, mut out) = spawn("index-writer", &db, super::env::START_MAP_SIZE, &tag);
         wait_for(&mut out, READY);
-        // Kill at a point that differs from round to round.
-        std::thread::sleep(Duration::from_millis(7 * round + 3));
+        // Kill at a point that differs from round to round, while the
+        // writer is still writing (a writer that stopped would leave a
+        // quiet store and prove nothing).
+        std::thread::sleep(Duration::from_millis(rng.below(25)));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the writer stopped before the kill"
+        );
         kill(child);
 
         let index = LmdbIndex::new(&db, CRASH_DIMS).await.unwrap();
@@ -404,7 +432,12 @@ async fn a_writer_killed_mid_stream_leaves_a_whole_index() {
             "the filter and row tables disagree"
         );
         assert_eq!(ids.len() % CRASH_BATCH, 0, "a batch was cut: {}", ids.len());
-        assert!(ids.len() as u64 >= 3 * CRASH_BATCH as u64 * (round + 1));
+        // Each round wrote at least its three batches before `READY`.
+        assert!(
+            ids.len() >= last + 3 * CRASH_BATCH,
+            "round {round} wrote nothing"
+        );
+        last = ids.len();
         let with_vectors: std::collections::HashSet<String> = index
             .list_chunk_memory_ids()
             .await
@@ -425,6 +458,11 @@ async fn a_writer_killed_mid_stream_leaves_a_whole_index() {
         }
         // At most each round's last batch is still without vectors.
         assert!(ids.len() - with_vectors.len() <= CRASH_BATCH * (round as usize + 1));
+        assert_eq!(
+            index.clear_stale_readers().unwrap(),
+            0,
+            "the open left a dead reader's slot"
+        );
         // The next writer writes.
         index
             .upsert(&crash_entry(999_000_000 + round as usize))
