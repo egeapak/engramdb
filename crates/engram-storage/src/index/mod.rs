@@ -174,7 +174,7 @@ pub struct IndexForFiltering {
     pub keyword_stems: Option<Arc<KeywordStems>>,
 }
 
-/// One row of [`LanceIndex::list_watched`].
+/// One row of [`crate::MemoryStore::list_watched`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct WatchedEntry {
     pub id: String,
@@ -351,7 +351,8 @@ pub struct VectorMatch {
     /// Cosine similarity score (higher is better)
     pub score: f64,
 }
-/// How fragmented a store's tables are, from [`LanceIndex::fragmentation`].
+
+/// How fragmented a store's tables are, from [`crate::MemoryStore::fragmentation`].
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Fragmentation {
     /// Uncompacted ("small") fragments across the memories and chunks tables.
@@ -365,7 +366,7 @@ pub struct Fragmentation {
     pub total_fragments: usize,
 }
 
-/// Aggregate result of [`LanceIndex::optimize`] across the memories and
+/// Aggregate result of [`crate::MemoryStore::optimize`] across the memories and
 /// chunks tables. All counters are zero when there was nothing to reclaim.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IndexOptimizeStats {

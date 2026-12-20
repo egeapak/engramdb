@@ -247,7 +247,7 @@ impl MemoryStore {
     /// Like [`Self::list_for_filtering`], but pushes an optional LanceDB
     /// `WHERE`-clause predicate into the index scan so selective scalar
     /// filters (type, criticality, expiry) narrow the row set before any
-    /// disk I/O. See [`LanceIndex::list_for_filtering_where`] for the
+    /// disk I/O. See `LanceIndex::list_for_filtering_where` for the
     /// predicate-safety contract (trusted, escaped inputs only).
     pub async fn list_for_filtering_where(
         &self,
@@ -289,7 +289,7 @@ impl MemoryStore {
     }
 
     /// Every filtering row from the process's row cache, or `None` when the
-    /// cache is off. See [`LanceIndex::list_for_filtering_cached`].
+    /// cache is off. See `LanceIndex::list_for_filtering_cached`.
     pub async fn list_for_filtering_cached(&self) -> Result<Option<Vec<IndexForFiltering>>> {
         self.lance_index
             .list_for_filtering_cached()
@@ -298,7 +298,7 @@ impl MemoryStore {
     }
 
     /// The rows that watch at least one path (the PostToolUse hook's read).
-    /// See [`LanceIndex::list_watched`].
+    /// See `LanceIndex::list_watched`.
     pub async fn list_watched(&self) -> Result<Vec<crate::index::WatchedEntry>> {
         self.lance_index
             .list_watched()
@@ -307,7 +307,7 @@ impl MemoryStore {
     }
 
     /// [`Self::list_for_filtering_where`] driven by a type-safe expression.
-    /// See [`LanceIndex::list_for_filtering_where_expr`]. Tests only.
+    /// See `LanceIndex::list_for_filtering_where_expr`. Tests only.
     #[cfg(test)]
     pub(crate) async fn list_for_filtering_where_expr(
         &self,
@@ -320,7 +320,7 @@ impl MemoryStore {
     }
 
     /// Build the memories-table scalar indexes. See
-    /// [`LanceIndex::create_scalar_indexes`]. Best-effort: a scalar index only
+    /// `LanceIndex::create_scalar_indexes`. Best-effort: a scalar index only
     /// changes predicate speed, never which rows match.
     pub async fn create_scalar_indexes(&self) -> Result<Vec<String>> {
         self.lance_index
@@ -330,7 +330,7 @@ impl MemoryStore {
     }
 
     /// Build the FM substring index on `tags`. See
-    /// [`LanceIndex::create_tag_search_index`].
+    /// `LanceIndex::create_tag_search_index`.
     pub async fn create_tag_search_index(&self) -> Result<bool> {
         self.lance_index
             .create_tag_search_index()
@@ -381,7 +381,7 @@ impl MemoryStore {
     }
 
     /// List every memory in this store that cites a source session
-    /// (schema v0.7.0). See [`LanceIndex::list_source_session_links`].
+    /// (schema v0.7.0). See `LanceIndex::list_source_session_links`.
     pub async fn list_source_session_links(&self) -> Result<Vec<crate::index::SourceSessionLink>> {
         self.lance_index
             .list_source_session_links()
@@ -403,7 +403,7 @@ impl MemoryStore {
     }
 
     /// Compact fragments and prune old LanceDB dataset versions for the
-    /// memories and chunks tables. See [`LanceIndex::optimize`].
+    /// memories and chunks tables. See `LanceIndex::optimize`.
     ///
     /// Every create/update/delete commits a new immutable Lance version, so
     /// this is the disk-space reclamation path. Safe to run concurrently
@@ -419,7 +419,7 @@ impl MemoryStore {
     /// Return the count of memories without loading data.
     /// Count memories grouped by type in one single-column index scan.
     ///
-    /// See [`LanceIndex::count_by_type`]. Cheaper than deriving the histogram
+    /// See `LanceIndex::count_by_type`. Cheaper than deriving the histogram
     /// from [`Self::list_summary`], which decodes six columns this does not
     /// need.
     pub async fn count_by_type(&self) -> Result<HashMap<MemoryType, usize>> {

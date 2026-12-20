@@ -81,9 +81,6 @@ pub fn to_sql(filter: &IndexFilter) -> Option<String> {
     }
 }
 
-/// The filter as a DataFusion expression, or `None` when it filters
-/// nothing. The same predicate as [`to_sql`], with typed literals. Only
-/// the tests use it, to check that both renderings select the same rows.
 /// The SQL predicate that tests whether a memory's `tags` contain `tag`, as
 /// the LanceDB backend renders it. For benches that measure tag pushdown.
 pub fn tag_contains_sql(tag: &str) -> String {
@@ -96,6 +93,9 @@ pub fn scalar_index_count() -> usize {
     crate::backend::lance::memories::LanceIndex::SCALAR_INDEX_PLAN.len()
 }
 
+/// The filter as a DataFusion expression, or `None` when it filters
+/// nothing. The same predicate as [`to_sql`], with typed literals. Only
+/// the tests use it, to check that both renderings select the same rows.
 #[cfg(test)]
 pub(crate) fn to_expr(filter: &IndexFilter) -> Option<DfExpr> {
     let mut clauses: Vec<DfExpr> = Vec::new();

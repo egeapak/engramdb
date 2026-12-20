@@ -255,7 +255,7 @@ impl MemoryStore {
 
     /// Every indexed row's content digest (schema v0.8.0).
     ///
-    /// See [`crate::backend::lance::memories::LanceIndex::list_digests`].
+    /// See `LanceIndex::list_digests`.
     pub async fn index_digests(&self) -> Result<Vec<crate::index::IndexDigest>> {
         self.lance_index
             .list_digests()
@@ -331,7 +331,7 @@ impl MemoryStore {
     }
 
     /// Every embedded memory's `embed_sha256` (schema v0.8.0), keyed by memory
-    /// id. See [`crate::backend::lance::memories::LanceIndex::list_embed_digests`].
+    /// id. See `LanceIndex::list_embed_digests`.
     pub async fn embed_digests(&self) -> Result<HashMap<String, Option<String>>> {
         self.lance_index
             .list_embed_digests()

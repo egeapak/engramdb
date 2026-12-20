@@ -603,7 +603,7 @@ It is the wrong tool for `consolidation_pass` specifically:
   vectors. Getting that from LanceDB means ~500 separate searches, each paying
   query planning and I/O, against 125k dot products at ~51 ns ≈ 6 ms in-process.
 - **Metric.** The chunks table uses LanceDB's default **L2** distance — nothing
-  configures `DistanceType::Cosine` — which is why `lance_index` converts with
+  configures `DistanceType::Cosine` — which is why `backend::lance::memories` converts with
   `1.0 / (1.0 + distance)`. That is a monotone transform of L2, not cosine, so
   it is not interchangeable with the `[epistemic] consolidation_similarity`
   threshold users configure.

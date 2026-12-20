@@ -179,7 +179,7 @@ only the scenarios that A/B covered.
 ### Kept
 
 **c1 `7dae0de`: Project LanceDB queries without per-column SQL parsing.**
-`lance_index::project_columns` builds `Select::Dynamic` with each bare name
+`backend::lance::memories::project_columns` builds `Select::Dynamic` with each bare name
 as its own expression, which takes Lance's fast path. All 24
 `Select::Columns` sites were changed: memories, edges, conversations,
 hook_events and memory_events. The projected columns are the same.
@@ -629,7 +629,7 @@ The top slot gets two rounds and built its `Preview` twice. Caching one
 the extra state.
 
 **Guard: no `Select::Columns` in library code.**
-`lance_index::tests::no_library_code_projects_with_select_columns` scans
+`backend::lance::memories::tests::no_library_code_projects_with_select_columns` scans
 `src/` and `crates/*/src/` and fails on any `Select::Columns` outside a
 comment, so c1 cannot regress quietly.
 
@@ -680,7 +680,7 @@ that both write the same bytes.
 ## Intrinsics & Layout Audit (2026-12)
 
 Interleaved 3-round `alloc_profile ab` (`00_base → Phase 6`) after zero-alloc
-parsing (`transcripts`, `memory_file`, `lance_index`, `HookEvent<'a>`),
+parsing (`transcripts`, `memory_file`, `backend::lance::memories`, `HookEvent<'a>`),
 `foldhash::fast::RandomState` on `KeywordStems::content` (`104 → 96 B`),
 boxed `Other(Box<String>)` + borrowing `serde::de::Visitor` in `open_enum!`
 (`Link`: `168 → 144 B`), and 24-byte `CompactDecay` on `IndexForFiltering`
