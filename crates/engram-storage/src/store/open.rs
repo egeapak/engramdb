@@ -576,7 +576,14 @@ impl MemoryStore {
             Err(_) => None,
         };
         match state {
-            Some(state) => schema_state_of(Some(state)),
+            // An index that owes a rebuild (an LMDB one cleared at open, or
+            // created beside an indexed store) is behind whatever the
+            // stamp says.
+            Some(state) => {
+                let mut s = schema_state_of(Some(state));
+                s.needs_migration |= self.index.memories_schema_was_behind();
+                s
+            }
             None => SchemaState {
                 needs_migration: self.index.memories_schema_was_behind(),
                 ..SchemaState::unknown()

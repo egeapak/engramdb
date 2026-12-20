@@ -141,6 +141,9 @@ fn one_folder_has_one_open_copy_and_reopens_after_the_last_handle() {
     }
 }
 
+// Windows refuses to delete a folder whose data file is mapped, so the
+// case cannot arise there.
+#[cfg(unix)]
 #[test]
 fn a_folder_deleted_and_created_again_is_never_served_by_the_old_copy() {
     let tmp = tempfile::tempdir().unwrap();

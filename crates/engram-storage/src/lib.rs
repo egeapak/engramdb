@@ -68,6 +68,15 @@ pub fn release_idle_caches() -> usize {
         + store::sync::release_idle_folds(row_cache::IDLE)
 }
 
+/// Drops every index handle this process keeps for later use (on LMDB,
+/// the writable telemetry handles kept per store). Nothing is lost: each is
+/// opened again on its next use. For a caller about to delete a data
+/// directory on Windows, which refuses to delete a file that is mapped.
+pub fn release_index_handles() {
+    #[cfg(feature = "store-lmdb")]
+    backend::lmdb::telemetry_api::release_all();
+}
+
 pub use digest::FileDigest;
 pub use error::{Result, StorageError};
 pub use index::conversations::{ConversationHit, ConversationIndex, ConversationRow, MatchedOn};

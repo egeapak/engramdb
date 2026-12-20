@@ -36,6 +36,12 @@ fn cached(dir: &Path) -> Option<LmdbTelemetry> {
     Some(t.clone())
 }
 
+/// Drops every kept handle ([`crate::release_index_handles`]).
+pub(crate) fn release_all() {
+    let mut guard = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
 /// Drops every kept handle whose folder was deleted or created again, so
 /// the registry can open the new folder (heed allows one open per path).
 pub(super) fn evict_replaced() {

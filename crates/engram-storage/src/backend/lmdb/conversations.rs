@@ -688,6 +688,13 @@ impl LmdbConversationIndex {
     /// Writes an exported table back into this (empty) index: every line is
     /// parsed first, then one transaction writes the rows and the model id.
     pub(crate) async fn import(&self, export: TableExport) -> Result<usize> {
+        let prepared = Self::prepare_import(export, self.dimensions)?;
+        self.import_prepared(prepared).await
+    }
+
+    /// The parse and every check of [`Self::import`], writing nothing, for
+    /// an index of `dims`-value vectors.
+    pub(crate) fn prepare_import(export: TableExport, dims: usize) -> Result<ConversationsImport> {
         if export.header.layout != CONVERSATIONS.layout {
             bail!(
                 "{TABLE}: written at layout {}, this binary reads {}",
@@ -701,7 +708,6 @@ impl LmdbConversationIndex {
             .get(META_MODEL)
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
-        let dims = self.dimensions;
         let rows = parse_lines::<Record>(TABLE, &export.lines)?
             .into_iter()
             .map(|r| {
@@ -733,6 +739,13 @@ impl LmdbConversationIndex {
                 Ok((r.session_id, codec::encode(&stored)?))
             })
             .collect::<Result<Vec<_>>>()?;
+        Ok(ConversationsImport { rows, model })
+    }
+
+    /// Writes a prepared import in one transaction, refused when the table
+    /// already holds a row.
+    pub(crate) async fn import_prepared(&self, prepared: ConversationsImport) -> Result<usize> {
+        let ConversationsImport { rows, model } = prepared;
         let n = rows.len();
         self.blocking(move |this| {
             this.write("lmdb conversations import", |txn, dbs| {
@@ -755,6 +768,12 @@ impl LmdbConversationIndex {
         .await?;
         Ok(n)
     }
+}
+
+/// A parsed and checked conversations dump, not written yet.
+pub(crate) struct ConversationsImport {
+    rows: Vec<(String, Vec<u8>)>,
+    model: Option<String>,
 }
 
 /// The public handle, under the name and calls LanceDB's has

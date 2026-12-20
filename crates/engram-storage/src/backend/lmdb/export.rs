@@ -11,8 +11,9 @@
 //!
 //! Every record is read back before the backup counts it written
 //! ([`checked_line`]): a value JSON cannot carry (a NaN) fails the backup,
-//! not the restore. A restore parses every line of a table before it writes
-//! any of it, in one write transaction.
+//! not the restore. (An optional float that is not a number is written as
+//! `null` and reads back as none: declared.) A restore parses and checks
+//! every table before it writes any; each table is one write transaction.
 
 use std::collections::BTreeMap;
 

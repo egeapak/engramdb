@@ -226,7 +226,18 @@ pub(super) fn folder_identity(path: &Path) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Some(format!("{}.{}", meta.ino(), born.unwrap_or(0)))
+        // The data file's inode too: a file system with no birth time can
+        // hand a freed folder inode to the next `mkdir`, rarely both.
+        let data = std::fs::metadata(path.join("data.mdb"))
+            .map(|m| m.ino())
+            .unwrap_or(0);
+        Some(format!(
+            "{}.{}.{}.{}",
+            meta.dev(),
+            meta.ino(),
+            data,
+            born.unwrap_or(0)
+        ))
     }
     #[cfg(not(unix))]
     {
@@ -243,12 +254,13 @@ static BROKEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// process, open handles included.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn break_for_test(dir: &Path) {
-    if let Ok(key) = dir.canonicalize() {
-        BROKEN
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(key);
-    }
+    let key = dir
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("break_for_test: {}: {e}", dir.display()));
+    BROKEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(key);
 }
 
 impl Shared {
@@ -661,6 +673,11 @@ fn acquire(dir: &Path, spec: &'static EnvSpec, options: &EnvOptions) -> Result<A
                 if !evicted {
                     evicted = true;
                     super::telemetry_api::evict_replaced();
+                    continue;
+                }
+                // A call in flight may still hold the old copy for a moment.
+                if std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
                     continue;
                 }
                 return Err(StorageError::index("lmdb open")(anyhow::anyhow!(

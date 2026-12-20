@@ -486,32 +486,84 @@ mod lmdb {
                 ),
             }
         }
+        // Every table is parsed and checked before any is written, so a
+        // damaged or newer dump leaves the store as it was.
+        let telemetry = if telemetry.is_empty() {
+            None
+        } else {
+            Some(LmdbTelemetry::prepare_import(telemetry)?)
+        };
+        let conversations = match conversations {
+            Some(export) => match LmdbConversationIndex::export_width(&export) {
+                Some(width) => Some((width, LmdbConversationIndex::prepare_import(export, width)?)),
+                None if export.lines.is_empty() => None,
+                None => bail!("the conversations dump names no vector width"),
+            },
+            None => None,
+        };
+        let vectors = match vectors {
+            Some(export) => match LmdbIndex::export_width(&export) {
+                Some(width) => Some((width, LmdbIndex::prepare_vectors(export, width)?)),
+                None if export.lines.is_empty() => None,
+                None => bail!("the vectors dump names no vector width"),
+            },
+            None => None,
+        };
         let db = db_dir(store_id)?;
         if let Some(parent) = db.parent() {
             crate::paths::ensure_private_dir(parent)?;
         }
         let mut names = Vec::new();
-        if !telemetry.is_empty() {
+        if let Some(prepared) = telemetry {
             let t = LmdbTelemetry::open_at(&db).await?;
-            names.extend(t.import(telemetry).await?);
+            names.extend(t.import_prepared(prepared).await?);
         }
-        if let Some(export) = conversations {
-            let width = LmdbConversationIndex::export_width(&export)
-                .context("the conversations dump names no vector width")?;
+        if let Some((width, prepared)) = conversations {
             let c = LmdbConversationIndex::open_at(&db, width).await?;
-            c.import(export).await?;
+            c.import_prepared(prepared).await?;
             names.push(CONVERSATIONS.to_owned());
         }
-        if let Some(export) = vectors {
-            if let Some(width) = LmdbIndex::export_width(&export) {
-                let i = LmdbIndex::new(&db, width).await?;
-                i.import_vectors(export).await?;
-                names.push(VECTORS_TABLE.to_owned());
-            } else if !export.lines.is_empty() {
-                bail!("the vectors dump names no vector width");
-            }
+        if let Some((width, prepared)) = vectors {
+            let i = LmdbIndex::new(&db, width).await?;
+            i.import_prepared_vectors(prepared).await?;
+            names.push(VECTORS_TABLE.to_owned());
         }
         names.sort();
         Ok(names)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::backend::lmdb::spec::{INDEX, TELEMETRY};
+
+        /// A restore whose last table is damaged writes no table at all:
+        /// every table is parsed and checked before the first is written.
+        #[tokio::test]
+        async fn a_damaged_table_leaves_the_store_untouched() {
+            let dump = tempfile::TempDir::new().unwrap();
+            let out = dump.path().join("t");
+            create_private_dir(&out).unwrap();
+            let usage = TableExport::new(
+                "memory_usage",
+                TELEMETRY.layout,
+                vec![r#"{"memory_id":"m1","store_id":"s","totals":{"returned":1,"injected":0,"fetched":0,"returned_sessions":0,"injected_sessions":0,"last_returned_at":null,"last_injected_at":null,"last_fetched_at":null,"updated":0,"challenged":0,"last_written_at":null},"watermark":null,"base":null,"refreshed_at":0}"#.to_owned()],
+            );
+            write_table(&out.join("memory_usage.jsonl.zst"), &usage).unwrap();
+            let mut vectors = TableExport::new(VECTORS_TABLE, INDEX.layout, vec!["{".to_owned()]);
+            vectors
+                .header
+                .meta
+                .insert("vector_dims".into(), serde_json::json!(4));
+            write_table(&out.join("vectors.jsonl.zst"), &vectors).unwrap();
+
+            let store = "00000000000000ab";
+            let err = load_tables(store, &out).await.unwrap_err();
+            assert!(format!("{err:#}").contains(VECTORS_TABLE), "{err:#}");
+            assert!(
+                !db_dir(store).unwrap().exists(),
+                "a refused restore created the store's environments"
+            );
+        }
     }
 }

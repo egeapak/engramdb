@@ -609,6 +609,16 @@ impl MemoryStore {
         };
         edge_result.map_err(StorageError::index("edges rebuild"))?;
 
+        // A full pass rebuilt every row from the files: a rebuild the index
+        // owed (`rebuild_pending` on LMDB) is done. Not with another checkout
+        // sharing the index, whose rows this pass cannot see.
+        if !incremental && foreign_checkout.is_none() {
+            self.index
+                .schema_rebuilt()
+                .await
+                .map_err(StorageError::index("index rebuild record"))?;
+        }
+
         // Update manifest stats
         self.update_manifest_stats().await?;
 

@@ -1194,6 +1194,16 @@ fn export_events<T: Serialize + DeserializeOwned>(
     Ok(lines)
 }
 
+/// Parsed and checked telemetry tables, not written yet.
+pub(crate) struct TelemetryImport {
+    events: Vec<KeyedRecord<StoredEvent>>,
+    hooks: Vec<KeyedRecord<StoredHook>>,
+    stats: Vec<KeyedRecord<StoredStat>>,
+    metrics: Vec<KeyedRecord<StoredMetrics>>,
+    usage: Vec<(String, Vec<u8>)>,
+    names: Vec<String>,
+}
+
 /// An imported event: its key, its encoded value, and the value.
 type KeyedRecord<T> = (Vec<u8>, Vec<u8>, T);
 
@@ -1266,6 +1276,12 @@ impl LmdbTelemetry {
     /// row. Every line is parsed before anything is written; the write is
     /// one transaction, which also rebuilds `memory_event_ix`.
     pub(crate) async fn import(&self, tables: Vec<TableExport>) -> Result<Vec<String>> {
+        let prepared = Self::prepare_import(tables)?;
+        self.import_prepared(prepared).await
+    }
+
+    /// The parse and every check of [`Self::import`], writing nothing.
+    pub(crate) fn prepare_import(tables: Vec<TableExport>) -> Result<TelemetryImport> {
         let mut events = Vec::new();
         let mut hooks = Vec::new();
         let mut stats = Vec::new();
@@ -1305,6 +1321,27 @@ impl LmdbTelemetry {
             names.push(table.to_owned());
         }
         names.sort();
+        Ok(TelemetryImport {
+            events,
+            hooks,
+            stats,
+            metrics,
+            usage,
+            names,
+        })
+    }
+
+    /// Writes a prepared import in one transaction (with `memory_event_ix`),
+    /// refused when a table it holds already holds a row.
+    pub(crate) async fn import_prepared(&self, prepared: TelemetryImport) -> Result<Vec<String>> {
+        let TelemetryImport {
+            events,
+            hooks,
+            stats,
+            metrics,
+            usage,
+            names,
+        } = prepared;
         let names_out = names.clone();
         self.blocking(move |this| {
             this.write("lmdb telemetry import", |txn, dbs| {

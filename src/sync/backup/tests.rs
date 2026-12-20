@@ -36,6 +36,9 @@ fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
 }
 
 fn empty_dir(dir: &Path) {
+    // Windows refuses to delete a mapped file: the process's kept LMDB
+    // handles go first.
+    crate::storage::release_index_handles();
     for e in std::fs::read_dir(dir).unwrap() {
         let p = e.unwrap().path();
         if p.is_dir() {

@@ -277,6 +277,11 @@ impl LmdbIndex {
     pub(crate) async fn schema_rebuilt(&self) -> Result<()> {
         self.rebuild_needed
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        // Read first: a write with nothing to delete would still commit and
+        // move the generation every cache is keyed on.
+        if !self.rebuild_pending().await? {
+            return Ok(());
+        }
         self.blocking(|this| {
             this.write("lmdb rebuild done", |txn, dbs| {
                 if dbs.meta.get(txn, REBUILD_PENDING_KEY)?.is_some() {
@@ -1322,6 +1327,9 @@ fn cache_key(path: &Path, what: &str) -> Option<String> {
     Some(format!("{}#lmdb-{what}#{identity}", path.display()))
 }
 
+/// Parsed and checked vectors, not written yet.
+pub(crate) struct VectorsImport(Vec<(String, Vec<u8>)>);
+
 /// One exported memory's vectors: its id (the key), then the value spelled
 /// out ([`super::export::VectorJson`]).
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1386,6 +1394,16 @@ impl LmdbIndex {
     /// Writes exported vectors into this index, which must hold none. Every
     /// line is parsed first; one transaction writes them.
     pub(crate) async fn import_vectors(&self, export: super::export::TableExport) -> Result<usize> {
+        let prepared = Self::prepare_vectors(export, self.dimensions)?;
+        self.import_prepared_vectors(prepared).await
+    }
+
+    /// The parse and every check of [`Self::import_vectors`], writing
+    /// nothing, for an index of `dims`-value vectors.
+    pub(crate) fn prepare_vectors(
+        export: super::export::TableExport,
+        dims: usize,
+    ) -> Result<VectorsImport> {
         if export.header.layout != INDEX.layout {
             anyhow::bail!(
                 "{VECTORS_TABLE}: written at layout {}, this binary reads {}",
@@ -1393,7 +1411,6 @@ impl LmdbIndex {
                 INDEX.layout
             );
         }
-        let dims = self.dimensions;
         let rows = super::export::parse_lines::<VectorRecord>(VECTORS_TABLE, &export.lines)?
             .into_iter()
             .map(|r| {
@@ -1413,6 +1430,13 @@ impl LmdbIndex {
                 Ok((r.memory_id.clone(), r.vector.bytes()?))
             })
             .collect::<Result<Vec<_>>>()?;
+        Ok(VectorsImport(rows))
+    }
+
+    /// Writes prepared vectors in one transaction, refused when the table
+    /// already holds a row.
+    pub(crate) async fn import_prepared_vectors(&self, prepared: VectorsImport) -> Result<usize> {
+        let rows = prepared.0;
         let n = rows.len();
         self.blocking(move |this| {
             this.write("lmdb vectors import", |txn, dbs| {

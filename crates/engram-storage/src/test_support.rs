@@ -259,7 +259,12 @@ pub fn break_index_at(lance_dir: &std::path::Path) {
             &crate::backend::lmdb::spec::CONVERSATIONS,
             &crate::backend::lmdb::spec::TELEMETRY,
         ] {
-            crate::backend::lmdb::env::break_for_test(&db.join(spec.dir));
+            // An environment not created yet has nothing to break; the
+            // index always exists for an opened store.
+            let dir = db.join(spec.dir);
+            if spec.dir == crate::backend::lmdb::spec::INDEX.dir || dir.is_dir() {
+                crate::backend::lmdb::env::break_for_test(&dir);
+            }
         }
     }
     #[cfg(not(feature = "store-lmdb"))]
