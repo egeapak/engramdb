@@ -165,10 +165,37 @@ mod lance {
         Ok((schema, batches))
     }
 
+    /// Reads every table dumped in `dump_dir`, writing nothing. `listed` is
+    /// what the backup's manifest says was dumped: a listed table with no
+    /// file is refused. A restore runs this for every store before it writes
+    /// anything.
+    pub async fn check_tables(store_id: &str, dump_dir: &Path, listed: &[String]) -> Result<()> {
+        for name in listed {
+            if DERIVED_TABLES.contains(&name.as_str()) {
+                continue;
+            }
+            let path = dump_dir.join(format!("{name}.{DUMP_EXTENSION}"));
+            if !tokio::fs::try_exists(&path).await? {
+                anyhow::bail!(
+                    "store {store_id}: the backup lists table {name}, but holds no \
+                     {name}.{DUMP_EXTENSION} (a backup written by an engramdb with another \
+                     index backend?)"
+                );
+            }
+            tokio::task::spawn_blocking(move || read_ipc(&path)).await??;
+        }
+        Ok(())
+    }
+
     /// Create the tables dumped in `dump_dir` in `store_id`'s LanceDB directory.
     /// A table that already exists there is refused: a restore goes into an
     /// empty data directory. Returns the names created, sorted.
-    pub async fn load_tables(store_id: &str, dump_dir: &Path) -> Result<Vec<String>> {
+    pub async fn load_tables(
+        store_id: &str,
+        dump_dir: &Path,
+        listed: &[String],
+    ) -> Result<Vec<String>> {
+        check_tables(store_id, dump_dir, listed).await?;
         let mut files = Vec::new();
         let mut entries = match tokio::fs::read_dir(dump_dir).await {
             Ok(e) => e,
@@ -268,7 +295,7 @@ mod lance {
 
             // Into another store's (empty) directory.
             let other = "00000000000000d2";
-            let loaded = load_tables(other, out.path()).await.unwrap();
+            let loaded = load_tables(other, out.path(), &[]).await.unwrap();
             assert_eq!(loaded, dumped);
             let conn2 = connect(&lancedb_root(other).unwrap()).await.unwrap();
             let t = conn2.open_table("memory_events").execute().await.unwrap();
@@ -278,7 +305,7 @@ mod lance {
             assert_eq!(t.count_rows(None).await.unwrap(), 0);
 
             // A second load is refused: the tables exist.
-            assert!(load_tables(other, out.path()).await.is_err());
+            assert!(load_tables(other, out.path(), &[]).await.is_err());
         }
     }
 }
@@ -440,18 +467,57 @@ mod lmdb {
             .with_context(|| format!("creating {}", dir.display()))
     }
 
+    /// The tables of one store, read, parsed and checked, not yet written.
+    #[derive(Default)]
+    struct Prepared {
+        telemetry: Option<crate::backend::lmdb::telemetry::TelemetryImport>,
+        conversations: Option<(
+            usize,
+            crate::backend::lmdb::conversations::ConversationsImport,
+        )>,
+        vectors: Option<(usize, crate::backend::lmdb::memories::VectorsImport)>,
+    }
+
+    /// Reads, parses and checks every table dumped in `dump_dir` for
+    /// `store_id`, writing nothing. `listed` is what the backup's manifest
+    /// says was dumped: a listed table with no file is refused. A restore
+    /// runs this for every store before it writes anything.
+    pub async fn check_tables(store_id: &str, dump_dir: &Path, listed: &[String]) -> Result<()> {
+        prepare(store_id, dump_dir, listed).await.map(drop)
+    }
+
     /// Write the tables dumped in `dump_dir` into `store_id`'s environments.
     /// Every file is read and every line parsed before anything is written;
     /// a table that already holds a row is refused (a restore goes into an
     /// empty data directory). Returns the names written, sorted.
-    pub async fn load_tables(store_id: &str, dump_dir: &Path) -> Result<Vec<String>> {
+    pub async fn load_tables(
+        store_id: &str,
+        dump_dir: &Path,
+        listed: &[String],
+    ) -> Result<Vec<String>> {
+        let prepared = prepare(store_id, dump_dir, listed).await?;
+        write_prepared(store_id, prepared).await
+    }
+
+    async fn prepare(store_id: &str, dump_dir: &Path, listed: &[String]) -> Result<Prepared> {
+        let suffix = format!(".{DUMP_EXTENSION}");
+        for name in listed {
+            if !DERIVED_TABLES.contains(&name.as_str())
+                && !tokio::fs::try_exists(dump_dir.join(format!("{name}{suffix}"))).await?
+            {
+                bail!(
+                    "store {store_id}: the backup lists table {name}, but holds no \
+                     {name}{suffix} (a backup written by an engramdb with another index \
+                     backend?)"
+                );
+            }
+        }
         let mut files = Vec::new();
         let mut entries = match tokio::fs::read_dir(dump_dir).await {
             Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Prepared::default()),
             Err(e) => return Err(e.into()),
         };
-        let suffix = format!(".{DUMP_EXTENSION}");
         while let Some(e) = entries.next_entry().await? {
             let path = e.path();
             let Some(name) = path
@@ -468,7 +534,7 @@ mod lmdb {
         }
         files.sort();
         if files.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Prepared::default());
         }
         let mut telemetry = Vec::new();
         let mut conversations = None;
@@ -509,6 +575,22 @@ mod lmdb {
             },
             None => None,
         };
+        Ok(Prepared {
+            telemetry,
+            conversations,
+            vectors,
+        })
+    }
+
+    async fn write_prepared(store_id: &str, prepared: Prepared) -> Result<Vec<String>> {
+        let Prepared {
+            telemetry,
+            conversations,
+            vectors,
+        } = prepared;
+        if telemetry.is_none() && conversations.is_none() && vectors.is_none() {
+            return Ok(Vec::new());
+        }
         let db = db_dir(store_id)?;
         if let Some(parent) = db.parent() {
             crate::paths::ensure_private_dir(parent)?;
@@ -537,6 +619,27 @@ mod lmdb {
         use super::*;
         use crate::backend::lmdb::spec::{INDEX, TELEMETRY};
 
+        /// Every table of every environment is either dumped or listed as
+        /// derived: a table added to a spec without either would be left
+        /// out of every backup without a word.
+        #[test]
+        fn every_table_is_dumped_or_derived() {
+            use crate::backend::lmdb::spec::CONVERSATIONS as CONVERSATIONS_SPEC;
+            for spec in [&INDEX, &CONVERSATIONS_SPEC, &TELEMETRY] {
+                for table in spec.tables {
+                    assert!(
+                        DERIVED_TABLES.contains(table)
+                            || EXPORTED_TABLES.contains(table)
+                            || *table == VECTORS_TABLE
+                            || *table == CONVERSATIONS,
+                        "table {table} of the {} environment is neither dumped by \
+                         dump_tables nor in DERIVED_TABLES",
+                        spec.dir
+                    );
+                }
+            }
+        }
+
         /// A restore whose last table is damaged writes no table at all:
         /// every table is parsed and checked before the first is written.
         #[tokio::test]
@@ -558,7 +661,7 @@ mod lmdb {
             write_table(&out.join("vectors.jsonl.zst"), &vectors).unwrap();
 
             let store = "00000000000000ab";
-            let err = load_tables(store, &out).await.unwrap_err();
+            let err = load_tables(store, &out, &[]).await.unwrap_err();
             assert!(format!("{err:#}").contains(VECTORS_TABLE), "{err:#}");
             assert!(
                 !db_dir(store).unwrap().exists(),

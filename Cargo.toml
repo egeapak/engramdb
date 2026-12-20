@@ -78,6 +78,9 @@ custom-models = ["burn", "engram-models/engw"]
 # Re-exports `engram-storage`'s `test_support` (global-store serialization lock)
 # so downstream crates (engram-mcp, engram-cli) can use it in their test builds.
 test-support = ["engram-storage/test-support"]
+# The LMDB index backend that replaces LanceDB (`engram-storage`'s
+# `store-lmdb`; plan phase 2). Off by default until the import of phase 3.
+store-lmdb = ["engram-storage/store-lmdb"]
 
 [dependencies]
 # Portable SIMD for `ops::compress::dot_unit`, replacing four hand-written

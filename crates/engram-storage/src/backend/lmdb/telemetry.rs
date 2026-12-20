@@ -1272,6 +1272,7 @@ impl LmdbTelemetry {
         .await
     }
 
+    #[cfg(test)]
     /// Writes exported tables back, refusing any table that already holds a
     /// row. Every line is parsed before anything is written; the write is
     /// one transaction, which also rebuilds `memory_event_ix`.

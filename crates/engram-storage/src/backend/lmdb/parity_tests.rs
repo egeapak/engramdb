@@ -808,12 +808,74 @@ async fn long_tags_and_unkeyable_ids_behave_like_lance() {
             .unwrap()
             .is_empty());
     }
-    // A write with such an id is refused, naming the limit.
+    // A row with such an id is left out (warned), not a failed write.
     let mut bad = entries[3].clone();
     bad.id = String::new();
-    let err = lmdb.upsert(&bad).await.unwrap_err();
-    assert!(
-        format!("{err:#}").contains("cannot be an LMDB key"),
-        "{err:#}"
+    let before = lmdb.count().await.unwrap();
+    lmdb.upsert(&bad).await.unwrap();
+    assert_eq!(lmdb.count().await.unwrap(), before);
+}
+
+/// A row whose id is too long for a `tags` key is left out of a batch with
+/// a warning: the rest of the batch is written (a reindex upserts every
+/// file in one batch after it cleared the rows, so failing would leave the
+/// index empty).
+#[tokio::test]
+async fn an_unkeyable_id_is_left_out_of_its_batch() {
+    let (_tmp, _lance, lmdb) = both().await;
+    let mut rng = Rng(29);
+    let mut entries: Vec<IndexEntry> = (0..3).map(|i| entry(&mut rng, i)).collect();
+    let long_id = "l".repeat(super::memories::MAX_ROW_ID_BYTES + 21);
+    entries[1].id = long_id.clone();
+    entries[1].tags = vec!["t".repeat(super::rows::MAX_KEYED_TAG_BYTES)];
+    let fits = "f".repeat(super::memories::MAX_ROW_ID_BYTES);
+    entries[2].id = fits.clone();
+    entries[2].tags = vec!["t".repeat(super::rows::MAX_KEYED_TAG_BYTES)];
+    lmdb.upsert_batch(&entries).await.unwrap();
+    assert_eq!(lmdb.count().await.unwrap(), 2);
+    assert!(lmdb.id_exists(&entries[0].id).await.unwrap());
+    assert!(!lmdb.id_exists(&long_id).await.unwrap());
+    assert!(lmdb.id_exists(&fits).await.unwrap());
+    assert_eq!(
+        lmdb.ids_with_tag(&entries[2].tags[0]).await.unwrap(),
+        vec![fits]
     );
+}
+
+/// A row that does not decode blocks no write of its id: an upsert
+/// replaces it (its tag keys found by their id), a delete removes it, and
+/// setting the vectors' flag leaves it for the next upsert.
+#[tokio::test]
+async fn a_row_that_does_not_decode_is_overwritten() {
+    let (_tmp, _lance, lmdb) = both().await;
+    let mut rng = Rng(31);
+    let mut entries: Vec<IndexEntry> = (0..2).map(|i| entry(&mut rng, i)).collect();
+    entries[0].tags = vec!["old-tag".into(), "x".repeat(200)];
+    entries[1].tags = vec!["old-tag".into()];
+    lmdb.upsert_batch(&entries).await.unwrap();
+    lmdb.damage_row_for_test(&entries[0].id).await.unwrap();
+    lmdb.upsert_chunks(&entries[0].id, vec![vec![0.5; DIMS]], None)
+        .await
+        .unwrap();
+    let mut fixed = entries[0].clone();
+    fixed.tags = vec!["new-tag".into()];
+    lmdb.upsert(&fixed).await.unwrap();
+    assert_eq!(
+        lmdb.ids_with_tag("old-tag").await.unwrap(),
+        vec![entries[1].id.clone()],
+        "the damaged row's tag keys are gone, the other row's stay"
+    );
+    assert!(lmdb
+        .ids_with_tag(&"x".repeat(200))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        lmdb.ids_with_tag("new-tag").await.unwrap(),
+        vec![fixed.id.clone()]
+    );
+    lmdb.damage_row_for_test(&entries[1].id).await.unwrap();
+    lmdb.delete(&entries[1].id).await.unwrap();
+    assert!(!lmdb.id_exists(&entries[1].id).await.unwrap());
+    assert!(lmdb.ids_with_tag("old-tag").await.unwrap().is_empty());
 }

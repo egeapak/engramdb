@@ -141,8 +141,6 @@ async fn create_of_a_fresh_id_makes_one_probe() {
     );
 }
 
-// Counts LanceDB queries and table versions; LMDB reads are key lookups.
-#[cfg(not(feature = "store-lmdb"))]
 /// Recorded stats can drift from the index (an older binary sharing the
 /// data dir, a crash between the two writes). The shortcut must notice and
 /// fall back to the scan.
@@ -168,15 +166,16 @@ async fn manifest_stats_fall_back_to_a_scan_when_the_count_disagrees() {
     let mut second = create_test_memory("drift-2", Visibility::Shared);
     second.logical = vec!["other.scope".into()];
     store.create(&second).await.unwrap();
-    assert_eq!(index_reads().2 - before.2, 1, "the scan ran");
+    // LanceDB counts its scans; LMDB's are key lookups it does not count.
+    if crate::INDEX_BACKEND == "lance" {
+        assert_eq!(index_reads().2 - before.2, 1, "the scan ran");
+    }
     assert_eq!(
         manifest_stats(tmp.path()).await,
         (2, vec!["other.scope".to_string(), "real.scope".to_string()])
     );
 }
 
-// Counts LanceDB queries and table versions; LMDB reads are key lookups.
-#[cfg(not(feature = "store-lmdb"))]
 /// `create` then a chunk upsert commits the memories table twice (the
 /// row, then its `has_embedding` flag).
 #[tokio::test]
@@ -200,7 +199,15 @@ async fn create_with_chunks_commits_the_row_once() {
         .await
         .unwrap();
     let v1 = store.index.memories_version().await.unwrap();
-    assert_eq!(v1 - v0, 1, "one memories-table commit");
+    // LanceDB commits the row and its flag once; LMDB writes the row, then
+    // the vectors with the flag, in two transactions (declared in
+    // `ops::create`).
+    let commits = if crate::INDEX_BACKEND == "lance" {
+        1
+    } else {
+        2
+    };
+    assert_eq!(v1 - v0, commits, "memories-table commits");
 
     assert!(has_embedding_flag(&store, "cwc-1").await);
     let chunks = store.export_chunks("cwc-1").await.unwrap();
@@ -224,8 +231,6 @@ async fn create_with_chunks_commits_the_row_once() {
     assert!(!has_embedding_flag(&store, "cwc-3").await);
 }
 
-// Counts LanceDB queries and table versions; LMDB reads are key lookups.
-#[cfg(not(feature = "store-lmdb"))]
 /// Existing behavior the probe change must keep: re-creating an id under
 /// the other visibility removes the old file and keeps its vectors' flag.
 #[tokio::test]
@@ -253,11 +258,13 @@ async fn a_recreate_of_an_existing_id_still_sweeps_both_dirs() {
     let personal = create_test_memory("sweep-1", Visibility::Personal);
     store.create(&personal).await.unwrap();
     let after = index_reads();
-    assert_eq!(
-        after.1 - before.1,
-        1,
-        "an existing id is still chunk-probed"
-    );
+    if crate::INDEX_BACKEND == "lance" {
+        assert_eq!(
+            after.1 - before.1,
+            1,
+            "an existing id is still chunk-probed"
+        );
+    }
 
     assert!(find_memory_files(&shared_dir, "sweep-1")
         .await
@@ -1537,14 +1544,16 @@ async fn memories_columns(dir: &Path) -> Vec<String> {
     memories_columns_at(&paths::lancedb_dir(&project_id::compute_project_id(dir)).unwrap()).await
 }
 
+/// The memories table's version (LanceDB) or the index's generation (LMDB):
+/// both move on every commit, so an unchanged value means nothing was
+/// written.
 async fn memories_table_version(dir: &Path) -> u64 {
-    let lance = paths::lancedb_dir(&project_id::compute_project_id(dir)).unwrap();
-    let conn = lancedb::connect(lance.to_str().unwrap())
-        .execute()
+    MemoryStore::open_read_only(dir)
         .await
-        .unwrap();
-    let table = conn.open_table("memories").execute().await.unwrap();
-    table.version().await.unwrap()
+        .unwrap()
+        .memories_version_for_test()
+        .await
+        .unwrap()
 }
 
 async fn schema_version_of(state_path: &Path) -> String {
@@ -6016,8 +6025,6 @@ async fn memory_writes_do_not_change_the_committed_manifest() {
     assert_eq!(state.embedding, Some(fingerprint("m")));
 }
 
-// Builds or breaks a LanceDB table as its fixture.
-#[cfg(not(feature = "store-lmdb"))]
 /// ST-2 upgrade: a store indexed by an older binary has no index state.
 /// The first open seeds it from the committed manifest's fields, so it
 /// neither reindexes nor loses its fingerprint, and removes them from the
@@ -6100,8 +6107,6 @@ async fn a_new_index_does_not_take_the_committed_fingerprint() {
     assert_eq!(store.embedding_fingerprint().await.unwrap(), None);
 }
 
-// Builds or breaks a LanceDB table as its fixture.
-#[cfg(not(feature = "store-lmdb"))]
 /// ST-2: once this machine has its index state, a committed manifest an
 /// older binary wrote back (a teammate's, after a pull) is ignored and not
 /// rewritten (rewriting it on every open would make the two binaries
@@ -6248,8 +6253,6 @@ async fn an_empty_table_without_state_is_seeded_as_new() {
     assert_eq!(store.embedding_fingerprint().await.unwrap(), None);
 }
 
-// Builds or breaks a LanceDB table as its fixture.
-#[cfg(not(feature = "store-lmdb"))]
 /// ST-3: a store a newer binary migrated (schema stamp ahead, another
 /// normalizer) is neither rebuilt nor stamped back down by this binary.
 #[tokio::test]
@@ -6363,8 +6366,6 @@ async fn exact_id_writes_never_touch_a_longer_id_in_the_other_directory() {
     assert_eq!(store.get("abcd").await.unwrap().id, "abcd");
 }
 
-// Builds or breaks a LanceDB table as its fixture.
-#[cfg(not(feature = "store-lmdb"))]
 /// ST-3, the normalizer axis: a stamp of this normalizer with a newer `-vN`
 /// (a newer binary regenerated the stems) is neither rebuilt nor stamped
 /// down; an older one is rebuilt.

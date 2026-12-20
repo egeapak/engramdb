@@ -27,8 +27,8 @@ use anyhow::{bail, Context, Result};
 use engram_types::{IndexFilter, MemoryType};
 use heed::{RoTxn, RwTxn};
 
-use super::env::{read_generation, Db, LmdbEnv, Opened, Tables, REBUILD_PENDING_KEY};
-use super::rows::{self, decode_filter, decode_rest, encode_entry, tag_key, tag_prefix};
+use super::env::{read_generation, Db, LmdbEnv, Tables, REBUILD_PENDING_KEY};
+use super::rows::{self, decode_filter, decode_rest, encode_entry, tag_key};
 use super::spec::INDEX;
 use super::vectors::{self, Candidate, Query, TopK};
 use crate::index::decode::{fold_chunk_score, rank_vector_matches};
@@ -117,6 +117,17 @@ pub(super) fn delete_id(db: Db, txn: &mut RwTxn<'_>, id: &str) -> heed::Result<b
     }
 }
 
+/// The longest memory id a row is kept for: a row's id goes into a `tags`
+/// key after the tag (4 + up to [`rows::MAX_KEYED_TAG_BYTES`] + id bytes),
+/// which must stay inside LMDB's 511-byte limit. The same bound as an edge
+/// owner's. Memory ids are UUIDs; only a hand-written file has a longer one.
+pub(crate) const MAX_ROW_ID_BYTES: usize = MAX_KEY_BYTES - 4 - rows::MAX_KEYED_TAG_BYTES;
+
+/// Whether a row can be kept for `id` ([`MAX_ROW_ID_BYTES`]).
+pub(crate) fn row_id_fits(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_ROW_ID_BYTES
+}
+
 /// `id` as a key for a write, refused with the reason when LMDB cannot
 /// hold it (memory ids are UUIDs, so only a malformed id gets here).
 pub(super) fn put_key(id: &str) -> heed::Result<&[u8]> {
@@ -190,7 +201,19 @@ impl LmdbIndex {
     }
 
     fn new_blocking(db_dir: &Path, dimensions: usize) -> Result<Self> {
-        let (env, opened) = LmdbEnv::open_writable(db_dir, &INDEX)?;
+        // A new index beside a store that was indexed before (its index
+        // state or a LanceDB folder is there) holds none of its rows: it is
+        // owed a rebuild from the files like a cleared one. The mark rides
+        // the transaction that creates the index, so an open killed right
+        // after it still leaves the rebuild owed. (The vectors and the other
+        // LanceDB tables are not read by this build: plan phase 3 imports
+        // them. Until then a store's vectors come back only through
+        // `reindex`, and its conversations only when harvest indexes them.)
+        let options = super::env::EnvOptions {
+            owes_rebuild_if_created: store_was_indexed(db_dir),
+            ..super::env::EnvOptions::default()
+        };
+        let (env, _opened) = LmdbEnv::open_writable_with(db_dir, &INDEX, &options)?;
         let width = u32::try_from(dimensions).context("vector width too large")?;
         // The width the vectors database is for is set once, as LanceDB set
         // it when it created the chunks table.
@@ -209,16 +232,6 @@ impl LmdbIndex {
                     meta.put(txn, VECTOR_DIMS_KEY, &width.to_be_bytes())?;
                 }
                 Ok(())
-            })?;
-        }
-        // A new index beside a store that was indexed before (its index
-        // state or a LanceDB folder is there) holds none of its rows: it is
-        // owed a rebuild from the files like a cleared one. (The vectors and
-        // the other LanceDB tables come over in the one-time import of plan
-        // phase 3; until then they are re-embedded and re-harvested.)
-        if matches!(opened, Opened::Created) && store_was_indexed(db_dir) {
-            env.write("lmdb rebuild pending", |txn, t| {
-                Dbs::need(t)?.meta.put(txn, REBUILD_PENDING_KEY, &[])
             })?;
         }
         let rebuild_needed = env.read("lmdb rebuild pending", |txn, t| match t.meta() {
@@ -344,11 +357,13 @@ impl LmdbIndex {
         envs
     }
 
+    #[cfg(test)]
     /// The environment folder.
     pub(crate) fn path(&self) -> &Path {
         self.env.path()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// The generation counter: changes with every committed write.
     pub(crate) async fn generation(&self) -> Result<u64> {
         self.blocking(|this| Ok(this.env.generation()?)).await
@@ -414,10 +429,28 @@ impl LmdbIndex {
         if entries.is_empty() {
             return Ok(());
         }
+        // A row whose id LMDB cannot key is left out with a warning, never
+        // a failed batch: a reindex upserts every file in one batch after it
+        // cleared the rows, so one such file would leave the index empty.
         let encoded = entries
             .iter()
+            .filter(|e| {
+                let fits = row_id_fits(&e.id);
+                if !fits {
+                    tracing::warn!(
+                        "memory id of {} bytes is not indexed: an LMDB index keeps ids of 1 to \
+                         {MAX_ROW_ID_BYTES} bytes (id starts {:?})",
+                        e.id.len(),
+                        e.id.chars().take(40).collect::<String>()
+                    );
+                }
+                fits
+            })
             .map(|e| Ok((e.id.clone(), encode_entry(e)?, e.tags.clone())))
             .collect::<Result<Vec<_>>>()?;
+        if encoded.is_empty() {
+            return Ok(());
+        }
         self.blocking(move |this| {
             this.write("lmdb upsert rows", |txn, dbs| {
                 for (id, (filter, rest), tags) in &encoded {
@@ -754,9 +787,10 @@ impl LmdbIndex {
         .await
     }
 
+    #[cfg(test)]
     /// The ids of the memories carrying `tag` (exactly), in id order.
     pub(crate) async fn ids_with_tag(&self, tag: &str) -> Result<Vec<String>> {
-        let prefix = tag_prefix(tag);
+        let prefix = rows::tag_prefix(tag);
         self.blocking(move |this| {
             this.read("lmdb tag lookup", Vec::new, |txn, dbs| {
                 let mut out = Vec::new();
@@ -816,6 +850,25 @@ impl LmdbIndex {
     pub(crate) async fn clear(&self) -> Result<()> {
         self.clear_memories().await?;
         self.clear_chunks().await
+    }
+
+    /// Whether the index folder was deleted or created again since this
+    /// handle opened it: the handle then reads the old, unlinked file.
+    pub(crate) fn index_replaced(&self) -> bool {
+        self.env.is_replaced()
+    }
+
+    /// Overwrite a row's filter value with bytes that do not decode (a
+    /// damaged value). Tests only.
+    #[cfg(test)]
+    pub(crate) async fn damage_row_for_test(&self, id: &str) -> Result<()> {
+        let id = id.to_owned();
+        self.blocking(move |this| {
+            this.write("lmdb damage row", |txn, dbs| {
+                dbs.filter.put(txn, put_key(&id)?, &[0xff, 0xff, 0xff])
+            })
+        })
+        .await
     }
 
     /// Null a row's keyword stems (the shape of a row written before stems
@@ -950,12 +1003,14 @@ impl LmdbIndex {
         }
     }
 
+    #[cfg(test)]
     /// Sets one row's `has_embedding` flag (no row: nothing).
     pub(crate) async fn set_has_embedding(&self, memory_id: &str, value: bool) -> Result<()> {
         self.set_has_embedding_batch(&[memory_id.to_owned()], value)
             .await
     }
 
+    #[cfg(test)]
     /// Sets many rows' `has_embedding` flags in one transaction.
     pub(crate) async fn set_has_embedding_batch(&self, ids: &[String], value: bool) -> Result<()> {
         if ids.is_empty() {
@@ -1358,9 +1413,43 @@ fn drop_tags(txn: &mut RwTxn<'_>, dbs: Dbs, id: &str) -> heed::Result<()> {
     let Some(value) = get_id(dbs.filter, txn, id)? else {
         return Ok(());
     };
-    let tags = decode_filter(value).map_err(to_heed)?.tags;
+    let tags = match decode_filter(value) {
+        Ok(row) => row.tags,
+        Err(err) => {
+            // A row that does not decode must not block every later write of
+            // its id (LanceDB overwrote such a row): find its tag keys by
+            // their id suffix instead.
+            tracing::warn!("memory {id}'s index row does not decode ({err}); rewriting it");
+            return drop_tags_by_scan(txn, dbs, id);
+        }
+    };
     for tag in tags {
         dbs.tags.delete(txn, &tag_key(&tag, id))?;
+    }
+    Ok(())
+}
+
+/// Deletes every `tags` key of `id` without the row: each key is
+/// `u32 BE len`, the tag (or its 32-byte digest), then the id.
+fn drop_tags_by_scan(txn: &mut RwTxn<'_>, dbs: Dbs, id: &str) -> heed::Result<()> {
+    let mut stale = Vec::new();
+    for item in dbs.tags.iter(txn)? {
+        let (key, _) = item?;
+        let Some(len) = key.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()) else {
+            continue;
+        };
+        let len = u32::from_be_bytes(len) as usize;
+        let tag_bytes = if len > rows::MAX_KEYED_TAG_BYTES {
+            32
+        } else {
+            len
+        };
+        if key.get(4 + tag_bytes..) == Some(id.as_bytes()) {
+            stale.push(key.to_vec());
+        }
+    }
+    for key in stale {
+        dbs.tags.delete(txn, &key)?;
     }
     Ok(())
 }
@@ -1370,7 +1459,14 @@ fn set_flag(txn: &mut RwTxn<'_>, dbs: Dbs, id: &str, value: bool) -> heed::Resul
     let Some(bytes) = get_id(dbs.filter, txn, id)?.map(<[u8]>::to_vec) else {
         return Ok(());
     };
-    let mut row = decode_filter(&bytes).map_err(to_heed)?;
+    let mut row = match decode_filter(&bytes) {
+        Ok(row) => row,
+        Err(err) => {
+            // Left for the next upsert of the row, which replaces it whole.
+            tracing::warn!("memory {id}'s index row does not decode ({err}); flag not set");
+            return Ok(());
+        }
+    };
     if row.has_embedding == value {
         return Ok(());
     }
@@ -1460,6 +1556,7 @@ impl LmdbIndex {
             .map(|w| w as usize)
     }
 
+    #[cfg(test)]
     /// Writes exported vectors into this index, which must hold none. Every
     /// line is parsed first; one transaction writes them.
     pub(crate) async fn import_vectors(&self, export: super::export::TableExport) -> Result<usize> {

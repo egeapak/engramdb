@@ -9,6 +9,7 @@ pub(crate) type Migration = fn(&mut heed::RwTxn<'_>, &super::env::Tables) -> hee
 
 /// One layout step: `steps[n - 1]` takes layout `n` to `n + 1`.
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)] // no environment has a layout step yet
 pub(crate) enum Step {
     /// Rewrites the records in place: nothing is lost and nothing is owed.
     /// A derived environment's step may also clear some tables and record a

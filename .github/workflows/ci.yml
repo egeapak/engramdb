@@ -867,6 +867,11 @@ jobs:
       - name: Clippy (default features, LanceDB)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # Every other LMDB build in CI is `--all-features`, which also turns on
+      # `test-support`: this is the LMDB binary as it would ship, no tests.
+      - name: Clippy (the engramdb binary on LMDB, as it ships)
+        run: cargo clippy -p engram-cli --features store-lmdb --locked -- -D warnings
+
       - name: Build the tests (default features, LanceDB)
         run: cargo nextest run --workspace --locked --no-run
 

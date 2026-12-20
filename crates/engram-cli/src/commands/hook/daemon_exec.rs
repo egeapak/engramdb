@@ -118,8 +118,10 @@ const STORE_CACHE_IDLE: std::time::Duration = std::time::Duration::from_secs(600
 /// Warm stores, one per project root, kept by the daemon across hook calls.
 ///
 /// Freshness does not depend on this cache: every LanceDB operation reopens
-/// its table and so reads the latest version, and memory files are read from
-/// disk on each query. What the cache keeps is the open connection and
+/// its table and so reads the latest version, an LMDB handle whose index
+/// folder was deleted or created again is dropped on its next use
+/// (`MemoryStore::index_replaced`), and memory files are read from disk on
+/// each query. What the cache keeps is the open connection and
 /// LanceDB's metadata caches. An entry is reopened when `config.toml` or
 /// `manifest.toml` changes (the store reads its dimensions from them at
 /// open), and refused when `.engramdb/` is gone.
@@ -160,7 +162,10 @@ impl StoreCache {
             let now = std::time::Instant::now();
             inner.retain(|_, c| now.duration_since(c.last_used) < STORE_CACHE_IDLE);
             if let Some(cached) = inner.get_mut(&key) {
-                if cached.stamp == stamp {
+                // An index folder deleted and created again (`projects
+                // delete --purge`, then a new open) is not seen through the
+                // stamp: an LMDB handle would read the old file for good.
+                if cached.stamp == stamp && !cached.store.index_replaced() {
                     cached.last_used = now;
                     return Ok(cached.store.clone());
                 }

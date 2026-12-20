@@ -110,6 +110,7 @@ impl LmdbIndex {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// LanceDB's memories table version. Here the generation, which every
     /// committed write moves (chunks too, unlike a Lance table version).
     pub(crate) async fn memories_version(&self) -> Result<u64> {

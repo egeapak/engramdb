@@ -24,6 +24,9 @@ ollama = ["engramdb/ollama", "engram-mcp/ollama", "engram-dashboard/ollama", "en
 burn = ["engramdb/burn", "engram-mcp/burn", "engram-dashboard/burn", "engram-server/burn"]
 # Models activated with `engramdb train` replace the built-in ones.
 custom-models = ["burn", "engramdb/custom-models"]
+# The LMDB index backend (`engram-storage`'s `store-lmdb`): builds an
+# `engramdb` on LMDB.
+store-lmdb = ["engramdb/store-lmdb"]
 
 [dependencies]
 engramdb = { path = "../..", default-features = false }

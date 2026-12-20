@@ -401,7 +401,8 @@ impl ReadStore {
 /// Open stores by location, least recently used evicted first.
 ///
 /// Freshness does not depend on the cache: every LanceDB call reopens its
-/// table, files are read per request, and the schema state is re-read from
+/// table, an LMDB handle whose folder was replaced is dropped on its next
+/// use, files are read per request, and the schema state is re-read from
 /// the manifest each time. A failed open is never cached, so a store that is
 /// indexed (or comes back) after a failure is picked up on the next request.
 pub struct StoreCache {
@@ -420,9 +421,15 @@ impl StoreCache {
     pub async fn get(&self, location: &Location) -> Result<Arc<ReadStore>, ApiError> {
         {
             let mut entries = self.entries.lock().await;
-            if let Some(e) = entries.iter_mut().find(|e| &e.0 == location) {
-                e.2 = Instant::now();
-                return Ok(e.1.clone());
+            if let Some(i) = entries.iter().position(|e| &e.0 == location) {
+                // An LMDB index folder deleted and created again is opened
+                // anew: the old handle maps the unlinked file.
+                if entries[i].1.inner.index_replaced() {
+                    entries.swap_remove(i);
+                } else {
+                    entries[i].2 = Instant::now();
+                    return Ok(entries[i].1.clone());
+                }
             }
         }
         // Opened outside the lock: a slow LanceDB connect for one project
