@@ -66,8 +66,12 @@ re-exported from it).
 ├── lib.rs               # public re-exports
 ├── store/               # MemoryStore orchestrator (the central type)
 ├── index/               # backend-neutral index rows: IndexEntry, IndexForFiltering, VectorMatch, ...
+│   ├── edges.rs         # EdgeRow, EdgeField, edges_of, dedupe (the derived edges table's rows)
+│   └── conversations.rs # ConversationRow, ConversationHit, MatchedOn; re-exports ConversationIndex
 ├── backend/lance/       # the LanceDB backend (crate-private)
-│   └── memories.rs      # LanceIndex: memories + chunks tables, Arrow schema, batch decoders
+│   ├── memories.rs      # LanceIndex: memories + chunks tables, Arrow schema, batch decoders
+│   ├── edges.rs         # the edges table
+│   └── conversations.rs # ConversationIndex: the conversations table
 ├── manifest.rs          # manifest.toml (committed, project identity): Manifest, EmbeddingFingerprint
 ├── index_state.rs       # index_state.toml beside lancedb/ (per machine): stamps, fingerprint, stats
 ├── memory_file/         # frontmatter+markdown serializer (v1 YAML, v2 TOML)

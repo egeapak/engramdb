@@ -511,7 +511,7 @@ mod store_tests {
             })
             .await
             .unwrap();
-        let rows = crate::storage::edge_index::dedupe(store.list_edge_rows().await.unwrap());
+        let rows = crate::storage::index::edges::dedupe(store.list_edge_rows().await.unwrap());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, LinkKind::Continues);
         assert_eq!(

@@ -179,7 +179,7 @@ async fn edges_connection(store: &crate::MemoryStore) -> lancedb::Connection {
 /// alone: what a failed edge write leaves behind. Project stores only.
 pub async fn delete_edge_rows_owned_by(store: &crate::MemoryStore, owners: &[String]) {
     let conn = edges_connection(store).await;
-    crate::edge_index::delete_owned(&conn, owners)
+    crate::backend::lance::edges::delete_owned(&conn, owners)
         .await
         .unwrap();
 }
@@ -187,7 +187,7 @@ pub async fn delete_edge_rows_owned_by(store: &crate::MemoryStore, owners: &[Str
 /// Drop a project store's `edges` table.
 pub async fn drop_edges_table(store: &crate::MemoryStore) {
     let conn = edges_connection(store).await;
-    conn.drop_table(crate::edge_index::EDGES_TABLE, &[])
+    conn.drop_table(crate::backend::lance::edges::EDGES_TABLE, &[])
         .await
         .unwrap();
 }
@@ -195,5 +195,8 @@ pub async fn drop_edges_table(store: &crate::MemoryStore) {
 /// Whether a project store's `edges` table exists.
 pub async fn edges_table_exists(store: &crate::MemoryStore) -> bool {
     let conn = edges_connection(store).await;
-    crate::edge_index::open(&conn).await.unwrap().is_some()
+    crate::backend::lance::edges::open(&conn)
+        .await
+        .unwrap()
+        .is_some()
 }

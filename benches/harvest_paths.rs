@@ -41,7 +41,7 @@ use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criteri
 use engramdb::ops::harvest::SessionScope;
 use engramdb::ops::{harvest_index, harvest_pin};
 use engramdb::retrieval::engine::RetrievalEngine;
-use engramdb::storage::conversation_index::ConversationIndex;
+use engramdb::storage::index::conversations::ConversationIndex;
 use engramdb::storage::{transcripts, InMemoryRegistry, MemoryStore};
 use engramdb::types::EngramConfig;
 

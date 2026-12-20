@@ -5,6 +5,9 @@
 //! LanceDB backend (`crate::backend::lance::memories`) converts them to and
 //! from its tables.
 
+pub mod conversations;
+pub mod edges;
+
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};

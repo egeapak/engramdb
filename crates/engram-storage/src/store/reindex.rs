@@ -425,12 +425,12 @@ impl MemoryStore {
         // A failed read is fatal, before anything is cleared: the rebuild
         // below overwrites the whole table, so carrying on would delete the
         // rows these files own until each is fixed and reindexed again.
-        let kept_edges: Vec<crate::edge_index::EdgeRow> = if existing_kept.is_empty() {
+        let kept_edges: Vec<crate::index::edges::EdgeRow> = if existing_kept.is_empty() {
             Vec::new()
         } else {
             let owners: std::collections::HashSet<&str> =
                 existing_kept.iter().map(String::as_str).collect();
-            crate::edge_index::load_all(self.lance_index.connection())
+            crate::backend::lance::edges::load_all(self.lance_index.connection())
                 .await
                 .map_err(StorageError::index(
                     "edges read for the unparseable memories (their rows would be lost by \
@@ -504,7 +504,7 @@ impl MemoryStore {
             .collect();
 
         let mut skipped = 0;
-        let mut edges: Vec<crate::edge_index::EdgeRow> = Vec::new();
+        let mut edges: Vec<crate::index::edges::EdgeRow> = Vec::new();
 
         skipped += self
             .write_dir(
@@ -598,9 +598,9 @@ impl MemoryStore {
         // pass, whose removed ids were reconciled above; their rows go too.
         let conn = self.lance_index.connection();
         let edge_result = if foreign_checkout.is_none() {
-            crate::edge_index::rebuild(conn, &edges).await
+            crate::backend::lance::edges::rebuild(conn, &edges).await
         } else {
-            crate::edge_index::replace_owned(conn, &indexed_ids, &edges).await
+            crate::backend::lance::edges::replace_owned(conn, &indexed_ids, &edges).await
         };
         edge_result.map_err(StorageError::index("edges rebuild"))?;
 

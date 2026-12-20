@@ -546,7 +546,7 @@ impl MemoryStore {
         chunk_ids: &std::collections::HashSet<String>,
         indexed_ids: &mut Vec<String>,
         recorded: &HashMap<String, RowIdentity>,
-        edges: &mut Vec<crate::edge_index::EdgeRow>,
+        edges: &mut Vec<crate::index::edges::EdgeRow>,
     ) -> Result<usize> {
         use rayon::prelude::*;
 
@@ -624,7 +624,7 @@ impl MemoryStore {
         edges.extend(
             owned
                 .iter()
-                .flat_map(|(_, memory, _)| crate::edge_index::edges_of(memory)),
+                .flat_map(|(_, memory, _)| crate::index::edges::edges_of(memory)),
         );
         if !entries_batch.is_empty() {
             self.lance_index

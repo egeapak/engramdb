@@ -1,6 +1,6 @@
 //! Building and querying the searchable index over past conversations.
 //!
-//! [`crate::storage::conversation_index`] owns the table; this module is the
+//! [`crate::storage::index::conversations`] owns the table; this module is the
 //! policy on top of it — which sessions are due, what text goes into the
 //! vector, and what a search is allowed to return.
 //!
@@ -21,8 +21,8 @@
 
 use crate::ops::harvest::{self, SessionScope};
 use crate::retrieval::engine::RetrievalEngine;
-use crate::storage::conversation_index::{ConversationHit, ConversationIndex, ConversationRow};
 use crate::storage::harvest_state::{self, HarvestStage};
+use crate::storage::index::conversations::{ConversationHit, ConversationIndex, ConversationRow};
 use crate::storage::summary_sync;
 use crate::storage::transcripts::{self, SessionSummary};
 use anyhow::{Context, Result};
