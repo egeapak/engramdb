@@ -39,8 +39,11 @@ pub use self::lance::*;
 #[cfg(feature = "store-lmdb")]
 pub use self::lmdb::*;
 
-#[cfg(not(feature = "store-lmdb"))]
-mod lance {
+/// The LanceDB dump (Arrow IPC), the one a LanceDB build writes. Compiled in
+/// every build: the LMDB build restores such a backup by loading its tables
+/// into each store's `lancedb/` folder, which the store's first writable
+/// open then imports (`backend::lmdb::lance_import`).
+pub mod lance {
     use std::path::{Path, PathBuf};
 
     use anyhow::{Context, Result};

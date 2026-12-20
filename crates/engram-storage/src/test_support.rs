@@ -273,3 +273,60 @@ pub fn break_index_at(lance_dir: &std::path::Path) {
         std::fs::write(lance_dir, b"not a directory").unwrap();
     }
 }
+
+/// What an older (LanceDB) release left in `store_id`'s `lancedb/` folder:
+/// one conversation row (`session`, `dims` wide, with a summary) and two
+/// usage events of `memory_id`. For tests of upgrades and of restoring a
+/// LanceDB backup on LMDB.
+pub async fn write_lance_tables(store_id: &str, session: &str, memory_id: &str, dims: usize) {
+    use crate::index::conversations::ConversationRow;
+    use crate::telemetry::memory_events::EventRow;
+    use chrono::Utc;
+
+    let dir = crate::telemetry::persistence::lancedb_root(store_id).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let vector: Vec<f32> = (0..dims).map(|i| ((i % 7) as f32 - 3.0) / 4.0).collect();
+    let table = crate::backend::lance::conversations::ConversationIndex::open_at(&dir, dims)
+        .await
+        .unwrap();
+    table
+        .upsert(&ConversationRow {
+            session_id: session.to_owned(),
+            project_id: store_id.to_owned(),
+            cwd: Some("/work".into()),
+            git_branch: Some("main".into()),
+            started_at: None,
+            ended_at: Some(Utc::now()),
+            indexed_at: Utc::now(),
+            user_turns: 1,
+            assistant_turns: 1,
+            first_prompt: Some("hello".into()),
+            indexed_chars: 10,
+            indexed_complete: true,
+            digest_sha256: format!("{:064x}", 1),
+            summary: Some("a curated summary".into()),
+            summary_updated_at: None,
+            digest_vec: vector.clone(),
+            summary_vec: Some(vector),
+        })
+        .await
+        .unwrap();
+    let events: Vec<EventRow> = (0..2)
+        .map(|i| EventRow {
+            id: format!("lance-ev-{i}"),
+            ts: Utc::now() - chrono::Duration::minutes(i + 1),
+            memory_id: memory_id.to_owned(),
+            store_id: store_id.to_owned(),
+            kind: "fetched".to_owned(),
+            surface: "cli".to_owned(),
+            session_id: Some(format!("s{i}")),
+            rank: None,
+            score: None,
+            query_mode: None,
+            related_id: None,
+        })
+        .collect();
+    crate::backend::lance::telemetry::memory_events::ingest_rows(store_id, &events, true)
+        .await
+        .unwrap();
+}
