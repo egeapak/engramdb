@@ -730,8 +730,21 @@ fn a_marked_environment_is_compacted_at_the_next_open_nobody_else_holds() {
     assert!(marker.is_file());
     drop(lock);
 
-    // Nobody else: the open compacts, the rows are all there.
-    let (env, _) = LmdbEnv::open_writable(&db, &INDEX).unwrap();
+    // Nobody else: the open compacts, the rows are all there. Retried: under
+    // `cargo test` on Linux (not nextest), a child another test spawns holds
+    // a copy of this process's `open.lock` descriptors between its fork and
+    // its exec.
+    let mut env = None;
+    for _ in 0..50 {
+        let (opened, _) = LmdbEnv::open_writable(&db, &INDEX).unwrap();
+        if !marker.exists() {
+            env = Some(opened);
+            break;
+        }
+        drop(opened);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let env = env.expect("compacted");
     let after = data_len(&db);
     assert!(after * 4 < before, "{before} -> {after}");
     assert!(!marker.exists());

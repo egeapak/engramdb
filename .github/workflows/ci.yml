@@ -596,6 +596,28 @@ jobs:
           + test(=concurrency::concurrent_adds_from_separate_processes_all_persist)
           + test(=app::tests::the_command_tree_builds_on_a_small_stack)'
 
+      - name: Build (full workspace, default features, LanceDB)
+        # `--all-features` turns on `store-lmdb`, so the steps above run on
+        # LMDB. The default build, which still ships LanceDB until the plan's
+        # phase 3, gets the same platform filter below.
+        run: cargo nextest run --workspace --locked --no-run
+
+      - name: Test platform-gated IPC and filesystem code (LanceDB)
+        # The filter of the step above, on the default features: backups and
+        # restores of the LanceDB tables under Windows `LockFileEx`, index
+        # writes while a reader holds the files, the daemon end to end.
+        run: >-
+          cargo nextest run --workspace --locked
+          -E 'test(daemon::transport) + test(paths::tests) + test(write_lock::tests)
+          + test(volume::) + test(state_file::) + test(registry::) + test(harvest_state::)
+          + test(replace_file::)
+          + test(layout::tests::) + test(daemon::client::) + test(sync::backup::)
+          + (test(daemon::tests::)
+             - test(=daemon::tests::daemon_loads_the_bundle_named_by_the_request_not_by_dir)
+             - test(=daemon::tests::remote_embedding_end_to_end))
+          + test(=concurrency::concurrent_adds_from_separate_processes_all_persist)
+          + test(=app::tests::the_command_tree_builds_on_a_small_stack)'
+
       - name: Test the CLI snapshots (macOS)
         # Tier 2 spawns the binary; its fixture already forces offline mode
         # and an empty model cache, so it is model-free. A difference here
@@ -788,6 +810,79 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-all-features-shard-${{ matrix.shard }}
+          path: target/nextest/ci/junit.xml
+          retention-days: 7
+          if-no-files-found: warn
+
+  # The other storage backend. `--all-features` turns on `store-lmdb`, so every
+  # job above runs on LMDB (Linux in `test`, macOS and Windows in
+  # `check-cross`, whose filter includes `backend::lmdb::`: the killed
+  # writers and readers, map growth under another process, compaction under
+  # another holder). The shipped default build still uses LanceDB until the
+  # plan's phase 3, so this job runs the whole suite and clippy on the
+  # default features, which leave `store-lmdb` off. On macOS and Windows,
+  # `check-cross` runs its platform filter on the default features too.
+  test-lance:
+    name: Test (LanceDB backend)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ENGRAMDB_TEST_REQUIRE_MODELS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Install protobuf compiler and lld linker
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler lld
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Install nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: nextest
+
+      - name: Restore the model cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/engramdb/models
+          key: models-v1-${{ hashFiles('crates/engram-models/src/embeddings/burn.rs', 'crates/engram-models/src/nli/local.rs', 'crates/engram-models/src/title/t5.rs', 'crates/engram-models/src/rerank.rs', 'crates/engram-models/src/integrity.rs') }}
+          restore-keys: |
+            models-v1-
+            onnx-models-v1-
+
+      - name: The default features leave LMDB off
+        # If a dependency ever turned `store-lmdb` on, this job would run
+        # LMDB a second time and LanceDB nowhere.
+        run: |
+          if cargo tree --workspace --locked -e features -i engram-storage | grep -q 'store-lmdb'; then
+            echo "::error::store-lmdb is on in the default build"
+            exit 1
+          fi
+
+      - name: Clippy (default features, LanceDB)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Build the tests (default features, LanceDB)
+        run: cargo nextest run --workspace --locked --no-run
+
+      - name: Stage the models
+        run: >-
+          cargo nextest run --workspace --locked
+          --run-ignored only -E 'test(=staging::stage_default_models)'
+
+      - name: Run tests (default features, LanceDB)
+        run: cargo nextest run --workspace --locked
+
+      - name: Upload the JUnit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-lance
           path: target/nextest/ci/junit.xml
           retention-days: 7
           if-no-files-found: warn
@@ -1203,6 +1298,7 @@ jobs:
       - check-cross
       - test-build
       - test
+      - test-lance
       - simd-levels
       - kernels-arm
       - coverage
