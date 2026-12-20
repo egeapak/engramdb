@@ -1,0 +1,571 @@
+//! The harvest index on LMDB: what `backend::lance::conversations` does for
+//! the `conversations` table, over the `conversations` database of
+//! `db/conversations/`. The rows, and what the table holds, are in
+//! [`crate::index::conversations`].
+//!
+//! One value per session, keyed by the session id. Both vectors are int8 with
+//! a scale and an f32 norm² ([`super::vectors`], one chunk each), like the
+//! memories' vectors (plan D12); [`LmdbConversationIndex::fetch`] gives them
+//! back dequantized, and quantizing those again gives the same bytes, so a
+//! summary update that writes the whole row back changes no vector.
+//!
+//! `meta` holds the vector width (`vector_dims`, set when the environment is
+//! created, as Lance fixed it at table creation) and the embedding model id
+//! (`embedding_model`, Lance's schema metadata). The environment is kept, not
+//! derived: a curated summary cannot be recreated.
+//!
+//! A search reads every row (a few thousand at most), so `since` is a
+//! prefilter by construction: a session outside the window is never a
+//! candidate.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Utc};
+use heed::{RoTxn, RwTxn};
+use serde::{Deserialize, Serialize};
+
+use super::codec;
+use super::env::{Db, LmdbEnv, Tables};
+use super::memories::{delete_id, get_id, key_str, put_key, to_heed};
+use super::rows::{RawBytes, Ts};
+use super::spec::CONVERSATIONS;
+use super::vectors::{self, Candidate, Query, TopK};
+use crate::index::conversations::{ConversationHit, ConversationRow, MatchedOn};
+
+const TABLE: &str = "conversations";
+const DIMS_KEY: &[u8] = b"vector_dims";
+const MODEL_KEY: &[u8] = b"embedding_model";
+
+#[derive(Clone, Copy)]
+struct Dbs {
+    rows: Db,
+    meta: Db,
+}
+
+impl Dbs {
+    fn of(t: &Tables) -> Option<Dbs> {
+        Some(Dbs {
+            rows: t.get(TABLE)?,
+            meta: t.meta()?,
+        })
+    }
+
+    fn need(t: &Tables) -> heed::Result<Dbs> {
+        Dbs::of(t).ok_or_else(|| {
+            heed::Error::Decoding("the conversations environment is not set up".into())
+        })
+    }
+}
+
+/// One stored row: a [`ConversationRow`] without its session id (the key),
+/// with its vectors as [`vectors::encode`] values.
+#[derive(Serialize, Deserialize)]
+struct Stored<'a> {
+    project_id: String,
+    cwd: Option<String>,
+    git_branch: Option<String>,
+    started_at: Option<Ts>,
+    ended_at: Option<Ts>,
+    indexed_at: Ts,
+    user_turns: u32,
+    assistant_turns: u32,
+    first_prompt: Option<String>,
+    indexed_chars: u32,
+    indexed_complete: bool,
+    digest_sha256: String,
+    summary: Option<String>,
+    summary_updated_at: Option<Ts>,
+    #[serde(borrow)]
+    digest_vec: RawBytes<'a>,
+    #[serde(borrow)]
+    summary_vec: Option<RawBytes<'a>>,
+}
+
+fn opt_at(ts: Option<Ts>) -> Result<Option<DateTime<Utc>>> {
+    ts.map(Ts::at).transpose()
+}
+
+/// The one chunk of an encoded vector, dequantized.
+fn vector_of(bytes: &[u8]) -> Result<Vec<f32>> {
+    let view = vectors::view(bytes)?;
+    let chunk = view
+        .chunks()
+        .next()
+        .context("a stored conversation vector has no values")?;
+    Ok(chunk.dequantize())
+}
+
+impl Stored<'_> {
+    fn row(&self, session_id: &str) -> Result<ConversationRow> {
+        Ok(ConversationRow {
+            session_id: session_id.to_owned(),
+            project_id: self.project_id.clone(),
+            cwd: self.cwd.clone(),
+            git_branch: self.git_branch.clone(),
+            started_at: opt_at(self.started_at)?,
+            ended_at: opt_at(self.ended_at)?,
+            indexed_at: self.indexed_at.at()?,
+            user_turns: self.user_turns,
+            assistant_turns: self.assistant_turns,
+            first_prompt: self.first_prompt.clone(),
+            indexed_chars: self.indexed_chars,
+            indexed_complete: self.indexed_complete,
+            digest_sha256: self.digest_sha256.clone(),
+            summary: self.summary.clone(),
+            summary_updated_at: opt_at(self.summary_updated_at)?,
+            digest_vec: vector_of(self.digest_vec.0)?,
+            summary_vec: self.summary_vec.map(|v| vector_of(v.0)).transpose()?,
+        })
+    }
+
+    fn hit(&self, session_id: &str, score: f64, matched_on: MatchedOn) -> Result<ConversationHit> {
+        Ok(ConversationHit {
+            session_id: session_id.to_owned(),
+            project_id: self.project_id.clone(),
+            cwd: self.cwd.clone(),
+            git_branch: self.git_branch.clone(),
+            started_at: opt_at(self.started_at)?,
+            ended_at: opt_at(self.ended_at)?,
+            first_prompt: self.first_prompt.clone(),
+            summary: self.summary.clone(),
+            indexed_complete: self.indexed_complete,
+            score,
+            matched_on,
+        })
+    }
+}
+
+fn stored_width(txn: &RoTxn<'_>, meta: Db) -> heed::Result<Option<usize>> {
+    Ok(meta
+        .get(txn, DIMS_KEY)?
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(|b| u32::from_be_bytes(b) as usize))
+}
+
+fn width_mismatch(stored: usize, configured: usize) -> anyhow::Error {
+    anyhow::anyhow!(
+        "the conversations table stores {stored}-dimension vectors but this project is \
+         configured for {configured} — every conversation-index write and search would fail \
+         against it. Run `engramdb reindex --archive-only` to rebuild the rows at the new \
+         width from the stored transcript copies."
+    )
+}
+
+/// Handle on one project's harvest index in LMDB.
+#[derive(Clone)]
+pub(crate) struct LmdbConversationIndex {
+    env: LmdbEnv,
+    dimensions: usize,
+}
+
+impl LmdbConversationIndex {
+    /// Whether the store under `db_dir` (its `db/` folder) has a harvest
+    /// index. Creates nothing.
+    pub(crate) fn exists_at(db_dir: &Path) -> bool {
+        db_dir
+            .join(CONVERSATIONS.dir)
+            .join("data.mdb")
+            .try_exists()
+            .unwrap_or(true)
+    }
+
+    /// Opens (creating if absent) the index under `db_dir`, refusing one set
+    /// up for another vector width.
+    pub(crate) async fn open_at(db_dir: &Path, dimensions: usize) -> Result<Self> {
+        if dimensions == 0 {
+            bail!("conversation index needs a non-zero embedding width");
+        }
+        let db_dir = db_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let (env, _) = LmdbEnv::open_writable(&db_dir, &CONVERSATIONS)?;
+            let width = u32::try_from(dimensions).context("vector width too large")?;
+            let stored = env.read("lmdb conversation width", |txn, t| match t.meta() {
+                Some(meta) => stored_width(txn, meta),
+                None => Ok(None),
+            })?;
+            let stored = match stored {
+                Some(stored) => Some(stored),
+                // Set inside the write, so two openers of other widths cannot
+                // both see none and both set theirs.
+                None => env.write("lmdb conversation width", |txn, t| {
+                    let meta = Dbs::need(t)?.meta;
+                    let stored = stored_width(txn, meta)?;
+                    if stored.is_none() {
+                        meta.put(txn, DIMS_KEY, &width.to_be_bytes())?;
+                    }
+                    Ok(stored)
+                })?,
+            };
+            if let Some(stored) = stored.filter(|s| *s != dimensions) {
+                return Err(width_mismatch(stored, dimensions));
+            }
+            Ok(LmdbConversationIndex { env, dimensions })
+        })
+        .await
+        .context("LMDB open task failed")?
+    }
+
+    /// Opens an **existing** index at whatever width it was set up with, or
+    /// `None` when there is none. Never creates one.
+    pub(crate) async fn open_existing_at(db_dir: &Path) -> Result<Option<Self>> {
+        if !Self::exists_at(db_dir) {
+            return Ok(None);
+        }
+        let db_dir = db_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let (env, _) = LmdbEnv::open_writable(&db_dir, &CONVERSATIONS)?;
+            let stored = env.read("lmdb conversation width", |txn, t| match t.meta() {
+                Some(meta) => stored_width(txn, meta),
+                None => Ok(None),
+            })?;
+            Ok(stored.map(|dimensions| LmdbConversationIndex { env, dimensions }))
+        })
+        .await
+        .context("LMDB open task failed")?
+    }
+
+    async fn blocking<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Self) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || f(&this))
+            .await
+            .context("LMDB task failed")?
+    }
+
+    fn read<R>(
+        &self,
+        op: &'static str,
+        empty: impl FnOnce() -> R,
+        f: impl FnOnce(&RoTxn<'_>, Dbs) -> heed::Result<R>,
+    ) -> Result<R> {
+        Ok(self.env.read(op, |txn, t| match Dbs::of(t) {
+            Some(dbs) => f(txn, dbs),
+            None => Ok(empty()),
+        })?)
+    }
+
+    fn write<R>(
+        &self,
+        op: &'static str,
+        mut f: impl FnMut(&mut RwTxn<'_>, Dbs) -> heed::Result<R>,
+    ) -> Result<R> {
+        Ok(self.env.write(op, |txn, t| f(txn, Dbs::need(t)?))?)
+    }
+
+    /// Removes every row, the recorded model and the width, so the next
+    /// [`Self::open_at`] sets the index up again (Lance's `drop_table`).
+    pub(crate) async fn drop_table(&self) -> Result<()> {
+        self.blocking(|this| {
+            this.write("lmdb drop conversations", |txn, dbs| {
+                dbs.rows.clear(txn)?;
+                dbs.meta.delete(txn, DIMS_KEY)?;
+                dbs.meta.delete(txn, MODEL_KEY)?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// Every curated summary, as `(session_id, summary)`, by session id.
+    pub(crate) async fn curated_summaries(&self) -> Result<Vec<(String, String)>> {
+        self.blocking(|this| {
+            this.read("lmdb curated summaries", Vec::new, |txn, dbs| {
+                let mut out = Vec::new();
+                for item in dbs.rows.iter(txn)? {
+                    let (key, value) = item?;
+                    let stored: Stored<'_> = codec::decode_borrowed(value)?;
+                    if let Some(summary) = stored.summary {
+                        out.push((key_str(key)?.to_owned(), summary));
+                    }
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+
+    /// The vector width the index was set up with.
+    pub(crate) fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+
+    /// The embedding model id recorded for every row, if any.
+    pub(crate) async fn stored_model(&self) -> Result<Option<String>> {
+        self.blocking(|this| {
+            this.read(
+                "lmdb conversation model",
+                || None,
+                |txn, dbs| match dbs.meta.get(txn, MODEL_KEY)? {
+                    Some(bytes) => Ok(Some(
+                        std::str::from_utf8(bytes)
+                            .map_err(|e| heed::Error::Decoding(Box::new(e)))?
+                            .to_owned(),
+                    )),
+                    None => Ok(None),
+                },
+            )
+        })
+        .await
+    }
+
+    /// Records `model` as the embedding model of every row. Commits nothing
+    /// when it is already recorded.
+    pub(crate) async fn record_model(&self, model: &str) -> Result<()> {
+        if self.stored_model().await?.as_deref() == Some(model) {
+            return Ok(());
+        }
+        let model = model.to_owned();
+        self.blocking(move |this| {
+            this.write("lmdb record conversation model", |txn, dbs| {
+                dbs.meta.put(txn, MODEL_KEY, model.as_bytes())
+            })
+        })
+        .await
+    }
+
+    fn check_width(&self, v: &[f32], column: &str) -> Result<()> {
+        if v.len() != self.dimensions {
+            bail!(
+                "conversation {column} has {} dimensions but the index expects {} — the \
+                 embedding provider and [embeddings].dimensions disagree",
+                v.len(),
+                self.dimensions
+            );
+        }
+        Ok(())
+    }
+
+    /// Inserts or replaces one session's row.
+    pub(crate) async fn upsert(&self, row: &ConversationRow) -> Result<()> {
+        self.check_width(&row.digest_vec, "digest_vec")?;
+        if let Some(v) = &row.summary_vec {
+            self.check_width(v, "summary_vec")?;
+        }
+        let digest = vectors::encode(std::slice::from_ref(&row.digest_vec), self.dimensions, None)?;
+        let summary = row
+            .summary_vec
+            .as_ref()
+            .map(|v| vectors::encode(std::slice::from_ref(v), self.dimensions, None))
+            .transpose()?;
+        let value = codec::encode(&Stored {
+            project_id: row.project_id.clone(),
+            cwd: row.cwd.clone(),
+            git_branch: row.git_branch.clone(),
+            started_at: row.started_at.map(Ts::from),
+            ended_at: row.ended_at.map(Ts::from),
+            indexed_at: Ts::from(row.indexed_at),
+            user_turns: row.user_turns,
+            assistant_turns: row.assistant_turns,
+            first_prompt: row.first_prompt.clone(),
+            indexed_chars: row.indexed_chars,
+            indexed_complete: row.indexed_complete,
+            digest_sha256: row.digest_sha256.clone(),
+            summary: row.summary.clone(),
+            summary_updated_at: row.summary_updated_at.map(Ts::from),
+            digest_vec: RawBytes(&digest),
+            summary_vec: summary.as_deref().map(RawBytes),
+        })?;
+        let id = row.session_id.clone();
+        let width = self.dimensions;
+        self.blocking(move |this| {
+            this.write("lmdb upsert conversation", |txn, dbs| {
+                // The width can change under a long-lived handle (a
+                // `drop_table` and a new open at another width).
+                if let Some(stored) = stored_width(txn, dbs.meta)?.filter(|s| *s != width) {
+                    return Err(to_heed(width_mismatch(stored, width)));
+                }
+                dbs.rows.put(txn, put_key(&id)?, &value)
+            })
+        })
+        .await
+    }
+
+    /// The digest checksum recorded for one session, if it is indexed.
+    pub(crate) async fn digest_sha(&self, session_id: &str) -> Result<Option<String>> {
+        let id = session_id.to_owned();
+        self.blocking(move |this| {
+            this.read(
+                "lmdb conversation digest",
+                || None,
+                |txn, dbs| match get_id(dbs.rows, txn, &id)? {
+                    Some(value) => {
+                        let stored: Stored<'_> = codec::decode_borrowed(value)?;
+                        Ok(Some(stored.digest_sha256))
+                    }
+                    None => Ok(None),
+                },
+            )
+        })
+        .await
+    }
+
+    /// One row, vectors dequantized.
+    pub(crate) async fn fetch(&self, session_id: &str) -> Result<Option<ConversationRow>> {
+        let id = session_id.to_owned();
+        self.blocking(move |this| {
+            this.read(
+                "lmdb fetch conversation",
+                || None,
+                |txn, dbs| match get_id(dbs.rows, txn, &id)? {
+                    Some(value) => {
+                        let stored: Stored<'_> = codec::decode_borrowed(value)?;
+                        Ok(Some(stored.row(&id).map_err(to_heed)?))
+                    }
+                    None => Ok(None),
+                },
+            )
+        })
+        .await
+    }
+
+    /// Drops one session's row; whether it was there. Commits nothing when
+    /// it was not.
+    pub(crate) async fn delete(&self, session_id: &str) -> Result<bool> {
+        if self.digest_sha(session_id).await?.is_none() {
+            return Ok(false);
+        }
+        let id = session_id.to_owned();
+        self.blocking(move |this| {
+            this.write("lmdb delete conversation", |txn, dbs| {
+                delete_id(dbs.rows, txn, &id)
+            })
+        })
+        .await
+    }
+
+    /// Number of indexed conversations.
+    pub(crate) async fn count(&self) -> Result<usize> {
+        self.blocking(|this| {
+            this.read(
+                "lmdb count conversations",
+                || 0,
+                |txn, dbs| Ok(dbs.rows.len(txn)? as usize),
+            )
+        })
+        .await
+    }
+
+    /// Searches both vectors and merges them per session: the better score
+    /// wins, and an exact tie goes to the summary. `since` keeps only the
+    /// sessions whose end is at or after it (a session with no end is left
+    /// out), before the `limit` is applied.
+    pub(crate) async fn search(
+        &self,
+        query: &[f32],
+        limit: usize,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<ConversationHit>> {
+        self.check_width(query, "query vector")?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let query = Query::new(query);
+        let hits = self
+            .blocking(move |this| {
+                this.read("lmdb search conversations", Vec::new, |txn, dbs| {
+                    search(txn, dbs, &query, limit, since).map_err(to_heed)
+                })
+            })
+            .await?;
+        let mut best: HashMap<String, ConversationHit> = HashMap::new();
+        for hit in hits {
+            match best.entry(hit.session_id.clone()) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(hit);
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    let keep = hit.score > o.get().score
+                        || (hit.score == o.get().score && hit.matched_on == MatchedOn::Summary);
+                    if keep {
+                        o.insert(hit);
+                    }
+                }
+            }
+        }
+        let mut out: Vec<ConversationHit> = best.into_values().collect();
+        out.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        out.truncate(limit);
+        Ok(out)
+    }
+}
+
+/// The `limit` nearest sessions of each column, as hits (both columns'
+/// lists, not yet merged).
+fn search(
+    txn: &RoTxn<'_>,
+    dbs: Dbs,
+    query: &Query,
+    limit: usize,
+    since: Option<DateTime<Utc>>,
+) -> Result<Vec<ConversationHit>> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut digest = TopK::new(limit);
+    let mut summary = TopK::new(limit);
+    let mut values = Vec::new();
+    let mut distance = |bytes: &[u8]| -> Result<Option<f32>> {
+        let view = vectors::view(bytes)?;
+        if view.header.dims as usize != query.values.len() {
+            bail!(
+                "a stored conversation vector has {} dimensions, the query {}",
+                view.header.dims,
+                query.values.len()
+            );
+        }
+        Ok(view.chunks().next().map(|c| {
+            c.int8_into(&mut values);
+            query.distance(&values, c.scale, c.norm2)
+        }))
+    };
+    for item in dbs.rows.iter(txn)? {
+        let (key, value) = item?;
+        let stored: Stored<'_> = codec::decode_borrowed(value)?;
+        if let Some(cutoff) = since {
+            if !opt_at(stored.ended_at)?.is_some_and(|end| end >= cutoff) {
+                continue;
+            }
+        }
+        let n = u32::try_from(ids.len()).context("too many conversations")?;
+        ids.push(key_str(key)?.to_owned());
+        if let Some(d) = distance(stored.digest_vec.0)? {
+            let c = Candidate {
+                distance: d,
+                memory: n,
+                chunk: 0,
+            };
+            digest.push(c, &ids);
+        }
+        if let Some(v) = stored.summary_vec {
+            if let Some(d) = distance(v.0)? {
+                let c = Candidate {
+                    distance: d,
+                    memory: n,
+                    chunk: 0,
+                };
+                summary.push(c, &ids);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (top, matched_on) in [
+        (digest.finish(&ids), MatchedOn::Digest),
+        (summary.finish(&ids), MatchedOn::Summary),
+    ] {
+        for c in top {
+            let id = &ids[c.memory as usize];
+            let value = get_id(dbs.rows, txn, id)?
+                .with_context(|| format!("conversation {id} vanished inside one read"))?;
+            let stored: Stored<'_> = codec::decode_borrowed(value)?;
+            out.push(stored.hit(id, 1.0 / (1.0 + f64::from(c.distance)), matched_on)?);
+        }
+    }
+    Ok(out)
+}

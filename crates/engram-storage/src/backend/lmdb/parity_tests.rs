@@ -17,13 +17,13 @@ use super::memories::LmdbIndex;
 use crate::backend::lance::memories::LanceIndex;
 use crate::index::{FilterProjection, IndexEntry, IndexForFiltering};
 
-const DIMS: usize = 32;
+pub(super) const DIMS: usize = 32;
 
 /// A fixed pseudo-random sequence.
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 = self
             .0
             .wrapping_mul(6364136223846793005)
@@ -31,20 +31,20 @@ impl Rng {
         self.0 >> 33
     }
 
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 
-    fn unit(&mut self) -> f64 {
+    pub(super) fn unit(&mut self) -> f64 {
         self.next() as f64 / (1u64 << 31) as f64
     }
 
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+    pub(super) fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
         &items[self.below(items.len() as u64) as usize]
     }
 }
 
-fn at(day: i64, nanos: u32) -> DateTime<Utc> {
+pub(super) fn at(day: i64, nanos: u32) -> DateTime<Utc> {
     Utc.timestamp_opt(1_780_000_000 + day * 86_400, nanos)
         .single()
         .unwrap()
@@ -142,7 +142,7 @@ fn entry(rng: &mut Rng, i: usize) -> IndexEntry {
 }
 
 /// Vectors in a few clusters, so nearest neighbours are well defined.
-fn vectors(rng: &mut Rng, centers: &[Vec<f32>], n: usize) -> Vec<Vec<f32>> {
+pub(super) fn vectors(rng: &mut Rng, centers: &[Vec<f32>], n: usize) -> Vec<Vec<f32>> {
     (0..n)
         .map(|_| {
             let c = rng.pick(centers);

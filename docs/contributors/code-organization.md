@@ -83,7 +83,10 @@ re-exported from it).
 │   ├── rows.rs          # a memory row split over `filter` (query columns, stems) and `memories`
 │   ├── vectors.rs       # int8 chunk values (scale + norm² + i8 per chunk), top-k, the resident set
 │   ├── memories.rs      # LmdbIndex: the LanceIndex memory + chunk API over LMDB
-│   └── parity_tests.rs  # LmdbIndex against LanceIndex on the same rows and vectors
+│   ├── edges.rs         # the derived edges table: rows per owner + an `edge_ends` index by end
+│   ├── conversations.rs # LmdbConversationIndex: the harvest index (two int8 vectors, model id, width)
+│   ├── parity_tests.rs  # LmdbIndex against LanceIndex on the same rows and vectors
+│   └── harvest_parity_tests.rs # edges and the harvest index against their Lance versions
 ├── manifest.rs          # manifest.toml (committed, project identity): Manifest, EmbeddingFingerprint
 ├── index_state.rs       # index_state.toml beside lancedb/ (per machine): stamps, fingerprint, stats
 ├── memory_file/         # frontmatter+markdown serializer (v1 YAML, v2 TOML)

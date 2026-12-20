@@ -56,7 +56,14 @@ pub(crate) const META: &str = "meta";
 /// rebuilt by `reindex`.
 pub(crate) static INDEX: EnvSpec = EnvSpec {
     dir: "index",
-    tables: &["memories", "filter", "vectors", "tags", "edges"],
+    tables: &[
+        "memories",
+        "filter",
+        "vectors",
+        "tags",
+        "edges",
+        "edge_ends",
+    ],
     layout: 1,
     class: EnvClass::Derived,
     migrations: &[],

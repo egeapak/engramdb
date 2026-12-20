@@ -41,6 +41,8 @@ const FILTER: &str = "filter";
 const MEMORIES: &str = "memories";
 const TAGS: &str = "tags";
 const VECTORS: &str = "vectors";
+const EDGES: &str = "edges";
+const EDGE_ENDS: &str = "edge_ends";
 
 /// The `meta` key holding the vector width the `vectors` database was set up
 /// for (u32, big-endian).
@@ -52,34 +54,40 @@ const MAX_CHUNK_FETCH: usize = 65_536;
 
 /// The four databases of a row, plus `meta`.
 #[derive(Clone, Copy)]
-struct Dbs {
-    filter: Db,
-    memories: Db,
-    tags: Db,
-    vectors: Db,
-    meta: Db,
+pub(super) struct Dbs {
+    pub(super) filter: Db,
+    pub(super) memories: Db,
+    pub(super) tags: Db,
+    pub(super) vectors: Db,
+    /// A memory's declared edge rows, keyed by the memory (see `edges.rs`).
+    pub(super) edges: Db,
+    /// `len ‖ end ‖ owner` for both ends of every edge row.
+    pub(super) edge_ends: Db,
+    pub(super) meta: Db,
 }
 
 impl Dbs {
     /// The databases, `None` when the environment was never set up (a
     /// read-only handle then reads as empty).
-    fn of(t: &Tables) -> Option<Dbs> {
+    pub(super) fn of(t: &Tables) -> Option<Dbs> {
         Some(Dbs {
             filter: t.get(FILTER)?,
             memories: t.get(MEMORIES)?,
             tags: t.get(TAGS)?,
             vectors: t.get(VECTORS)?,
+            edges: t.get(EDGES)?,
+            edge_ends: t.get(EDGE_ENDS)?,
             meta: t.meta()?,
         })
     }
 
-    fn need(t: &Tables) -> heed::Result<Dbs> {
+    pub(super) fn need(t: &Tables) -> heed::Result<Dbs> {
         Dbs::of(t)
             .ok_or_else(|| heed::Error::Decoding("the index environment is not set up".into()))
     }
 }
 
-fn to_heed(err: anyhow::Error) -> heed::Error {
+pub(super) fn to_heed(err: anyhow::Error) -> heed::Error {
     heed::Error::Decoding(err.into())
 }
 
@@ -88,13 +96,13 @@ pub(crate) const MAX_KEY_BYTES: usize = 511;
 
 /// `id` as a key, `None` when LMDB cannot hold it as one (empty or over
 /// the limit): no row can have such a key, so it reads as absent.
-fn id_key(id: &str) -> Option<&[u8]> {
+pub(super) fn id_key(id: &str) -> Option<&[u8]> {
     (!id.is_empty() && id.len() <= MAX_KEY_BYTES).then_some(id.as_bytes())
 }
 
 /// The value of `id` in `db`; an id that cannot be a key is absent, as
 /// Lance answers an empty or over-long id with no row.
-fn get_id<'t>(db: Db, txn: &'t RoTxn<'_>, id: &str) -> heed::Result<Option<&'t [u8]>> {
+pub(super) fn get_id<'t>(db: Db, txn: &'t RoTxn<'_>, id: &str) -> heed::Result<Option<&'t [u8]>> {
     match id_key(id) {
         Some(key) => db.get(txn, key),
         None => Ok(None),
@@ -102,7 +110,7 @@ fn get_id<'t>(db: Db, txn: &'t RoTxn<'_>, id: &str) -> heed::Result<Option<&'t [
 }
 
 /// Deletes `id` from `db`; an id that cannot be a key has nothing to delete.
-fn delete_id(db: Db, txn: &mut RwTxn<'_>, id: &str) -> heed::Result<bool> {
+pub(super) fn delete_id(db: Db, txn: &mut RwTxn<'_>, id: &str) -> heed::Result<bool> {
     match id_key(id) {
         Some(key) => db.delete(txn, key),
         None => Ok(false),
@@ -111,7 +119,7 @@ fn delete_id(db: Db, txn: &mut RwTxn<'_>, id: &str) -> heed::Result<bool> {
 
 /// `id` as a key for a write, refused with the reason when LMDB cannot
 /// hold it (memory ids are UUIDs, so only a malformed id gets here).
-fn put_key(id: &str) -> heed::Result<&[u8]> {
+pub(super) fn put_key(id: &str) -> heed::Result<&[u8]> {
     id_key(id).ok_or_else(|| {
         heed::Error::Decoding(
             format!(
@@ -123,7 +131,7 @@ fn put_key(id: &str) -> heed::Result<&[u8]> {
     })
 }
 
-fn key_str(key: &[u8]) -> heed::Result<&str> {
+pub(super) fn key_str(key: &[u8]) -> heed::Result<&str> {
     std::str::from_utf8(key).map_err(|e| heed::Error::Decoding(Box::new(e)))
 }
 
@@ -217,7 +225,7 @@ impl LmdbIndex {
         self.blocking(|this| Ok(this.env.generation()?)).await
     }
 
-    async fn blocking<R: Send + 'static>(
+    pub(super) async fn blocking<R: Send + 'static>(
         &self,
         f: impl FnOnce(&LmdbIndex) -> Result<R> + Send + 'static,
     ) -> Result<R> {
@@ -227,7 +235,7 @@ impl LmdbIndex {
             .context("LMDB task failed")?
     }
 
-    fn read<R>(
+    pub(super) fn read<R>(
         &self,
         op: &'static str,
         empty: impl FnOnce() -> R,
@@ -239,7 +247,7 @@ impl LmdbIndex {
         })?)
     }
 
-    fn write<R>(
+    pub(super) fn write<R>(
         &self,
         op: &'static str,
         mut f: impl FnMut(&mut RwTxn<'_>, Dbs) -> heed::Result<R>,
