@@ -623,8 +623,8 @@ pub async fn holds_irreplaceable_data(dir: &Path) -> bool {
             .try_exists()
             .unwrap_or(true)
         // A LanceDB `conversations` table left by a build of the other
-        // backend holds the same curated summaries (the LMDB build cannot
-        // read it until the one-time import of plan phase 3).
+        // backend holds the same curated summaries (the LMDB build imports
+        // it on the store's next writable open and leaves it in place).
         || dir
             .join("lancedb")
             .join("conversations.lance")

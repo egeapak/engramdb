@@ -1,0 +1,464 @@
+//! The import of an upgraded store's LanceDB tables into LMDB (plan phase 3,
+//! PR 3.1): a store whose `lancedb/` an older binary wrote, opened by this
+//! one, keeps its vectors, conversations and telemetry, and a later write to
+//! `lancedb/` by an older process still running is imported again.
+
+use super::*;
+use crate::backend::lance;
+use crate::backend::lmdb::conversations::LmdbConversationIndex;
+use crate::backend::lmdb::lance_import::{self, Stamp};
+use crate::backend::lmdb::telemetry::LmdbTelemetry;
+use crate::index::conversations::ConversationRow;
+use crate::registry::InMemoryRegistry;
+use crate::telemetry::collector::{EventRow as StatRow, EventType};
+use crate::telemetry::daemon_metrics::MetricsSnapshot;
+use crate::telemetry::hook_events::{HookEvent, HookPath};
+use crate::telemetry::memory_events::EventRow;
+use engram_types::Provenance;
+use tempfile::TempDir;
+
+fn memory(id: &str) -> Memory {
+    let mut m = Memory::new(
+        MemoryType::Decision,
+        format!("summary {id}"),
+        format!("content {id}"),
+        Provenance::human(),
+    );
+    m.id = id.to_owned();
+    m
+}
+
+/// A vector of `dims` values, different per `seed`.
+fn vector(dims: usize, seed: usize) -> Vec<f32> {
+    (0..dims)
+        .map(|i| (((i * 31 + seed * 17) % 97) as f32 - 48.0) / 50.0)
+        .collect()
+}
+
+fn usage(i: u64, store: &str, memory: &str) -> EventRow {
+    EventRow {
+        id: format!("ev-{i:04}"),
+        ts: Utc::now() - chrono::Duration::minutes(i as i64 + 1),
+        memory_id: memory.to_owned(),
+        store_id: store.to_owned(),
+        kind: if i.is_multiple_of(2) {
+            "returned"
+        } else {
+            "fetched"
+        }
+        .to_owned(),
+        surface: "cli".to_owned(),
+        session_id: Some(format!("s{}", i % 3)),
+        rank: Some(1),
+        score: Some(0.5),
+        query_mode: None,
+        related_id: None,
+    }
+}
+
+fn hook(i: u64) -> HookEvent {
+    HookEvent {
+        id: format!("h-{i:04}"),
+        ts: DateTime::from_timestamp_micros(
+            (Utc::now() - chrono::Duration::minutes(i as i64 + 1)).timestamp_micros(),
+        )
+        .unwrap(),
+        hook: "pre-tool-use".to_owned(),
+        duration_ms: i as f64 + 0.5,
+        ok: !i.is_multiple_of(5),
+        path: HookPath::parse("daemon").unwrap(),
+        session_id: Some("s1".to_owned()),
+        device: None,
+    }
+}
+
+fn stat(i: u64) -> StatRow {
+    StatRow {
+        ts: DateTime::from_timestamp_micros(
+            (Utc::now() - chrono::Duration::minutes(i as i64 + 1)).timestamp_micros(),
+        )
+        .unwrap(),
+        event_type: EventType::ToolCall,
+        tool: Some("query".to_owned()),
+        stage: None,
+        duration_ms: Some(i as f64),
+        success: Some(true),
+        hit: None,
+        retrieval_quality: None,
+        session_id: Some("s1".to_owned()),
+        memory_ids: None,
+    }
+}
+
+fn conversation(session: &str, dims: usize) -> ConversationRow {
+    ConversationRow {
+        session_id: session.to_owned(),
+        project_id: "p".into(),
+        cwd: Some("/work".into()),
+        git_branch: Some("main".into()),
+        started_at: None,
+        ended_at: Some(Utc::now()),
+        indexed_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+        user_turns: 3,
+        assistant_turns: 4,
+        first_prompt: Some("hello".into()),
+        indexed_chars: 100,
+        indexed_complete: true,
+        digest_sha256: format!("{:064x}", 7),
+        summary: Some("a summary".into()),
+        summary_updated_at: None,
+        digest_vec: vector(dims, 1),
+        summary_vec: Some(vector(dims, 2)),
+    }
+}
+
+/// The store's LMDB `db/` folder is removed, as on a machine that only ever
+/// ran a LanceDB binary.
+async fn forget_lmdb(lance_dir: &Path) {
+    crate::release_index_handles();
+    let db = crate::backend::lmdb::db_dir_beside(lance_dir);
+    async_fs::remove_dir_all(&db).await.unwrap();
+}
+
+async fn rollups(store_id: &str, db: &Path) -> (String, String) {
+    let lance = lance::telemetry::memory_events::load_rollup_entries(store_id)
+        .await
+        .unwrap();
+    let lmdb = LmdbTelemetry::open_at(db)
+        .await
+        .unwrap()
+        .load_rollup_entries()
+        .await
+        .unwrap();
+    // Times aside (`refreshed_at` is not compared by the read API; the
+    // totals and watermark are).
+    (format!("{lance:?}"), format!("{lmdb:?}"))
+}
+
+#[tokio::test]
+async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    for id in ["mem-a", "mem-b", "mem-c"] {
+        store.create(&memory(id)).await.unwrap();
+    }
+    let store_id = store.project_id.clone();
+    let dims = store.index.dimensions();
+    let lance_dir = paths::lancedb_dir(&store_id).unwrap();
+    drop(store);
+
+    // What a 0.10 binary left: vectors of two memories (and of one whose
+    // file is gone), a conversation, telemetry of every kind.
+    let old = lance::memories::LanceIndex::new(&lance_dir, dims)
+        .await
+        .unwrap();
+    old.upsert_chunks_batch(&[
+        (
+            "mem-a".into(),
+            vec![vector(dims, 3), vector(dims, 4)],
+            Some("digest-a".into()),
+        ),
+        (
+            "mem-b".into(),
+            vec![vector(dims, 5)],
+            Some("digest-b".into()),
+        ),
+        ("mem-gone".into(), vec![vector(dims, 6)], None),
+    ])
+    .await
+    .unwrap();
+    let conversations = lance::conversations::ConversationIndex::open_at(&lance_dir, dims)
+        .await
+        .unwrap();
+    conversations
+        .upsert(&conversation("sess-1", dims))
+        .await
+        .unwrap();
+    conversations.record_model("model-x").await.unwrap();
+    let events: Vec<EventRow> = (0..12)
+        .map(|i| usage(i, &store_id, if i % 3 == 0 { "mem-a" } else { "mem-b" }))
+        .collect();
+    lance::telemetry::memory_events::ingest_rows(&store_id, &events, true)
+        .await
+        .unwrap();
+    let hooks: Vec<HookEvent> = (0..9).map(hook).collect();
+    lance::telemetry::hook_events::append(&store_id, &hooks, false)
+        .await
+        .unwrap();
+    let stats: Vec<StatRow> = (0..5).map(stat).collect();
+    lance::telemetry::stats_events::append(&store_id, &stats)
+        .await
+        .unwrap();
+    let snap = MetricsSnapshot {
+        embed: 4,
+        classify: 1,
+        rerank: 2,
+        meta: 0,
+        status: 3,
+        title: 1,
+    };
+    lance::telemetry::daemon_metrics::persist_at(&lance_dir, 42, 600, snap)
+        .await
+        .unwrap();
+    drop((old, conversations));
+    forget_lmdb(&lance_dir).await;
+
+    // The upgrade: an ordinary open.
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    let a = store.index.chunks_for_memory("mem-a").await.unwrap();
+    assert_eq!(a.len(), 2, "both of mem-a's chunks came");
+    for (got, want) in a.iter().zip([vector(dims, 3), vector(dims, 4)]) {
+        let err = got
+            .iter()
+            .zip(&want)
+            .map(|(g, w)| (g - w).abs())
+            .fold(0.0f32, f32::max);
+        assert!(err < 0.02, "int8 vectors stay within the quantization step");
+    }
+    let digests = store.index.list_embed_digests().await.unwrap();
+    assert_eq!(digests.get("mem-a"), Some(&Some("digest-a".to_owned())));
+    assert_eq!(digests.get("mem-b"), Some(&Some("digest-b".to_owned())));
+    assert!(
+        !digests.contains_key("mem-gone"),
+        "the rebuild pruned a deleted memory's vectors"
+    );
+    let flags: HashMap<String, bool> = store
+        .index
+        .list_for_filtering()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.id, e.has_embedding))
+        .collect();
+    assert_eq!(flags.len(), 3, "every file was indexed");
+    assert!(flags["mem-a"] && flags["mem-b"] && !flags["mem-c"]);
+
+    let db = crate::backend::lmdb::db_dir_beside(&lance_dir);
+    let conv = LmdbConversationIndex::open_existing_at(&db)
+        .await
+        .unwrap()
+        .expect("the conversations came");
+    let row = conv.fetch("sess-1").await.unwrap().unwrap();
+    assert_eq!(row.summary.as_deref(), Some("a summary"));
+    assert_eq!(row.digest_sha256, format!("{:064x}", 7));
+    assert_eq!(
+        conv.stored_model().await.unwrap().as_deref(),
+        Some("model-x")
+    );
+
+    let (lance_rollup, lmdb_rollup) = rollups(&store_id, &db).await;
+    assert_eq!(lance_rollup, lmdb_rollup, "the usage counts are the same");
+    let tel = LmdbTelemetry::open_at(&db).await.unwrap();
+    let lance_hooks = lance::telemetry::hook_events::load_groups(&store_id, None, 100)
+        .await
+        .unwrap();
+    let lmdb_hooks = tel.load_hook_groups(None, 100).await.unwrap();
+    assert_eq!(format!("{lance_hooks:?}"), format!("{lmdb_hooks:?}"));
+    let lance_stats = lance::telemetry::stats_events::load_recent(&store_id, 100)
+        .await
+        .unwrap();
+    let lmdb_stats = tel.load_recent_stats(100).await.unwrap();
+    assert_eq!(format!("{lance_stats:?}"), format!("{lmdb_stats:?}"));
+    let metrics = tel.load_latest_metrics().await.unwrap().unwrap();
+    assert_eq!(metrics.snapshot.embed, 4);
+    assert_eq!(metrics.uptime_secs, 600);
+
+    let stamp: Stamp =
+        serde_json::from_str(&store.index.lance_import_stamp().await.unwrap().unwrap()).unwrap();
+    assert!(stamp.failed().is_empty(), "{stamp:?}");
+    assert!(stamp.tables.contains_key("chunks"));
+
+    // A backup carries the stamp with the vectors, so a restored store does
+    // not import its `lancedb/` copy as if it never had.
+    let export = store.index.export_vectors().await.unwrap();
+    let restored_dir = TempDir::new().unwrap();
+    let restored = crate::backend::lmdb::memories::LmdbIndex::new(restored_dir.path(), dims)
+        .await
+        .unwrap();
+    restored
+        .import_prepared_vectors(
+            crate::backend::lmdb::memories::LmdbIndex::prepare_vectors(export, dims).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        restored.lance_import_stamp().await.unwrap(),
+        store.index.lance_import_stamp().await.unwrap()
+    );
+    drop(restored);
+
+    // An open with nothing changed imports nothing.
+    assert!(lance_import::due(&lance_dir, &store.index)
+        .await
+        .unwrap()
+        .is_none());
+    // After the upgrade: a session's row is deleted here, a memory is
+    // written, and mem-b's vectors are cleared (a re-embed under way).
+    assert!(conv.delete("sess-1").await.unwrap());
+    store.create(&memory("mem-d")).await.unwrap();
+    store
+        .index
+        .upsert_chunks_batch(&[("mem-b".into(), Vec::new(), None)])
+        .await
+        .unwrap();
+    drop((store, conv, tel));
+
+    // An older process still running writes to LanceDB after the copy:
+    // vectors, a new conversation, more events (and the same ones again),
+    // a hook call.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let old = lance::memories::LanceIndex::new(&lance_dir, dims)
+        .await
+        .unwrap();
+    old.upsert_chunks_batch(&[
+        // A memory created since the copy gets the vectors an older
+        // process wrote for it.
+        (
+            "mem-d".into(),
+            vec![vector(dims, 7)],
+            Some("digest-d".into()),
+        ),
+        // One that existed then does not (`reindex` embeds it).
+        (
+            "mem-c".into(),
+            vec![vector(dims, 10)],
+            Some("digest-c".into()),
+        ),
+        // A deleted memory's vectors are not brought back by a re-import.
+        ("mem-gone".into(), vec![vector(dims, 8)], None),
+        // A memory that has vectors keeps them.
+        (
+            "mem-a".into(),
+            vec![vector(dims, 9)],
+            Some("digest-a2".into()),
+        ),
+    ])
+    .await
+    .unwrap();
+    let more: Vec<EventRow> = (12..15).map(|i| usage(i, &store_id, "mem-c")).collect();
+    lance::telemetry::memory_events::ingest_rows(&store_id, &more, true)
+        .await
+        .unwrap();
+    lance::telemetry::hook_events::append(&store_id, &[hook(20)], false)
+        .await
+        .unwrap();
+    let conversations = lance::conversations::ConversationIndex::open_at(&lance_dir, dims)
+        .await
+        .unwrap();
+    let mut newer = conversation("sess-2", dims);
+    newer.indexed_at = Utc::now();
+    conversations.upsert(&newer).await.unwrap();
+    drop((old, conversations));
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    let digests = store.index.list_embed_digests().await.unwrap();
+    assert_eq!(digests.get("mem-d"), Some(&Some("digest-d".to_owned())));
+    assert!(!digests.contains_key("mem-c"), "{digests:?}");
+    assert!(
+        !digests.contains_key("mem-b"),
+        "vectors cleared here on purpose do not come back"
+    );
+    assert_eq!(
+        digests.get("mem-a"),
+        Some(&Some("digest-a".to_owned())),
+        "vectors this index holds are never replaced"
+    );
+    assert!(!digests.contains_key("mem-gone"));
+    let flags: HashMap<String, bool> = store
+        .index
+        .list_for_filtering()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.id, e.has_embedding))
+        .collect();
+    assert!(flags["mem-d"], "the row's flag follows its vectors");
+    let conv = LmdbConversationIndex::open_existing_at(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        conv.fetch("sess-1").await.unwrap().is_none(),
+        "a row deleted here does not come back"
+    );
+    assert!(conv.fetch("sess-2").await.unwrap().is_some());
+    let (lance_rollup, lmdb_rollup) = rollups(&store_id, &db).await;
+    assert_eq!(lance_rollup, lmdb_rollup, "new events counted once");
+    let tel = LmdbTelemetry::open_at(&db).await.unwrap();
+    let lmdb_hooks = tel.load_hook_groups(None, 100).await.unwrap();
+    let calls: u64 = lmdb_hooks.values().map(|g| g.calls).sum();
+    assert_eq!(calls, 10, "one new hook call, none twice");
+    assert_eq!(tel.load_recent_stats(100).await.unwrap().len(), 5);
+}
+
+/// A store with no `lancedb/` folder (a new one) is never due, and a
+/// LanceDB folder with an unreadable table still opens: the table is
+/// recorded as failed and not read again until it changes.
+#[tokio::test]
+async fn an_unreadable_table_does_not_stop_the_open() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    store.create(&memory("mem-a")).await.unwrap();
+    let lance_dir = paths::lancedb_dir(&store.project_id).unwrap();
+    assert!(lance_import::due(&lance_dir, &store.index)
+        .await
+        .unwrap()
+        .is_none());
+    drop(store);
+
+    // A `chunks` table that is not a Lance table.
+    async_fs::create_dir_all(lance_dir.join("chunks.lance/_versions"))
+        .await
+        .unwrap();
+    async_fs::write(lance_dir.join("chunks.lance/_versions/1.manifest"), b"junk")
+        .await
+        .unwrap();
+    forget_lmdb(&lance_dir).await;
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert_eq!(
+        store.index.list_ids().await.unwrap(),
+        vec!["mem-a".to_owned()]
+    );
+    let stamp: Stamp =
+        serde_json::from_str(&store.index.lance_import_stamp().await.unwrap().unwrap()).unwrap();
+    assert_eq!(stamp.failed(), vec!["chunks".to_owned()]);
+    assert!(
+        lance_import::due(&lance_dir, &store.index)
+            .await
+            .unwrap()
+            .is_none(),
+        "a failed table is not read again until it changes"
+    );
+}
+
+/// A daemon of this build seeds its totals from an older binary's snapshot
+/// while its own table is empty (the global store may not have been
+/// imported yet).
+#[tokio::test]
+async fn the_daemon_totals_fall_back_to_the_lancedb_snapshot() {
+    let tmp = TempDir::new().unwrap();
+    let lance_dir = tmp.path().join("lancedb");
+    let snap = MetricsSnapshot {
+        embed: 9,
+        classify: 0,
+        rerank: 0,
+        meta: 0,
+        status: 0,
+        title: 0,
+    };
+    lance::telemetry::daemon_metrics::persist_at(&lance_dir, 1, 60, snap)
+        .await
+        .unwrap();
+    let got = crate::backend::lmdb::telemetry_api::daemon_metrics::load_latest_at(&lance_dir)
+        .await
+        .unwrap()
+        .expect("the LanceDB snapshot");
+    assert_eq!(got.snapshot.embed, 9);
+    assert!(
+        !crate::backend::lmdb::db_dir_beside(&lance_dir).exists(),
+        "a read creates nothing"
+    );
+}

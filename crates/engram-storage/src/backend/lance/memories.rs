@@ -1591,6 +1591,94 @@ impl LanceIndex {
             .collect())
     }
 
+    /// Every memory's vectors in the `chunks` table of the LanceDB folder
+    /// `conn` opened, in chunk order with its embed digest (a table from
+    /// before the digest column gives none), and the table's vector width;
+    /// `None` when there is no table. One scan: the one-time import into
+    /// LMDB (plan phase 3).
+    #[cfg(feature = "store-lmdb")]
+    pub(crate) async fn read_all_chunks(
+        conn: &Connection,
+    ) -> Result<Option<(usize, Vec<ChunkWrite>)>> {
+        let table = match conn.open_table("chunks").execute().await {
+            Ok(t) => t,
+            Err(lancedb::Error::TableNotFound { .. }) => return Ok(None),
+            Err(e) => return Err(e).context("opening the chunks table"),
+        };
+        let schema = table
+            .schema()
+            .await
+            .context("Failed to read LanceDB chunks table schema")?;
+        let Some(width) =
+            schema
+                .field_with_name("vector")
+                .ok()
+                .and_then(|field| match field.data_type() {
+                    DataType::FixedSizeList(_, width) => Some(*width as usize),
+                    _ => None,
+                })
+        else {
+            return Ok(None);
+        };
+        let with_digest = schema.field_with_name("embed_sha256").is_ok();
+        let mut columns = vec![
+            "memory_id".to_string(),
+            "chunk_index".to_string(),
+            "vector".to_string(),
+        ];
+        if with_digest {
+            columns.push("embed_sha256".to_string());
+        }
+        let mut stream = table
+            .query()
+            .select(project_columns(columns))
+            .execute()
+            .await
+            .context("Failed to scan the chunks table")?;
+        type Chunks = (Vec<(u32, Vec<f32>)>, Option<String>);
+        let mut rows: HashMap<String, Chunks> = HashMap::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.context("Failed to read chunk batch")?;
+            let id_col = batch
+                .column_by_name("memory_id")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+                .context("chunks: no 'memory_id' column of strings")?;
+            let idx_col = batch
+                .column_by_name("chunk_index")
+                .and_then(|c| c.as_any().downcast_ref::<UInt32Array>())
+                .context("chunks: no 'chunk_index' column")?;
+            let vec_col = batch
+                .column_by_name("vector")
+                .and_then(|c| c.as_any().downcast_ref::<FixedSizeListArray>())
+                .context("chunks: no 'vector' column")?;
+            let digest_col = batch
+                .column_by_name("embed_sha256")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            for i in 0..batch.num_rows() {
+                let values = vec_col.value(i);
+                let floats = values
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .context("Failed to cast chunk vector values")?;
+                let entry = rows.entry(id_col.value(i).to_string()).or_default();
+                entry.0.push((idx_col.value(i), floats.values().to_vec()));
+                if let Some(d) = digest_col.filter(|d| !d.is_null(i)) {
+                    entry.1 = Some(d.value(i).to_string());
+                }
+            }
+        }
+        let mut out: Vec<ChunkWrite> = rows
+            .into_iter()
+            .map(|(id, (mut chunks, digest))| {
+                // Scan order is not row order; `chunk_index` is the contract.
+                chunks.sort_by_key(|(idx, _)| *idx);
+                (id, chunks.into_iter().map(|(_, v)| v).collect(), digest)
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(Some((width, out)))
+    }
+
     /// Delete all chunks for a given memory_id.
     pub async fn delete_chunks(&self, memory_id: &str) -> Result<()> {
         let table = self.open_chunks_table().await?;

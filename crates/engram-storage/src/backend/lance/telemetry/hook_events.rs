@@ -293,6 +293,59 @@ pub(crate) async fn load_groups(
     Ok(groups)
 }
 
+/// Every row of the table in the LanceDB folder `conn` opened, or none when
+/// there is no table: the one-time import into LMDB (plan phase 3). A row
+/// whose path or time does not parse is left out, as the reads leave it.
+#[cfg(feature = "store-lmdb")]
+pub(crate) async fn read_all(conn: &Connection) -> Result<Vec<HookEvent>> {
+    let table = match conn.open_table(HOOK_EVENTS_TABLE).execute().await {
+        Ok(t) => t,
+        Err(lancedb::Error::TableNotFound { .. }) => return Ok(Vec::new()),
+        Err(e) => return Err(e).context("opening hook_events"),
+    };
+    let mut stream = table
+        .query()
+        .execute()
+        .await
+        .context("scanning hook_events")?;
+    let mut out = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch.context("reading hook_events batch")?;
+        let id = str_col(&batch, "id")?;
+        let hook = str_col(&batch, "hook")?;
+        let path = str_col(&batch, "path")?;
+        let ok = bool_col(&batch, "ok")?;
+        let ms = f64_col(&batch, "duration_ms")?;
+        let ts = ts_col(&batch)?;
+        let session = str_col(&batch, "session_id")?;
+        // Only a table that received another device's row has the column.
+        let device = batch
+            .column_by_name(DEVICE_COLUMN)
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+        for i in 0..batch.num_rows() {
+            let (Some(p), Some(t)) = (
+                HookPath::parse(path.value(i)),
+                DateTime::<Utc>::from_timestamp_micros(ts.value(i)),
+            ) else {
+                continue;
+            };
+            out.push(HookEvent {
+                id: id.value(i).to_owned(),
+                ts: t,
+                hook: hook.value(i).to_owned(),
+                duration_ms: ms.value(i),
+                ok: ok.value(i),
+                path: p,
+                session_id: (!session.is_null(i)).then(|| session.value(i).to_owned()),
+                device: device
+                    .filter(|d| !d.is_null(i))
+                    .map(|d| d.value(i).to_owned()),
+            });
+        }
+    }
+    Ok(out)
+}
+
 fn str_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringArray> {
     batch
         .column_by_name(name)

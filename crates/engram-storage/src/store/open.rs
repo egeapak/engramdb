@@ -111,6 +111,9 @@ impl MemoryStore {
             index,
             sync,
         };
+        store
+            .import_lance_if_due(&paths::lancedb_dir(&store.project_id)?, Some(&_lock))
+            .await;
         // Release the init lock before migrating: the schema migration runs a
         // reindex, which re-acquires the per-project write lock (a second
         // acquire in this process would deadlock).
@@ -365,9 +368,76 @@ impl MemoryStore {
             index,
             sync,
         };
+        store.import_lance_if_due(lance_path, lock.as_ref()).await;
         drop(lock);
         store.migrate_schema_if_needed().await?;
         Ok(store)
+    }
+
+    /// Imports what an older binary left in the store's `lancedb/` folder
+    /// into its LMDB environments (plan phase 3), when that folder exists
+    /// and was never imported or changed since; under the write lock (`held`
+    /// when the caller holds it), before the rebuild of the rows. Never
+    /// fails the open: a failure is warned and the import is tried again by
+    /// a later open ([`crate::backend::lmdb::lance_import`]).
+    async fn import_lance_if_due(
+        &self,
+        lance_path: &Path,
+        held: Option<&write_lock::WriteLockGuard>,
+    ) {
+        #[cfg(feature = "store-lmdb")]
+        {
+            use crate::backend::lmdb::lance_import;
+            let run = async {
+                if lance_import::due(lance_path, &self.index).await?.is_none() {
+                    return Ok(None);
+                }
+                let _own = match held {
+                    Some(_) => None,
+                    None => Some(write_lock::acquire_write_lock(&self.project_id).await?),
+                };
+                // Looked at again under the lock: another process may have
+                // imported meanwhile.
+                let Some(tables) = lance_import::due(lance_path, &self.index).await? else {
+                    return Ok(None);
+                };
+                lance_import::run(lance_path, &self.index, &self.project_id, tables)
+                    .await
+                    .map(Some)
+            };
+            let result: anyhow::Result<Option<lance_import::ImportReport>> = run.await;
+            match result {
+                Ok(Some(r)) => tracing::info!(
+                    "imported {}'s LanceDB data into LMDB ({}): vectors of {} memories, {} \
+                     conversations, {} telemetry rows{}",
+                    lance_path.display(),
+                    if r.first {
+                        "first import"
+                    } else {
+                        "again: it changed"
+                    },
+                    r.vectors,
+                    r.conversations,
+                    r.telemetry.total(),
+                    match (r.failed.is_empty(), r.retry.is_empty()) {
+                        (true, true) => String::new(),
+                        _ => format!(
+                            "; not read: [{}]; to try again: [{}]",
+                            r.failed.join(", "),
+                            r.retry.join(", ")
+                        ),
+                    }
+                ),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    "importing {}'s LanceDB data into LMDB failed: {e:#}; a later open tries \
+                     again",
+                    lance_path.display()
+                ),
+            }
+        }
+        #[cfg(not(feature = "store-lmdb"))]
+        let _ = (lance_path, held);
     }
 
     /// The op log of a writable open, when the global settings turn sync on

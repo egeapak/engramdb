@@ -242,6 +242,29 @@ pub(crate) async fn load_recent(project_id: &str, cap: usize) -> Result<Vec<Even
     Ok(events)
 }
 
+/// Every row of the table in the LanceDB folder `conn` opened, or none when
+/// there is no table: the one-time import into LMDB (plan phase 3).
+#[cfg(feature = "store-lmdb")]
+pub(crate) async fn read_all(conn: &Connection) -> Result<Vec<EventRow>> {
+    let table = match conn.open_table(TABLE_NAME).execute().await {
+        Ok(t) => t,
+        Err(lancedb::Error::TableNotFound { .. }) => return Ok(Vec::new()),
+        Err(e) => return Err(e).context("opening stats_events"),
+    };
+    let mut stream = table
+        .query()
+        .execute()
+        .await
+        .context("scanning stats_events")?;
+    let mut out = Vec::new();
+    while let Some(batch) = stream.next().await {
+        out.extend(batch_to_events(
+            &batch.context("reading stats_events batch")?,
+        )?);
+    }
+    Ok(out)
+}
+
 fn batch_to_events(batch: &RecordBatch) -> Result<Vec<EventRow>> {
     let ts = batch
         .column_by_name("ts")

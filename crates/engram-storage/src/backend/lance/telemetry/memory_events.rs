@@ -399,6 +399,61 @@ async fn load_rollup_rows(
     Ok(out)
 }
 
+/// Every event and every rollup row of the tables in the LanceDB folder
+/// `conn` opened (none for a table that does not exist): the one-time
+/// import into LMDB (plan phase 3). An event whose time does not parse is
+/// left out.
+#[cfg(feature = "store-lmdb")]
+pub(crate) async fn read_all(
+    conn: &Connection,
+) -> Result<(Vec<EventRow>, HashMap<String, RollupRow>)> {
+    let mut events = Vec::new();
+    if let Some(table) = open_existing(conn, MEMORY_EVENTS_TABLE).await? {
+        let mut stream = table
+            .query()
+            .execute()
+            .await
+            .context("scanning memory_events")?;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.context("reading memory_events batch")?;
+            let id = col::<StringArray>(&batch, "id")?;
+            let ts = col::<TimestampMicrosecondArray>(&batch, "ts")?;
+            let mid = col::<StringArray>(&batch, "memory_id")?;
+            let sid = col::<StringArray>(&batch, "store_id")?;
+            let kind = col::<StringArray>(&batch, "kind")?;
+            let surface = col::<StringArray>(&batch, "surface")?;
+            let session = col::<StringArray>(&batch, "session_id")?;
+            let rank = col::<UInt32Array>(&batch, "rank")?;
+            let score = col::<Float64Array>(&batch, "score")?;
+            let mode = col::<StringArray>(&batch, "query_mode")?;
+            let related = col::<StringArray>(&batch, "related_id")?;
+            for i in 0..batch.num_rows() {
+                let Some(t) = DateTime::<Utc>::from_timestamp_micros(ts.value(i)) else {
+                    continue;
+                };
+                events.push(EventRow {
+                    id: id.value(i).to_owned(),
+                    ts: t,
+                    memory_id: mid.value(i).to_owned(),
+                    store_id: sid.value(i).to_owned(),
+                    kind: kind.value(i).to_owned(),
+                    surface: surface.value(i).to_owned(),
+                    session_id: opt_str(session, i).map(str::to_owned),
+                    rank: (!rank.is_null(i)).then(|| rank.value(i)),
+                    score: (!score.is_null(i)).then(|| score.value(i)),
+                    query_mode: opt_str(mode, i).map(str::to_owned),
+                    related_id: opt_str(related, i).map(str::to_owned),
+                });
+            }
+        }
+    }
+    let rollup = match open_existing(conn, MEMORY_USAGE_TABLE).await? {
+        Some(table) => load_rollup_rows(&table, None).await?,
+        None => HashMap::new(),
+    };
+    Ok((events, rollup))
+}
+
 async fn write_rollup(table: &Table, rows: Vec<(String, RollupRow)>) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
