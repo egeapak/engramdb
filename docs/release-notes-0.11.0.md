@@ -1,0 +1,118 @@
+# Release notes — 0.11.0
+
+Changes since 0.10.0. EngramDB stores its index in LMDB instead of LanceDB.
+The first command that opens a store copies what LanceDB held, so nothing is
+embedded again and no data is lost. This page gives the upgrade steps, the
+breaking changes and what you can notice.
+
+## Upgrade checklist
+
+1. **Stop every older `engramdb` process, then upgrade.** That is the MCP
+   servers of open Claude Code sessions (restart the sessions), the daemon
+   (`engramdb daemon stop`) and the dashboard. An older process that keeps
+   running still writes to the old LanceDB index. 0.11 copies what it adds
+   on its next open (see [Mixed versions](#mixed-versions)), but the copy
+   stops at the first restart.
+2. **Run any command in each project once,** for example `engramdb doctor`.
+   The first command that opens a store for writing copies its data. The
+   network server copies every store it hosts at start-up, before `/readyz`
+   answers 200.
+3. **Check `engramdb doctor`.** Its new "Storage migration" check says
+   `Migrated from LanceDB: N records copied`. A Warn names a table that could
+   not be read, with the remedy.
+4. **Keep `lancedb/` while you may go back to 0.10.** 0.11 never writes it.
+   0.12 removes LanceDB support, and after that you can delete the folder.
+5. **The store must be on a local disk.** See [Breaking](#breaking).
+
+## Breaking
+
+- **A store on a network file system does not open.** LMDB's locks do not
+  work across machines, so an open refuses a data directory on NFS, SMB,
+  CIFS or another network file system (Linux and macOS; Windows has no such
+  check). Move the data directory to a local disk, or point
+  `ENGRAMDB_DATA_DIR` at one. 0.10 only warned about this on the network
+  server.
+- **A 0.11 backup does not restore on 0.10.** `sync backup` now writes each
+  store's tables as JSON Lines compressed with zstd
+  (`tables/<store>/<table>.jsonl.zst`), not as Arrow files, and the backup's
+  manifest records the index backend. 0.11 restores a 0.10 backup: its
+  tables are copied in by the same import as an upgrade. 0.10 refuses a
+  0.11 backup.
+- **Search scores change slightly.** Vectors are stored as 8-bit integers
+  with a scale per chunk (392 bytes per chunk at 384 dimensions instead of
+  1,536). A similarity score can differ from 0.10's in the second decimal,
+  so two results with nearly equal scores can swap places. Recall at 10
+  stays at 0.99 or better against the exact vectors.
+
+## What the upgrade copies
+
+The new index is in a `db/` folder beside `lancedb/` in each store's data
+directory (`<global_data_dir>/projects/<id>/db/` for a project). On the first
+writable open, 0.11:
+
+- Rebuilds the memory rows and the relations (`edges`) from the memory
+  files, as a reindex does. This takes seconds.
+- Copies every memory's vectors with their embed digests, so `reindex` sees
+  them as current and embeds nothing.
+- Copies the harvest index (`conversations`): the curated summaries and both
+  vectors of each indexed session, with the model that made them.
+- Copies the telemetry: usage events and each memory's usage counts, hook
+  call stats, tool call stats and the newest daemon metrics.
+
+The copy is recorded in the new index, per table. A table that could not be
+read is reported by `doctor` and read again when it changes. A write that
+failed is tried again on the next open. Neither stops the command.
+
+## Mixed versions
+
+- **An older process still running** (an MCP server of a session opened
+  before the upgrade) keeps writing to `lancedb/`. Each later writable open
+  of 0.11 copies what is new there: the vectors of memories created since
+  the last copy, conversations indexed since, and new telemetry rows.
+  `doctor` counts those as `copied later`. A later copy takes no vectors
+  of a memory that existed at the first copy: one the older process embeds
+  again keeps its 0.11 vectors, and `engramdb reindex` brings it up to
+  date.
+- **Going back to 0.10** works: `lancedb/` is as 0.10 left it. 0.10 does not
+  see what 0.11 wrote to its own index: vectors of memories created with
+  0.11, newly indexed conversations and new telemetry. Run
+  `engramdb reindex --embeddings-only` on 0.10 to embed the newer memories.
+- **Sync** between 0.10 and 0.11 devices and servers works as before. The
+  op log and the protocol did not change.
+
+## Other changes you may notice
+
+- **`doctor` has two new checks.** "Storage migration" (above) and "Index
+  files", which reports the free space in an index file that is due for
+  compaction.
+- **Compaction is different.** LMDB reuses freed pages, so there are no
+  fragments to compact. `[maintenance] compaction_fragment_threshold` and
+  `compaction_min_interval_secs` have no effect. When an index file is
+  4 MiB or more and a quarter of it is free, maintenance marks it, and the
+  next ordinary CLI command rewrites it compacted (never a hook, `serve`,
+  the daemon or the dashboard). A daemon or a server that keeps the store
+  open delays this until it exits.
+- **Less memory and faster reads.** A daemon starts at about 10 MiB instead
+  of 35 to 66 MiB. Listing, filtering and hook paths are 13 to 120 times
+  faster, and a query on 1,000 memories is about 4 times faster. Numbers:
+  [docs/contributors/lmdb-backend-benchmarks.md](./contributors/lmdb-backend-benchmarks.md).
+- **A read-only view of an older layout answers 409.** The dashboard opens
+  stores read-only; a store whose index this version has not migrated yet
+  answers `409 schema_behind` until a command opens it for writing.
+- **`projects prune` keeps both harvest indexes.** A data directory with a
+  `lancedb/conversations.lance` or a `db/conversations` folder holds data
+  that exists nowhere else and is kept.
+
+## For contributors
+
+- `store-lmdb` is a default feature of the root crate and `engram-cli`.
+  `--all-features` builds the same backend.
+- The LanceDB build is the default features without `store-lmdb`:
+  `--no-default-features --features
+  engram-cli/ollama,engram-cli/burn,engram-cli/custom-models,engram-infer/parallel`.
+  CI's "Test (LanceDB backend)" job runs the whole suite on it, and
+  `check-cross` runs its platform filter on it. Phase 4 (0.12) removes it.
+- The "Upgrade from 0.10.0" CI job runs `upgrade::` in engram-cli's tier 2
+  against the released 0.10.0 binary (`ENGRAMDB_UPGRADE_FROM`).
+- The import is `crates/engram-storage/src/backend/lmdb/lance_import.rs`;
+  its tests are `store::lance_import_tests`.

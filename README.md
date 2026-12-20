@@ -9,7 +9,7 @@ EngramDB gives your AI coding agent a memory layer that persists between convers
 
 ## Features
 
-- **Semantic search** — vector similarity search powered by LanceDB and all-MiniLM-L12-v2 embeddings
+- **Semantic search** — vector similarity search powered by an LMDB index and all-MiniLM-L12-v2 embeddings
 - **Automatic context injection** — hooks surface relevant memories when your agent touches files
 - **Contradiction detection** — NLI-based challenge system flags conflicting information
 - **Epistemic classes** — every memory is a `fact`, `observation`, or `decision`, orthogonal to its type; retrieval reweights classes by situation (observations surface while debugging, decisions while designing)
@@ -88,7 +88,7 @@ EngramDB stores memories as structured files (TOML + markdown) in `.engramdb/mem
 - **Epistemic class** — fact, observation, or decision (defaults from the type), with a bi-temporal validity window: memories are invalidated, not deleted
 - **Visibility** — `shared` (committed with the project) or `personal` (kept outside the repository)
 - **Criticality** — 0.0 to 1.0 score that decays over time
-- **Embeddings** — vector representations stored in a LanceDB index for semantic search
+- **Embeddings** — vector representations stored in the store's LMDB index for semantic search
 
 When integrated with Claude Code:
 
@@ -289,7 +289,7 @@ process (it is already cross-process safe), so only inference is delegated.
   accept `--socket` to target a non-default daemon. The socket's folder
   also holds the daemon's lock and log, and must be yours with mode 0700.
 
-Daemon request metrics are persisted to the global store's LanceDB, so
+Daemon request metrics are persisted to the global store's index, so
 `stats --daemon` reports figures even when no daemon is currently running, and
 counts stay cumulative across daemon restarts.
 

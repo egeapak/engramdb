@@ -76,7 +76,7 @@ re-exported from it).
 │   └── telemetry/       # the telemetry tables: stats_events, hook_events, memory_events +
 │                        #   memory_usage, daemon_metrics; the shared per-store connection
 ├── backend/mod.rs       # MemoryIndex (the active backend's index, chosen by feature) and index_dir
-├── backend/lmdb/        # the LMDB backend (feature `store-lmdb`, off by default; crate-private)
+├── backend/lmdb/        # the LMDB backend (feature `store-lmdb`, on by default; crate-private)
 │   ├── env.rs           # the environment registry (the one unsafe open), read/write transactions,
 │   │                    #   map growth, layout versions, the generation counter
 │   ├── spec.rs          # the db/index, db/conversations and db/telemetry environments

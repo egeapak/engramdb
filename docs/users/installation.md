@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - **A recent stable Rust toolchain** to build from source. Get it from <https://rustup.rs>.
-- **protoc** (Protocol Buffers compiler) — required by LanceDB's build.
+- **protoc** (Protocol Buffers compiler) — required to build LanceDB, which 0.11 still compiles to copy an older index.
   - macOS: `brew install protobuf`
   - Debian/Ubuntu: `sudo apt-get install -y protobuf-compiler`
   - Fedora: `sudo dnf install protobuf-compiler`

@@ -17,7 +17,7 @@ Install the Protocol Buffers compiler. macOS: `brew install protobuf`. Debian/Ub
 0.10 runs every model on EngramDB's own engine and removed the embedding providers that engine does not run: `all-minilm-l12-int8`, `all-minilm-l6-int8`, `all-minilm-l12-fp32`, `mxbai-embed-large-q`, `bge-large-en-q` and `gte-large-en-q`. A config that names one of them now disables embeddings, and `engramdb doctor` reports the unknown provider. Set `[embeddings].provider` to `all-minilm` (the default) or `all-minilm-l6`, or to an Ollama provider, then run `engramdb reindex --embeddings-only`. ONNX Runtime is no longer used; you can uninstall it if nothing else needs it.
 
 **Long compile times on first build.**
-LanceDB pulls in heavy native code. Subsequent builds are cached. Use `cargo build --release` for the production binary; debug builds are slower at runtime but compile faster.
+LanceDB (still compiled in 0.11, to copy an older index) pulls in heavy native code. Subsequent builds are cached. Use `cargo build --release` for the production binary; debug builds are slower at runtime but compile faster.
 
 ## CLI
 
@@ -162,13 +162,19 @@ Per-process model load. Use the daemon (the global `[daemon].enabled = true`, th
 `.engramdb/manifest.toml` holds only the project's name, description, creation time and parent link (a merge conflict in it is safe to resolve by hand). Or delete it and re-init. Memory files themselves are the source of truth.
 
 **Lost / corrupted index state.**
-`index_state.toml`, beside the store's `lancedb/` in the data directory, records this machine's index: schema version, embedding fingerprint, counts. If it is deleted or unreadable, the next command rebuilds the index from the memory files (seconds, no re-embed) and writes it again; `doctor` may then report the embedding model as untracked until you run `engramdb reindex --embeddings-only`.
+`index_state.toml`, beside the store's index in the data directory, records this machine's index: schema version, embedding fingerprint, counts. If it is deleted or unreadable, the next command rebuilds the index from the memory files (seconds, no re-embed) and writes it again; `doctor` may then report the embedding model as untracked until you run `engramdb reindex --embeddings-only`.
 
 **"No recorded embedding model" after upgrading to 0.10.**
 0.10 keeps the embedding fingerprint on each machine instead of in the committed `manifest.toml`, and copies it from the manifest the first time it opens a store. If a teammate on 0.10 committed the new manifest before you upgraded (you pulled it while still on 0.9), there is nothing left to copy: the store holds vectors, but nothing records which model made them. EngramDB does not guess. The store stays untracked (a new memory's embed does not stamp it), and the open warning and `doctor` ask you to run `engramdb reindex --embeddings-only`, which embeds every memory with the current model and records it. Until then search works, but older vectors may come from another model.
 
-**Lost / corrupted LanceDB index.**
-Run `engramdb reindex`. It rebuilds the index rows from the memory files and embeds every memory again, because the vectors were stored in the same place. `--index-only` rebuilds the rows without embedding: use it only when the vectors are intact.
+**Lost / corrupted index.**
+Run `engramdb reindex`. It rebuilds the index rows from the memory files and embeds every memory again, because the vectors were stored in the same place. `--index-only` rebuilds the rows without embedding: use it only when the vectors are intact. Since 0.11 the index is the `db/` folder in the store's data directory; deleting `db/` while the store's `lancedb/` folder from 0.10 is still there copies the old vectors again on the next command, without what was added since the upgrade.
+
+**"Storage migration" in `doctor` after the upgrade to 0.11.**
+0.11 keeps the index in LMDB (`db/`) and copies what 0.10 kept in LanceDB (`lancedb/`) the first time a command opens the store for writing. `Not migrated` means no command has done that yet: run any command, for example `engramdb reindex`. A table that `could not be read` is read again when it changes; without it the store still works (`engramdb reindex --embeddings-only` embeds memories that have no vectors). `changed or are new since the copy` means an older engramdb is still writing to `lancedb/`: stop it (restart the Claude Code sessions opened before the upgrade, `engramdb daemon stop`). Keep `lancedb/` while you may go back to 0.10.
+
+**"is on a network file system" after the upgrade to 0.11.**
+The index's locks do not work across machines, so 0.11 does not open a store whose data directory is on NFS, SMB or another network file system. Move the data directory to a local disk, or set `ENGRAMDB_DATA_DIR` to one.
 
 ## Getting help
 

@@ -401,7 +401,14 @@ impl MemoryStore {
                 let Some(tables) = lance_import::due(lance_path, &self.index).await? else {
                     return Ok(None);
                 };
-                lance_import::run(lance_path, &self.index, &self.project_id, tables)
+                // A re-import of the vectors keeps only memories whose file
+                // is here (see `lance_import::run`).
+                let file_ids = if tables.contains_key("chunks") {
+                    Some(self.list_file_ids().await?.into_iter().collect())
+                } else {
+                    None
+                };
+                lance_import::run(lance_path, &self.index, &self.project_id, tables, file_ids)
                     .await
                     .map(Some)
             };

@@ -13,7 +13,8 @@ For project `xyz` (a hypothetical 16-char ID):
   memories/                 # TOML-frontmatter markdown, one file per memory
 
 <global_data_dir>/projects/xyz/
-  lancedb/                  # vector index (metadata + embeddings)
+  db/                       # the index (LMDB): rows, vectors, conversations, telemetry
+  lancedb/                  # the index of 0.10 and earlier; copied into db/ once, never written
   index_state.toml          # this machine's index: schema stamp, embedding fingerprint, counts
   personal/memories/        # personal-visibility memories (not in project tree)
 ```
@@ -21,7 +22,7 @@ For project `xyz` (a hypothetical 16-char ID):
 `.engramdb/` is meant to be committed, so `manifest.toml` holds only what every
 checkout shares. What describes this machine's index (which schema version it
 was built at, which embedding model made its vectors, how many memories it
-holds, personal ones included) is in `index_state.toml` beside `lancedb/`, and
+holds, personal ones included) is in `index_state.toml` beside the index, and
 never in git. A manifest written by an EngramDB older than 0.10 also carried
 those fields; the first command run with 0.10 moves them into
 `index_state.toml` (no reindex) and removes them from `manifest.toml`. If a
@@ -197,8 +198,8 @@ entry carries `parent_project_id`, regardless of the grouping mode.
   global and group stores.
 
 Neither ever deletes data that exists nowhere else. A data directory still
-holding `personal/memories/*.md`, `transcripts/*.jsonl.zst` or a
-`lancedb/conversations.lance` table is kept whole, index included, and the kept directories
+holding `personal/memories/*.md`, `transcripts/*.jsonl.zst`, a
+`db/conversations` index or a `lancedb/conversations.lance` table is kept whole, index included, and the kept directories
 are reported as `retained_irreplaceable`. The reason is structural: a project ID derived from a
 git remote is shared by every clone of that remote on this machine, and the
 registry records only one of them, so no check can prove a directory is yours

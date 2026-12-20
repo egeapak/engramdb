@@ -68,7 +68,7 @@ engramdb daemon restart
 # Run the loop in the foreground — for debugging the daemon itself
 engramdb daemon run
 
-# Cumulative request metrics (persisted to LanceDB, works even when no daemon is running)
+# Cumulative request metrics (persisted in the global store's index, works even when no daemon is running)
 engramdb stats --daemon
 ```
 
@@ -144,7 +144,7 @@ With `enabled = false` the MCP server and the CLI both load models in-process an
 
 ## Metrics
 
-`engramdb stats --daemon` reports request counts and p50/p95/p99 latencies per operation (embed / nli / rerank), plus uptime and model-load counts. Metrics are persisted to the global LanceDB store, so figures stay accurate **across daemon restarts** and the command shows the last persisted snapshot even when no daemon is running.
+`engramdb stats --daemon` reports request counts and p50/p95/p99 latencies per operation (embed / nli / rerank), plus uptime and model-load counts. Metrics are persisted in the global store's index, so figures stay accurate **across daemon restarts** and the command shows the last persisted snapshot even when no daemon is running.
 
 `engramdb daemon status` additionally shows a `pings: N (last Xs ago)` line — the heartbeat activity for the *currently running* daemon. Unlike the request metrics above, ping counts are in-memory only (not persisted across restarts), so they appear only while a daemon is live.
 

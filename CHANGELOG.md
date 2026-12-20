@@ -6,12 +6,36 @@ pull requests.
 
 ## [Unreleased]
 
+Upgrade steps and the full detail of the index change:
+[docs/release-notes-0.11.0.md](./docs/release-notes-0.11.0.md).
+
+### Breaking
+
+- The index is LMDB instead of LanceDB, in a `db/` folder beside `lancedb/`.
+  The first command that opens a store for writing copies its vectors,
+  conversations and telemetry from `lancedb/`, so nothing is embedded again.
+  `lancedb/` is never written; keep it while you may go back to 0.10. Search
+  scores can differ in the second decimal (8-bit vectors) (#256-#265).
+- A store on a network file system does not open (Linux and macOS): LMDB's
+  locks do not work across machines (#256).
+- `sync backup` writes backup format 2: tables as JSON Lines with zstd, and
+  the memory vectors, so a restore embeds nothing again. 0.11 restores a
+  0.10 backup; 0.10 refuses a 0.11 one (#260, #267).
+
 ### Added
 
 - `engramdb health` asks a network server's `/readyz` and exits 0 when it is
   ready. The Docker image's health check runs it.
+- `doctor` reports the copy from LanceDB ("Storage migration") and index
+  files due for compaction ("Index files") (#262, #266).
 
 ### Changed
+
+- Reads are faster and use less memory: a daemon starts at about 10 MiB
+  instead of 35 to 66 MiB, and a query on 1,000 memories is about 4 times
+  faster (#263).
+- `[maintenance] compaction_fragment_threshold` and
+  `compaction_min_interval_secs` have no effect on the LMDB index (#262).
 
 - The Docker image is distroless (`gcr.io/distroless/cc-debian13`): no shell
   or package manager, about 60 MB compressed instead of 80 MB. It still runs

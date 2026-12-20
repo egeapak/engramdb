@@ -366,6 +366,41 @@ fn a_manifest_of_another_format_is_refused() {
     assert!(err.contains("format"), "{err}");
 }
 
+/// Format 1 is what 0.10 and earlier wrote (LanceDB, no `index_backend`):
+/// still read. The LMDB build writes format 2, which 0.10 refuses, so a 0.10
+/// restore never drops an LMDB backup's tables without a word; the LanceDB
+/// build still writes format 1.
+#[test]
+fn a_format_1_backup_is_read_and_format_2_is_written() {
+    let tmp = TempDir::new().unwrap();
+    let write = |format: u32, backend: Option<&str>| {
+        let m = Manifest {
+            format,
+            created_at: chrono::Utc::now(),
+            version: "0.10.0".into(),
+            index_backend: backend.map(str::to_owned),
+            stores: vec![],
+            checkouts: vec![],
+        };
+        std::fs::write(
+            tmp.path().join("manifest.json"),
+            serde_json::to_vec(&m).unwrap(),
+        )
+        .unwrap();
+    };
+    assert_eq!(FORMAT, 2);
+    let lmdb = crate::storage::INDEX_BACKEND == "lmdb";
+    assert_eq!(writes_format(), if lmdb { 2 } else { 1 });
+    write(1, None);
+    // Both builds read a LanceDB backup.
+    read_manifest(tmp.path()).unwrap();
+    // A pre-release LMDB build wrote format 1 with its backend named.
+    write(1, Some("lmdb"));
+    assert_eq!(read_manifest(tmp.path()).is_ok(), lmdb);
+    write(0, None);
+    assert!(read_manifest(tmp.path()).is_err());
+}
+
 #[tokio::test]
 async fn a_restore_until_a_time_rewinds_the_logs_and_asks_devices_to_follow() {
     let registry = FileRegistry::new(paths::registry_path().unwrap());

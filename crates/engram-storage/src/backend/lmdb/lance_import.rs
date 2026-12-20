@@ -221,6 +221,9 @@ pub(crate) async fn status(
     Ok(Some(crate::index::StorageMigration { tables }))
 }
 
+/// How far before a table's last read a re-import looks again (see `run`).
+const REREAD_SLACK: chrono::Duration = chrono::Duration::minutes(10);
+
 /// Where an import of one table failed.
 enum Failure {
     /// Reading LanceDB: recorded, read again once the table moves.
@@ -255,6 +258,7 @@ pub(crate) async fn run(
     index: &LmdbIndex,
     store_id: &str,
     due: BTreeMap<String, String>,
+    file_ids: Option<HashSet<String>>,
 ) -> Result<ImportReport> {
     let mut stamp = recorded(index).await?.unwrap_or_default();
     let mut report = ImportReport {
@@ -283,16 +287,23 @@ pub(crate) async fn run(
     }
     for group in groups {
         let name = group[0];
-        let since = stamp.read_at(name);
+        // A re-import looks back `REREAD_SLACK` before the last read: an
+        // older process stamps a memory's or a session's time before its
+        // vectors or row reach LanceDB, so one written across the last read
+        // would otherwise be missed for good. What this index already holds
+        // is never replaced, so a second look adds nothing twice.
+        let since = stamp.read_at(name).map(|t| t - REREAD_SLACK);
         // Rows written, per table of the group; `None` for a table left
         // unread on purpose (recorded with no read time).
         let outcome: std::result::Result<Option<Vec<(&str, usize)>>, Failure> = match name {
-            "chunks" => import_vectors(&conn, index, since).await.map(|n| {
-                n.map(|n| {
-                    report.vectors += n;
-                    vec![("chunks", n)]
-                })
-            }),
+            "chunks" => import_vectors(&conn, index, since, file_ids.as_ref())
+                .await
+                .map(|n| {
+                    n.map(|n| {
+                        report.vectors += n;
+                        vec![("chunks", n)]
+                    })
+                }),
             "conversations" => import_conversations(lance_dir, &db_dir, since)
                 .await
                 .map(|n| {
@@ -415,6 +426,7 @@ async fn import_vectors(
     conn: &lancedb::Connection,
     index: &LmdbIndex,
     since: Option<DateTime<Utc>>,
+    file_ids: Option<&HashSet<String>>,
 ) -> std::result::Result<Option<usize>, Failure> {
     let Some((width, mut chunks)) = read(lance::memories::LanceIndex::read_all_chunks(conn).await)?
     else {
@@ -438,15 +450,36 @@ async fn import_vectors(
     let require_row = match since {
         // A re-import: only memories created since the last one, which an
         // older process embedded after it. A memory that had vectors then
-        // and has none now lost them on purpose (a re-embed under way).
+        // and has none now lost them on purpose (a re-embed under way). An
+        // older process that creates a memory writes its LanceDB row and its
+        // file, and this index has no row for it until the file is indexed
+        // (after this import), so the LanceDB row's time decides too, for a
+        // memory whose file is here (one deleted here does not come back),
+        // and its vectors go in without a row: the row that indexes the file
+        // later sets its flag from them. Declared: vectors an older process
+        // made with another model of the same width are copied as they are
+        // (their embed digest names that model, so `reindex` embeds them
+        // again).
         Some(since) => {
-            let new: HashSet<String> = write(index.list_for_filtering().await)?
+            let mut new: HashSet<String> = write(index.list_for_filtering().await)?
                 .into_iter()
                 .filter(|row| row.created_at >= since)
                 .map(|row| row.id)
                 .collect();
+            if let Some(files) = file_ids {
+                match lance::memories::LanceIndex::read_ids_created_since(conn, since).await {
+                    Ok(ids) => new.extend(ids.into_iter().filter(|id| files.contains(id))),
+                    // The rows are rebuilt from the files, so a broken
+                    // `memories` table costs only these vectors.
+                    Err(e) => tracing::warn!(
+                        "the LanceDB memories table could not be read ({e:#}); the vectors \
+                         of memories an older engramdb created since the last copy are not \
+                         copied (`engramdb reindex` embeds them)"
+                    ),
+                }
+            }
             chunks.retain(|(id, _, _)| new.contains(id));
-            true
+            false
         }
         // The first import: while the rows are still owed a rebuild, every
         // memory's vectors come, and the rebuild keeps those whose file it

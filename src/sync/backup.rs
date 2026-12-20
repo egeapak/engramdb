@@ -77,8 +77,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// The backup format this binary writes and reads.
-pub const FORMAT: u32 = 1;
+/// The newest backup format: 2 (0.11), written by the LMDB build, whose
+/// tables are JSON Lines. A 0.10 binary reads only format 1, so it refuses
+/// such a backup rather than restore it without its tables. The LanceDB
+/// build still writes format 1 (Arrow tables, which 0.10 reads).
+pub const FORMAT: u32 = 2;
+
+/// The format this build writes.
+pub fn writes_format() -> u32 {
+    if crate::storage::INDEX_BACKEND == "lmdb" {
+        FORMAT
+    } else {
+        1
+    }
+}
+
+/// The backup formats this binary reads. Format 1 is a LanceDB backup of
+/// 0.10 or earlier (no `index_backend`), or one from a pre-release LMDB
+/// build (`index_backend` says so).
+pub const READS_FORMATS: std::ops::RangeInclusive<u32> = 1..=FORMAT;
 
 /// The top-level data directory entries that belong to stores and are
 /// copied per store, under the store's lock.
@@ -222,7 +239,7 @@ pub async fn backup_with(
     let ids = store_ids(&data)?;
     let mut stats = CopyStats::default();
     let mut manifest = Manifest {
-        format: FORMAT,
+        format: writes_format(),
         created_at: chrono::Utc::now(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         index_backend: Some(crate::storage::INDEX_BACKEND.to_string()),
@@ -382,11 +399,13 @@ pub fn read_manifest(from: &Path) -> Result<Manifest> {
     let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let m: Manifest =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
-    if m.format != FORMAT {
+    if !READS_FORMATS.contains(&m.format) {
         bail!(
-            "{} is backup format {}; this engramdb reads format {FORMAT}",
+            "{} is backup format {}; this engramdb reads formats {} to {}",
             path.display(),
-            m.format
+            m.format,
+            READS_FORMATS.start(),
+            READS_FORMATS.end()
         );
     }
     let backend = m.index_backend.as_deref().unwrap_or("lance");

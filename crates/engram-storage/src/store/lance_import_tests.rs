@@ -141,7 +141,12 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
     let reg = InMemoryRegistry::new();
     let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
     for id in ["mem-a", "mem-b", "mem-c"] {
-        store.create(&memory(id)).await.unwrap();
+        // Made well before the upgrade: a re-import looks back only
+        // `REREAD_SLACK` before its last read.
+        let mut m = memory(id);
+        m.created_at = Utc::now() - chrono::Duration::hours(1);
+        m.updated_at = m.created_at;
+        store.create(&m).await.unwrap();
     }
     let store_id = store.project_id.clone();
     let dims = store.index.dimensions();
@@ -309,6 +314,23 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
         .upsert_chunks_batch(&[("mem-b".into(), Vec::new(), None)])
         .await
         .unwrap();
+    // A memory an older process creates: its file and its LanceDB row, and
+    // no row here until the file is indexed.
+    store.create(&memory("mem-e")).await.unwrap();
+    let mem_e = store
+        .index
+        .snapshot_entries(&["mem-e".to_owned()])
+        .await
+        .unwrap();
+    store.index.delete("mem-e").await.unwrap();
+    // One it created that was deleted here: its vectors stay out.
+    store.create(&memory("mem-f")).await.unwrap();
+    let mem_f = store
+        .index
+        .snapshot_entries(&["mem-f".to_owned()])
+        .await
+        .unwrap();
+    store.delete("mem-f").await.unwrap();
     drop((store, conv, tel));
 
     // An older process still running writes to LanceDB after the copy:
@@ -326,6 +348,12 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
             vec![vector(dims, 7)],
             Some("digest-d".into()),
         ),
+        (
+            "mem-e".into(),
+            vec![vector(dims, 11)],
+            Some("digest-e".into()),
+        ),
+        ("mem-f".into(), vec![vector(dims, 12)], None),
         // One that existed then does not (`reindex` embeds it).
         (
             "mem-c".into(),
@@ -343,6 +371,8 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
     ])
     .await
     .unwrap();
+    old.upsert_batch(&mem_e).await.unwrap();
+    old.upsert_batch(&mem_f).await.unwrap();
     let more: Vec<EventRow> = (12..15).map(|i| usage(i, &store_id, "mem-c")).collect();
     lance::telemetry::memory_events::ingest_rows(&store_id, &more, true)
         .await
@@ -361,7 +391,16 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
     let store = MemoryStore::open(tmp.path()).await.unwrap();
     let digests = store.index.list_embed_digests().await.unwrap();
     assert_eq!(digests.get("mem-d"), Some(&Some("digest-d".to_owned())));
+    assert_eq!(
+        digests.get("mem-e"),
+        Some(&Some("digest-e".to_owned())),
+        "a memory an older process created comes with its vectors"
+    );
     assert!(!digests.contains_key("mem-c"), "{digests:?}");
+    assert!(
+        !digests.contains_key("mem-f"),
+        "a memory deleted here does not get its vectors back"
+    );
     assert!(
         !digests.contains_key("mem-b"),
         "vectors cleared here on purpose do not come back"
@@ -399,7 +438,7 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
     assert_eq!(tel.load_recent_stats(100).await.unwrap().len(), 5);
     // `doctor` counts what the second copy added apart from the first.
     let second = migrated(&store).await;
-    for (table, again) in [("chunks", 1), ("conversations", 1), ("hook_events", 1)] {
+    for (table, again) in [("chunks", 2), ("conversations", 1), ("hook_events", 1)] {
         let t = &second[table];
         assert_eq!(t.rows, first[table].rows, "{t:?}");
         assert_eq!(t.again, again, "{t:?}");

@@ -64,7 +64,7 @@ name = "engramdb"
 path = "src/lib.rs"
 
 [features]
-default = ["ollama", "burn", "custom-models"]
+default = ["ollama", "burn", "custom-models", "store-lmdb"]
 ollama = ["engram-models/ollama"]
 # The local models (embeddings, NLI, reranker, T5 titles) on the
 # `engram-burn` engine: Rust kernels, nothing to install. With it off,
@@ -79,7 +79,9 @@ custom-models = ["burn", "engram-models/engw"]
 # so downstream crates (engram-mcp, engram-cli) can use it in their test builds.
 test-support = ["engram-storage/test-support"]
 # The LMDB index backend that replaces LanceDB (`engram-storage`'s
-# `store-lmdb`; plan phase 2). Off by default until the import of phase 3.
+# `store-lmdb`). On by default since 0.11: an upgraded store's LanceDB data is
+# imported on its first writable open. Off, the index is LanceDB (kept until
+# the plan's phase 4; CI's "Test (LanceDB backend)" job builds it).
 store-lmdb = ["engram-storage/store-lmdb"]
 
 [dependencies]
