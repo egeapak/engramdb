@@ -120,7 +120,7 @@ impl MemoryStore {
     /// actually written.
     pub async fn upsert_chunks_batch_if<F>(
         &self,
-        entries: Vec<crate::lance_index::ChunkWrite>,
+        entries: Vec<crate::index::ChunkWrite>,
         still_current: F,
     ) -> Result<Vec<String>>
     where
@@ -134,7 +134,7 @@ impl MemoryStore {
         let ids: Vec<&str> = entries.iter().map(|(id, _, _)| id.as_str()).collect();
         let current: HashMap<String, Memory> = self.get_batch(&ids).await?.into_iter().collect();
 
-        let mut fresh: Vec<crate::lance_index::ChunkWrite> = Vec::with_capacity(entries.len());
+        let mut fresh: Vec<crate::index::ChunkWrite> = Vec::with_capacity(entries.len());
         for (id, chunks, digest) in entries {
             match current.get(&id) {
                 Some(mem) if still_current(mem, digest.as_deref()) => {
@@ -174,7 +174,7 @@ impl MemoryStore {
     /// Returns the ids actually written.
     pub async fn upsert_chunks_batch(
         &self,
-        entries: Vec<crate::lance_index::GuardedChunkWrite>,
+        entries: Vec<crate::index::GuardedChunkWrite>,
     ) -> Result<Vec<String>> {
         if entries.is_empty() {
             return Ok(Vec::new());
@@ -184,7 +184,7 @@ impl MemoryStore {
         let ids: Vec<&str> = entries.iter().map(|(id, _, _, _)| id.as_str()).collect();
         let current: HashMap<String, Memory> = self.get_batch(&ids).await?.into_iter().collect();
 
-        let mut fresh: Vec<crate::lance_index::ChunkWrite> = Vec::with_capacity(entries.len());
+        let mut fresh: Vec<crate::index::ChunkWrite> = Vec::with_capacity(entries.len());
         for (id, snapshot_updated_at, chunks, digest) in entries {
             match current.get(&id) {
                 Some(mem) if mem.updated_at == snapshot_updated_at => {
@@ -245,7 +245,7 @@ impl MemoryStore {
     #[cfg(any(test, feature = "test-support"))]
     pub async fn upsert_index_entry_for_test(
         &self,
-        entry: &crate::lance_index::IndexEntry,
+        entry: &crate::index::IndexEntry,
     ) -> Result<()> {
         self.lance_index
             .upsert(entry)
@@ -255,8 +255,8 @@ impl MemoryStore {
 
     /// Every indexed row's content digest (schema v0.8.0).
     ///
-    /// See [`crate::lance_index::LanceIndex::list_digests`].
-    pub async fn index_digests(&self) -> Result<Vec<crate::lance_index::IndexDigest>> {
+    /// See [`crate::backend::lance::memories::LanceIndex::list_digests`].
+    pub async fn index_digests(&self) -> Result<Vec<crate::index::IndexDigest>> {
         self.lance_index
             .list_digests()
             .await
@@ -331,7 +331,7 @@ impl MemoryStore {
     }
 
     /// Every embedded memory's `embed_sha256` (schema v0.8.0), keyed by memory
-    /// id. See [`crate::lance_index::LanceIndex::list_embed_digests`].
+    /// id. See [`crate::backend::lance::memories::LanceIndex::list_embed_digests`].
     pub async fn embed_digests(&self) -> Result<HashMap<String, Option<String>>> {
         self.lance_index
             .list_embed_digests()

@@ -351,7 +351,7 @@ pub async fn load_groups(
     // window can hold far more rows than the percentile cap.
     let mut query = table
         .query()
-        .select(crate::lance_index::project_columns(vec![
+        .select(crate::backend::lance::memories::project_columns(vec![
             "hook".into(),
             "path".into(),
             "ok".into(),
@@ -400,7 +400,7 @@ pub async fn load_groups(
         }
         let mut stream = table
             .query()
-            .select(crate::lance_index::project_columns(vec![
+            .select(crate::backend::lance::memories::project_columns(vec![
                 "ts".into(),
                 "duration_ms".into(),
             ]))

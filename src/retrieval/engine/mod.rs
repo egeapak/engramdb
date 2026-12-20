@@ -634,7 +634,7 @@ impl RetrievalEngine {
         let text_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
         let vectors = self.embed_texts(&text_refs).await;
 
-        let mut entries: Vec<crate::storage::lance_index::ChunkWrite> =
+        let mut entries: Vec<crate::storage::index::ChunkWrite> =
             Vec::with_capacity(memories.len());
         let mut errors: Vec<(String, String)> = Vec::new();
         for (memory, (start, end)) in memories.iter().zip(spans) {
@@ -2794,7 +2794,7 @@ async fn embed_applied_batch(
             }
         }
     }
-    let entries: Vec<crate::storage::lance_index::ChunkWrite> = batch
+    let entries: Vec<crate::storage::index::ChunkWrite> = batch
         .iter()
         .zip(&spans)
         .filter_map(|((memory, _, digest), span)| {
@@ -2975,7 +2975,7 @@ pub struct IngestFindings {
     pub contradictions: Vec<(String, NliResult)>,
     /// Live neighbours at or above `[links].related_threshold`, best first,
     /// at most `[links].similar_candidates`. Scores are the vector search's.
-    pub neighbours: Vec<crate::storage::lance_index::VectorMatch>,
+    pub neighbours: Vec<crate::storage::index::VectorMatch>,
     /// Neighbours NLI classified and found *not* contradictory. Only these
     /// may be proposed as `duplicates`: a negated pair ("X is on" / "X is
     /// off") embeds almost identically, so similarity alone cannot tell a
@@ -3107,7 +3107,7 @@ async fn contradictions_among(
     store: &MemoryStore,
     nli_config: &crate::types::NliConfig,
     memory: &Memory,
-    matches: Vec<crate::storage::lance_index::VectorMatch>,
+    matches: Vec<crate::storage::index::VectorMatch>,
 ) -> anyhow::Result<Vec<(String, NliResult)>> {
     Ok(classify_among(nli, store, nli_config, memory, matches)
         .await?
@@ -3123,7 +3123,7 @@ async fn classify_among(
     store: &MemoryStore,
     nli_config: &crate::types::NliConfig,
     memory: &Memory,
-    matches: Vec<crate::storage::lance_index::VectorMatch>,
+    matches: Vec<crate::storage::index::VectorMatch>,
 ) -> anyhow::Result<Vec<(String, NliResult)>> {
     // A handoff is never challenged by NLI and never challenges (plan D7).
     if memory.type_.keeps_own_lifecycle() {

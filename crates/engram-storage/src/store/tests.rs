@@ -79,7 +79,7 @@ fn create_test_memory(id: &str, visibility: Visibility) -> Memory {
 }
 
 fn index_reads() -> (usize, usize, usize) {
-    use crate::lance_index::test_counters::{CHUNK_PROBES, ID_PROBES, STATS_SCANS};
+    use crate::backend::lance::memories::test_counters::{CHUNK_PROBES, ID_PROBES, STATS_SCANS};
     use std::sync::atomic::Ordering::Relaxed;
     (
         ID_PROBES.load(Relaxed),

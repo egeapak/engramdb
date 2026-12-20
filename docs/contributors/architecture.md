@@ -103,7 +103,7 @@ If you put logic in `crates/engram-cli/src/commands/add.rs` instead of `src/ops/
 
 ### One table, not two
 
-There is no separate metadata DB. The LanceDB table has both the columns we filter on (`type`, `tags`, `criticality`, `physical`, `logical`, `status`, …) and the vector column. Filtering happens at the LanceDB layer; vector search is the same table with an ANN query. This is why `IndexFilterable` / `VectorMatch` / `IndexSummary` types are in `crates/engram-storage/src/lance_index.rs` — they're the API into that one table.
+There is no separate metadata DB. The LanceDB table has both the columns we filter on (`type`, `tags`, `criticality`, `physical`, `logical`, `status`, …) and the vector column. Filtering happens at the LanceDB layer; vector search is the same table with an ANN query. The `IndexFilterable` / `VectorMatch` / `IndexSummary` row types are the API into that one table. They live in `crates/engram-storage/src/index/` and name no LanceDB type; the LanceDB code that reads and writes them is `crates/engram-storage/src/backend/lance/memories.rs`, private to the crate.
 
 ### Concurrency model
 

@@ -25,7 +25,7 @@ A change is on a hot path when it touches one of these:
 |---|---|---|
 | Hooks | `crates/engram-cli/src/commands/hook/`, `src/daemon/hooks.rs` | PreToolUse and PostToolUse run on every tool call. UserPromptSubmit runs on every prompt. |
 | Query and retrieval | `src/retrieval/`, `src/scoring/`, `src/scope/` | Every `query`, every hook that injects context. |
-| Index reads | `crates/engram-storage/src/lance_index.rs`, `store/list.rs` (`list_for_filtering*`, `get_batch`), `store/staleness.rs` (`check_staleness`) | Every query and every hook reads the index. |
+| Index reads | `crates/engram-storage/src/backend/lance/memories.rs`, `store/list.rs` (`list_for_filtering*`, `get_batch`), `store/staleness.rs` (`check_staleness`) | Every query and every hook reads the index. |
 | Memory-file parse and write | `crates/engram-storage/src/memory_file/` | Every `get_batch`, `create`, `update` and `reindex`. |
 | Daemon request path | `src/daemon/server.rs`, `src/ops/provider_cache.rs`, `crates/engram-models/` | One process serves every session on the machine for days. |
 | Transcript digest and defang | `crates/engram-storage/src/transcripts.rs`, `src/ops/harvest.rs` | Runs over transcripts of 1–3 MB each. |
@@ -51,7 +51,7 @@ A change is on a hot path when it touches one of these:
 
 ### 1. Project columns with `project_columns`, never with `Select::Columns`
 
-Guard: `lance_index::tests::no_library_code_projects_with_select_columns`
+Guard: `backend::lance::memories::tests::no_library_code_projects_with_select_columns`
 fails on any `Select::Columns` in library code (`src/` and `crates/*/src/`).
 
 Why: `Select::Columns` quotes each name. A quoted name goes through Lance's
@@ -63,8 +63,8 @@ allocations of a 100-memory text query and 63% of a path query.
 // Don't
 table.query().select(lancedb::query::Select::Columns(vec!["id".into()]))
 
-// Do (crates/engram-storage/src/lance_index.rs)
-table.query().select(crate::lance_index::project_columns(vec!["id".into()]))
+// Do (crates/engram-storage/src/backend/lance/memories.rs)
+table.query().select(crate::backend::lance::memories::project_columns(vec!["id".into()]))
 ```
 
 `project_columns` accepts plain top-level column names only. It does not
@@ -109,7 +109,7 @@ for id in &ids {
     let v = index.chunks_for_memory(id).await?;
 }
 
-// Do (crates/engram-storage/src/lance_index.rs)
+// Do (crates/engram-storage/src/backend/lance/memories.rs)
 let by_id = index.chunks_for_memories(&id_refs).await?;
 ```
 

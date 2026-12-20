@@ -205,7 +205,7 @@ impl MemoryStore {
                 self.lance_index
                     .list_for_filtering_where_expr_projected(
                         expr,
-                        crate::lance_index::FilterProjection::NoStems,
+                        crate::index::FilterProjection::NoStems,
                     )
                     .await
                     .map_err(StorageError::index("list_for_filtering_by_ids"))?,
@@ -261,11 +261,11 @@ impl MemoryStore {
 
     /// [`Self::list_for_filtering_where`] with a chosen projection; a caller
     /// that never reads `keyword_stems` passes
-    /// [`crate::lance_index::FilterProjection::NoStems`].
+    /// [`crate::index::FilterProjection::NoStems`].
     pub async fn list_for_filtering_where_projected(
         &self,
         predicate: Option<String>,
-        proj: crate::lance_index::FilterProjection,
+        proj: crate::index::FilterProjection,
     ) -> Result<Vec<IndexForFiltering>> {
         self.lance_index
             .list_for_filtering_where_projected(predicate, proj)
@@ -280,7 +280,7 @@ impl MemoryStore {
     pub async fn list_for_filtering_matching(
         &self,
         filter: &engram_types::IndexFilter,
-        proj: crate::lance_index::FilterProjection,
+        proj: crate::index::FilterProjection,
     ) -> Result<Vec<IndexForFiltering>> {
         self.lance_index
             .list_for_filtering_where_projected(crate::index_filter::to_sql(filter), proj)
@@ -299,7 +299,7 @@ impl MemoryStore {
 
     /// The rows that watch at least one path (the PostToolUse hook's read).
     /// See [`LanceIndex::list_watched`].
-    pub async fn list_watched(&self) -> Result<Vec<crate::lance_index::WatchedEntry>> {
+    pub async fn list_watched(&self) -> Result<Vec<crate::index::WatchedEntry>> {
         self.lance_index
             .list_watched()
             .await
@@ -382,9 +382,7 @@ impl MemoryStore {
 
     /// List every memory in this store that cites a source session
     /// (schema v0.7.0). See [`LanceIndex::list_source_session_links`].
-    pub async fn list_source_session_links(
-        &self,
-    ) -> Result<Vec<super::lance_index::SourceSessionLink>> {
+    pub async fn list_source_session_links(&self) -> Result<Vec<crate::index::SourceSessionLink>> {
         self.lance_index
             .list_source_session_links()
             .await
@@ -397,7 +395,7 @@ impl MemoryStore {
     /// decide whether compaction is due *before* the time-based maintenance
     /// window expires — a write-heavy session degrades scans several-fold
     /// within a single window, see `docs/contributors/query-latency-profile.md`.
-    pub async fn fragmentation(&self) -> Result<super::lance_index::Fragmentation> {
+    pub async fn fragmentation(&self) -> Result<crate::index::Fragmentation> {
         self.lance_index
             .fragmentation()
             .await
@@ -411,7 +409,7 @@ impl MemoryStore {
     /// this is the disk-space reclamation path. Safe to run concurrently
     /// with readers (version pruning keeps the lancedb-default 7 days of
     /// versions). Callers should treat failures as non-fatal.
-    pub async fn optimize(&self) -> Result<super::lance_index::IndexOptimizeStats> {
+    pub async fn optimize(&self) -> Result<crate::index::IndexOptimizeStats> {
         self.lance_index
             .optimize()
             .await

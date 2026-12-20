@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use engramdb::ops;
 use engramdb::ops::usage::{DailyUsage, UsageView};
-use engramdb::storage::lance_index::IndexFilterable;
+use engramdb::storage::index::IndexFilterable;
 use engramdb::storage::{MemoryStore, OpenMode, SchemaState, StorageError};
 use engramdb::types::{EngramConfig, Memory};
 use tokio::sync::Mutex;

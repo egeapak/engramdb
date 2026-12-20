@@ -52,7 +52,7 @@ const TABLE: &str = "conversations";
 /// ([`ConversationIndex::record_model`]).
 const MODEL_KEY: &str = "engramdb.embedding_model";
 
-/// Recall knobs mirroring [`crate::lance_index`]: meaningful only once an IVF
+/// Recall knobs mirroring [`crate::backend::lance::memories`]: meaningful only once an IVF
 /// index exists, harmless for the exact flat-KNN path a few thousand
 /// conversations will always take.
 const NPROBES: usize = 48;
@@ -246,7 +246,7 @@ impl ConversationIndex {
         let table = self.table().await?;
         let mut stream = table
             .query()
-            .select(crate::lance_index::project_columns(vec![
+            .select(crate::backend::lance::memories::project_columns(vec![
                 "session_id".into(),
                 "summary".into(),
             ]))
@@ -611,7 +611,7 @@ impl ConversationIndex {
         let table = self.table().await?;
         let mut stream = table
             .query()
-            .select(crate::lance_index::project_columns(vec![
+            .select(crate::backend::lance::memories::project_columns(vec![
                 "session_id".into(),
                 "ended_at".into(),
             ]))

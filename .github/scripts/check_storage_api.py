@@ -55,8 +55,9 @@ from pathlib import Path
 ROOT = Path("crates/engram-storage/src")
 SKIP_FILES = {"test_support.rs"}
 
-# `lance_index` is excluded: it is this crate's own module (the `lance-index`
-# crate is not a direct dependency).
+# `lance_index` is excluded: it was this crate's own module name (the
+# `lance-index` crate is not a direct dependency). `backend::lance::` paths are
+# ours too; the `(?<!::)` lookbehind below keeps them out.
 CRATE = r"(?:lancedb|lance(?!_index\b)(?:_\w+)?|arrow(?:_\w+)?|datafusion(?:_\w+)?)"
 BANNED_PATH = re.compile(r"(?<!crate::)(?<!super::)(?<!self::)(?<!::)\b" + CRATE + r"::")
 WHOLE_CRATE = re.compile(r"^\s*pub\s+(?:use|extern\s+crate)\s+(?:::)?" + CRATE + r"\b(?!::)")
