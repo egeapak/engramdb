@@ -192,7 +192,7 @@ pub(super) struct ScoredMemoryOutput {
 // `preserve_order` feature a `json!{}` object serializes its keys
 // alphabetically — which would bury `trust` in the middle of the payload it is
 // supposed to introduce. A derived `Serialize` writes fields in declaration
-// order whether the feature is on (it is, since lancedb 0.41) or off.
+// order whether the feature is on (it is: the workspace enables it) or off.
 
 /// `harvest_list`.
 #[derive(Serialize)]
