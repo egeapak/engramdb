@@ -660,7 +660,7 @@ fn a_write_is_refused_once_a_newer_binary_moved_the_layout_on() {
     assert_eq!(get(&env, "rows", b"b"), None);
 }
 
-fn data_len(db: &Path) -> u64 {
+pub(super) fn data_len(db: &Path) -> u64 {
     std::fs::metadata(db.join("index").join("data.mdb"))
         .unwrap()
         .len()
@@ -668,7 +668,7 @@ fn data_len(db: &Path) -> u64 {
 
 /// Writes 2,000 values of 4 KiB, then deletes all but `keep` of them: a
 /// file of about 8 MiB that is nearly all free pages.
-fn fill_and_empty(env: &LmdbEnv, keep: u32) {
+pub(super) fn fill_and_empty(env: &LmdbEnv, keep: u32) {
     env.write("test fill", |w, t| {
         let db = t.get("memories").unwrap();
         for i in 0u32..2000 {
@@ -700,6 +700,7 @@ fn worth_compacting_needs_a_large_file_a_quarter_free() {
 #[test]
 fn a_marked_environment_is_compacted_at_the_next_open_nobody_else_holds() {
     use super::env::COMPACT_WANTED;
+    super::env::allow_compaction();
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("db");
     let (env, _) = LmdbEnv::open_writable(&db, &INDEX).unwrap();
@@ -752,6 +753,7 @@ fn a_marked_environment_is_compacted_at_the_next_open_nobody_else_holds() {
 #[test]
 fn a_marker_on_a_full_environment_is_dropped_without_a_copy() {
     use super::env::COMPACT_WANTED;
+    super::env::allow_compaction();
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("db");
     let (env, _) = LmdbEnv::open_writable(&db, &INDEX).unwrap();

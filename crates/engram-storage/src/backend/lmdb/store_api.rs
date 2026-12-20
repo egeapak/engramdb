@@ -64,7 +64,7 @@ impl LmdbIndex {
             if cleared > 0 {
                 tracing::debug!("lmdb: freed {cleared} stale reader slot(s)");
             }
-            for env in this.store_envs()? {
+            for env in this.store_envs() {
                 if let Err(err) = env.note_compaction() {
                     tracing::warn!("lmdb: could not measure {}: {err}", env.path().display());
                 }
@@ -78,8 +78,14 @@ impl LmdbIndex {
     pub(crate) async fn index_space(&self) -> Result<Vec<crate::index::IndexSpace>> {
         self.blocking(|this| {
             let mut out = Vec::new();
-            for env in this.store_envs()? {
-                let (file, used) = env.space()?;
+            for env in this.store_envs() {
+                let (file, used) = match env.space() {
+                    Ok(space) => space,
+                    Err(err) => {
+                        tracing::warn!("lmdb: could not measure {}: {err}", env.path().display());
+                        continue;
+                    }
+                };
                 out.push(crate::index::IndexSpace {
                     name: env.spec_dir().to_string(),
                     file_bytes: file,

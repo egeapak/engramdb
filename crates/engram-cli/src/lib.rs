@@ -553,6 +553,12 @@ pub async fn run(cli: Cli) -> Result<()> {
 
     let is_exempt = is_exempt_command(&cli.command);
     let is_hook = matches!(cli.command, Command::Hook { .. });
+    // An ordinary command may compact an index file at its first open; a
+    // hook (on the prompt's path), `serve`, `daemon` and `dashboard` (which
+    // hold many stores) never do.
+    if !is_hook && !is_exempt {
+        engramdb::storage::allow_index_compaction();
+    }
     // Whether this invocation is on the main worktree (or a plain, non-worktree
     // project) rather than inside a linked git worktree — decided from the
     // *original* cwd before resolution rewrites it to the main root.

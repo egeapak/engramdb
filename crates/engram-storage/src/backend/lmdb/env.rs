@@ -84,6 +84,21 @@ pub(super) const OPEN_LOCK: &str = "open.lock";
 /// environment compacts it ([`compact_alone`]).
 pub(super) const COMPACT_WANTED: &str = "compact.wanted";
 /// Below this file size a free quarter is not worth a copy.
+/// Whether this process may compact at an open ([`allow_compaction`]).
+static COMPACTION_ALLOWED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Lets this process run [`compact_alone`] at a writable open. Tests and the
+/// CLI's ordinary commands turn it on; hooks, the daemon and the server
+/// leave it off, since the copy runs under the registry lock and so delays
+/// every other open in the process.
+pub(crate) fn allow_compaction() {
+    COMPACTION_ALLOWED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How long an open waits for another process's compaction to finish.
+const OPEN_LOCK_WAIT: Duration = Duration::from_secs(60);
+
 pub(super) const COMPACT_MIN_FILE: u64 = 4 << 20;
 const GENERATION_KEY: &[u8] = b"generation";
 /// Set in a derived environment's meta by the transaction that clears it,
@@ -775,8 +790,11 @@ fn acquire(
         }
         // No copy in this process: the one moment a compaction can run here
         // (under the registry lock, so no other open in this process races it).
-        if writable && key.join(COMPACT_WANTED).exists() {
-            match compact_alone(&key, spec, options) {
+        if writable
+            && COMPACTION_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
+            && key.join(COMPACT_WANTED).exists()
+        {
+            match compact_alone(&key, options) {
                 Ok(Compacted::Done { before, after }) => {
                     tracing::info!("compacted {} from {before} to {after} bytes", key.display())
                 }
@@ -838,8 +856,89 @@ fn hold_open_lock(key: &Path, writable: bool) -> Result<Option<std::fs::File>> {
             Err(err) => return Err(err.into()),
         }
     };
-    file.lock_shared()?;
-    Ok(Some(file))
+    // Bounded: a compaction takes seconds, and an open that waited for
+    // ever would hang a command behind a stuck process.
+    let deadline = std::time::Instant::now() + OPEN_LOCK_WAIT;
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(StorageError::index("lmdb open")(anyhow::anyhow!(
+                    "{} is being compacted by another process; try again",
+                    key.display()
+                )))
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
+    }
+}
+
+/// Whether any process has the environment at `key` open by LMDB's own
+/// lock: every LMDB process, of any version and whatever it does with
+/// [`OPEN_LOCK`], holds a shared `fcntl` lock on byte 0 of `lock.mdb` while
+/// it has the environment open (`mdb_env_excl_lock`). Called with no copy
+/// open in this process: closing the probe's descriptor drops every
+/// `fcntl` lock this process holds on the file. On Windows the removal of
+/// `lock.mdb` in [`compact_alone`] fails while any process has it open,
+/// which is the same proof.
+#[cfg(unix)]
+fn lmdb_lock_held_elsewhere(key: &Path) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let file = match std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(key.join("lock.mdb"))
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    // SAFETY: `flock` is a plain C struct; zeroed is a valid value, and the
+    // fields set below are the ones `F_SETLK` reads.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    lock.l_start = 0;
+    lock.l_len = 1;
+    // SAFETY: a valid descriptor and a valid `flock` for the call.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) } == 0 {
+        lock.l_type = libc::F_UNLCK as _;
+        // SAFETY: as above.
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) };
+        return Ok(false);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(code) if code == libc::EAGAIN || code == libc::EACCES => Ok(true),
+        _ => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn lmdb_lock_held_elsewhere(_key: &Path) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+/// Renames `from` over `to`, retrying for up to 2 s while Windows refuses
+/// (a scanner or an indexer holding the file for a moment).
+fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if cfg!(windows)
+                    && err.kind() == std::io::ErrorKind::PermissionDenied
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// What [`compact_alone`] did.
@@ -855,31 +954,50 @@ pub(crate) enum Compacted {
     },
 }
 
-/// The bytes the file holds and the bytes its tables use: every page of the
-/// named tables, `meta`, the main table and the two meta pages. The rest is
-/// free pages LMDB keeps for reuse.
-fn space_of(env: &heed::Env<WithoutTls>, spec: &EnvSpec) -> heed::Result<(u64, u64)> {
-    let file = env.real_disk_size()?;
+/// The bytes the file holds and the bytes its tables use: every page of
+/// every named table (read from the main table, so a table this binary does
+/// not know is counted too), the main table and the two meta pages. The
+/// rest is free pages LMDB keeps for reuse (the free list's own pages are
+/// counted as free: a small over-report). The file is measured up to its
+/// last page, since Windows grows it in steps past that.
+fn space_of(env: &heed::Env<WithoutTls>) -> heed::Result<(u64, u64)> {
+    let real = env.real_disk_size()?;
+    let last_page = env.info().last_page_number as u64;
     let rtxn = env.read_txn()?;
     // Measured inside the opener and handed out through `Abort`: nothing
     // is committed, so no database handle outlives the transaction.
     let measured = env.open_databases_and_commit(rtxn, |dbo, rtxn| {
         let mut pages = 2u64;
         let mut page_size = 0u64;
-        let main = dbo.open_database::<Bytes, Bytes>(rtxn, None)?;
+        let Some(main) = dbo.open_database::<Bytes, Bytes>(rtxn, None)? else {
+            return Ok::<_, heed::Error>(CommitOrAbort::<(), (u64, u64)>::Abort((pages, 0)));
+        };
+        let names: Vec<String> = main
+            .iter(rtxn)?
+            .filter_map(|kv| kv.ok())
+            .filter_map(|(k, _)| std::str::from_utf8(k).ok().map(str::to_owned))
+            .collect();
         let mut dbs = vec![main];
-        for name in std::iter::once(META).chain(spec.tables.iter().copied()) {
-            dbs.push(dbo.open_database::<Bytes, Bytes>(rtxn, Some(name))?);
+        for name in &names {
+            // A key that is not a table (none here) fails to open: skipped.
+            if let Ok(Some(db)) = dbo.open_database::<Bytes, Bytes>(rtxn, Some(name)) {
+                dbs.push(db);
+            }
         }
-        for db in dbs.into_iter().flatten() {
+        for db in dbs {
             let stat = db.stat(rtxn)?;
             page_size = u64::from(stat.page_size);
             pages += (stat.branch_pages + stat.leaf_pages + stat.overflow_pages) as u64;
         }
-        Ok::<_, heed::Error>(CommitOrAbort::<(), (u64, u64)>::Abort((pages, page_size)))
+        Ok(CommitOrAbort::Abort((pages, page_size)))
     })?;
     let CommitOrAbort::Abort((pages, page_size)) = measured else {
         unreachable!("the measurement never commits")
+    };
+    let file = if page_size == 0 {
+        real
+    } else {
+        real.min((last_page + 1) * page_size)
     };
     Ok((file, (pages * page_size).min(file)))
 }
@@ -893,14 +1011,21 @@ pub(super) fn worth_compacting(file: u64, used: u64) -> bool {
 /// no process has it open and a quarter of the file is free. Runs only
 /// under the registry lock with no copy of the environment in this process.
 ///
-/// [`OPEN_LOCK`] taken exclusively proves that no other process holds the
-/// environment (every open holds it shared, the read-only ones once the
-/// file exists: a compaction creates it, and so does every writable open).
+/// Two locks prove that no other process holds the environment:
+/// [`OPEN_LOCK`] taken exclusively (every open of this binary holds it
+/// shared, the read-only ones once the file exists, and waits on it while a
+/// compaction runs), and LMDB's own lock on `lock.mdb`
+/// ([`lmdb_lock_held_elsewhere`]), which any LMDB process holds, so a
+/// binary from before [`OPEN_LOCK`] or a read-only open that found no lock
+/// file is seen too. Declared: a process that skips [`OPEN_LOCK`] and opens
+/// the environment between that check and the rename writes to the old
+/// file, and its writes are lost; only builds of the unreleased
+/// `store-lmdb` feature from before compaction do that.
 /// The copy is written beside `data.mdb` and renamed over it, after
 /// `lock.mdb` is removed: a compacted copy restarts LMDB's transaction ids,
 /// which an old reader table would contradict. A crash before the rename
 /// leaves the old file (the copy is removed next time); after it, the new.
-fn compact_alone(key: &Path, spec: &'static EnvSpec, options: &EnvOptions) -> Result<Compacted> {
+fn compact_alone(key: &Path, options: &EnvOptions) -> Result<Compacted> {
     let lock = std::fs::File::options()
         .create(true)
         .truncate(false)
@@ -911,10 +1036,13 @@ fn compact_alone(key: &Path, spec: &'static EnvSpec, options: &EnvOptions) -> Re
         Err(std::fs::TryLockError::WouldBlock) => return Ok(Compacted::Busy),
         Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
     }
+    if lmdb_lock_held_elsewhere(key)? {
+        return Ok(Compacted::Busy);
+    }
     let tmp = key.join("data.mdb.compact");
     let _ = std::fs::remove_file(&tmp);
     let env = open_env(key, options).map_err(StorageError::index("lmdb compact"))?;
-    let (before, used) = space_of(&env, spec).map_err(StorageError::index("lmdb compact"))?;
+    let (before, used) = space_of(&env).map_err(StorageError::index("lmdb compact"))?;
     if !worth_compacting(before, used) {
         env.prepare_for_closing().wait();
         let _ = std::fs::remove_file(key.join(COMPACT_WANTED));
@@ -932,7 +1060,10 @@ fn compact_alone(key: &Path, spec: &'static EnvSpec, options: &EnvOptions) -> Re
             return Err(err.into());
         }
     }
-    std::fs::rename(&tmp, key.join("data.mdb"))?;
+    if let Err(err) = rename_retrying(&tmp, &key.join("data.mdb")) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     #[cfg(unix)]
     if let Ok(dir) = std::fs::File::open(key) {
         let _ = dir.sync_all();
@@ -1171,7 +1302,7 @@ impl LmdbEnv {
             .gate
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        space_of(&self.shared.env, self.shared.spec).map_err(StorageError::index("lmdb space"))
+        space_of(&self.shared.env).map_err(StorageError::index("lmdb space"))
     }
 
     /// Records whether a compaction is worth it ([`COMPACT_WANTED`]) and
