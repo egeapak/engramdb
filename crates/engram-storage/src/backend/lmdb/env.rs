@@ -77,6 +77,11 @@ const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 pub(super) const LAYOUT_KEY: &[u8] = b"layout";
 const GENERATION_KEY: &[u8] = b"generation";
+/// Set in a derived environment's meta by the transaction that clears it,
+/// and deleted by the caller once it has rebuilt the environment: a rebuild
+/// cut short (a hook killed by its timeout) is still owed on the next open,
+/// in any process.
+pub(super) const REBUILD_PENDING_KEY: &[u8] = b"rebuild_pending";
 
 /// What a writable open found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +209,82 @@ pub(super) struct Shared {
     /// The writable setup ran in this process (tables created, layout
     /// checked). A mutex, so two writable opens in one process set up once.
     prepared: Mutex<bool>,
+    /// The folder's identity when it was opened ([`folder_identity`]).
+    identity: Option<String>,
+}
+
+/// A folder's identity: inode and birth time on Unix, birth time elsewhere
+/// (std has no inode on Windows). A folder deleted and created again at the
+/// same path has another one. `None` when it cannot be read.
+pub(super) fn folder_identity(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let born = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // The data file's inode too: a file system with no birth time can
+        // hand a freed folder inode to the next `mkdir`, rarely both.
+        let data = std::fs::metadata(path.join("data.mdb"))
+            .map(|m| m.ino())
+            .unwrap_or(0);
+        Some(format!(
+            "{}.{}.{}.{}",
+            meta.dev(),
+            meta.ino(),
+            data,
+            born.unwrap_or(0)
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        born.map(|b| b.to_string())
+    }
+}
+
+/// Environment folders whose every transaction fails (test fixtures: an
+/// index that breaks under an open handle, as a deleted LanceDB folder did).
+#[cfg(any(test, feature = "test-support"))]
+static BROKEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Makes every later transaction on the environment at `dir` fail, in this
+/// process, open handles included.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn break_for_test(dir: &Path) {
+    let key = dir
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("break_for_test: {}: {e}", dir.display()));
+    BROKEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(key);
+}
+
+impl Shared {
+    #[cfg(any(test, feature = "test-support"))]
+    fn check_not_broken(&self, op: &'static str) -> Result<()> {
+        let broken = BROKEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if broken.iter().any(|k| k == &self.key) {
+            return Err(StorageError::index(op)(anyhow::anyhow!(
+                "{} is broken (test fixture)",
+                self.key.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the folder this environment was opened in was deleted (or
+    /// deleted and created again) since: its handles then read and write a
+    /// file no path names any more.
+    fn replaced(&self) -> bool {
+        match &self.identity {
+            Some(id) => folder_identity(&self.key).as_ref() != Some(id),
+            None => !self.key.is_dir(),
+        }
+    }
 }
 
 static REGISTRY: LazyLock<Mutex<HashMap<PathBuf, Weak<Shared>>>> = LazyLock::new(Default::default);
@@ -482,6 +563,7 @@ impl Shared {
                             for db in tables.dbs.iter().flatten() {
                                 db.clear(&mut wtxn)?;
                             }
+                            meta.put(&mut wtxn, REBUILD_PENDING_KEY, &[])?;
                             Opened::Cleared { from: found }
                         }
                         EnvClass::Kept => {
@@ -577,10 +659,33 @@ fn acquire(dir: &Path, spec: &'static EnvSpec, options: &EnvOptions) -> Result<A
     );
     let key = dir.canonicalize()?;
     let deadline = std::time::Instant::now() + CLOSE_WAIT;
+    let mut evicted = false;
     loop {
         let mut map = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(shared) = map.get(&key).and_then(Weak::upgrade) {
             drop(map);
+            if shared.replaced() {
+                // heed allows one open per path, so the new folder can be
+                // opened only after every handle on the old one is gone. The
+                // process's own caches let theirs go first; a handle someone
+                // else still holds refuses the open.
+                drop(shared);
+                if !evicted {
+                    evicted = true;
+                    super::telemetry_api::evict_replaced();
+                    continue;
+                }
+                // A call in flight may still hold the old copy for a moment.
+                if std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                return Err(StorageError::index("lmdb open")(anyhow::anyhow!(
+                    "{} was deleted or replaced while this process held it open; it is \
+                     opened again once the old handles are dropped",
+                    key.display()
+                )));
+            }
             if shared.spec.dir != spec.dir || shared.spec.layout != spec.layout {
                 return Err(StorageError::index("lmdb open")(anyhow::anyhow!(
                     "{} is open as the {} environment (layout {}), not {} (layout {})",
@@ -602,6 +707,7 @@ fn acquire(dir: &Path, spec: &'static EnvSpec, options: &EnvOptions) -> Result<A
                     gate: RwLock::new(()),
                     tables: RwLock::new(Arc::new(Tables::empty(spec))),
                     prepared: Mutex::new(false),
+                    identity: folder_identity(&key),
                 });
                 map.insert(key, Arc::downgrade(&shared));
                 return Ok(shared);
@@ -642,6 +748,12 @@ impl std::fmt::Debug for LmdbEnv {
 }
 
 impl LmdbEnv {
+    /// Whether this environment's folder was deleted or replaced since it
+    /// was opened. A handle kept for long (a cache) checks it before use.
+    pub(crate) fn is_replaced(&self) -> bool {
+        self.shared.replaced()
+    }
+
     /// Opens (creating if needed) the `spec` environment under `db_dir` (a
     /// store's `db/` folder) for writing. See the module docs.
     pub(crate) fn open_writable(
@@ -754,6 +866,8 @@ impl LmdbEnv {
         f: impl FnOnce(&heed::RoTxn<'_>, &Tables) -> heed::Result<R>,
     ) -> Result<R> {
         let shared = &self.shared;
+        #[cfg(any(test, feature = "test-support"))]
+        shared.check_not_broken(op)?;
         // A read-only handle of an environment no writer had set up when it
         // opened: look for the tables again.
         if !self.writable && !shared.tables().complete() {
@@ -784,6 +898,8 @@ impl LmdbEnv {
             )));
         }
         let shared = &self.shared;
+        #[cfg(any(test, feature = "test-support"))]
+        shared.check_not_broken(op)?;
         let tables = shared.tables();
         let meta = tables.meta.expect("a writable handle has its tables");
         shared.run(op, |env| {

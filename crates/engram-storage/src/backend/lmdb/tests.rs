@@ -141,6 +141,32 @@ fn one_folder_has_one_open_copy_and_reopens_after_the_last_handle() {
     }
 }
 
+// Windows refuses to delete a folder whose data file is mapped, so the
+// case cannot arise there.
+#[cfg(unix)]
+#[test]
+fn a_folder_deleted_and_created_again_is_never_served_by_the_old_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    let (a, _) = LmdbEnv::open_writable(&db, &TELEMETRY).unwrap();
+    put(&a, "hook_events", b"k", b"v");
+    assert!(!a.is_replaced());
+    // `projects delete --purge` while a long-lived process (the daemon)
+    // still holds the copy.
+    std::fs::remove_dir_all(&db).unwrap();
+    assert!(a.is_replaced(), "a deleted folder");
+    // The store is created again: the open is refused rather than handing
+    // out the old copy, whose file no path names any more.
+    let err = LmdbEnv::open_writable(&db, &TELEMETRY).unwrap_err();
+    assert!(format!("{err:#}").contains("replaced"), "{err:#}");
+    // Once the old handles are gone, the new folder opens, empty.
+    drop(a);
+    let (b, opened) = LmdbEnv::open_writable(&db, &TELEMETRY).unwrap();
+    assert_eq!(opened, Opened::Created);
+    assert_eq!(get(&b, "hook_events", b"k"), None);
+    assert!(!b.is_replaced());
+}
+
 #[test]
 fn threads_opening_and_dropping_one_folder_never_see_a_second_copy() {
     let tmp = tempfile::tempdir().unwrap();

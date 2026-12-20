@@ -16,9 +16,9 @@ path = "src/lib.rs"
 # consumers enable this in their `dev-dependencies` instead.
 test-support = []
 # The LMDB storage backend (`backend/lmdb/`), being built to replace LanceDB.
-# Off by default: nothing reads or writes through it yet (Phase 2 of the plan
-# to replace LanceDB with an embedded store).
-store-lmdb = ["dep:heed", "dep:postcard", "dep:engram-kernels"]
+# Off by default; with it on, every store uses LMDB (Phase 2 of the plan to
+# replace LanceDB with an embedded store).
+store-lmdb = ["dep:heed", "dep:postcard", "dep:engram-kernels", "dep:base64"]
 
 [dependencies]
 engram-types = { path = "../engram-types" }
@@ -46,6 +46,8 @@ toml.workspace = true
 heed = { version = "0.23.1", default-features = false, optional = true }
 # The value encoding of the LMDB backend (a version byte, then postcard).
 postcard = { version = "1.2", default-features = false, features = ["alloc"], optional = true }
+# Vectors and binary keys in the backup's logical export (LMDB only).
+base64 = { version = "0.22", optional = true }
 # The int8 dot product of the LMDB backend's vector search (`kernels::dot_i8`).
 engram-kernels = { path = "../engram-kernels", optional = true }
 

@@ -272,9 +272,9 @@ mod tests {
         // LanceDB should NOT be in the project directory
         assert!(!project_dir.join(".engramdb/lancedb").exists());
 
-        // LanceDB should be in the global data directory
+        // The index should be in the global data directory
         let pid = project_id::compute_project_id(project_dir);
-        assert!(paths::lancedb_dir(&pid).unwrap().exists());
+        assert!(paths::index_dir_for(&paths::lancedb_dir(&pid).unwrap()).exists());
     }
 
     #[tokio::test]

@@ -226,7 +226,7 @@ async fn assert_rows_agree(lance: &LanceIndex, lmdb: &LmdbIndex, now: DateTime<U
     assert_eq!(
         text(lance.list_for_filtering().await.unwrap()),
         text(
-            lmdb.list_for_filtering(FilterProjection::Full)
+            lmdb.list_for_filtering_projected(FilterProjection::Full)
                 .await
                 .unwrap()
         )
@@ -580,18 +580,18 @@ async fn tags_snapshots_and_stems_round_trip() {
 
     // Stems: present in the full projection only, and gone once nulled.
     let full = lmdb
-        .list_for_filtering(FilterProjection::Full)
+        .list_for_filtering_projected(FilterProjection::Full)
         .await
         .unwrap();
     assert!(full.iter().all(|r| r.keyword_stems.is_some()));
     let bare = lmdb
-        .list_for_filtering(FilterProjection::NoStems)
+        .list_for_filtering_projected(FilterProjection::NoStems)
         .await
         .unwrap();
     assert!(bare.iter().all(|r| r.keyword_stems.is_none()));
     lmdb.null_keyword_stems_for_test(&ids[..2]).await.unwrap();
     let full = lmdb
-        .list_for_filtering(FilterProjection::Full)
+        .list_for_filtering_projected(FilterProjection::Full)
         .await
         .unwrap();
     assert_eq!(full.iter().filter(|r| r.keyword_stems.is_none()).count(), 2);
@@ -659,7 +659,7 @@ async fn the_caches_answer_like_a_cold_read_and_see_every_write() {
     let queries = vectors(&mut rng, &centers, 10);
 
     let cold_rows = lmdb
-        .list_for_filtering(FilterProjection::Full)
+        .list_for_filtering_projected(FilterProjection::Full)
         .await
         .unwrap();
     let mut cold_hits = Vec::new();

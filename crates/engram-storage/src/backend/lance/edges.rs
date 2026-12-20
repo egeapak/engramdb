@@ -389,6 +389,38 @@ async fn read(mut stream: lancedb::arrow::SendableRecordBatchStream) -> Result<V
     Ok(out)
 }
 
+/// The edges calls under the names [`super::super::MemoryIndex`] gives
+/// them on every backend.
+impl super::memories::LanceIndex {
+    pub(crate) async fn edges_replace_owned(
+        &self,
+        owner_ids: &[String],
+        rows: &[EdgeRow],
+    ) -> Result<()> {
+        replace_owned(self.connection(), owner_ids, rows).await
+    }
+
+    pub(crate) async fn edges_rebuild(&self, rows: &[EdgeRow]) -> Result<()> {
+        rebuild(self.connection(), rows).await
+    }
+
+    pub(crate) async fn edges_delete_owned(&self, owner_ids: &[String]) -> Result<()> {
+        delete_owned(self.connection(), owner_ids).await
+    }
+
+    pub(crate) async fn edges_load_all(&self) -> Result<Vec<EdgeRow>> {
+        load_all(self.connection()).await
+    }
+
+    pub(crate) async fn edges_load_touching(&self, id: &str) -> Result<Vec<EdgeRow>> {
+        load_touching(self.connection(), id).await
+    }
+
+    pub(crate) async fn edges_load_touching_any(&self, ids: &[String]) -> Result<Vec<EdgeRow>> {
+        load_touching_any(self.connection(), ids).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

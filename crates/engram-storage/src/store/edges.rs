@@ -22,13 +22,7 @@ impl MemoryStore {
             .iter()
             .flat_map(crate::index::edges::edges_of)
             .collect();
-        if let Err(e) = crate::backend::lance::edges::replace_owned(
-            self.lance_index.connection(),
-            &owners,
-            &rows,
-        )
-        .await
-        {
+        if let Err(e) = self.index.edges_replace_owned(&owners, &rows).await {
             tracing::warn!(
                 "edges table not updated for {} memor{} (the files are written; run \
                  `engramdb reindex` to rebuild it): {e:#}",
@@ -43,7 +37,8 @@ impl MemoryStore {
     /// when the table does not exist yet. Read-only: creates nothing, so it
     /// is safe on a store from [`Self::open_read_only`].
     pub async fn list_edges(&self) -> Result<Vec<crate::index::edges::EdgeRow>> {
-        crate::backend::lance::edges::load_all(self.lance_index.connection())
+        self.index
+            .edges_load_all()
             .await
             .map(crate::index::edges::dedupe)
             .map_err(StorageError::index("edges read"))
@@ -54,7 +49,8 @@ impl MemoryStore {
     /// `superseded_by` mirror into its `supersedes` row, and the mirror is
     /// the one written into the *other* memory's file.
     pub async fn list_edge_rows(&self) -> Result<Vec<crate::index::edges::EdgeRow>> {
-        crate::backend::lance::edges::load_all(self.lance_index.connection())
+        self.index
+            .edges_load_all()
             .await
             .map_err(StorageError::index("edges read"))
     }
@@ -65,7 +61,8 @@ impl MemoryStore {
         &self,
         id: &str,
     ) -> Result<Vec<crate::index::edges::EdgeRow>> {
-        crate::backend::lance::edges::load_touching(self.lance_index.connection(), id)
+        self.index
+            .edges_load_touching(id)
             .await
             .map_err(StorageError::index("edges read"))
     }
@@ -76,7 +73,8 @@ impl MemoryStore {
         &self,
         ids: &[String],
     ) -> Result<Vec<crate::index::edges::EdgeRow>> {
-        crate::backend::lance::edges::load_touching_any(self.lance_index.connection(), ids)
+        self.index
+            .edges_load_touching_any(ids)
             .await
             .map(crate::index::edges::dedupe)
             .map_err(StorageError::index("edges read"))
@@ -84,7 +82,8 @@ impl MemoryStore {
 
     /// The edges with `id` (a full id) at either end, deduplicated.
     pub async fn edges_touching(&self, id: &str) -> Result<Vec<crate::index::edges::EdgeRow>> {
-        crate::backend::lance::edges::load_touching(self.lance_index.connection(), id)
+        self.index
+            .edges_load_touching(id)
             .await
             .map(crate::index::edges::dedupe)
             .map_err(StorageError::index("edges read"))
@@ -98,9 +97,7 @@ impl MemoryStore {
     /// Like [`Self::sync_edges_locked`], a failure is logged, never returned:
     /// the files are already gone.
     pub(super) async fn delete_edges_locked(&self, ids: &[String]) -> Result<()> {
-        if let Err(e) =
-            crate::backend::lance::edges::delete_owned(self.lance_index.connection(), ids).await
-        {
+        if let Err(e) = self.index.edges_delete_owned(ids).await {
             tracing::warn!(
                 "edges of {} deleted memor{} left in the edges table (run `engramdb reindex`): \
                  {e:#}",

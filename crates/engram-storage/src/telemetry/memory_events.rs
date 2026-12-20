@@ -112,7 +112,10 @@ use serde::{Deserialize, Serialize};
 
 use super::hook_events::retention_cutoff;
 use super::persistence::{is_in_memory_only, lancedb_root};
+#[cfg(not(feature = "store-lmdb"))]
 use crate::backend::lance::telemetry::memory_events as lance;
+#[cfg(feature = "store-lmdb")]
+use crate::backend::lmdb::telemetry_api::memory_events as lance;
 use crate::write_lock::{acquire_lock_file, WriteLockGuard};
 
 /// Raw event table, in the owning store's `lancedb/` directory.
@@ -618,6 +621,7 @@ pub(crate) mod test_pause {
     static ARMED: LazyLock<Mutex<HashMap<String, Pair>>> = LazyLock::new(Default::default);
 
     /// Arm the pause for `store_id`: returns (reached, resume).
+    #[cfg_attr(feature = "store-lmdb", allow(dead_code))]
     pub(crate) fn arm(store_id: &str) -> Pair {
         let pair = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         ARMED

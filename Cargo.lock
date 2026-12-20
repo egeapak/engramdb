@@ -4284,6 +4284,7 @@ dependencies = [
  "arrow-ipc",
  "arrow-schema",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "ctor",
  "dirs 7.0.0",

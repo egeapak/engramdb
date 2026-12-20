@@ -563,6 +563,14 @@ pub async fn find_memory_in_dir(dir: &Path, id: &str) -> Option<PathBuf> {
     None
 }
 
+/// The folder a store's index lives in, given the store's `lancedb/`
+/// folder: that folder on the LanceDB backend, the `db/` folder beside it
+/// on LMDB (`store-lmdb`). A read-only probe checks this folder, never
+/// `lancedb/` itself.
+pub fn index_dir_for(lancedb_dir: &Path) -> PathBuf {
+    crate::backend::index_dir(lancedb_dir)
+}
+
 /// Whether `<data>/projects/<id>/` still holds data that exists nowhere else.
 ///
 /// `dir` is the project data directory, not the memories dir. An unreadable
@@ -612,6 +620,14 @@ pub async fn holds_irreplaceable_data(dir: &Path) -> bool {
         || holds_files_with_extension(&dir.join("transcripts"), transcript_archive::ARCHIVE_EXT)
             .await
         || crate::index::conversations::ConversationIndex::table_path_in(&dir.join("lancedb"))
+            .try_exists()
+            .unwrap_or(true)
+        // A LanceDB `conversations` table left by a build of the other
+        // backend holds the same curated summaries (the LMDB build cannot
+        // read it until the one-time import of plan phase 3).
+        || dir
+            .join("lancedb")
+            .join("conversations.lance")
             .try_exists()
             .unwrap_or(true)
 }

@@ -748,19 +748,24 @@ mod tests {
             );
             store.create(&mem).await.unwrap();
         }
-        let lancedb = crate::storage::paths::lancedb_dir(&store.project_id).unwrap();
-        drop(store);
-        std::fs::remove_dir_all(&lancedb).unwrap();
-        assert_eq!(
-            MemoryStore::open(dir.path())
-                .await
-                .unwrap()
-                .count()
-                .await
-                .unwrap(),
-            0,
-            "precondition: the reopened index is empty"
+        let index = crate::storage::paths::index_dir_for(
+            &crate::storage::paths::lancedb_dir(&store.project_id).unwrap(),
         );
+        drop(store);
+        std::fs::remove_dir_all(&index).unwrap();
+        let reopened = MemoryStore::open(dir.path())
+            .await
+            .unwrap()
+            .count()
+            .await
+            .unwrap();
+        if crate::storage::INDEX_BACKEND == "lmdb" {
+            // A new LMDB index beside a store that was indexed before owes a
+            // rebuild, which the open itself does.
+            assert_eq!(reopened, 3, "rebuilt at open");
+            return;
+        }
+        assert_eq!(reopened, 0, "precondition: the reopened index is empty");
 
         let report = auto_maintain(dir.path(), &registry, &cfg(0), false).await;
         assert_eq!(report.rebuilt_rows, Some(3));
@@ -1026,6 +1031,10 @@ mod tests {
     /// from serving several-fold slower queries for the rest of the window.
     #[tokio::test]
     async fn auto_compact_clears_fragments_from_incremental_writes() {
+        // LanceDB fragments: an LMDB index has none to compact.
+        if crate::storage::INDEX_BACKEND == "lmdb" {
+            return;
+        }
         let dir = TempDir::new().unwrap();
         let registry = InMemoryRegistry::new();
         let store = MemoryStore::init(dir.path(), &registry).await.unwrap();

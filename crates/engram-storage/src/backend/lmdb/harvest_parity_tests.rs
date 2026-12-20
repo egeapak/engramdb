@@ -194,7 +194,7 @@ async fn edge_writes_with_nothing_to_change_commit_nothing() {
 
 // ---- conversations ----------------------------------------------------------
 
-fn conversation(
+pub(super) fn conversation(
     rng: &mut Rng,
     i: usize,
     digest: Vec<f32>,

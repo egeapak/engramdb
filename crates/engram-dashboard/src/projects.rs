@@ -301,8 +301,9 @@ fn probe_blocking(root: &Path, index: &IndexDir) -> StoreFacts {
             dir
         }
     };
-    f.index_dir = lance.clone();
-    if lance.is_some_and(|d| !d.is_dir()) {
+    // The backend's own index folder (`db/` beside `lancedb/` on LMDB).
+    f.index_dir = lance.map(|d| paths::index_dir_for(&d));
+    if f.index_dir.as_ref().is_some_and(|d| !d.is_dir()) {
         f.reason = Some(
             "not indexed on this machine yet: run any engramdb command there to build it".into(),
         );

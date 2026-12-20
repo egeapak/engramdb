@@ -52,7 +52,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 
+#[cfg(not(feature = "store-lmdb"))]
 use crate::backend::lance::telemetry::stats_events;
+#[cfg(feature = "store-lmdb")]
+use crate::backend::lmdb::telemetry_api::stats_events;
 use crate::paths::{global_data_dir, global_lancedb_dir, lancedb_dir, GLOBAL_PROJECT_ID};
 use crate::telemetry::collector::{EventRow, StatsCollector};
 
@@ -168,12 +171,13 @@ pub async fn hydrate_collector(collector: &Arc<StatsCollector>) -> Result<()> {
                 }
             };
             // Skip stray non-directory entries and dirs that don't look
-            // like initialized project stores (no `lancedb/` subdirectory).
+            // like initialized project stores (no index folder: `lancedb/`,
+            // or `db/` beside it on the LMDB backend).
             let path = entry.path();
             if !path.is_dir() {
                 continue;
             }
-            if !path.join("lancedb").is_dir() {
+            if !crate::backend::index_dir(&path.join("lancedb")).is_dir() {
                 continue;
             }
             project_ids.push(entry.file_name().to_string_lossy().to_string());

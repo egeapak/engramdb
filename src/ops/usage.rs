@@ -881,10 +881,14 @@ pub(crate) mod tests {
         maintain_memory_events(&project).await;
         assert!(logged(&group).is_empty(), "the subscriber drained it");
         assert_eq!(load_rollup(&gid).await.unwrap()[&gm].counts.returned, 1);
-        assert!(crate::storage::paths::group_lancedb_dir(&gid)
-            .unwrap()
-            .join("memory_events.lance")
-            .exists());
+        let index = crate::storage::paths::index_dir_for(
+            &crate::storage::paths::group_lancedb_dir(&gid).unwrap(),
+        );
+        let table = match crate::storage::INDEX_BACKEND {
+            "lmdb" => index.join("telemetry"),
+            _ => index.join("memory_events.lance"),
+        };
+        assert!(table.exists(), "{}", table.display());
 
         let report = memory_usage_report(&project, &gm).await.unwrap();
         assert_eq!(

@@ -165,6 +165,11 @@ impl StoreCache {
                     return Ok(cached.store.clone());
                 }
             }
+            // A changed store (a re-init after `projects delete --purge`
+            // among them) lets its old handles go before the open: an LMDB
+            // folder that was created again is not opened while a handle on
+            // the old copy is alive.
+            inner.remove(&key);
         }
         // Opened without the lock: an open can run a schema migration, and
         // that must not stall every other project's hooks. Two hooks that

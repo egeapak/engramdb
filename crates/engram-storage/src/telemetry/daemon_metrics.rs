@@ -9,7 +9,10 @@
 //! `engramdb stats --daemon` can report figures even when no daemon is
 //! running.
 
+#[cfg(not(feature = "store-lmdb"))]
 use crate::backend::lance::telemetry::daemon_metrics::{load_latest_at, persist_at};
+#[cfg(feature = "store-lmdb")]
+use crate::backend::lmdb::telemetry_api::daemon_metrics::{load_latest_at, persist_at};
 use crate::paths::global_lancedb_dir;
 
 /// A point-in-time view of the cumulative counters.

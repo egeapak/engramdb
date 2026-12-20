@@ -356,7 +356,9 @@ pub(crate) async fn optimize(project_id: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+// These drive `crate::telemetry`, which reaches LMDB when it is the active
+// backend; the LMDB side is held to them by `telemetry_parity_tests`.
+#[cfg(all(test, not(feature = "store-lmdb")))]
 mod tests {
     use super::*;
     use crate::telemetry::hook_events::{append_hook_events, PERCENTILE_SAMPLES};

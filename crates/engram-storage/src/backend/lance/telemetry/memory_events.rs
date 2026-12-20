@@ -771,7 +771,9 @@ pub(crate) async fn returned_sessions(
     Ok(out)
 }
 
-#[cfg(test)]
+// These drive `crate::telemetry`, which reaches LMDB when it is the active
+// backend; the LMDB side is held to them by `telemetry_parity_tests`.
+#[cfg(all(test, not(feature = "store-lmdb")))]
 mod tests {
     use std::collections::HashMap;
 

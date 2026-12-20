@@ -63,7 +63,7 @@ impl MemoryStore {
         // used only when they exist, as before this file existed.
         let (state, _) =
             crate::index_state::seed(&path, &self.project_dir, &self.project_id, || async {
-                self.lance_index.count().await.map_or(true, |n| n > 0)
+                self.index.count().await.map_or(true, |n| n > 0)
             })
             .await?;
         // Migrate only when the store is genuinely behind: a version at or ahead
@@ -77,7 +77,7 @@ impl MemoryStore {
         // a manifest a teammate committed, an older binary sharing the data
         // dir): a table missing a column this binary writes is rebuilt
         // whatever they say. Free here (read at open).
-        let columns_missing = self.lance_index.memories_schema_was_behind();
+        let columns_missing = self.index.memories_schema_was_behind();
         if !needs_rebuild(
             Some(&state.schema_version),
             normalizer_stale,
@@ -99,7 +99,7 @@ impl MemoryStore {
         let stored_normalizer = state.normalizer.clone();
         let normalizer_stale = manifest::normalizer_is_stale(stored_normalizer.as_deref());
         let columns_missing = self
-            .lance_index
+            .index
             .memories_schema_is_behind()
             .await
             .map_err(StorageError::index("memories-table schema read"))?;
@@ -124,7 +124,7 @@ impl MemoryStore {
         // concurrent write: unlocked at open, a parallel MCP session writing
         // chunks would fail the loser's `MemoryStore::open` and break an
         // ordinary read command.
-        self.lance_index
+        self.index
             .add_missing_chunk_columns()
             .await
             .map_err(StorageError::index("chunks-table column add"))?;
@@ -156,6 +156,11 @@ impl MemoryStore {
         // binary then rebuilds once, and this one does not rebuild back.
         state.normalizer = Some(engram_types::NORMALIZER_STAMP.to_string());
         crate::index_state::save(&path, &state).await?;
+        // Only now: a rebuild cut short before the stamp is still owed.
+        self.index
+            .schema_rebuilt()
+            .await
+            .map_err(StorageError::index("index rebuild record"))?;
         Ok(())
     }
 
@@ -274,7 +279,7 @@ impl MemoryStore {
         // it is absent from the map that decides what to remove.
         let (recorded, existing_ids): (HashMap<String, RowIdentity>, Vec<String>) = if incremental {
             let rows = self
-                .lance_index
+                .index
                 .list_digests()
                 .await
                 .map_err(StorageError::index("list_digests"))?;
@@ -398,7 +403,7 @@ impl MemoryStore {
             Vec::new()
         } else {
             let all: std::collections::HashSet<String> = self
-                .lance_index
+                .index
                 .list_ids()
                 .await
                 .map_err(StorageError::index("list_ids"))?
@@ -414,7 +419,7 @@ impl MemoryStore {
             u.preserved = u.id.as_ref().is_some_and(|id| existing_kept.contains(id));
         }
         let kept_rows = if will_clear {
-            self.lance_index
+            self.index
                 .snapshot_rows(&existing_kept)
                 .await
                 .map_err(StorageError::index("snapshot"))?
@@ -430,7 +435,8 @@ impl MemoryStore {
         } else {
             let owners: std::collections::HashSet<&str> =
                 existing_kept.iter().map(String::as_str).collect();
-            crate::backend::lance::edges::load_all(self.lance_index.connection())
+            self.index
+                .edges_load_all()
                 .await
                 .map_err(StorageError::index(
                     "edges read for the unparseable memories (their rows would be lost by \
@@ -461,7 +467,7 @@ impl MemoryStore {
                      `engramdb reindex` there if it already migrated)",
                     other.display()
                 );
-                self.lance_index
+                self.index
                     .clear_memories()
                     .await
                     .map_err(StorageError::index("clear"))?;
@@ -478,7 +484,7 @@ impl MemoryStore {
             // Clear only the metadata table — never the vectors. Dropping the
             // chunks table here would silently destroy all embeddings whenever
             // no provider is available to rebuild them afterwards.
-            self.lance_index
+            self.index
                 .clear_memories()
                 .await
                 .map_err(StorageError::index("clear"))?;
@@ -496,7 +502,7 @@ impl MemoryStore {
         // rebuild), and used both to stamp each rebuilt row's `has_embedding`
         // flag (R3) and to prune orphan chunks below.
         let chunk_ids: std::collections::HashSet<String> = self
-            .lance_index
+            .index
             .list_chunk_memory_ids()
             .await
             .map_err(StorageError::index("list_chunk_memory_ids"))?
@@ -532,7 +538,7 @@ impl MemoryStore {
         // prune below takes their row or their vectors.
         if !kept_rows.is_empty() {
             let (_, lost) = self
-                .lance_index
+                .index
                 .restore_rows(kept_rows)
                 .await
                 .map_err(StorageError::index("restore of unparseable rows"))?;
@@ -563,7 +569,7 @@ impl MemoryStore {
                 .cloned()
                 .collect();
             if !removed.is_empty() {
-                self.lance_index
+                self.index
                     .delete_batch(&removed)
                     .await
                     .map_err(StorageError::index("delete_batch"))?;
@@ -584,7 +590,7 @@ impl MemoryStore {
                 .cloned()
                 .collect();
             // One IN-list delete commit for all orphans, not one per ID.
-            self.lance_index
+            self.index
                 .delete_chunks_batch(&orphans)
                 .await
                 .map_err(StorageError::index("delete_chunks"))?;
@@ -596,13 +602,22 @@ impl MemoryStore {
         // the rows this checkout's memories own, like the upsert-only rows
         // above. That same per-owner path is also correct for an incremental
         // pass, whose removed ids were reconciled above; their rows go too.
-        let conn = self.lance_index.connection();
         let edge_result = if foreign_checkout.is_none() {
-            crate::backend::lance::edges::rebuild(conn, &edges).await
+            self.index.edges_rebuild(&edges).await
         } else {
-            crate::backend::lance::edges::replace_owned(conn, &indexed_ids, &edges).await
+            self.index.edges_replace_owned(&indexed_ids, &edges).await
         };
         edge_result.map_err(StorageError::index("edges rebuild"))?;
+
+        // A full pass rebuilt every row from the files: a rebuild the index
+        // owed (`rebuild_pending` on LMDB) is done. Not with another checkout
+        // sharing the index, whose rows this pass cannot see.
+        if !incremental && foreign_checkout.is_none() {
+            self.index
+                .schema_rebuilt()
+                .await
+                .map_err(StorageError::index("index rebuild record"))?;
+        }
 
         // Update manifest stats
         self.update_manifest_stats().await?;

@@ -392,6 +392,12 @@ impl LanceIndex {
         self.memories_schema_behind
     }
 
+    /// The store rebuilt the memories table and stamped its state. LanceDB
+    /// reads the answer from the table's schema each time: nothing to do.
+    pub async fn schema_rebuilt(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Re-read the `memories` table's columns now (one table open), for the
     /// re-check under the write lock.
     pub async fn memories_schema_is_behind(&self) -> Result<bool> {
@@ -1046,6 +1052,36 @@ impl LanceIndex {
     ) -> Result<Vec<IndexForFiltering>> {
         self.list_for_filtering_where_projected(predicate, FilterProjection::Full)
             .await
+    }
+
+    /// The filtering rows that pass `filter`, pushed down as SQL
+    /// ([`crate::index_filter::to_sql`]).
+    pub(crate) async fn list_for_filtering_matching(
+        &self,
+        filter: &engram_types::IndexFilter,
+        proj: FilterProjection,
+    ) -> Result<Vec<IndexForFiltering>> {
+        self.list_for_filtering_where_projected(crate::index_filter::to_sql(filter), proj)
+            .await
+    }
+
+    /// The filtering rows of exactly `ids` (full ids; unknown ids are
+    /// absent), in `IN` lists of at most 500.
+    pub(crate) async fn list_for_filtering_by_ids(
+        &self,
+        ids: &[String],
+        proj: FilterProjection,
+    ) -> Result<Vec<IndexForFiltering>> {
+        use lancedb::expr::{col, is_in, lit};
+        let mut out = Vec::new();
+        for chunk in ids.chunks(500) {
+            let expr = is_in(col("id"), chunk.iter().map(lit).collect());
+            out.extend(
+                self.list_for_filtering_where_expr_projected(expr, proj)
+                    .await?,
+            );
+        }
+        Ok(out)
     }
 
     /// [`Self::list_for_filtering_where`] with a chosen [`FilterProjection`].

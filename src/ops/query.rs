@@ -1514,8 +1514,7 @@ mod tests {
                 );
                 // Corrupt the bad group after its engine is built.
                 let bad_lance = crate::storage::paths::group_lancedb_dir(&gid_bad_c).unwrap();
-                let _ = std::fs::remove_dir_all(&bad_lance);
-                std::fs::write(&bad_lance, b"not a directory").unwrap();
+                crate::storage::test_support::break_index_at(&bad_lance);
                 vec![
                     (gid_ok_c.clone(), ok_engine),
                     (gid_bad_c.clone(), bad_engine),
