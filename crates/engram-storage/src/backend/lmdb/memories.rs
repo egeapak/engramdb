@@ -152,6 +152,14 @@ impl std::fmt::Debug for LmdbIndex {
     }
 }
 
+/// A read-only read of an index that owes a rebuild from the store's files.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "this store's index must be rebuilt from its memory files before it can be read; \
+     any writable engramdb command there (or `engramdb reindex`) rebuilds it"
+)]
+pub(crate) struct RebuildOwed;
+
 /// Whether the store whose `db/` folder this is was indexed before this
 /// index existed: its index state or its LanceDB folder is beside it.
 fn store_was_indexed(db_dir: &Path) -> bool {
@@ -254,22 +262,34 @@ impl LmdbIndex {
     /// Whether this open cleared an index of an older layout, which the
     /// store must then rebuild from its files (LanceDB's "schema was
     /// behind").
+    ///
+    /// A read-only handle reads the environment each time (one read of a
+    /// mapped page): another process may have cleared or rebuilt the index
+    /// since this open, and a read-only handle refuses its reads exactly
+    /// while a rebuild is owed.
     pub(crate) fn memories_schema_was_behind(&self) -> bool {
-        self.rebuild_needed
-            .load(std::sync::atomic::Ordering::SeqCst)
+        let opened_behind = self
+            .rebuild_needed
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if self.env.is_writable() {
+            return opened_behind;
+        }
+        self.rebuild_pending_now().unwrap_or(opened_behind)
     }
 
     /// Whether a rebuild is still owed, read from the environment (another
     /// process may have finished it, or cleared the index, since this open).
     pub(crate) async fn rebuild_pending(&self) -> Result<bool> {
-        self.blocking(|this| {
-            this.read(
-                "lmdb rebuild pending",
-                || false,
-                |txn, dbs| Ok(dbs.meta.get(txn, REBUILD_PENDING_KEY)?.is_some()),
-            )
-        })
-        .await
+        self.blocking(|this| this.rebuild_pending_now()).await
+    }
+
+    fn rebuild_pending_now(&self) -> Result<bool> {
+        Ok(self
+            .env
+            .read("lmdb rebuild pending", |txn, t| match t.meta() {
+                Some(meta) => Ok(meta.get(txn, REBUILD_PENDING_KEY)?.is_some()),
+                None => Ok(false),
+            })?)
     }
 
     /// The store rebuilt this index from its files and stamped its state:
@@ -293,6 +313,16 @@ impl LmdbIndex {
         .await
     }
 
+    /// Whether this handle may write (not an `open_existing` one).
+    pub(crate) fn is_writable(&self) -> bool {
+        self.env.is_writable()
+    }
+
+    /// Frees the reader slots of dead processes; returns how many.
+    pub(crate) fn clear_stale_readers(&self) -> crate::Result<usize> {
+        self.env.clear_stale_readers()
+    }
+
     /// The environment folder.
     pub(crate) fn path(&self) -> &Path {
         self.env.path()
@@ -313,12 +343,19 @@ impl LmdbIndex {
             .context("LMDB task failed")?
     }
 
+    /// A read of the index. On a read-only handle an index that owes a
+    /// rebuild (cleared, or created beside an indexed store) is refused with
+    /// [`RebuildOwed`]: its rows are missing or incomplete, and only a
+    /// writable open rebuilds it.
     pub(super) fn read<R>(
         &self,
         op: &'static str,
         empty: impl FnOnce() -> R,
         f: impl FnOnce(&RoTxn<'_>, Dbs) -> heed::Result<R>,
     ) -> Result<R> {
+        if !self.env.is_writable() && self.rebuild_pending_now()? {
+            return Err(anyhow::Error::new(RebuildOwed));
+        }
         Ok(self.env.read(op, |txn, t| match Dbs::of(t) {
             Some(dbs) => f(txn, dbs),
             None => Ok(empty()),

@@ -49,8 +49,18 @@ impl LmdbIndex {
     }
 
     /// LanceDB's compaction and version prune. An LMDB environment reuses
-    /// its free pages, so there is nothing to reclaim here.
+    /// its free pages; maintenance frees the reader slots dead processes
+    /// left (a writable open does too), which would otherwise keep old
+    /// pages from being reused. Shrinking the file is not done yet.
     pub(crate) async fn optimize(&self) -> Result<IndexOptimizeStats> {
+        if self.is_writable() {
+            let cleared = self
+                .blocking(|this| Ok(this.clear_stale_readers()?))
+                .await?;
+            if cleared > 0 {
+                tracing::debug!("lmdb: freed {cleared} stale reader slot(s)");
+            }
+        }
         Ok(IndexOptimizeStats::default())
     }
 

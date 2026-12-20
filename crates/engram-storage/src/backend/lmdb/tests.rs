@@ -7,7 +7,7 @@ use std::path::Path;
 use super::codec;
 use super::env::{layout_error, LayoutError, Tables};
 use super::env::{EnvOptions, LmdbEnv, Opened, LAYOUT_KEY, START_MAP_SIZE};
-use super::spec::{EnvClass, EnvSpec, INDEX, TELEMETRY};
+use super::spec::{EnvClass, EnvSpec, Step, INDEX, TELEMETRY};
 
 /// A 2 MiB map: a multiple of every platform's page size, and small enough
 /// that a few writes outgrow it.
@@ -56,7 +56,7 @@ fn double_rows(wtxn: &mut heed::RwTxn<'_>, tables: &Tables) -> heed::Result<()> 
 
 static KEPT_V2: EnvSpec = EnvSpec {
     layout: 2,
-    migrations: &[double_rows],
+    migrations: &[Step::Rewrite(double_rows)],
     ..KEPT_V1
 };
 
@@ -368,6 +368,102 @@ fn a_behind_derived_environment_is_cleared_for_a_rebuild() {
     ));
 }
 
+static DERIVED_TWO: EnvSpec = EnvSpec {
+    dir: "d",
+    tables: &["rows", "vectors"],
+    layout: 1,
+    class: EnvClass::Derived,
+    migrations: &[],
+};
+
+/// Layout 2 rewrites `rows` in place: nothing is lost or owed.
+static DERIVED_TWO_V2: EnvSpec = EnvSpec {
+    layout: 2,
+    migrations: &[Step::Rewrite(double_rows)],
+    ..DERIVED_TWO
+};
+
+/// Layout 3 cannot rewrite `rows`: it clears them and keeps the vectors.
+fn rebuild_rows(wtxn: &mut heed::RwTxn<'_>, tables: &Tables) -> heed::Result<()> {
+    tables.clear_for_rebuild(wtxn, &["rows"])
+}
+
+static DERIVED_TWO_V3: EnvSpec = EnvSpec {
+    layout: 3,
+    migrations: &[Step::Rewrite(double_rows), Step::Rewrite(rebuild_rows)],
+    ..DERIVED_TWO
+};
+
+/// Layout 2 with no way to keep anything.
+static DERIVED_TWO_REBUILD: EnvSpec = EnvSpec {
+    layout: 2,
+    migrations: &[Step::Rebuild],
+    ..DERIVED_TWO
+};
+
+fn rebuild_pending(env: &LmdbEnv) -> bool {
+    env.read("test pending", |r, t| {
+        Ok(t.meta()
+            .unwrap()
+            .get(r, super::env::REBUILD_PENDING_KEY)?
+            .is_some())
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_behind_derived_environment_keeps_what_its_steps_keep() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fill = |db: &Path| {
+        let (env, _) = LmdbEnv::open_writable(db, &DERIVED_TWO).unwrap();
+        put(&env, "rows", b"a", b"1");
+        put(&env, "vectors", b"a", b"v");
+    };
+    // A rewrite keeps every row and owes nothing.
+    let db = tmp.path().join("rewrite").join("db");
+    fill(&db);
+    let (env, opened) = LmdbEnv::open_writable(&db, &DERIVED_TWO_V2).unwrap();
+    assert_eq!(opened, Opened::Migrated { from: 1 });
+    assert_eq!(get(&env, "rows", b"a").as_deref(), Some(&b"11"[..]));
+    assert_eq!(get(&env, "vectors", b"a").as_deref(), Some(&b"v"[..]));
+    assert!(!rebuild_pending(&env));
+    drop(env);
+    // Two steps run in order; the second clears the rows and keeps the
+    // vectors, and the rebuild is owed.
+    let db = tmp.path().join("partial").join("db");
+    fill(&db);
+    let (env, opened) = LmdbEnv::open_writable(&db, &DERIVED_TWO_V3).unwrap();
+    assert_eq!(opened, Opened::Migrated { from: 1 });
+    assert_eq!(count(&env, "rows"), 0);
+    assert_eq!(get(&env, "vectors", b"a").as_deref(), Some(&b"v"[..]));
+    assert!(rebuild_pending(&env));
+    assert_eq!(env.layout().unwrap(), Some(3));
+    drop(env);
+    // A rebuild step clears everything.
+    let db = tmp.path().join("rebuild").join("db");
+    fill(&db);
+    let (env, opened) = LmdbEnv::open_writable(&db, &DERIVED_TWO_REBUILD).unwrap();
+    assert_eq!(opened, Opened::Cleared { from: 1 });
+    assert_eq!(count(&env, "rows") + count(&env, "vectors"), 0);
+    assert!(rebuild_pending(&env));
+}
+
+#[test]
+fn a_kept_environment_refuses_a_layout_it_has_no_step_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    {
+        let (env, _) = LmdbEnv::open_writable(&db, &KEPT_V2).unwrap();
+        put(&env, "rows", b"a", b"1");
+        set_layout(&env, 0);
+    }
+    let err = LmdbEnv::open_writable(&db, &KEPT_V2).unwrap_err();
+    assert!(matches!(
+        layout_error(&err),
+        Some(LayoutError::Unreadable { .. })
+    ));
+}
+
 #[test]
 fn a_behind_kept_environment_is_migrated_once() {
     let tmp = tempfile::tempdir().unwrap();
@@ -457,4 +553,41 @@ fn a_new_environment_takes_little_disk() {
         .unwrap()
         .len();
     assert!(len < 16 << 20, "data.mdb is {len} bytes with a 1 GiB map");
+}
+
+#[tokio::test]
+async fn a_read_only_index_that_is_behind_says_so_and_returns_nothing() {
+    use super::memories::{mark_rebuild_pending_for_test, LmdbIndex};
+    use crate::error::StorageError;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("store").join("db");
+    let writer = LmdbIndex::new(&db, 4).await.unwrap();
+    assert_eq!(writer.count().await.unwrap(), 0);
+    drop(writer);
+
+    // A rebuild owed: a read-only handle refuses its reads, and says the
+    // index is behind, also when the rebuild was recorded after its open.
+    let reader = LmdbIndex::open_existing(&db, 4).await.unwrap().unwrap();
+    assert!(!reader.memories_schema_was_behind());
+    mark_rebuild_pending_for_test(&db);
+    assert!(reader.memories_schema_was_behind());
+    let err = StorageError::index("count")(reader.count().await.unwrap_err());
+    assert!(err.is_index_behind(), "{err}");
+    // A writable handle reads on (it is the one that rebuilds).
+    let writer = LmdbIndex::new(&db, 4).await.unwrap();
+    assert_eq!(writer.count().await.unwrap(), 0);
+    writer.schema_rebuilt().await.unwrap();
+    assert!(!reader.memories_schema_was_behind());
+    assert_eq!(reader.count().await.unwrap(), 0);
+    drop((reader, writer));
+
+    // An older layout: the read-only open itself is refused as behind.
+    {
+        let (env, _) = LmdbEnv::open_writable(&db, &INDEX).unwrap();
+        set_layout(&env, 0);
+    }
+    let err = StorageError::index("open")(LmdbIndex::open_existing(&db, 4).await.unwrap_err());
+    assert!(err.is_index_behind(), "{err}");
+    // Other failures are not "behind".
+    assert!(!StorageError::index("x")(anyhow::anyhow!("disk")).is_index_behind());
 }
