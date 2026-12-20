@@ -67,6 +67,18 @@ impl ReadStore {
             StorageError::Validation(msg) => ApiError::unavailable(msg),
             // An index that will not open (unreadable, another vector
             // width) is this store being unavailable, not a server fault.
+            // An LMDB index of an older layout cannot be read until a
+            // writable open upgrades it: the "schema behind" answer.
+            e @ StorageError::Index { .. } if e.is_index_behind() => ApiError::new(
+                axum::http::StatusCode::CONFLICT,
+                "schema_behind",
+                format!(
+                    "this store's index is older than this binary; the dashboard does not \
+                     upgrade stores. Run `engramdb reindex` (or any engramdb command) in {} \
+                     to upgrade it. ({e})",
+                    location.root.display()
+                ),
+            ),
             e @ StorageError::Index { .. } => ApiError::unavailable(e.to_string()),
             other => ApiError::internal(other),
         })?;

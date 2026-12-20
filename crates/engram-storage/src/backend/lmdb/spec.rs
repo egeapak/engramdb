@@ -3,18 +3,34 @@
 //! is behind.
 
 /// A migration rewrites an environment's records from layout `n` to `n + 1`,
-/// inside the open's one write transaction (`migrations[n - 1]`). It must
-/// leave every table it does not know alone.
+/// inside the open's one write transaction. It must leave every table it does
+/// not know alone.
 pub(crate) type Migration = fn(&mut heed::RwTxn<'_>, &super::env::Tables) -> heed::Result<()>;
+
+/// One layout step: `steps[n - 1]` takes layout `n` to `n + 1`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Step {
+    /// Rewrites the records in place: nothing is lost and nothing is owed.
+    /// A derived environment's step may also clear some tables and record a
+    /// rebuild with [`super::env::Tables::clear_for_rebuild`] (keeping the
+    /// vectors while the rows are rebuilt, say).
+    Rewrite(Migration),
+    /// Clears every table and records the rebuild the store then owes
+    /// (`reindex`). Only for a [`EnvClass::Derived`] environment: it loses
+    /// the vectors (re-embedded) and the row of a file that does not parse.
+    Rebuild,
+}
 
 /// What a behind layout costs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EnvClass {
-    /// Rebuilt from the `.md` files by `reindex`: a behind layout clears every
-    /// table and the open reports [`super::env::Opened::Cleared`], so the caller
-    /// rebuilds.
+    /// Rebuilt from the `.md` files by `reindex`. A behind layout runs its
+    /// [`EnvSpec::migrations`]; a layout it has no step for (an unreadable
+    /// one) clears every table and the open reports
+    /// [`super::env::Opened::Cleared`], so the caller rebuilds.
     Derived,
-    /// Cannot be rebuilt: a behind layout runs [`EnvSpec::migrations`].
+    /// Cannot be rebuilt: a behind layout runs [`EnvSpec::migrations`], each
+    /// a [`Step::Rewrite`]; a layout with no step is refused.
     Kept,
 }
 
@@ -28,13 +44,12 @@ pub(crate) struct EnvSpec {
     /// added by the open and is not listed.
     pub tables: &'static [&'static str],
     /// The layout this binary writes. Starts at 1; a change to a key or value
-    /// format of any table bumps it, with a migration for a [`EnvClass::Kept`]
-    /// environment.
+    /// format of any table bumps it, with a step in [`EnvSpec::migrations`].
     pub layout: u32,
     pub class: EnvClass,
-    /// `migrations[n - 1]` takes layout `n` to `n + 1`; so its length is
-    /// `layout - 1` for a kept environment, and it is empty for a derived one.
-    pub migrations: &'static [Migration],
+    /// `migrations[n - 1]` takes layout `n` to `n + 1`, so its length is
+    /// `layout - 1`.
+    pub migrations: &'static [Step],
 }
 
 impl EnvSpec {
@@ -52,8 +67,10 @@ impl EnvSpec {
 /// generation counter.
 pub(crate) const META: &str = "meta";
 
-/// `db/index/`: derived from the `.md` files, so a behind layout is cleared and
-/// rebuilt by `reindex`.
+/// `db/index/`: derived from the `.md` files. A layout change ships a step
+/// that keeps the vectors (re-embedding is the slow part of a rebuild) and,
+/// where it can, the rows (a rebuild loses the row of a file that does not
+/// parse).
 pub(crate) static INDEX: EnvSpec = EnvSpec {
     dir: "index",
     tables: &[
@@ -114,14 +131,20 @@ mod tests {
                 "{}: meta is implicit",
                 spec.dir
             );
-            match spec.class {
-                EnvClass::Derived => assert!(spec.migrations.is_empty(), "{}", spec.dir),
-                EnvClass::Kept => assert_eq!(
-                    spec.migrations.len() as u32,
-                    spec.layout - 1,
-                    "{}: one migration per layout step",
+            assert_eq!(
+                spec.migrations.len() as u32,
+                spec.layout - 1,
+                "{}: one step per layout change",
+                spec.dir
+            );
+            if spec.class == EnvClass::Kept {
+                assert!(
+                    spec.migrations
+                        .iter()
+                        .all(|step| matches!(step, Step::Rewrite(_))),
+                    "{}: a kept environment cannot be rebuilt",
                     spec.dir
-                ),
+                );
             }
             // `max_dbs` in the open leaves room for every table and meta.
             assert!(spec.tables.len() < super::super::env::MAX_DBS as usize);

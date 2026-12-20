@@ -39,7 +39,7 @@ use std::time::Duration;
 use heed::types::Bytes;
 use heed::{CommitOrAbort, Database, EnvOpenOptions, MdbError, WithoutTls};
 
-use super::spec::{EnvClass, EnvSpec, META};
+use super::spec::{EnvClass, EnvSpec, Step, META};
 use crate::error::{Result, StorageError};
 
 /// A table handle: raw byte keys and values (values go through
@@ -91,10 +91,13 @@ pub(crate) enum Opened {
     Existing,
     /// The environment was new: tables created, layout stamped.
     Created,
-    /// A derived environment at an older layout: every table was cleared and
-    /// the layout stamped. The caller rebuilds it (reindex).
+    /// A derived environment at an older layout with no step to keep it (an
+    /// unreadable layout, or a [`Step::Rebuild`]): every table was cleared,
+    /// the rebuild recorded and the layout stamped. The caller rebuilds it
+    /// (reindex).
     Cleared { from: u32 },
-    /// A kept environment at an older layout: its migrations ran.
+    /// An environment at an older layout: its [`Step::Rewrite`]s ran (a
+    /// derived one's may still have recorded a rebuild).
     Migrated { from: u32 },
 }
 
@@ -163,6 +166,28 @@ impl Tables {
 
     fn complete(&self) -> bool {
         self.meta.is_some() && self.dbs.iter().all(Option::is_some)
+    }
+
+    /// For a derived environment's [`Step::Rewrite`]: clears `tables` and
+    /// records the rebuild the store then owes, in the migration's
+    /// transaction. The tables it does not name are kept.
+    pub(crate) fn clear_for_rebuild(
+        &self,
+        wtxn: &mut heed::RwTxn<'_>,
+        tables: &[&str],
+    ) -> heed::Result<()> {
+        assert_eq!(self.spec.class, EnvClass::Derived, "{}", self.spec.dir);
+        for table in tables {
+            // `get` panics on a name that is not in the spec; a table that
+            // is not created yet has nothing to clear.
+            if let Some(db) = self.get(table) {
+                db.clear(wtxn)?;
+            }
+        }
+        let meta = self
+            .meta
+            .expect("a migration runs with every table created");
+        meta.put(wtxn, REBUILD_PENDING_KEY, &[])
     }
 }
 
@@ -558,31 +583,61 @@ impl Shared {
                     if let Err(err) = self.check_layout(found, true) {
                         return Ok(Err(Halt::Layout(err)));
                     }
-                    match self.spec.class {
-                        EnvClass::Derived => {
-                            for db in tables.dbs.iter().flatten() {
-                                db.clear(&mut wtxn)?;
-                            }
-                            meta.put(&mut wtxn, REBUILD_PENDING_KEY, &[])?;
-                            Opened::Cleared { from: found }
+                    // Layouts start at 1: a recorded 0 is not one this code
+                    // wrote. With no rewrite for every step, a derived
+                    // environment is cleared and a kept one refused.
+                    let missing = (self.spec.layout - found) as usize;
+                    let steps = (found as usize)
+                        .checked_sub(1)
+                        .and_then(|first| self.spec.migrations.get(first..))
+                        .filter(|steps| {
+                            steps.len() == missing
+                                && steps.iter().all(|s| matches!(s, Step::Rewrite(_)))
+                        });
+                    let clear = |wtxn: &mut heed::RwTxn<'_>| -> heed::Result<Opened> {
+                        for db in tables.dbs.iter().flatten() {
+                            db.clear(wtxn)?;
                         }
-                        EnvClass::Kept => {
-                            for step in found..self.spec.layout {
-                                // Layouts start at 1: a recorded 0 is not one
-                                // this code wrote, so it is refused as unreadable.
-                                let migration = (step as usize)
-                                    .checked_sub(1)
-                                    .and_then(|i| self.spec.migrations.get(i));
-                                let Some(migrate) = migration else {
-                                    return Ok(Err(Halt::Layout(LayoutError::Unreadable {
-                                        env: self.spec.dir,
-                                    })));
+                        meta.put(wtxn, REBUILD_PENDING_KEY, &[])?;
+                        Ok(Opened::Cleared { from: found })
+                    };
+                    match (steps, self.spec.class) {
+                        (Some(steps), class) => {
+                            let mut failed = None;
+                            for step in steps {
+                                let Step::Rewrite(migrate) = step else {
+                                    unreachable!("filtered above")
                                 };
                                 if let Err(err) = migrate(&mut wtxn, &tables) {
-                                    return halt_unless_map_full(err);
+                                    failed = Some(err);
+                                    break;
                                 }
                             }
-                            Opened::Migrated { from: found }
+                            match failed {
+                                None => Opened::Migrated { from: found },
+                                Some(err @ heed::Error::Mdb(MdbError::MapFull)) => return Err(err),
+                                // A derived environment whose rewrite fails
+                                // (a record it cannot decode) is rebuilt
+                                // from the files instead: refusing would
+                                // refuse every writable open, for good.
+                                Some(err) if class == EnvClass::Derived => {
+                                    tracing::warn!(
+                                        "the {} environment's layout {found} could not be \
+                                         rewritten ({err}); clearing it for a rebuild",
+                                        self.spec.dir
+                                    );
+                                    drop(wtxn);
+                                    wtxn = env.write_txn()?;
+                                    clear(&mut wtxn)?
+                                }
+                                Some(err) => return Ok(Err(Halt::Fail(err))),
+                            }
+                        }
+                        (None, EnvClass::Derived) => clear(&mut wtxn)?,
+                        (None, EnvClass::Kept) => {
+                            return Ok(Err(Halt::Layout(LayoutError::Unreadable {
+                                env: self.spec.dir,
+                            })));
                         }
                     }
                 }
@@ -902,8 +957,21 @@ impl LmdbEnv {
         shared.check_not_broken(op)?;
         let tables = shared.tables();
         let meta = tables.meta.expect("a writable handle has its tables");
+        let spec = self.shared.spec;
         shared.run(op, |env| {
             let mut wtxn = env.write_txn()?;
+            // A newer binary may have moved the layout on since this process
+            // opened the environment: never write the old format over it.
+            if let Some(bytes) = meta.get(&wtxn, LAYOUT_KEY)? {
+                let found = <[u8; 4]>::try_from(bytes).map_or(u32::MAX, u32::from_be_bytes);
+                if found > spec.layout {
+                    return Ok(Err(Halt::Layout(LayoutError::Ahead {
+                        env: spec.dir,
+                        found,
+                        supported: spec.layout,
+                    })));
+                }
+            }
             let value = match f(&mut wtxn, &tables) {
                 Ok(value) => value,
                 Err(err) => return halt_unless_map_full(err),

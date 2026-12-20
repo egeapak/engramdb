@@ -64,6 +64,29 @@ pub enum StorageError {
 }
 
 impl StorageError {
+    /// Whether this error is an index that is behind this binary: its
+    /// on-disk layout is older, or it owes a rebuild from the memory files.
+    /// A read-only open cannot use it and any writable open upgrades it.
+    /// (LanceDB reports a store behind through its missing columns instead,
+    /// so this is false there.)
+    pub fn is_index_behind(&self) -> bool {
+        let mut next: Option<&(dyn std::error::Error + 'static)> = Some(self);
+        while let Some(err) = next {
+            #[cfg(feature = "store-lmdb")]
+            if let Some(crate::backend::lmdb::env::LayoutError::Behind { .. }) =
+                err.downcast_ref::<crate::backend::lmdb::env::LayoutError>()
+            {
+                return true;
+            }
+            #[cfg(feature = "store-lmdb")]
+            if err.is::<crate::backend::lmdb::memories::RebuildOwed>() {
+                return true;
+            }
+            next = err.source();
+        }
+        false
+    }
+
     /// `map_err` adapter for an index operation:
     /// `.map_err(StorageError::index("upsert"))`.
     ///
