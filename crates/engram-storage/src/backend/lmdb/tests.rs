@@ -659,3 +659,127 @@ fn a_write_is_refused_once_a_newer_binary_moved_the_layout_on() {
     );
     assert_eq!(get(&env, "rows", b"b"), None);
 }
+
+pub(super) fn data_len(db: &Path) -> u64 {
+    std::fs::metadata(db.join("index").join("data.mdb"))
+        .unwrap()
+        .len()
+}
+
+/// Writes 2,000 values of 4 KiB, then deletes all but `keep` of them: a
+/// file of about 8 MiB that is nearly all free pages.
+pub(super) fn fill_and_empty(env: &LmdbEnv, keep: u32) {
+    env.write("test fill", |w, t| {
+        let db = t.get("memories").unwrap();
+        for i in 0u32..2000 {
+            db.put(w, &i.to_be_bytes(), &[7u8; 4096])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    env.write("test empty", |w, t| {
+        let db = t.get("memories").unwrap();
+        for i in keep..2000 {
+            db.delete(w, &i.to_be_bytes())?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn worth_compacting_needs_a_large_file_a_quarter_free() {
+    use super::env::{worth_compacting, COMPACT_MIN_FILE};
+    let big = COMPACT_MIN_FILE * 4;
+    assert!(worth_compacting(big, big - big / 4));
+    assert!(!worth_compacting(big, big - big / 4 + 1));
+    assert!(!worth_compacting(COMPACT_MIN_FILE - 1, 0));
+    assert!(worth_compacting(COMPACT_MIN_FILE, 0));
+}
+
+#[test]
+fn a_marked_environment_is_compacted_at_the_next_open_nobody_else_holds() {
+    use super::env::COMPACT_WANTED;
+    super::env::allow_compaction();
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    let (env, _) = LmdbEnv::open_writable(&db, &INDEX).unwrap();
+    fill_and_empty(&env, 3);
+    let (file, used) = env.space().unwrap();
+    assert_eq!(file, data_len(&db));
+    assert!(used * 4 < file, "used {used} of {file}");
+    let before = file;
+    let marker = db.join("index").join(COMPACT_WANTED);
+
+    // Maintenance marks it; an open while this process still has it open
+    // compacts nothing.
+    env.note_compaction().unwrap();
+    assert!(marker.is_file());
+    let (again, _) = LmdbEnv::open_writable(&db, &INDEX).unwrap();
+    drop(again);
+    assert_eq!(data_len(&db), before);
+    drop(env);
+
+    // Another process holding the environment: the lock is busy, the file
+    // and the marker stay.
+    let lock = std::fs::File::open(db.join("index").join("open.lock")).unwrap();
+    lock.lock_shared().unwrap();
+    let (env, _) = LmdbEnv::open_writable(&db, &INDEX).unwrap();
+    drop(env);
+    assert_eq!(data_len(&db), before);
+    assert!(marker.is_file());
+    drop(lock);
+
+    // Nobody else: the open compacts, the rows are all there.
+    let (env, _) = LmdbEnv::open_writable(&db, &INDEX).unwrap();
+    let after = data_len(&db);
+    assert!(after * 4 < before, "{before} -> {after}");
+    assert!(!marker.exists());
+    assert!(!db.join("index").join("data.mdb.compact").exists());
+    assert_eq!(count(&env, "memories"), 3);
+    assert_eq!(
+        get(&env, "memories", &2u32.to_be_bytes()),
+        Some(vec![7u8; 4096])
+    );
+    assert_eq!(env.layout().unwrap(), Some(INDEX.layout));
+    // It writes on after the swap.
+    put(&env, "memories", b"next", b"v");
+    assert_eq!(get(&env, "memories", b"next"), Some(b"v".to_vec()));
+    // Nothing left worth compacting: maintenance takes the marker away.
+    env.note_compaction().unwrap();
+    assert!(!marker.exists());
+}
+
+#[test]
+fn a_marker_on_a_full_environment_is_dropped_without_a_copy() {
+    use super::env::COMPACT_WANTED;
+    super::env::allow_compaction();
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    let (env, _) = LmdbEnv::open_writable(&db, &INDEX).unwrap();
+    fill_and_empty(&env, 2000);
+    let marker = db.join("index").join(COMPACT_WANTED);
+    env.note_compaction().unwrap();
+    assert!(!marker.exists(), "a full file is not marked");
+    drop(env);
+    std::fs::write(&marker, b"").unwrap();
+    let before = data_len(&db);
+    let (env, _) = LmdbEnv::open_writable(&db, &INDEX).unwrap();
+    assert!(!marker.exists());
+    assert_eq!(data_len(&db), before);
+    assert_eq!(count(&env, "memories"), 2000);
+}
+
+#[tokio::test]
+async fn index_space_names_each_environment_that_exists() {
+    use super::memories::LmdbIndex;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("store").join("db");
+    let index = LmdbIndex::new(&db, 4).await.unwrap();
+    let spaces = index.index_space().await.unwrap();
+    let names: Vec<_> = spaces.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["index"]);
+    let index_space = &spaces[0];
+    assert!(index_space.free_bytes <= index_space.file_bytes);
+    assert!(!index_space.compaction_due);
+}

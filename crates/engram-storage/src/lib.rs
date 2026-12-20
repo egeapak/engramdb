@@ -77,13 +77,23 @@ pub fn release_index_handles() {
     backend::lmdb::telemetry_api::release_all();
 }
 
+/// Lets this process compact an LMDB index file at its first writable open
+/// (see `backend::lmdb::env`'s `compact_alone`). Off by default: a copy
+/// runs under the process's environment registry, so a hook, the daemon or
+/// the server, which serve many stores at once, never pay for it; the CLI
+/// turns it on for its ordinary commands. A no-op on LanceDB.
+pub fn allow_index_compaction() {
+    #[cfg(feature = "store-lmdb")]
+    backend::lmdb::env::allow_compaction();
+}
+
 pub use digest::FileDigest;
 pub use error::{Result, StorageError};
 pub use index::conversations::{ConversationHit, ConversationIndex, ConversationRow, MatchedOn};
 pub use index::edges::{EdgeField, EdgeRow};
 pub use index::{
     FilterProjection, Fragmentation, IndexFilterable, IndexForFiltering, IndexOptimizeStats,
-    IndexSummary, VectorMatch, WatchedEntry,
+    IndexSpace, IndexSummary, VectorMatch, WatchedEntry,
 };
 pub use manifest::{embedding_status, EmbeddingFingerprint, EmbeddingModelStatus, Manifest};
 pub use project_id::detect_worktree_main;

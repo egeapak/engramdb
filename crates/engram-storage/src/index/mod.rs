@@ -371,6 +371,22 @@ pub struct Fragmentation {
     pub total_fragments: usize,
 }
 
+/// The disk space of one of a store's index files
+/// ([`crate::MemoryStore::index_space`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexSpace {
+    /// Which file: `index`, `conversations` or `telemetry`.
+    pub name: String,
+    /// The file's size in bytes.
+    pub file_bytes: u64,
+    /// Bytes in pages the index keeps free for reuse.
+    pub free_bytes: u64,
+    /// Whether a quarter or more is free in a file worth compacting: the
+    /// next writable open that finds no other process holding the file
+    /// compacts it.
+    pub compaction_due: bool,
+}
+
 /// Aggregate result of [`crate::MemoryStore::optimize`] across the memories and
 /// chunks tables. All counters are zero when there was nothing to reclaim.
 #[derive(Debug, Clone, Copy, Default)]

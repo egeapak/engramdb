@@ -101,6 +101,17 @@ fn child() {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
+        // Has the index open read-only, with no `open.lock` (the parent
+        // removed it, as before any open of a binary that takes it), until
+        // killed.
+        "index-holder" => {
+            let env = LmdbEnv::open_read_only_with(&db, &super::spec::INDEX, &options)
+                .unwrap()
+                .unwrap();
+            say(READY);
+            std::thread::sleep(Duration::from_secs(600));
+            drop(env);
+        }
         other => panic!("unknown child role {other}"),
     }
 }
@@ -277,4 +288,35 @@ fn the_map_grows_while_another_process_reads() {
         child_map > SMALL_MAP,
         "the reader never adopted the bigger map: {line}"
     );
+}
+
+#[test]
+fn no_compaction_while_another_process_has_the_environment_open_without_the_open_lock() {
+    use super::env::COMPACT_WANTED;
+    use super::spec::INDEX;
+    use super::tests::{data_len, fill_and_empty};
+    super::env::allow_compaction();
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    let (env, _) = LmdbEnv::open_writable(&db, &INDEX).unwrap();
+    fill_and_empty(&env, 3);
+    env.note_compaction().unwrap();
+    drop(env);
+    let marker = db.join("index").join(COMPACT_WANTED);
+    assert!(marker.is_file());
+    let before = data_len(&db);
+
+    std::fs::remove_file(db.join("index").join("open.lock")).unwrap();
+    let (child, mut out) = spawn("index-holder", &db, super::env::START_MAP_SIZE, "");
+    wait_for(&mut out, READY);
+    // LMDB's own lock shows the other process: nothing is swapped under it.
+    let (env, _) = LmdbEnv::open_writable(&db, &INDEX).unwrap();
+    drop(env);
+    assert_eq!(data_len(&db), before);
+    assert!(marker.is_file());
+    kill(child);
+
+    let (_env, _) = LmdbEnv::open_writable(&db, &INDEX).unwrap();
+    assert!(data_len(&db) * 4 < before);
+    assert!(!marker.exists());
 }

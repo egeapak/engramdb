@@ -324,6 +324,26 @@ impl LmdbIndex {
         self.env.clear_stale_readers()
     }
 
+    /// This index's environment and the store's other environments that
+    /// exist (opened read-only, or the process's own copy when it has one).
+    pub(crate) fn store_envs(&self) -> Vec<LmdbEnv> {
+        let mut envs = vec![self.env.clone()];
+        if let Some(db_dir) = self.env.path().parent() {
+            for spec in [&super::spec::CONVERSATIONS, &super::spec::TELEMETRY] {
+                // One that will not open is skipped: the others are still
+                // measured (its own reads report the failure).
+                match LmdbEnv::open_read_only(db_dir, spec) {
+                    Ok(Some(env)) => envs.push(env),
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!("lmdb: skipping {} in {}: {err}", spec.dir, db_dir.display())
+                    }
+                }
+            }
+        }
+        envs
+    }
+
     /// The environment folder.
     pub(crate) fn path(&self) -> &Path {
         self.env.path()

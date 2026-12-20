@@ -2294,6 +2294,12 @@ impl LanceIndex {
         Ok(out)
     }
 
+    /// The disk space of the store's index files. LanceDB reclaims its own
+    /// space in [`Self::optimize`], so there is nothing to report.
+    pub async fn index_space(&self) -> Result<Vec<crate::index::IndexSpace>> {
+        Ok(Vec::new())
+    }
+
     /// Compact small fragments and prune old dataset versions for both the
     /// memories and chunks tables.
     ///
