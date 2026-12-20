@@ -2042,8 +2042,6 @@ name = "engramdb"
 version = "0.10.0"
 dependencies = [
  "anyhow",
- "arrow-array",
- "arrow-schema",
  "async-trait",
  "chrono",
  "dirs 7.0.0",
@@ -2053,7 +2051,6 @@ dependencies = [
  "fearless_simd",
  "futures-util",
  "globset",
- "lancedb",
  "libc",
  "memchr",
  "rayon",
