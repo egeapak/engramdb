@@ -18,6 +18,7 @@ pub mod error;
 pub mod handoff_state;
 pub mod harvest_state;
 pub mod hook_seen;
+pub mod index_filter;
 pub mod index_state;
 pub mod lance_index;
 pub mod manifest;

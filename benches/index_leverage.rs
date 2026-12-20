@@ -23,9 +23,10 @@ use std::time::Duration;
 
 use criterion::{criterion_group, criterion_main, Criterion};
 
-use engramdb::retrieval::filters::{build_filter_expr, build_filter_predicate};
+use engramdb::retrieval::filters::index_filter;
 use engramdb::retrieval::{apply_index_filters, SearchFilters};
 use engramdb::search::{keyword_search, keyword_search_stems};
+use engramdb::storage::index_filter::{to_expr, to_sql};
 use engramdb::storage::lance_index::LanceIndex;
 use engramdb::storage::MemoryStore;
 use engramdb::types::{KeywordStems, Memory, MemoryType};
@@ -53,12 +54,24 @@ fn bench_filter_args() -> (Vec<MemoryType>, f64, chrono::DateTime<chrono::Utc>) 
 
 fn sql_predicate() -> Option<String> {
     let (types, min_crit, now) = bench_filter_args();
-    build_filter_predicate(Some(&types), None, Some(min_crit), Some(now), Some(now))
+    to_sql(&index_filter(
+        Some(&types),
+        None,
+        Some(min_crit),
+        Some(now),
+        Some(now),
+    ))
 }
 
 fn expr_predicate() -> Option<lancedb::expr::DfExpr> {
     let (types, min_crit, now) = bench_filter_args();
-    build_filter_expr(Some(&types), None, Some(min_crit), Some(now), Some(now))
+    to_expr(&index_filter(
+        Some(&types),
+        None,
+        Some(min_crit),
+        Some(now),
+        Some(now),
+    ))
 }
 
 /// Seed a store of `SCALE_COUNT` memories and compact it, so timed scans

@@ -4,7 +4,7 @@
 //! contextual queries. It combines multiple retrieval strategies including scope matching,
 //! semantic search (when embeddings are available), and keyword search.
 
-use super::filters::{apply_index_filters, build_filter_predicate, SearchFilters};
+use super::filters::{apply_index_filters, index_filter, SearchFilters};
 use super::reranker::Reranker;
 use super::signals::{GraphSnapshot, UsageCache};
 use crate::embeddings::EmbeddingProvider;
@@ -1391,18 +1391,18 @@ impl RetrievalEngine {
         // `apply_index_filters` / the pre-filters below, which remain the
         // authoritative gate — the predicate is a pure narrowing, so results and
         // scores are identical whether or not it fires.
-        let pushdown_predicate = build_filter_predicate(
+        let pushdown_filter = index_filter(
             query.types.as_deref(),
             query.epistemic.as_deref(),
             query.min_criticality,
             (!include_expired).then(Utc::now),
             (!include_invalidated).then(Utc::now),
         );
-        // Remember whether the predicate fired: when it did, the scan itself
+        // Remember whether the filter fired: when it did, the scan itself
         // already narrowed the row set, so `total_entry_count` below counts
         // post-predicate rows — NOT the whole store — and can no longer be
         // used on its own to detect "the filters narrowed the candidates".
-        let pushdown_applied = pushdown_predicate.is_some();
+        let pushdown_applied = !pushdown_filter.is_empty();
         // Only a text query reads the stems; every other shape skips the
         // projection's one large column and its per-row JSON parse.
         let projection = if query.query.is_some() {
@@ -1419,7 +1419,7 @@ impl RetrievalEngine {
             Some(rows) => rows,
             None => {
                 self.store
-                    .list_for_filtering_where_projected(pushdown_predicate, projection)
+                    .list_for_filtering_matching(&pushdown_filter, projection)
                     .await?
             }
         };

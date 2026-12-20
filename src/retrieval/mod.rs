@@ -39,9 +39,7 @@ pub use engine::{
     DetailLevel, IngestFindings, IngestFollowUp, RetrievalEngine, RetrievalQuery, RetrievalResult,
     ScoredMemory,
 };
-pub use filters::{
-    apply_index_filters, build_filter_expr, build_filter_predicate, Filterable, SearchFilters,
-};
+pub use filters::{apply_index_filters, index_filter, Filterable, SearchFilters};
 pub use ingest_tracker::{drain_ingests, limit_concurrent_ingests, pending_ingests};
 #[cfg(feature = "burn")]
 pub use reranker::LocalReranker;
