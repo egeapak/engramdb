@@ -48,6 +48,14 @@
 //!   default on macOS and Windows), everything but `config.toml` and
 //!   `registry.json` is copied once, as data.
 //!
+//! A backup restores only on an engramdb of the index backend that wrote it
+//! (the manifest's `index_backend`), with one exception: the LMDB build
+//! restores a LanceDB backup (an older release's). It loads that backup's
+//! Arrow tables into each store's `lancedb/` folder, as the older release
+//! would have, and the restore's reindex opens each store, which imports
+//! them into LMDB (`engram_storage`'s `lance_import`). A LanceDB backup holds
+//! no vectors, so that reindex embeds every memory.
+//!
 //! The backup holds the device id (`sync/device_id`). Restore it onto the
 //! machine it came from or a replacement, never onto a second device that
 //! syncs at the same time.
@@ -382,7 +390,12 @@ pub fn read_manifest(from: &Path) -> Result<Manifest> {
         );
     }
     let backend = m.index_backend.as_deref().unwrap_or("lance");
-    if backend != crate::storage::INDEX_BACKEND {
+    // An LMDB build reads a LanceDB backup too: its Arrow tables go into
+    // each store's `lancedb/` folder, which the store's first writable open
+    // imports. A LanceDB build cannot read an LMDB backup.
+    let readable = backend == crate::storage::INDEX_BACKEND
+        || (backend == "lance" && crate::storage::INDEX_BACKEND == "lmdb");
+    if !readable {
         bail!(
             "{} was written by an engramdb with the {backend} index backend; this one uses \
              {}, which cannot read that backup's tables. Restore it with an engramdb of the \
@@ -392,6 +405,13 @@ pub fn read_manifest(from: &Path) -> Result<Manifest> {
         );
     }
     Ok(m)
+}
+
+/// Whether a backup's tables are a LanceDB (Arrow IPC) dump, which this
+/// build loads into the stores' `lancedb/` folders when it is the LMDB build
+/// (the stores' opens import them).
+fn arrow_tables(m: &Manifest) -> bool {
+    m.index_backend.as_deref().unwrap_or("lance") == "lance"
 }
 
 /// What to do after a refused or failed restore.
@@ -480,11 +500,14 @@ pub async fn restore_with(
     // after the files were copied.
     for s in &manifest.stores {
         let dump = from.join("tables").join(&s.id);
-        backup_tables::check_tables(&s.id, &dump, &s.tables)
-            .await
-            .with_context(|| {
-                format!("checking the tables of store {}; nothing was written", s.id)
-            })?;
+        let checked = if arrow_tables(&manifest) {
+            backup_tables::lance::check_tables(&s.id, &dump, &s.tables).await
+        } else {
+            backup_tables::check_tables(&s.id, &dump, &s.tables).await
+        };
+        checked.with_context(|| {
+            format!("checking the tables of store {}; nothing was written", s.id)
+        })?;
     }
 
     let mut report = RestoreReport::default();
@@ -550,8 +573,12 @@ pub async fn restore_with(
 
     for s in &manifest.stores {
         let dump = from.join("tables").join(&s.id);
-        report.tables += backup_tables::load_tables(&s.id, &dump, &s.tables)
-            .await
+        let loaded = if arrow_tables(&manifest) {
+            backup_tables::lance::load_tables(&s.id, &dump, &s.tables).await
+        } else {
+            backup_tables::load_tables(&s.id, &dump, &s.tables).await
+        };
+        report.tables += loaded
             .with_context(|| format!("restoring the tables of store {} ({RESTORE_AGAIN})", s.id))?
             .len();
     }
@@ -598,10 +625,18 @@ pub async fn restore_with(
             }
         };
         let Some(target) = super::stores::target_for(&key, registry).await? else {
-            report.warnings.push(format!(
-                "store {}: no checkout or hosted copy on this machine, not reindexed",
-                s.id
-            ));
+            report.warnings.push(if arrow_tables(&manifest) {
+                format!(
+                    "store {}: no checkout or hosted copy on this machine, not reindexed; its \
+                     tables wait in its lancedb/ folder until the store is first opened",
+                    s.id
+                )
+            } else {
+                format!(
+                    "store {}: no checkout or hosted copy on this machine, not reindexed",
+                    s.id
+                )
+            });
             continue;
         };
         let store = match MemoryStore::open_target(&target, OpenMode::ReadWrite).await {
@@ -619,8 +654,9 @@ pub async fn restore_with(
         };
         // When the dump put the memory vectors back, the reindex keeps every
         // one whose embed digest still matches instead of embedding again.
+        // A LanceDB dump holds no vectors (`chunks` is derived there).
         let options = ReindexOptions {
-            force: !backup_tables::RESTORES_VECTORS,
+            force: !backup_tables::RESTORES_VECTORS || arrow_tables(&manifest),
             ..ReindexOptions::default()
         };
         match crate::ops::reindex(&store, engine.as_ref(), options).await {
@@ -634,8 +670,51 @@ pub async fn restore_with(
                 .warnings
                 .push(format!("store {}: reindex failed: {e}", s.id)),
         }
+        // The open imported the LanceDB tables loaded above; a table it
+        // could not import is named here, not left to `doctor` (nothing
+        // writes `lancedb/` after a restore, so it would not be read again).
+        if arrow_tables(&manifest) {
+            report.warnings.extend(
+                not_imported(&store)
+                    .await
+                    .into_iter()
+                    .map(|w| format!("store {}: {w}", s.id)),
+            );
+        }
     }
     Ok(report)
+}
+
+/// The LanceDB tables of `store` that its open did not import: read
+/// failures, and tables not read (a vector width that does not match).
+/// `memories` and `edges` are rebuilt from the files and never imported.
+async fn not_imported(store: &MemoryStore) -> Vec<String> {
+    let status = match store.storage_migration().await {
+        Ok(Some(status)) => status,
+        Ok(None) => return Vec::new(),
+        Err(e) => {
+            return vec![format!(
+                "could not check the import of its LanceDB tables: {e}"
+            )]
+        }
+    };
+    status
+        .tables
+        .iter()
+        .filter(|t| !matches!(t.name.as_str(), "memories" | "edges"))
+        .filter(|t| t.failed || t.read_at.is_none())
+        .map(|t| {
+            format!(
+                "LanceDB table {} was {} (it stays in lancedb/; `engramdb doctor` reports it)",
+                t.name,
+                if t.failed {
+                    "restored but could not be imported"
+                } else {
+                    "restored but not imported"
+                }
+            )
+        })
+        .collect()
 }
 
 /// The sync key of a store id.

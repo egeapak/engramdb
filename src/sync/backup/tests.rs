@@ -563,39 +563,131 @@ async fn the_memory_vectors_come_back_from_a_restore() {
     );
 }
 
-/// A backup records the index backend that wrote it, and a restore by
-/// another backend is refused before anything is written.
+/// A backup records the index backend that wrote it. A restore reads its
+/// own backend's backups, and the LMDB build a LanceDB one too (an older
+/// release's); anything else is refused before anything is written.
 #[tokio::test]
 async fn a_backup_of_another_index_backend_is_refused() {
     let tmp = TempDir::new().unwrap();
-    let other = if crate::storage::INDEX_BACKEND == "lmdb" {
-        "lance"
-    } else {
-        "lmdb"
+    let write = |backend: Option<&str>| {
+        let m = Manifest {
+            format: FORMAT,
+            created_at: chrono::Utc::now(),
+            version: "0.10.0".into(),
+            index_backend: backend.map(str::to_owned),
+            stores: vec![],
+            checkouts: vec![],
+        };
+        std::fs::write(
+            tmp.path().join("manifest.json"),
+            serde_json::to_vec(&m).unwrap(),
+        )
+        .unwrap();
     };
-    let m = Manifest {
-        format: FORMAT,
-        created_at: chrono::Utc::now(),
-        version: "0.10.0".into(),
-        index_backend: Some(other.into()),
-        stores: vec![],
-        checkouts: vec![],
-    };
+    let lmdb = crate::storage::INDEX_BACKEND == "lmdb";
+    for (backend, readable) in [
+        (Some(crate::storage::INDEX_BACKEND), true),
+        (Some("lance"), true),
+        // Before the field, only LanceDB wrote backups.
+        (None, true),
+        (Some("lmdb"), lmdb),
+        (Some("sqlite"), false),
+    ] {
+        write(backend);
+        match read_manifest(tmp.path()) {
+            Ok(_) => assert!(readable, "{backend:?} was read"),
+            Err(e) => {
+                assert!(!readable, "{backend:?}: {e:#}");
+                assert!(e.to_string().contains("index backend"), "{e:#}");
+            }
+        }
+    }
+}
+
+/// An older release's (LanceDB) backup restores on LMDB: its Arrow tables
+/// go into the stores' `lancedb/` folders and the restore's reindex, which
+/// opens each store, imports them; the memories are indexed from the files.
+#[cfg(feature = "store-lmdb")]
+#[tokio::test]
+async fn a_lancedb_backup_restores_on_lmdb() {
+    let registry = FileRegistry::new(paths::registry_path().unwrap());
+    let tmp = TempDir::new().unwrap();
+    let (project, store) = a_project(tmp.path(), &registry).await;
+    let id = store.project_id.clone();
+    crate::storage::test_support::write_lance_tables(&id, "sess-old", "m1", 384).await;
+
+    // A backup as the LanceDB release wrote it: Arrow tables, no
+    // `index_backend`, and no `lancedb/` or `db/` folder under `data/`.
+    let out = tmp.path().join("backup");
+    backup(&registry, &out).await.unwrap();
+    let mut m = read_manifest(&out).unwrap();
+    m.index_backend = None;
+    for s in &mut m.stores {
+        let dump = out.join("tables").join(&s.id);
+        std::fs::remove_dir_all(&dump).ok();
+        std::fs::create_dir_all(&dump).unwrap();
+        s.tables = backup_tables::lance::dump_tables(&s.id, &dump)
+            .await
+            .unwrap();
+    }
+    let ours = m.stores.iter().find(|s| s.id == id).unwrap();
+    assert!(
+        ours.tables.contains(&"conversations".to_owned())
+            && ours.tables.contains(&"memory_events".to_owned()),
+        "{:?}",
+        ours.tables
+    );
     std::fs::write(
-        tmp.path().join("manifest.json"),
-        serde_json::to_vec(&m).unwrap(),
+        out.join("manifest.json"),
+        serde_json::to_vec_pretty(&m).unwrap(),
     )
     .unwrap();
-    let err = read_manifest(tmp.path()).unwrap_err().to_string();
-    assert!(err.contains("index backend"), "{err}");
-    let mine = Manifest {
-        index_backend: Some(crate::storage::INDEX_BACKEND.into()),
-        ..m
-    };
-    std::fs::write(
-        tmp.path().join("manifest.json"),
-        serde_json::to_vec(&mine).unwrap(),
-    )
-    .unwrap();
-    read_manifest(tmp.path()).unwrap();
+    std::fs::remove_dir_all(out.join("data/projects").join(&id).join("lancedb")).ok();
+
+    let data = paths::global_data_dir().unwrap();
+    let config = paths::global_config_dir().unwrap();
+    drop(store);
+    empty_dir(&data);
+    empty_dir(&config);
+    std::fs::remove_dir_all(paths::project_dir(&project)).unwrap();
+
+    let restored = restore(&registry, &out, None, None).await.unwrap();
+    assert!(restored.tables >= 2, "{restored:?}");
+    assert!(restored.reindexed.iter().any(|(s, n)| *s == id && *n == 2));
+    assert!(
+        !restored
+            .warnings
+            .iter()
+            .any(|w| w.contains("LanceDB table")),
+        "every restored table was imported: {:?}",
+        restored.warnings
+    );
+    let store = MemoryStore::open(&project).await.unwrap();
+    let mut ids = store.list_ids().await.unwrap();
+    ids.sort();
+    assert_eq!(ids, vec!["m1", "m2"]);
+    // The conversation and the usage events came through the import.
+    let conv = crate::storage::ConversationIndex::open_existing(&id)
+        .await
+        .unwrap()
+        .expect("the conversations were imported");
+    assert_eq!(
+        conv.fetch("sess-old")
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .as_deref(),
+        Some("a curated summary")
+    );
+    let usage = crate::storage::telemetry::usage::load_current_usage(&store.project_dir, &id)
+        .await
+        .unwrap();
+    assert_eq!(
+        usage.by_memory["m1"].counts.fetched, 2,
+        "{:?}",
+        usage.by_memory
+    );
+    let migration = store.storage_migration().await.unwrap().unwrap();
+    assert!(migration.tables.iter().all(|t| !t.failed), "{migration:?}");
 }
