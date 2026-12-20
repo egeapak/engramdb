@@ -438,27 +438,33 @@ jobs:
           fi
           echo "OK: burn is not in the release build graph"
 
-      - name: Only engram-storage depends on LanceDB and Arrow
-        # Normal edges only: benches and examples of the root crate take
-        # lancedb and arrow as dev-dependencies. `-i` with `--depth 1` lists
-        # the direct dependents of each package; a dependent that is one of
-        # our own crates (a path package, printed with its directory) and is
-        # not engram-storage fails. Registry crates (lance-*, datafusion-*,
-        # fsst, ...) depend on arrow too and are not ours to check.
+      - name: Only engram-storage depends on LanceDB, Lance, Arrow or DataFusion
+        # Reads the declared dependencies of every workspace member from
+        # `cargo metadata`, so a crate that is not in the graph, or two
+        # versions of one, cannot make the check pass by failing. Normal
+        # dependencies only (`kind == null`): benches and examples of the
+        # root crate take lancedb and arrow as dev-dependencies.
         run: |
-          set -o pipefail
-          bad=""
-          for pkg in lancedb arrow-array arrow-schema; do
-            deps=$(cargo tree -e normal --locked --workspace --all-features -i "$pkg" --depth 1 --prefix none --format '{p}' \
-              | sed 1d | sort -u \
-              | grep ' (/' | grep -v '^engram-storage v' || true)
-            if [ -n "$deps" ]; then
-              echo "::error::$pkg has a dependent outside engram-storage: $deps"
-              bad=1
-            fi
-          done
-          [ -z "$bad" ] || exit 1
-          echo "OK: only engram-storage depends on lancedb and arrow"
+          set -euo pipefail
+          cargo metadata --locked --format-version 1 --all-features > "$RUNNER_TEMP/metadata.json"
+          bad=$(jq -r '
+            . as $m | $m.packages[]
+            | select(.id as $id | $m.workspace_members | index($id))
+            | select(.name != "engram-storage")
+            | .name as $p | .dependencies[] | select(.kind == null)
+            | select(.name | test("^(lancedb|lance(-.+)?|arrow(-.+)?|datafusion(-.+)?)$"))
+            | "\($p) -> \(.name)"' "$RUNNER_TEMP/metadata.json")
+          members=$(jq '.workspace_members | length' "$RUNNER_TEMP/metadata.json")
+          if [ "$members" -lt 10 ]; then
+            echo "::error::cargo metadata lists only $members workspace members; the check would see too little"
+            exit 1
+          fi
+          if [ -n "$bad" ]; then
+            echo "::error::a crate other than engram-storage depends on the storage engine:"
+            echo "$bad"
+            exit 1
+          fi
+          echo "OK: of $members workspace members, only engram-storage depends on the storage engine"
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings

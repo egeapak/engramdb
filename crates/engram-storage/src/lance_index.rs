@@ -1394,10 +1394,10 @@ impl LanceIndex {
     /// `memories` table columns. Because it is raw SQL *text*, callers MUST
     /// build it from trusted, already-validated data (enum-formatted type
     /// names, numeric literals) and escape any string literal themselves.
-    /// Prefer [`Self::list_for_filtering_where_expr`], which takes literals as
-    /// typed values and removes that obligation — every predicate site in this
-    /// file now uses the typed form. A `None` predicate scans the whole table
-    /// (identical to `list_for_filtering`).
+    /// Outside this crate, prefer `MemoryStore::list_for_filtering_matching`,
+    /// which takes an [`engram_types::IndexFilter`] and renders it here. A
+    /// `None` predicate scans the whole table (identical to
+    /// `list_for_filtering`).
     ///
     /// The pushdown is a pure narrowing optimization: the caller still applies
     /// the equivalent filters in Rust (`apply_index_filters`), so a
@@ -3007,8 +3007,10 @@ impl LanceIndex {
             .await
     }
 
-    /// [`Self::list_for_filtering_where_expr`] with a chosen
-    /// [`FilterProjection`].
+    /// The filtering rows that match a typed DataFusion expression, with the
+    /// columns `proj` chooses. Same rows and order as
+    /// [`Self::list_for_filtering_where`]; the literals are typed values, so no
+    /// caller has to get `'`-escaping right.
     pub(crate) async fn list_for_filtering_where_expr_projected(
         &self,
         predicate: lancedb::expr::DfExpr,

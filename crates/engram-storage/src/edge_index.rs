@@ -17,7 +17,7 @@
 //! `owner_id` is the memory whose file produced the row. It is usually the
 //! source, but not always: `B.superseded_by = A` is declared in **B**'s file
 //! and describes the edge A → B. Every write replaces exactly the rows its
-//! memory owns ([`replace_owned`]), so a rewrite of A can never delete the
+//! memory owns (`replace_owned`), so a rewrite of A can never delete the
 //! row B's file contributes. The price is that one logical edge can appear
 //! twice — `A.supersedes = [B]` and `B.superseded_by = A` both describe
 //! A → B — which [`dedupe`] folds on read. That is the mirror the plan asks
@@ -27,7 +27,7 @@
 //! # Lifecycle
 //!
 //! - Created lazily, under the write lock, by the first write or reindex
-//!   that needs it — never on open, so a read-only consumer ([`open`]) sees a
+//!   that needs it — never on open, so a read-only consumer (`open`) sees a
 //!   missing table as "no edges" and leaves it missing.
 //! - A deleted memory's *own* rows go with it; edges *into* it stay, now
 //!   dangling, which is legal (it always was for `supersedes`).
