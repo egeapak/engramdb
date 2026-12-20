@@ -11,6 +11,7 @@
 #![allow(clippy::needless_range_loop, clippy::chunks_exact_to_as_chunks)]
 
 pub mod attention;
+pub mod dot_i8;
 pub mod math;
 pub mod qgemm;
 pub mod quant;

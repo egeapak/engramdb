@@ -522,7 +522,7 @@ fn bump_generation(wtxn: &mut heed::RwTxn<'_>, meta: Db) -> heed::Result<()> {
     meta.put(wtxn, GENERATION_KEY, &next.to_be_bytes())
 }
 
-fn read_generation(txn: &heed::RoTxn<'_>, meta: Db) -> heed::Result<u64> {
+pub(crate) fn read_generation(txn: &heed::RoTxn<'_>, meta: Db) -> heed::Result<u64> {
     Ok(match meta.get(txn, GENERATION_KEY)? {
         Some(bytes) => <[u8; 8]>::try_from(bytes).map_or(0, u64::from_be_bytes),
         None => 0,

@@ -18,8 +18,13 @@
 
 pub(crate) mod codec;
 pub(crate) mod env;
+pub(crate) mod memories;
+pub(crate) mod rows;
 pub(crate) mod spec;
+pub(crate) mod vectors;
 
+#[cfg(test)]
+mod parity_tests;
 #[cfg(test)]
 mod process_tests;
 #[cfg(test)]

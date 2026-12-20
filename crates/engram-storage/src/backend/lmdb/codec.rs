@@ -16,7 +16,7 @@
 //! **Keys** are raw bytes chosen so that LMDB's byte order is the order a range
 //! scan needs: a memory id as its UTF-8 bytes, a time as [`time_key`].
 
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 /// The version byte every value starts with. A value with another byte is
 /// refused, never guessed at: the layout version of its environment says how
@@ -30,6 +30,12 @@ pub(crate) fn encode<T: Serialize + ?Sized>(value: &T) -> heed::Result<Vec<u8>> 
 
 /// Decodes a value [`encode`] wrote.
 pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> heed::Result<T> {
+    decode_borrowed(bytes)
+}
+
+/// [`decode`] for a value that borrows from the stored bytes (a `&str` or
+/// `&[u8]` field reads straight from the memory map, with no copy).
+pub(crate) fn decode_borrowed<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> heed::Result<T> {
     match bytes.split_first() {
         Some((&VALUE_FORMAT, body)) => {
             let (value, rest) = postcard::take_from_bytes::<T>(body)
@@ -41,6 +47,20 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> heed::Result<T> {
                     format!("{} bytes after the value", rest.len()).into(),
                 ))
             }
+        }
+        Some((other, _)) => Err(heed::Error::Decoding(
+            format!("value format {other} (this binary reads {VALUE_FORMAT})").into(),
+        )),
+        None => Err(heed::Error::Decoding("empty value".into())),
+    }
+}
+
+/// Decodes a value [`encode`] wrote at the start of `bytes`, and returns it
+/// with the bytes after it (a value with a raw tail, like `vectors`).
+pub(crate) fn decode_prefix<T: DeserializeOwned>(bytes: &[u8]) -> heed::Result<(T, &[u8])> {
+    match bytes.split_first() {
+        Some((&VALUE_FORMAT, body)) => {
+            postcard::take_from_bytes::<T>(body).map_err(|e| heed::Error::Decoding(Box::new(e)))
         }
         Some((other, _)) => Err(heed::Error::Decoding(
             format!("value format {other} (this binary reads {VALUE_FORMAT})").into(),

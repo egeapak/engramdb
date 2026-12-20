@@ -67,7 +67,8 @@ re-exported from it).
 ├── store/               # MemoryStore orchestrator (the central type)
 ├── index/               # backend-neutral index rows: IndexEntry, IndexForFiltering, VectorMatch, ...
 │   ├── edges.rs         # EdgeRow, EdgeField, edges_of, dedupe (the derived edges table's rows)
-│   └── conversations.rs # ConversationRow, ConversationHit, MatchedOn; re-exports ConversationIndex
+│   ├── conversations.rs # ConversationRow, ConversationHit, MatchedOn; re-exports ConversationIndex
+│   └── decode.rs        # stored-name parsers and vector-match ranking both backends share
 ├── backend/lance/       # the LanceDB backend (crate-private)
 │   ├── memories.rs      # LanceIndex: memories + chunks tables, Arrow schema, batch decoders
 │   ├── edges.rs         # the edges table
@@ -78,7 +79,11 @@ re-exported from it).
 │   ├── env.rs           # the environment registry (the one unsafe open), read/write transactions,
 │   │                    #   map growth, layout versions, the generation counter
 │   ├── spec.rs          # the db/index, db/conversations and db/telemetry environments
-│   └── codec.rs         # the value encoding (version byte + postcard) and time keys
+│   ├── codec.rs         # the value encoding (version byte + postcard) and time keys
+│   ├── rows.rs          # a memory row split over `filter` (query columns, stems) and `memories`
+│   ├── vectors.rs       # int8 chunk values (scale + norm² + i8 per chunk), top-k, the resident set
+│   ├── memories.rs      # LmdbIndex: the LanceIndex memory + chunk API over LMDB
+│   └── parity_tests.rs  # LmdbIndex against LanceIndex on the same rows and vectors
 ├── manifest.rs          # manifest.toml (committed, project identity): Manifest, EmbeddingFingerprint
 ├── index_state.rs       # index_state.toml beside lancedb/ (per machine): stamps, fingerprint, stats
 ├── memory_file/         # frontmatter+markdown serializer (v1 YAML, v2 TOML)

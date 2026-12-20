@@ -1,0 +1,1251 @@
+//! The memories index on LMDB: what `backend::lance::memories::LanceIndex`
+//! does for the `memories` and `chunks` tables, over the `filter`,
+//! `memories`, `tags` and `vectors` databases of `db/index/`.
+//!
+//! The row layout is in [`super::rows`], the vector layout and the search
+//! order in [`super::vectors`]. Every call runs its transaction on the
+//! blocking pool (plan D10). A write is one transaction, so a row and its
+//! tags, or a memory's vectors and its `has_embedding` flag, are never seen
+//! apart (LanceDB took two commits for the latter).
+//!
+//! Differences from the LanceDB index, all deliberate:
+//!
+//! * vectors are int8 (plan D12): a distance is close to, not equal to, the
+//!   `f32` one, and `chunks_for_memories` returns the vectors the int8 values
+//!   stand for;
+//! * results tied on score are ordered by memory id (LanceDB's order of ties
+//!   was the hash map's);
+//! * listings come in id order (LanceDB's in fragment order);
+//! * there is no vector or scalar index to build, and no fragment to compact
+//!   (maintenance comes with PR 2.5).
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+use engram_types::{IndexFilter, MemoryType};
+use heed::{RoTxn, RwTxn};
+
+use super::env::{read_generation, Db, LmdbEnv, Opened, Tables};
+use super::rows::{self, decode_filter, decode_rest, encode_entry, tag_key, tag_prefix};
+use super::spec::INDEX;
+use super::vectors::{self, Candidate, Query, TopK};
+use crate::index::decode::{fold_chunk_score, rank_vector_matches};
+use crate::index::{
+    ChunkWrite, FilterProjection, IndexDigest, IndexEntry, IndexFilterable, IndexForFiltering,
+    IndexSummary, SourceSessionLink, VectorMatch, WatchedEntry,
+};
+
+const FILTER: &str = "filter";
+const MEMORIES: &str = "memories";
+const TAGS: &str = "tags";
+const VECTORS: &str = "vectors";
+
+/// The `meta` key holding the vector width the `vectors` database was set up
+/// for (u32, big-endian).
+const VECTOR_DIMS_KEY: &[u8] = b"vector_dims";
+
+/// The most chunks one search keeps before folding them into memories: the
+/// same bound as the LanceDB search's over-fetch.
+const MAX_CHUNK_FETCH: usize = 65_536;
+
+/// The four databases of a row, plus `meta`.
+#[derive(Clone, Copy)]
+struct Dbs {
+    filter: Db,
+    memories: Db,
+    tags: Db,
+    vectors: Db,
+    meta: Db,
+}
+
+impl Dbs {
+    /// The databases, `None` when the environment was never set up (a
+    /// read-only handle then reads as empty).
+    fn of(t: &Tables) -> Option<Dbs> {
+        Some(Dbs {
+            filter: t.get(FILTER)?,
+            memories: t.get(MEMORIES)?,
+            tags: t.get(TAGS)?,
+            vectors: t.get(VECTORS)?,
+            meta: t.meta()?,
+        })
+    }
+
+    fn need(t: &Tables) -> heed::Result<Dbs> {
+        Dbs::of(t)
+            .ok_or_else(|| heed::Error::Decoding("the index environment is not set up".into()))
+    }
+}
+
+fn to_heed(err: anyhow::Error) -> heed::Error {
+    heed::Error::Decoding(err.into())
+}
+
+/// LMDB's key size limit: heed builds LMDB with the default 511 bytes.
+pub(crate) const MAX_KEY_BYTES: usize = 511;
+
+/// `id` as a key, `None` when LMDB cannot hold it as one (empty or over
+/// the limit): no row can have such a key, so it reads as absent.
+fn id_key(id: &str) -> Option<&[u8]> {
+    (!id.is_empty() && id.len() <= MAX_KEY_BYTES).then_some(id.as_bytes())
+}
+
+/// The value of `id` in `db`; an id that cannot be a key is absent, as
+/// Lance answers an empty or over-long id with no row.
+fn get_id<'t>(db: Db, txn: &'t RoTxn<'_>, id: &str) -> heed::Result<Option<&'t [u8]>> {
+    match id_key(id) {
+        Some(key) => db.get(txn, key),
+        None => Ok(None),
+    }
+}
+
+/// Deletes `id` from `db`; an id that cannot be a key has nothing to delete.
+fn delete_id(db: Db, txn: &mut RwTxn<'_>, id: &str) -> heed::Result<bool> {
+    match id_key(id) {
+        Some(key) => db.delete(txn, key),
+        None => Ok(false),
+    }
+}
+
+/// `id` as a key for a write, refused with the reason when LMDB cannot
+/// hold it (memory ids are UUIDs, so only a malformed id gets here).
+fn put_key(id: &str) -> heed::Result<&[u8]> {
+    id_key(id).ok_or_else(|| {
+        heed::Error::Decoding(
+            format!(
+                "memory id of {} bytes cannot be an LMDB key (1 to {MAX_KEY_BYTES})",
+                id.len()
+            )
+            .into(),
+        )
+    })
+}
+
+fn key_str(key: &[u8]) -> heed::Result<&str> {
+    std::str::from_utf8(key).map_err(|e| heed::Error::Decoding(Box::new(e)))
+}
+
+/// The LMDB memories index of one store.
+#[derive(Clone)]
+pub(crate) struct LmdbIndex {
+    env: LmdbEnv,
+    dimensions: usize,
+    rebuild_needed: bool,
+}
+
+impl std::fmt::Debug for LmdbIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LmdbIndex")
+            .field("env", &self.env)
+            .field("dimensions", &self.dimensions)
+            .finish()
+    }
+}
+
+impl LmdbIndex {
+    /// Opens (creating if needed) the index under `db_dir` (a store's `db/`
+    /// folder), for writing.
+    pub(crate) async fn new(db_dir: &Path, dimensions: usize) -> Result<Self> {
+        let db_dir = db_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || Self::new_blocking(&db_dir, dimensions))
+            .await
+            .context("LMDB open task failed")?
+    }
+
+    fn new_blocking(db_dir: &Path, dimensions: usize) -> Result<Self> {
+        let (env, opened) = LmdbEnv::open_writable(db_dir, &INDEX)?;
+        let width = u32::try_from(dimensions).context("vector width too large")?;
+        // The width the vectors database is for is set once, as LanceDB set
+        // it when it created the chunks table.
+        // The write re-reads the width in its own transaction, so two
+        // openers of other widths cannot both see none and both set theirs;
+        // the read first keeps an ordinary open from committing (and moving
+        // the generation every cache is keyed on).
+        let stored = env.read("lmdb vector width", |txn, t| match t.meta() {
+            Some(meta) => Ok(meta.get(txn, VECTOR_DIMS_KEY)?.is_some()),
+            None => Ok(false),
+        })?;
+        if !stored {
+            env.write("lmdb vector width", |txn, t| {
+                let meta = Dbs::need(t)?.meta;
+                if meta.get(txn, VECTOR_DIMS_KEY)?.is_none() {
+                    meta.put(txn, VECTOR_DIMS_KEY, &width.to_be_bytes())?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(LmdbIndex {
+            env,
+            dimensions,
+            rebuild_needed: matches!(opened, Opened::Cleared { .. }),
+        })
+    }
+
+    /// Opens an index that exists, creating nothing; `None` when there is
+    /// none. Its writes are refused.
+    pub(crate) async fn open_existing(db_dir: &Path, dimensions: usize) -> Result<Option<Self>> {
+        let db_dir = db_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<Option<Self>> {
+            Ok(
+                LmdbEnv::open_read_only(&db_dir, &INDEX)?.map(|env| LmdbIndex {
+                    env,
+                    dimensions,
+                    rebuild_needed: false,
+                }),
+            )
+        })
+        .await
+        .context("LMDB open task failed")?
+    }
+
+    /// Whether this open cleared an index of an older layout, which the
+    /// store must then rebuild from its files (LanceDB's "schema was
+    /// behind").
+    pub(crate) fn memories_schema_was_behind(&self) -> bool {
+        self.rebuild_needed
+    }
+
+    /// The environment folder.
+    pub(crate) fn path(&self) -> &Path {
+        self.env.path()
+    }
+
+    /// The generation counter: changes with every committed write.
+    pub(crate) async fn generation(&self) -> Result<u64> {
+        self.blocking(|this| Ok(this.env.generation()?)).await
+    }
+
+    async fn blocking<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&LmdbIndex) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || f(&this))
+            .await
+            .context("LMDB task failed")?
+    }
+
+    fn read<R>(
+        &self,
+        op: &'static str,
+        empty: impl FnOnce() -> R,
+        f: impl FnOnce(&RoTxn<'_>, Dbs) -> heed::Result<R>,
+    ) -> Result<R> {
+        Ok(self.env.read(op, |txn, t| match Dbs::of(t) {
+            Some(dbs) => f(txn, dbs),
+            None => Ok(empty()),
+        })?)
+    }
+
+    fn write<R>(
+        &self,
+        op: &'static str,
+        mut f: impl FnMut(&mut RwTxn<'_>, Dbs) -> heed::Result<R>,
+    ) -> Result<R> {
+        Ok(self.env.write(op, |txn, t| f(txn, Dbs::need(t)?))?)
+    }
+
+    // ---- rows -------------------------------------------------------------
+
+    /// Inserts or replaces one row.
+    pub(crate) async fn upsert(&self, entry: &IndexEntry) -> Result<()> {
+        self.upsert_batch(std::slice::from_ref(entry)).await
+    }
+
+    /// Inserts or replaces many rows in one transaction.
+    pub(crate) async fn upsert_batch(&self, entries: &[IndexEntry]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let encoded = entries
+            .iter()
+            .map(|e| Ok((e.id.clone(), encode_entry(e)?, e.tags.clone())))
+            .collect::<Result<Vec<_>>>()?;
+        self.blocking(move |this| {
+            this.write("lmdb upsert rows", |txn, dbs| {
+                for (id, (filter, rest), tags) in &encoded {
+                    drop_tags(txn, dbs, id)?;
+                    dbs.filter.put(txn, put_key(id)?, filter)?;
+                    dbs.memories.put(txn, put_key(id)?, rest)?;
+                    for tag in tags {
+                        dbs.tags.put(txn, &tag_key(tag, id), &[])?;
+                    }
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// Deletes one row (its vectors stay, as with LanceDB).
+    pub(crate) async fn delete(&self, id: &str) -> Result<()> {
+        self.delete_batch(&[id.to_owned()]).await
+    }
+
+    /// Deletes many rows in one transaction.
+    pub(crate) async fn delete_batch(&self, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let ids = ids.to_vec();
+        self.blocking(move |this| {
+            this.write("lmdb delete rows", |txn, dbs| {
+                for id in &ids {
+                    drop_tags(txn, dbs, id)?;
+                    delete_id(dbs.filter, txn, id)?;
+                    delete_id(dbs.memories, txn, id)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// The number of rows.
+    pub(crate) async fn count(&self) -> Result<usize> {
+        self.blocking(|this| {
+            this.read(
+                "lmdb count rows",
+                || 0,
+                |txn, dbs| Ok(usize::try_from(dbs.filter.len(txn)?).unwrap_or(usize::MAX)),
+            )
+        })
+        .await
+    }
+
+    /// The number of rows and every logical scope they name.
+    pub(crate) async fn count_and_logical_scopes(&self) -> Result<(usize, HashSet<String>)> {
+        self.blocking(|this| {
+            this.read("lmdb logical scopes", Default::default, |txn, dbs| {
+                let mut count = 0;
+                let mut scopes = HashSet::new();
+                for item in dbs.filter.iter(txn)? {
+                    let (_, value) = item?;
+                    count += 1;
+                    scopes.extend(decode_filter(value).map_err(to_heed)?.logical);
+                }
+                Ok((count, scopes))
+            })
+        })
+        .await
+    }
+
+    /// Rows per memory type.
+    pub(crate) async fn count_by_type(&self) -> Result<HashMap<MemoryType, usize>> {
+        self.blocking(|this| {
+            this.read("lmdb count by type", HashMap::new, |txn, dbs| {
+                let mut counts = HashMap::new();
+                for item in dbs.filter.iter(txn)? {
+                    let (_, value) = item?;
+                    let row = decode_filter(value).map_err(to_heed)?;
+                    *counts
+                        .entry(row.memory_type().map_err(to_heed)?)
+                        .or_insert(0) += 1;
+                }
+                Ok(counts)
+            })
+        })
+        .await
+    }
+
+    /// Every row's id, in id order.
+    pub(crate) async fn list_ids(&self) -> Result<Vec<String>> {
+        self.blocking(|this| {
+            this.read("lmdb list ids", Vec::new, |txn, dbs| {
+                let mut ids = Vec::new();
+                for item in dbs.filter.lazily_decode_data().iter(txn)? {
+                    let (key, _) = item?;
+                    ids.push(key_str(key)?.to_owned());
+                }
+                Ok(ids)
+            })
+        })
+        .await
+    }
+
+    /// Whether a row with exactly this id exists.
+    pub(crate) async fn id_exists(&self, id: &str) -> Result<bool> {
+        let id = id.to_owned();
+        self.blocking(move |this| {
+            this.read(
+                "lmdb id exists",
+                || false,
+                |txn, dbs| Ok(get_id(dbs.filter, txn, &id)?.is_some()),
+            )
+        })
+        .await
+    }
+
+    /// The ids that start with `prefix` (byte for byte, case kept), in id
+    /// order.
+    pub(crate) async fn find_ids_by_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        let prefix = prefix.to_owned();
+        self.blocking(move |this| {
+            this.read("lmdb prefix lookup", Vec::new, |txn, dbs| {
+                let mut ids = Vec::new();
+                let filter = dbs.filter.lazily_decode_data();
+                // LMDB refuses an empty key, so the empty prefix (every id,
+                // like Lance's `LIKE '%'`) walks the whole database.
+                if prefix.is_empty() {
+                    for item in filter.iter(txn)? {
+                        ids.push(key_str(item?.0)?.to_owned());
+                    }
+                } else {
+                    for item in filter.prefix_iter(txn, prefix.as_bytes())? {
+                        ids.push(key_str(item?.0)?.to_owned());
+                    }
+                }
+                Ok(ids)
+            })
+        })
+        .await
+    }
+
+    /// Every memory that cites at least one source session.
+    pub(crate) async fn list_source_session_links(&self) -> Result<Vec<SourceSessionLink>> {
+        self.blocking(|this| {
+            this.read("lmdb source sessions", Vec::new, |txn, dbs| {
+                let mut out = Vec::new();
+                for item in dbs.memories.iter(txn)? {
+                    let (key, value) = item?;
+                    let rest = decode_rest(value).map_err(to_heed)?;
+                    if !rest.source_sessions.is_empty() {
+                        out.push(SourceSessionLink {
+                            memory_id: key_str(key)?.to_owned(),
+                            sessions: rest.source_sessions,
+                        });
+                    }
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+
+    /// Every row's content digest and `has_embedding` flag.
+    pub(crate) async fn list_digests(&self) -> Result<Vec<IndexDigest>> {
+        self.blocking(|this| {
+            this.read("lmdb digests", Vec::new, |txn, dbs| {
+                let mut out = Vec::new();
+                for item in dbs.filter.iter(txn)? {
+                    let (key, value) = item?;
+                    let row = decode_filter(value).map_err(to_heed)?;
+                    let rest = rest_of(txn, dbs, key)?;
+                    out.push(IndexDigest {
+                        memory_id: key_str(key)?.to_owned(),
+                        content_sha256: rest.content_sha256,
+                        content_len: rest.content_len,
+                        has_embedding: row.has_embedding,
+                    });
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+
+    /// Every row's summary projection.
+    pub(crate) async fn list_summary(&self) -> Result<Vec<IndexSummary>> {
+        self.blocking(|this| {
+            this.read("lmdb list summaries", Vec::new, |txn, dbs| {
+                let mut out = Vec::new();
+                for item in dbs.filter.iter(txn)? {
+                    let (key, value) = item?;
+                    let row = decode_filter(value).map_err(to_heed)?;
+                    out.push(row.summary(key_str(key)?).map_err(to_heed)?);
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+
+    /// Every row's displayable projection.
+    pub(crate) async fn list_filterable(&self) -> Result<Vec<IndexFilterable>> {
+        self.filterable_where(None).await
+    }
+
+    /// The displayable rows of one memory type.
+    pub(crate) async fn list_filterable_of_type(
+        &self,
+        type_: MemoryType,
+    ) -> Result<Vec<IndexFilterable>> {
+        self.filterable_where(Some(type_.as_str().to_owned())).await
+    }
+
+    async fn filterable_where(&self, type_name: Option<String>) -> Result<Vec<IndexFilterable>> {
+        self.blocking(move |this| {
+            this.read("lmdb list filterable", Vec::new, |txn, dbs| {
+                let mut out = Vec::new();
+                for item in dbs.filter.iter(txn)? {
+                    let (key, value) = item?;
+                    let row = decode_filter(value).map_err(to_heed)?;
+                    if type_name.as_deref().is_some_and(|t| t != row.type_) {
+                        continue;
+                    }
+                    let rest = rest_of(txn, dbs, key)?;
+                    out.push(row.filterable(key_str(key)?, &rest).map_err(to_heed)?);
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+
+    /// Every row's filtering projection.
+    pub(crate) async fn list_for_filtering(
+        &self,
+        proj: FilterProjection,
+    ) -> Result<Vec<IndexForFiltering>> {
+        self.list_for_filtering_matching(&IndexFilter::default(), proj)
+            .await
+    }
+
+    /// The filtering projection of the rows `filter` keeps
+    /// ([`IndexFilter::matches`], evaluated here in one scan).
+    pub(crate) async fn list_for_filtering_matching(
+        &self,
+        filter: &IndexFilter,
+        proj: FilterProjection,
+    ) -> Result<Vec<IndexForFiltering>> {
+        let filter = filter.clone();
+        self.blocking(move |this| {
+            this.read("lmdb list for filtering", Vec::new, |txn, dbs| {
+                scan_filtering(txn, dbs, &filter, proj)
+            })
+        })
+        .await
+    }
+
+    /// The filtering projection of exactly `ids` (unknown ids are absent),
+    /// once each, in id order.
+    pub(crate) async fn list_for_filtering_by_ids(
+        &self,
+        ids: &[String],
+        proj: FilterProjection,
+    ) -> Result<Vec<IndexForFiltering>> {
+        let ids: BTreeSet<String> = ids.iter().cloned().collect();
+        self.blocking(move |this| {
+            this.read("lmdb rows by id", Vec::new, |txn, dbs| {
+                let mut out = Vec::new();
+                for id in &ids {
+                    if let Some(value) = get_id(dbs.filter, txn, id)? {
+                        let row = decode_filter(value).map_err(to_heed)?;
+                        out.push(row.for_filtering(id, proj).map_err(to_heed)?);
+                    }
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+
+    /// Every row, full projection, from [`crate::row_cache`] when it is on;
+    /// `None` when it is off. The entry is keyed by the environment folder
+    /// (its inode and birth time, which a re-created store changes) and the
+    /// generation, read in the same transaction as the rows.
+    pub(crate) async fn list_for_filtering_cached(&self) -> Result<Option<Vec<IndexForFiltering>>> {
+        if !crate::row_cache::enabled() {
+            return Ok(None);
+        }
+        let Some(key) = cache_key(self.env.path(), "rows") else {
+            return Ok(None);
+        };
+        self.blocking(move |this| {
+            let generation = this.env.generation()?;
+            if let Some(rows) = crate::row_cache::get(&key, generation) {
+                return Ok(Some(rows.as_ref().clone()));
+            }
+            let (generation, rows) = this.read(
+                "lmdb cached rows",
+                || (0, Vec::new()),
+                |txn, dbs| {
+                    Ok((
+                        read_generation(txn, dbs.meta)?,
+                        scan_filtering(txn, dbs, &IndexFilter::default(), FilterProjection::Full)?,
+                    ))
+                },
+            )?;
+            let rows = Arc::new(rows);
+            crate::row_cache::put(&key, generation, Arc::clone(&rows));
+            Ok(Some(Arc::unwrap_or_clone(rows)))
+        })
+        .await
+    }
+
+    /// Every row that watches at least one path.
+    pub(crate) async fn list_watched(&self) -> Result<Vec<WatchedEntry>> {
+        self.blocking(|this| {
+            this.read("lmdb watched rows", Vec::new, |txn, dbs| {
+                let mut out = Vec::new();
+                for item in dbs.filter.iter(txn)? {
+                    let (key, value) = item?;
+                    let row = decode_filter(value).map_err(to_heed)?;
+                    if !row.watch_paths.is_empty() {
+                        out.push(row.watched(key_str(key)?).map_err(to_heed)?);
+                    }
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+
+    /// The ids of the memories carrying `tag` (exactly), in id order.
+    pub(crate) async fn ids_with_tag(&self, tag: &str) -> Result<Vec<String>> {
+        let prefix = tag_prefix(tag);
+        self.blocking(move |this| {
+            this.read("lmdb tag lookup", Vec::new, |txn, dbs| {
+                let mut out = Vec::new();
+                for item in dbs.tags.lazily_decode_data().prefix_iter(txn, &prefix)? {
+                    let (key, _) = item?;
+                    out.push(key_str(&key[prefix.len()..])?.to_owned());
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+
+    /// The rows of `ids` as entries, to put back with
+    /// [`Self::restore_entries`] (what `snapshot_rows` is to LanceDB).
+    pub(crate) async fn snapshot_entries(&self, ids: &[String]) -> Result<Vec<IndexEntry>> {
+        let ids = ids.to_vec();
+        self.blocking(move |this| {
+            this.read("lmdb snapshot rows", Vec::new, |txn, dbs| {
+                let mut out = Vec::new();
+                for id in &ids {
+                    if let Some(value) = get_id(dbs.filter, txn, id)? {
+                        let row = decode_filter(value).map_err(to_heed)?;
+                        let rest = rest_of(txn, dbs, id.as_bytes())?;
+                        out.push(row.entry(id, &rest).map_err(to_heed)?);
+                    }
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+
+    /// Puts back rows [`Self::snapshot_entries`] took. Nothing can be lost:
+    /// the layout never changes under a snapshot (a new layout clears the
+    /// environment). Returns (restored, lost).
+    pub(crate) async fn restore_entries(&self, entries: Vec<IndexEntry>) -> Result<(usize, usize)> {
+        let n = entries.len();
+        self.upsert_batch(&entries).await?;
+        Ok((n, 0))
+    }
+
+    /// Empties the rows and tags (the vectors stay).
+    pub(crate) async fn clear_memories(&self) -> Result<()> {
+        self.blocking(|this| {
+            this.write("lmdb clear rows", |txn, dbs| {
+                dbs.filter.clear(txn)?;
+                dbs.memories.clear(txn)?;
+                dbs.tags.clear(txn)
+            })
+        })
+        .await
+    }
+
+    /// Empties rows and vectors. Tests only, as with LanceDB.
+    #[cfg(test)]
+    pub(crate) async fn clear(&self) -> Result<()> {
+        self.clear_memories().await?;
+        self.clear_chunks().await
+    }
+
+    /// Null a row's keyword stems (the shape of a row written before stems
+    /// were stored). Test fixtures only.
+    #[cfg(test)]
+    pub(crate) async fn null_keyword_stems_for_test(&self, ids: &[String]) -> Result<()> {
+        let ids = ids.to_vec();
+        self.blocking(move |this| {
+            this.write("lmdb null stems", |txn, dbs| {
+                for id in &ids {
+                    let Some(value) = get_id(dbs.filter, txn, id)?.map(<[u8]>::to_vec) else {
+                        continue;
+                    };
+                    let mut row = decode_filter(&value).map_err(to_heed)?;
+                    row.stems = rows::RawBytes(&[]);
+                    let bytes = super::codec::encode(&row)?;
+                    dbs.filter.put(txn, put_key(id)?, &bytes)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    // ---- vectors ----------------------------------------------------------
+
+    fn check_widths(&self, memory_id: &str, chunks: &[Vec<f32>]) -> Result<()> {
+        for (i, chunk) in chunks.iter().enumerate() {
+            if chunk.len() != self.dimensions {
+                bail!(
+                    "Embedding dimension mismatch for memory '{}': chunk {} has {} dimensions \
+                     but the index expects {}. The embedding provider and the configured \
+                     [embeddings].dimensions disagree — set [embeddings].dimensions = {} in \
+                     config.toml, then run `engramdb reindex --embeddings-only`.",
+                    memory_id,
+                    i,
+                    chunk.len(),
+                    self.dimensions,
+                    chunk.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces a memory's vectors and sets its `has_embedding` flag, in one
+    /// transaction. No chunks deletes them.
+    pub(crate) async fn upsert_chunks(
+        &self,
+        memory_id: &str,
+        chunks: Vec<Vec<f32>>,
+        embed_sha256: Option<&str>,
+    ) -> Result<()> {
+        self.upsert_chunks_batch(&[(
+            memory_id.to_owned(),
+            chunks,
+            embed_sha256.map(str::to_owned),
+        )])
+        .await
+    }
+
+    /// The vectors half of [`Self::upsert_chunks`], without the flag (the
+    /// caller writes the row right after). `chunks` must not be empty.
+    pub(crate) async fn write_chunks(
+        &self,
+        memory_id: &str,
+        chunks: Vec<Vec<f32>>,
+        embed_sha256: Option<&str>,
+    ) -> Result<()> {
+        if chunks.is_empty() {
+            bail!("write_chunks called with no chunks for memory '{memory_id}'");
+        }
+        self.check_widths(memory_id, &chunks)?;
+        let value = vectors::encode(&chunks, self.dimensions, embed_sha256)?;
+        let id = memory_id.to_owned();
+        self.blocking(move |this| {
+            this.write("lmdb write vectors", |txn, dbs| {
+                this.check_stored_width(txn, dbs)?;
+                dbs.vectors.put(txn, put_key(&id)?, &value)
+            })
+        })
+        .await
+    }
+
+    /// [`Self::upsert_chunks`] for many memories, in one transaction.
+    pub(crate) async fn upsert_chunks_batch(&self, entries: &[ChunkWrite]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut values: Vec<(String, Option<Vec<u8>>)> = Vec::with_capacity(entries.len());
+        for (id, chunks, digest) in entries {
+            self.check_widths(id, chunks)?;
+            let value = if chunks.is_empty() {
+                None
+            } else {
+                Some(vectors::encode(chunks, self.dimensions, digest.as_deref())?)
+            };
+            values.push((id.clone(), value));
+        }
+        self.blocking(move |this| {
+            this.write("lmdb upsert vectors", |txn, dbs| {
+                this.check_stored_width(txn, dbs)?;
+                for (id, value) in &values {
+                    match value {
+                        Some(value) => dbs.vectors.put(txn, put_key(id)?, value)?,
+                        None => {
+                            delete_id(dbs.vectors, txn, id)?;
+                        }
+                    }
+                    set_flag(txn, dbs, id, value.is_some())?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// Refuses a vector write into a database set up for another width (the
+    /// remedy is `clear_chunks`, which a re-embed runs first).
+    fn check_stored_width(&self, txn: &RoTxn<'_>, dbs: Dbs) -> heed::Result<()> {
+        let stored = stored_width(txn, dbs)?;
+        match stored {
+            Some(w) if w != self.dimensions => Err(heed::Error::Decoding(
+                format!(
+                    "the index holds {w}-dimension vectors and this write has {}: run \
+                     `engramdb reindex --embeddings-only`",
+                    self.dimensions
+                )
+                .into(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Sets one row's `has_embedding` flag (no row: nothing).
+    pub(crate) async fn set_has_embedding(&self, memory_id: &str, value: bool) -> Result<()> {
+        self.set_has_embedding_batch(&[memory_id.to_owned()], value)
+            .await
+    }
+
+    /// Sets many rows' `has_embedding` flags in one transaction.
+    pub(crate) async fn set_has_embedding_batch(&self, ids: &[String], value: bool) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let ids = ids.to_vec();
+        self.blocking(move |this| {
+            this.write("lmdb set has_embedding", |txn, dbs| {
+                for id in &ids {
+                    set_flag(txn, dbs, id, value)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// Every memory with vectors.
+    pub(crate) async fn list_chunk_memory_ids(&self) -> Result<Vec<String>> {
+        self.blocking(|this| {
+            this.read("lmdb vector ids", Vec::new, |txn, dbs| {
+                let mut ids = Vec::new();
+                for item in dbs.vectors.lazily_decode_data().iter(txn)? {
+                    let (key, _) = item?;
+                    ids.push(key_str(key)?.to_owned());
+                }
+                Ok(ids)
+            })
+        })
+        .await
+    }
+
+    /// Every memory's embed digest (`None`: vectors of unknown origin).
+    pub(crate) async fn list_embed_digests(&self) -> Result<HashMap<String, Option<String>>> {
+        self.blocking(|this| {
+            this.read("lmdb embed digests", HashMap::new, |txn, dbs| {
+                let mut out = HashMap::new();
+                for item in dbs.vectors.iter(txn)? {
+                    let (key, value) = item?;
+                    let view = vectors::view(value).map_err(to_heed)?;
+                    out.insert(key_str(key)?.to_owned(), view.header.embed_sha256);
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+
+    /// One memory's vectors, in chunk order (the values the int8 ones stand
+    /// for); empty when it has none.
+    pub(crate) async fn chunks_for_memory(&self, memory_id: &str) -> Result<Vec<Vec<f32>>> {
+        Ok(self
+            .chunks_for_memories(&[memory_id])
+            .await?
+            .remove(memory_id)
+            .unwrap_or_default())
+    }
+
+    /// The vectors of many memories; a memory with none is absent.
+    pub(crate) async fn chunks_for_memories(
+        &self,
+        memory_ids: &[&str],
+    ) -> Result<HashMap<String, Vec<Vec<f32>>>> {
+        let ids: Vec<String> = memory_ids.iter().map(|s| (*s).to_owned()).collect();
+        self.blocking(move |this| {
+            this.read("lmdb read vectors", HashMap::new, |txn, dbs| {
+                let mut out = HashMap::new();
+                for id in &ids {
+                    if let Some(value) = get_id(dbs.vectors, txn, id)? {
+                        let view = vectors::view(value).map_err(to_heed)?;
+                        out.insert(id.clone(), view.chunks().map(|c| c.dequantize()).collect());
+                    }
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+
+    /// Deletes a memory's vectors and clears its flag.
+    pub(crate) async fn delete_chunks(&self, memory_id: &str) -> Result<()> {
+        self.delete_chunks_batch(&[memory_id.to_owned()]).await
+    }
+
+    /// Deletes many memories' vectors and clears their flags, in one
+    /// transaction.
+    pub(crate) async fn delete_chunks_batch(&self, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let ids = ids.to_vec();
+        self.blocking(move |this| {
+            this.write("lmdb delete vectors", |txn, dbs| {
+                for id in &ids {
+                    delete_id(dbs.vectors, txn, id)?;
+                    set_flag(txn, dbs, id, false)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// Which of `ids` have vectors.
+    pub(crate) async fn memory_ids_with_chunks(&self, ids: &[&str]) -> Result<HashSet<String>> {
+        let ids: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
+        self.blocking(move |this| {
+            this.read("lmdb vector presence", HashSet::new, |txn, dbs| {
+                let mut out = HashSet::new();
+                for id in ids {
+                    let Some(key) = id_key(&id) else { continue };
+                    if dbs.vectors.lazily_decode_data().get(txn, key)?.is_some() {
+                        out.insert(id);
+                    }
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+
+    /// Whether `memory_id` has vectors.
+    pub(crate) async fn has_chunks(&self, memory_id: &str) -> Result<bool> {
+        Ok(!self.memory_ids_with_chunks(&[memory_id]).await?.is_empty())
+    }
+
+    /// Whether any memory has vectors.
+    pub(crate) async fn has_any_chunks(&self) -> Result<bool> {
+        self.blocking(|this| {
+            this.read(
+                "lmdb any vectors",
+                || false,
+                |txn, dbs| Ok(dbs.vectors.len(txn)? > 0),
+            )
+        })
+        .await
+    }
+
+    /// The vector width the database is set up for; `None` before setup.
+    pub(crate) async fn chunks_table_dimensions(&self) -> Result<Option<usize>> {
+        self.blocking(|this| this.read("lmdb vector width", || None, stored_width))
+            .await
+    }
+
+    /// Deletes every vector, clears every flag and sets the database up for
+    /// this index's width (the remedy for a width change).
+    pub(crate) async fn clear_chunks(&self) -> Result<()> {
+        self.clear_chunks_keeping(&[]).await
+    }
+
+    /// [`Self::clear_chunks`], keeping the vectors and flags of `keep`.
+    pub(crate) async fn clear_chunks_keeping(&self, keep: &[String]) -> Result<()> {
+        let keep: HashSet<String> = keep.iter().cloned().collect();
+        let width = u32::try_from(self.dimensions).context("vector width too large")?;
+        self.blocking(move |this| {
+            this.write("lmdb clear vectors", |txn, dbs| {
+                if keep.is_empty() {
+                    dbs.vectors.clear(txn)?;
+                    dbs.meta.put(txn, VECTOR_DIMS_KEY, &width.to_be_bytes())?;
+                } else {
+                    let gone: Vec<Vec<u8>> = dbs
+                        .vectors
+                        .lazily_decode_data()
+                        .iter(txn)?
+                        .filter_map(|item| match item {
+                            Ok((key, _)) => (!keep.contains(std::str::from_utf8(key).ok()?))
+                                .then(|| Ok(key.to_vec())),
+                            Err(e) => Some(Err(e)),
+                        })
+                        .collect::<heed::Result<_>>()?;
+                    for key in gone {
+                        dbs.vectors.delete(txn, &key)?;
+                    }
+                }
+                let flagged: Vec<String> = {
+                    let mut out = Vec::new();
+                    for item in dbs.filter.iter(txn)? {
+                        let (key, value) = item?;
+                        let id = key_str(key)?;
+                        if !keep.contains(id)
+                            && decode_filter(value).map_err(to_heed)?.has_embedding
+                        {
+                            out.push(id.to_owned());
+                        }
+                    }
+                    out
+                };
+                for id in &flagged {
+                    set_flag(txn, dbs, id, false)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// The memories nearest to `query`: the `5 × limit` nearest chunks (at
+    /// most 65,536) folded into one score per memory, best first, cut at
+    /// `limit`. `restrict_to` searches only those memories (`Some(&[])`
+    /// finds nothing).
+    pub(crate) async fn vector_search(
+        &self,
+        query: Vec<f32>,
+        limit: usize,
+        restrict_to: Option<&[String]>,
+    ) -> Result<Vec<VectorMatch>> {
+        if query.len() != self.dimensions {
+            bail!(
+                "Query vector dimension mismatch: expected {}, got {}",
+                self.dimensions,
+                query.len()
+            );
+        }
+        if restrict_to.is_some_and(<[String]>::is_empty) {
+            return Ok(Vec::new());
+        }
+        let k = limit.saturating_mul(5).min(MAX_CHUNK_FETCH);
+        let restrict: Option<BTreeSet<String>> =
+            restrict_to.map(|ids| ids.iter().cloned().collect());
+        self.blocking(move |this| {
+            let query = Query::new(&query);
+            let nearest = match this.nearest_cached(&query, k, restrict.as_ref())? {
+                Some(nearest) => nearest,
+                None => this.nearest_cold(&query, k, restrict.as_ref())?,
+            };
+            let mut scores = HashMap::new();
+            for (id, distance) in nearest {
+                fold_chunk_score(&mut scores, id, distance);
+            }
+            let mut matches = rank_vector_matches(scores, usize::MAX);
+            // Ties by id: a fixed order (the sort above keeps a hash map's).
+            matches.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            matches.truncate(limit);
+            Ok(matches)
+        })
+        .await
+    }
+
+    /// The search over the memory map, with no copy of the vectors.
+    fn nearest_cold(
+        &self,
+        query: &Query,
+        k: usize,
+        restrict: Option<&BTreeSet<String>>,
+    ) -> Result<Vec<(String, f32)>> {
+        self.read("lmdb vector search", Vec::new, |txn, dbs| {
+            let mut ids: Vec<String> = Vec::new();
+            let mut top = TopK::new(k);
+            let mut buf = Vec::with_capacity(self.dimensions);
+            let mut visit = |id: &str, value: &[u8], top: &mut TopK| -> heed::Result<()> {
+                let view = vectors::view(value).map_err(to_heed)?;
+                if view.header.dims as usize != self.dimensions {
+                    return Err(heed::Error::Decoding(
+                        format!(
+                            "memory {id} has {}-dimension vectors in a {}-dimension index",
+                            view.header.dims, self.dimensions
+                        )
+                        .into(),
+                    ));
+                }
+                let memory = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+                ids.push(id.to_owned());
+                for (chunk, c) in (0u32..).zip(view.chunks()) {
+                    c.int8_into(&mut buf);
+                    let distance = query.distance(&buf, c.scale, c.norm2);
+                    top.push(
+                        Candidate {
+                            distance,
+                            memory,
+                            chunk,
+                        },
+                        &ids,
+                    );
+                }
+                Ok(())
+            };
+            match restrict {
+                Some(set) => {
+                    for id in set {
+                        if let Some(value) = get_id(dbs.vectors, txn, id)? {
+                            visit(id, value, &mut top)?;
+                        }
+                    }
+                }
+                None => {
+                    for item in dbs.vectors.iter(txn)? {
+                        let (key, value) = item?;
+                        visit(key_str(key)?, value, &mut top)?;
+                    }
+                }
+            }
+            Ok(top
+                .finish(&ids)
+                .into_iter()
+                .map(|c| (ids[c.memory as usize].clone(), c.distance))
+                .collect())
+        })
+    }
+
+    /// The search over [`crate::vector_cache`]'s resident copy, keyed by the
+    /// environment and its generation; `None` when the cache is off or is
+    /// being built elsewhere.
+    fn nearest_cached(
+        &self,
+        query: &Query,
+        k: usize,
+        restrict: Option<&BTreeSet<String>>,
+    ) -> Result<Option<Vec<(String, f32)>>> {
+        use crate::vector_cache::{Cached, Lookup};
+        if !crate::vector_cache::enabled() {
+            return Ok(None);
+        }
+        let Some(key) = cache_key(self.env.path(), "vectors") else {
+            return Ok(None);
+        };
+        let generation = self.env.generation()?;
+        let cached = match crate::vector_cache::get(&key, generation) {
+            Lookup::Hit(cached) => cached,
+            Lookup::Skip => return Ok(None),
+            Lookup::Build(claim) => {
+                let (generation, vectors) = self.load_resident()?;
+                let cached = Cached::Int8(Arc::new(vectors));
+                claim.finish(generation, cached.clone());
+                cached
+            }
+        };
+        // The key does not name the width: a handle opened for another
+        // width (before `clear_chunks`) takes the cold path, which refuses
+        // the mismatch, instead of a cached set of the old width.
+        let Cached::Int8(all) = cached else {
+            return Ok(None);
+        };
+        if all.dims() != query.values.len() {
+            return Ok(None);
+        }
+        Ok(Some(all.nearest(query, k, restrict)))
+    }
+
+    fn load_resident(&self) -> Result<(u64, vectors::Resident)> {
+        self.read(
+            "lmdb load vectors",
+            || (0, vectors::Resident::new(self.dimensions)),
+            |txn, dbs| {
+                let mut all = vectors::Resident::new(self.dimensions);
+                for item in dbs.vectors.iter(txn)? {
+                    let (key, value) = item?;
+                    let view = vectors::view(value).map_err(to_heed)?;
+                    all.push(key_str(key)?, &view).map_err(to_heed)?;
+                }
+                Ok((read_generation(txn, dbs.meta)?, all))
+            },
+        )
+    }
+}
+
+/// The filtering projection of every row `filter` keeps.
+fn scan_filtering(
+    txn: &RoTxn<'_>,
+    dbs: Dbs,
+    filter: &IndexFilter,
+    proj: FilterProjection,
+) -> heed::Result<Vec<IndexForFiltering>> {
+    let mut out = Vec::new();
+    for item in dbs.filter.iter(txn)? {
+        let (key, value) = item?;
+        let row = decode_filter(value).map_err(to_heed)?;
+        let entry = row.for_filtering(key_str(key)?, proj).map_err(to_heed)?;
+        if filter.is_empty()
+            || filter.matches(
+                entry.type_,
+                entry.epistemic,
+                entry.criticality,
+                entry.expires_at,
+                entry.invalidated_at,
+            )
+        {
+            out.push(entry);
+        }
+    }
+    Ok(out)
+}
+
+/// The `memories` value of `key` (a row always has both halves).
+fn rest_of(txn: &RoTxn<'_>, dbs: Dbs, key: &[u8]) -> heed::Result<rows::RestRow> {
+    let value = dbs.memories.get(txn, key)?.ok_or_else(|| {
+        heed::Error::Decoding(
+            format!("row {} has no memories value", String::from_utf8_lossy(key)).into(),
+        )
+    })?;
+    decode_rest(value).map_err(to_heed)
+}
+
+/// Deletes the tag keys of the row `id` holds now.
+fn drop_tags(txn: &mut RwTxn<'_>, dbs: Dbs, id: &str) -> heed::Result<()> {
+    let Some(value) = get_id(dbs.filter, txn, id)? else {
+        return Ok(());
+    };
+    let tags = decode_filter(value).map_err(to_heed)?.tags;
+    for tag in tags {
+        dbs.tags.delete(txn, &tag_key(&tag, id))?;
+    }
+    Ok(())
+}
+
+/// Sets one row's `has_embedding` flag, keeping the rest of the value.
+fn set_flag(txn: &mut RwTxn<'_>, dbs: Dbs, id: &str, value: bool) -> heed::Result<()> {
+    let Some(bytes) = get_id(dbs.filter, txn, id)?.map(<[u8]>::to_vec) else {
+        return Ok(());
+    };
+    let mut row = decode_filter(&bytes).map_err(to_heed)?;
+    if row.has_embedding == value {
+        return Ok(());
+    }
+    row.has_embedding = value;
+    let encoded = super::codec::encode(&row)?;
+    dbs.filter.put(txn, put_key(id)?, &encoded)
+}
+
+fn stored_width(txn: &RoTxn<'_>, dbs: Dbs) -> heed::Result<Option<usize>> {
+    Ok(dbs
+        .meta
+        .get(txn, VECTOR_DIMS_KEY)?
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(|b| u32::from_be_bytes(b) as usize))
+}
+
+/// The cache key of an environment's `what`: its folder and the folder's
+/// identity (inode and birth time on Unix, birth time elsewhere: a store
+/// deleted and created again at the same path starts its generation over).
+/// `None` where the identity cannot be read (the caches are then not used).
+fn cache_key(path: &Path, what: &str) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let born = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}.{}", meta.ino(), born.unwrap_or(0))
+    };
+    // No inode in std on Windows: the folder's creation time alone tells a
+    // re-created environment (which restarts its generation) from the old
+    // one, and without it there is no safe key.
+    #[cfg(not(unix))]
+    let identity = born?.to_string();
+    Some(format!("{}#lmdb-{what}#{identity}", path.display()))
+}

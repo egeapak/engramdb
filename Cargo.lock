@@ -4287,6 +4287,7 @@ dependencies = [
  "chrono",
  "ctor",
  "dirs 7.0.0",
+ "engram-kernels",
  "engram-test-support",
  "engram-types",
  "futures-util",
