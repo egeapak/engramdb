@@ -2440,7 +2440,7 @@ impl LanceIndex {
     /// parse across the table clear: the file cannot be re-derived, and
     /// dropping its row would make a merge conflict delete the memory from
     /// every query.
-    pub async fn snapshot_rows(&self, ids: &[String]) -> Result<Vec<RecordBatch>> {
+    pub(crate) async fn snapshot_rows(&self, ids: &[String]) -> Result<Vec<RecordBatch>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -2470,7 +2470,7 @@ impl LanceIndex {
     /// could not be — a batch missing a **non-nullable** column has no value
     /// to fill it with, so it is not restored (a declared loss, only possible
     /// across a schema migration that adds such a column; the caller warns).
-    pub async fn restore_rows(&self, batches: Vec<RecordBatch>) -> Result<(usize, usize)> {
+    pub(crate) async fn restore_rows(&self, batches: Vec<RecordBatch>) -> Result<(usize, usize)> {
         let schema = self.memories_schema();
         let mut conformed = Vec::new();
         let mut lost = 0;
@@ -2987,7 +2987,7 @@ impl LanceIndex {
     /// Expression form of [`Self::tag_contains_predicate`]. The needle is the
     /// tag as `serde_json` would have written it inside the array — including
     /// the surrounding quotes, which is what makes it an exact-token match.
-    pub fn tag_contains_expr(tag: &str) -> lancedb::expr::DfExpr {
+    pub(crate) fn tag_contains_expr(tag: &str) -> lancedb::expr::DfExpr {
         let json_token = serde_json::to_string(tag).unwrap_or_else(|_| format!("\"{tag}\""));
         lancedb::expr::contains(col("tags"), lit(json_token))
     }
@@ -2997,7 +2997,9 @@ impl LanceIndex {
     ///
     /// Same rows, same order; the difference is that the predicate carries its
     /// literals as typed values, so no caller has to get `'`-escaping right.
-    pub async fn list_for_filtering_where_expr(
+    /// Tests only; production code goes through the projected variant.
+    #[cfg(test)]
+    pub(crate) async fn list_for_filtering_where_expr(
         &self,
         predicate: lancedb::expr::DfExpr,
     ) -> Result<Vec<IndexForFiltering>> {
@@ -3007,7 +3009,7 @@ impl LanceIndex {
 
     /// [`Self::list_for_filtering_where_expr`] with a chosen
     /// [`FilterProjection`].
-    pub async fn list_for_filtering_where_expr_projected(
+    pub(crate) async fn list_for_filtering_where_expr_projected(
         &self,
         predicate: lancedb::expr::DfExpr,
         proj: FilterProjection,

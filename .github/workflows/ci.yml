@@ -317,6 +317,24 @@ jobs:
       - name: No bare print macro in engram-cli, no stdout write in the library crates
         run: python3 .github/scripts/check_print_macros.py
 
+  # engram-storage is the only crate that may know LanceDB, Arrow or
+  # DataFusion: the plan to replace LanceDB needs one seam to change. The
+  # scanner reads every bare `pub` item and field in crates/engram-storage/src
+  # (test modules and test_support.rs skipped) and fails on a LanceDB, Arrow or
+  # DataFusion type. Its `--self-test` runs first, as above. The dependency
+  # side (no other crate depends on lancedb or arrow) is a step in `check`,
+  # which has the toolchain.
+  storage-api:
+    name: Storage API names no LanceDB or Arrow type
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The scanner detects what it is meant to detect
+        run: python3 .github/scripts/check_storage_api.py --self-test
+      - name: engram-storage's public API names no LanceDB, Arrow or DataFusion type
+        run: python3 .github/scripts/check_storage_api.py
+
   # The dashboard frontend is vanilla ES modules with no bundler and no build
   # step, so no tool looked at the JavaScript before a browser did. Cheap
   # checks, no dependencies installed:
@@ -419,6 +437,28 @@ jobs:
             exit 1
           fi
           echo "OK: burn is not in the release build graph"
+
+      - name: Only engram-storage depends on LanceDB and Arrow
+        # Normal edges only: benches and examples of the root crate take
+        # lancedb and arrow as dev-dependencies. `-i` with `--depth 1` lists
+        # the direct dependents of each package; a dependent that is one of
+        # our own crates (a path package, printed with its directory) and is
+        # not engram-storage fails. Registry crates (lance-*, datafusion-*,
+        # fsst, ...) depend on arrow too and are not ours to check.
+        run: |
+          set -o pipefail
+          bad=""
+          for pkg in lancedb arrow-array arrow-schema; do
+            deps=$(cargo tree -e normal --locked --workspace --all-features -i "$pkg" --depth 1 --prefix none --format '{p}' \
+              | sed 1d | sort -u \
+              | grep ' (/' | grep -v '^engram-storage v' || true)
+            if [ -n "$deps" ]; then
+              echo "::error::$pkg has a dependent outside engram-storage: $deps"
+              bad=1
+            fi
+          done
+          [ -z "$bad" ] || exit 1
+          echo "OK: only engram-storage depends on lancedb and arrow"
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -1147,6 +1187,7 @@ jobs:
       - fuzz-lockfile-parity
       - fuzz-check
       - formatter-output
+      - storage-api
       - frontend
       - frontend-browser
       - deny

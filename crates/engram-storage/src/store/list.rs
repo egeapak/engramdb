@@ -307,8 +307,9 @@ impl MemoryStore {
     }
 
     /// [`Self::list_for_filtering_where`] driven by a type-safe expression.
-    /// See [`LanceIndex::list_for_filtering_where_expr`].
-    pub async fn list_for_filtering_where_expr(
+    /// See [`LanceIndex::list_for_filtering_where_expr`]. Tests only.
+    #[cfg(test)]
+    pub(crate) async fn list_for_filtering_where_expr(
         &self,
         predicate: lancedb::expr::DfExpr,
     ) -> Result<Vec<IndexForFiltering>> {
