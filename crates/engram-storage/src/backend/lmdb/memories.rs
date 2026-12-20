@@ -128,6 +128,21 @@ pub(crate) fn row_id_fits(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ROW_ID_BYTES
 }
 
+/// [`row_id_fits`], warning about an id that does not: its row and its
+/// vectors are left out of the index, never a failed batch.
+fn indexable(id: &str, what: &str) -> bool {
+    let fits = row_id_fits(id);
+    if !fits {
+        tracing::warn!(
+            "memory id of {} bytes is not indexed ({what}): an LMDB index keeps ids of 1 to \
+             {MAX_ROW_ID_BYTES} bytes (id starts {:?})",
+            id.len(),
+            id.chars().take(40).collect::<String>()
+        );
+    }
+    fits
+}
+
 /// `id` as a key for a write, refused with the reason when LMDB cannot
 /// hold it (memory ids are UUIDs, so only a malformed id gets here).
 pub(super) fn put_key(id: &str) -> heed::Result<&[u8]> {
@@ -434,18 +449,7 @@ impl LmdbIndex {
         // cleared the rows, so one such file would leave the index empty.
         let encoded = entries
             .iter()
-            .filter(|e| {
-                let fits = row_id_fits(&e.id);
-                if !fits {
-                    tracing::warn!(
-                        "memory id of {} bytes is not indexed: an LMDB index keeps ids of 1 to \
-                         {MAX_ROW_ID_BYTES} bytes (id starts {:?})",
-                        e.id.len(),
-                        e.id.chars().take(40).collect::<String>()
-                    );
-                }
-                fits
-            })
+            .filter(|e| indexable(&e.id, "row"))
             .map(|e| Ok((e.id.clone(), encode_entry(e)?, e.tags.clone())))
             .collect::<Result<Vec<_>>>()?;
         if encoded.is_empty() {
@@ -824,13 +828,15 @@ impl LmdbIndex {
         .await
     }
 
-    /// Puts back rows [`Self::snapshot_entries`] took. Nothing can be lost:
-    /// the layout never changes under a snapshot (a new layout clears the
-    /// environment). Returns (restored, lost).
+    /// Puts back rows [`Self::snapshot_entries`] took. The layout never
+    /// changes under a snapshot (a new layout clears the environment); a
+    /// row whose id the index cannot key is the one loss. Returns
+    /// (restored, lost).
     pub(crate) async fn restore_entries(&self, entries: Vec<IndexEntry>) -> Result<(usize, usize)> {
-        let n = entries.len();
+        let kept = entries.iter().filter(|e| row_id_fits(&e.id)).count();
+        let lost = entries.len() - kept;
         self.upsert_batch(&entries).await?;
-        Ok((n, 0))
+        Ok((kept, lost))
     }
 
     /// Empties the rows and tags (the vectors stay).
@@ -942,6 +948,9 @@ impl LmdbIndex {
             bail!("write_chunks called with no chunks for memory '{memory_id}'");
         }
         self.check_widths(memory_id, &chunks)?;
+        if !indexable(memory_id, "vectors") {
+            return Ok(());
+        }
         let value = vectors::encode(&chunks, self.dimensions, embed_sha256)?;
         let id = memory_id.to_owned();
         self.blocking(move |this| {
@@ -961,6 +970,9 @@ impl LmdbIndex {
         let mut values: Vec<(String, Option<Vec<u8>>)> = Vec::with_capacity(entries.len());
         for (id, chunks, digest) in entries {
             self.check_widths(id, chunks)?;
+            if !indexable(id, "vectors") {
+                continue;
+            }
             let value = if chunks.is_empty() {
                 None
             } else {

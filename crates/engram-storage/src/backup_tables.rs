@@ -19,6 +19,21 @@
 //! under the store's rollup lock, so a prune cannot fall between the two
 //! reads.
 
+/// A table name from a backup's manifest: lowercase letters, digits and
+/// `_` only, so it can never name a path outside the backup.
+fn check_table_name(store_id: &str, name: &str) -> anyhow::Result<()> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        anyhow::bail!(
+            "store {store_id}: the backup lists a table named {name:?}, which is not a table name"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(not(feature = "store-lmdb"))]
 pub use self::lance::*;
 #[cfg(feature = "store-lmdb")]
@@ -171,6 +186,7 @@ mod lance {
     /// anything.
     pub async fn check_tables(store_id: &str, dump_dir: &Path, listed: &[String]) -> Result<()> {
         for name in listed {
+            super::check_table_name(store_id, name)?;
             if DERIVED_TABLES.contains(&name.as_str()) {
                 continue;
             }
@@ -182,20 +198,19 @@ mod lance {
                      index backend?)"
                 );
             }
+        }
+        // Every file the load would read, listed or not.
+        for (name, path) in dumped_files(dump_dir).await? {
+            if DERIVED_TABLES.contains(&name.as_str()) {
+                continue;
+            }
             tokio::task::spawn_blocking(move || read_ipc(&path)).await??;
         }
         Ok(())
     }
 
-    /// Create the tables dumped in `dump_dir` in `store_id`'s LanceDB directory.
-    /// A table that already exists there is refused: a restore goes into an
-    /// empty data directory. Returns the names created, sorted.
-    pub async fn load_tables(
-        store_id: &str,
-        dump_dir: &Path,
-        listed: &[String],
-    ) -> Result<Vec<String>> {
-        check_tables(store_id, dump_dir, listed).await?;
+    /// The `(table, path)` of every dumped file in `dump_dir`, sorted.
+    async fn dumped_files(dump_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
         let mut files = Vec::new();
         let mut entries = match tokio::fs::read_dir(dump_dir).await {
             Ok(e) => e,
@@ -212,6 +227,21 @@ mod lance {
             }
         }
         files.sort();
+        Ok(files)
+    }
+
+    /// Create the tables dumped in `dump_dir` in `store_id`'s LanceDB directory.
+    /// A table that already exists there is refused: a restore goes into an
+    /// empty data directory. Returns the names created, sorted.
+    pub async fn load_tables(
+        store_id: &str,
+        dump_dir: &Path,
+        listed: &[String],
+    ) -> Result<Vec<String>> {
+        for name in listed {
+            super::check_table_name(store_id, name)?;
+        }
+        let files = dumped_files(dump_dir).await?;
         if files.is_empty() {
             return Ok(Vec::new());
         }
@@ -502,6 +532,7 @@ mod lmdb {
     async fn prepare(store_id: &str, dump_dir: &Path, listed: &[String]) -> Result<Prepared> {
         let suffix = format!(".{DUMP_EXTENSION}");
         for name in listed {
+            super::check_table_name(store_id, name)?;
             if !DERIVED_TABLES.contains(&name.as_str())
                 && !tokio::fs::try_exists(dump_dir.join(format!("{name}{suffix}"))).await?
             {
@@ -618,6 +649,25 @@ mod lmdb {
     mod tests {
         use super::*;
         use crate::backend::lmdb::spec::{INDEX, TELEMETRY};
+
+        /// A table the manifest lists but the backup lacks, or a listed name
+        /// that is not a table name, is refused before anything is written.
+        #[tokio::test]
+        async fn a_listed_table_must_be_in_the_backup() {
+            let dump = tempfile::TempDir::new().unwrap();
+            let store = "00000000000000ac";
+            let err = check_tables(store, dump.path(), &["memory_usage".to_owned()])
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("holds no"), "{err:#}");
+            let err = check_tables(store, dump.path(), &["../escape".to_owned()])
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("not a table name"), "{err:#}");
+            check_tables(store, dump.path(), &["memories".to_owned()])
+                .await
+                .unwrap();
+        }
 
         /// Every table of every environment is either dumped or listed as
         /// derived: a table added to a spec without either would be left

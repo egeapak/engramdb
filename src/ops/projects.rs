@@ -380,7 +380,10 @@ pub async fn delete_project(
                 // Best-effort: don't abort the whole delete if one child's
                 // data dir can't be removed.
                 if purge {
-                    let _ = async_fs::remove_dir_all(&dir).await;
+                    crate::storage::release_index_handles();
+                    if let Err(e) = async_fs::remove_dir_all(&dir).await {
+                        failed_to_reclaim.push((desc_id.clone(), e.to_string()));
+                    }
                 } else {
                     match reclaim_data_dir(&dir).await {
                         Reclaim::Removed => {}

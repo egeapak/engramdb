@@ -838,8 +838,20 @@ async fn an_unkeyable_id_is_left_out_of_its_batch() {
     assert!(lmdb.id_exists(&fits).await.unwrap());
     assert_eq!(
         lmdb.ids_with_tag(&entries[2].tags[0]).await.unwrap(),
-        vec![fits]
+        vec![fits.clone()]
     );
+    // Its vectors are left out too, without failing the others' write.
+    lmdb.upsert_chunks_batch(&[
+        (long_id.clone(), vec![vec![0.5; DIMS]], None),
+        (fits.clone(), vec![vec![0.5; DIMS]], None),
+    ])
+    .await
+    .unwrap();
+    assert!(lmdb.chunks_for_memory(&long_id).await.unwrap().is_empty());
+    assert_eq!(lmdb.chunks_for_memory(&fits).await.unwrap().len(), 1);
+    // A restore of a snapshot counts it as lost.
+    let (kept, lost) = lmdb.restore_entries(entries.clone()).await.unwrap();
+    assert_eq!((kept, lost), (2, 1));
 }
 
 /// A row that does not decode blocks no write of its id: an upsert
