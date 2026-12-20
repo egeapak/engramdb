@@ -112,6 +112,37 @@ fn child() {
             std::thread::sleep(Duration::from_secs(600));
             drop(env);
         }
+        // Writes batches of rows, then their vectors, to a store index
+        // until killed: each batch is one transaction, its vectors another.
+        "index-writer" => {
+            // Each round writes ids of its own: a row upsert sets
+            // `has_embedding` from the entry, as on LanceDB (the store sets
+            // it after), so rewriting an earlier round's rows would clear it.
+            let base: usize = std::env::var(TAG).unwrap().parse::<usize>().unwrap() * 1_000_000;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let index = super::memories::LmdbIndex::new(&db, CRASH_DIMS)
+                    .await
+                    .unwrap();
+                // Killed long before the end.
+                for batch in 0..1_000_000 {
+                    let entries: Vec<_> = (0..CRASH_BATCH)
+                        .map(|i| crash_entry(base + batch * CRASH_BATCH + i))
+                        .collect();
+                    index.upsert_batch(&entries).await.unwrap();
+                    let chunks: Vec<_> = entries
+                        .iter()
+                        .map(|e| (e.id.clone(), vec![vec![0.5f32; CRASH_DIMS]; 2], None))
+                        .collect();
+                    index.upsert_chunks_batch(&chunks).await.unwrap();
+                    if batch == 2 {
+                        say(READY);
+                    }
+                }
+            });
+        }
         other => panic!("unknown child role {other}"),
     }
 }
@@ -316,7 +347,92 @@ fn no_compaction_while_another_process_has_the_environment_open_without_the_open
     assert!(marker.is_file());
     kill(child);
 
-    let (_env, _) = LmdbEnv::open_writable(&db, &INDEX).unwrap();
+    // Retried: a child another test spawns holds a copy of this process's
+    // `open.lock` descriptors between its fork and its exec, which makes
+    // the lock busy for that moment (the next open compacts then).
+    for _ in 0..50 {
+        drop(LmdbEnv::open_writable(&db, &INDEX).unwrap());
+        if !marker.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(data_len(&db) * 4 < before);
     assert!(!marker.exists());
+}
+
+const CRASH_DIMS: usize = 8;
+const CRASH_BATCH: usize = 20;
+
+fn crash_entry(i: usize) -> crate::index::IndexEntry {
+    let mut m = engram_types::Memory::new(
+        engram_types::MemoryType::Decision,
+        format!("summary {i}"),
+        format!("content {i} with enough words to fill a page or two of rows"),
+        engram_types::Provenance::human(),
+    );
+    m.id = format!("0190aaaa-bbbb-7ccc-8ddd-{i:012}");
+    crate::index::IndexEntry::without_digest(&m)
+}
+
+/// A process killed at a random point of a stream of writes leaves the index
+/// whole: every committed batch of rows is there in full (the filter and the
+/// row tables agree), every row with `has_embedding` has its vectors, no
+/// vectors without a row, and the next writer goes on.
+#[tokio::test]
+async fn a_writer_killed_mid_stream_leaves_a_whole_index() {
+    use super::memories::LmdbIndex;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    // Created here, so the child only writes.
+    drop(LmdbIndex::new(&db, CRASH_DIMS).await.unwrap());
+    for round in 0..3u64 {
+        let tag = round.to_string();
+        let (child, mut out) = spawn("index-writer", &db, super::env::START_MAP_SIZE, &tag);
+        wait_for(&mut out, READY);
+        // Kill at a point that differs from round to round.
+        std::thread::sleep(Duration::from_millis(7 * round + 3));
+        kill(child);
+
+        let index = LmdbIndex::new(&db, CRASH_DIMS).await.unwrap();
+        let ids = index.list_ids().await.unwrap();
+        let filtering = index.list_for_filtering().await.unwrap();
+        assert_eq!(index.count().await.unwrap(), ids.len());
+        assert_eq!(
+            filtering.len(),
+            ids.len(),
+            "the filter and row tables disagree"
+        );
+        assert_eq!(ids.len() % CRASH_BATCH, 0, "a batch was cut: {}", ids.len());
+        assert!(ids.len() as u64 >= 3 * CRASH_BATCH as u64 * (round + 1));
+        let with_vectors: std::collections::HashSet<String> = index
+            .list_chunk_memory_ids()
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        let id_set: std::collections::HashSet<&String> = ids.iter().collect();
+        for id in &with_vectors {
+            assert!(id_set.contains(id), "vectors without a row: {id}");
+        }
+        for row in &filtering {
+            assert_eq!(
+                row.has_embedding,
+                with_vectors.contains(&row.id),
+                "has_embedding disagrees with the vectors of {}",
+                row.id
+            );
+        }
+        // At most each round's last batch is still without vectors.
+        assert!(ids.len() - with_vectors.len() <= CRASH_BATCH * (round as usize + 1));
+        // The next writer writes.
+        index
+            .upsert(&crash_entry(999_000_000 + round as usize))
+            .await
+            .unwrap();
+        index
+            .delete(&crash_entry(999_000_000 + round as usize).id)
+            .await
+            .unwrap();
+    }
 }
