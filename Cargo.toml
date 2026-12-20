@@ -32,7 +32,11 @@ rayon = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rustix = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+# `preserve_order`: JSON objects keep insertion order. CLI and MCP output,
+# the snapshots and the dashboard's pinned layouts depend on it. lancedb turns
+# it on too; it is set here so the order does not depend on lancedb (guard:
+# `engram_types::tests::serde_json_maps_keep_insertion_order`).
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"

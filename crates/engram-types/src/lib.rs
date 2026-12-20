@@ -59,3 +59,21 @@ pub use settings::{
     ServerConfig, SettingSource, SyncConfig,
 };
 pub use title_strategy::TitleStrategy;
+
+/// `serde_json::Map` (every `json!{}` object) keeps its keys in insertion
+/// order because the workspace turns on serde_json's `preserve_order`
+/// feature itself (root `Cargo.toml`). CLI and MCP JSON output, the insta
+/// snapshots and the dashboard's pinned layout digests depend on that order.
+/// This crate does not depend on lancedb (which also turns the feature on),
+/// so `cargo nextest run -p engram-types` proves the workspace setting alone.
+#[cfg(test)]
+#[test]
+fn serde_json_maps_keep_insertion_order() {
+    let map = serde_json::json!({ "b": 1, "a": 2 });
+    assert_eq!(
+        map.to_string(),
+        r#"{"b":1,"a":2}"#,
+        "serde_json's preserve_order feature is off: the workspace `serde_json` \
+         dependency in the root Cargo.toml must enable it"
+    );
+}
