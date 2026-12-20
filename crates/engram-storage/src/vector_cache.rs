@@ -50,6 +50,9 @@ pub(crate) enum Cached {
     Indexed,
     /// The table's rows.
     Vectors(Arc<ChunkVectors>),
+    /// An LMDB index's int8 vectors (plan D12).
+    #[cfg(feature = "store-lmdb")]
+    Int8(Arc<crate::backend::lmdb::vectors::Resident>),
 }
 
 struct Entry {

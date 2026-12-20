@@ -402,8 +402,36 @@ fn bench_encoder_pass(c: &mut Criterion) {
     g.finish();
 }
 
+/// The stored-vector search kernel: one int8 query against 1,000 stored
+/// vectors of 384 values (a cold scan of a small store).
+fn bench_dot_i8(c: &mut Criterion) {
+    use engram_kernels::kernels::dot_i8::{dot, quantize};
+    let mut q = Vec::new();
+    quantize(&floats(HIDDEN, 7), &mut q);
+    let stored: Vec<Vec<i8>> = (0..1000)
+        .map(|i| {
+            let mut v = Vec::new();
+            quantize(&floats(HIDDEN, 11 + i), &mut v);
+            v
+        })
+        .collect();
+    let mut g = c.benchmark_group("dot_i8");
+    g.throughput(Throughput::Elements(stored.len() as u64));
+    g.bench_function("query_x1000_dim384", |b| {
+        b.iter(|| {
+            let mut best = i32::MIN;
+            for v in &stored {
+                best = best.max(dot(black_box(&q), v));
+            }
+            black_box(best)
+        })
+    });
+    g.finish();
+}
+
 criterion_group!(
     benches,
+    bench_dot_i8,
     bench_qgemm,
     bench_elementwise,
     bench_attention,

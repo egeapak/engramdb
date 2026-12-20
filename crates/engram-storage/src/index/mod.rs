@@ -7,6 +7,7 @@
 //! from its tables.
 
 pub mod conversations;
+pub(crate) mod decode;
 pub mod edges;
 
 use std::sync::Arc;

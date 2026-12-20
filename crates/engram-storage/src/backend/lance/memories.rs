@@ -23,10 +23,13 @@ use lancedb::table::OptimizeAction;
 use lancedb::{connect, Connection, Table};
 
 use chrono::{DateTime, Utc};
-use engram_types::{
-    Decay, Epistemic, Generality, MemoryType, ProvenanceSource, Status, Visibility,
-};
+use engram_types::{Decay, MemoryType};
 
+use crate::index::decode::{
+    fold_chunk_score, parse_epistemic, parse_generality, parse_memory_type,
+    parse_provenance_source, parse_status, parse_visibility, rank_vector_matches,
+    warn_bad_audience_json, warn_bad_decay_json,
+};
 use crate::index::{
     ChunkWrite, FilterProjection, Fragmentation, IndexDigest, IndexEntry, IndexFilterable,
     IndexForFiltering, IndexOptimizeStats, IndexSummary, SourceSessionLink, VectorMatch,
@@ -2939,28 +2942,6 @@ fn parse_rfc3339_utc_fast(s: &str, ctx: &'static str) -> Result<DateTime<Utc>> {
     parse_rfc3339_utc_slow(s, ctx)
 }
 
-#[cold]
-#[inline(never)]
-fn warn_bad_decay_json(id: &str, err: &serde_json::Error) {
-    tracing::warn!(
-        "ignoring unparseable decay JSON for memory {} (scoring it undecayed; \
-         fix the memory file and reindex): {}",
-        id,
-        err
-    );
-}
-
-#[cold]
-#[inline(never)]
-fn warn_bad_audience_json(id: &str, err: &serde_json::Error) {
-    tracing::warn!(
-        "ignoring unparseable audience JSON for memory {} (treating it as \
-         unrestricted; fix the memory file and reindex): {}",
-        id,
-        err
-    );
-}
-
 /// Convert a RecordBatch to a Vec of IndexSummary (7 columns).
 fn batch_to_summaries(batch: &RecordBatch) -> Result<Vec<IndexSummary>> {
     let ids = batch
@@ -3427,62 +3408,6 @@ pub(crate) fn project_columns(names: Vec<String>) -> Select {
     Select::Dynamic(names.into_iter().map(|n| (n.clone(), n)).collect())
 }
 
-// ---- String parsing helpers ----
-
-fn parse_memory_type(s: &str) -> Result<MemoryType> {
-    // Tolerant: a newer binary's type reads as `MemoryType::Other`, or every
-    // list and filter on a store holding one would fail.
-    // A name that cannot be interned degrades to a placeholder rather than
-    // failing every list and query of the store (the row is derived and
-    // never written back).
-    Ok(MemoryType::from_stored(s)
-        .unwrap_or(MemoryType::Other(engram_types::UnknownType::UNREADABLE)))
-}
-
-fn parse_status(s: &str) -> Result<Status> {
-    match s {
-        "active" => Ok(Status::Active),
-        "challenged" => Ok(Status::Challenged),
-        "needsreview" | "needs_review" => Ok(Status::NeedsReview),
-        _ => anyhow::bail!("Unknown status: {}", s),
-    }
-}
-
-fn parse_epistemic(s: &str) -> Result<Epistemic> {
-    match s {
-        "fact" => Ok(Epistemic::Fact),
-        "observation" => Ok(Epistemic::Observation),
-        "decision" => Ok(Epistemic::Decision),
-        _ => anyhow::bail!("Unknown epistemic class: {}", s),
-    }
-}
-
-fn parse_generality(s: &str) -> Result<Generality> {
-    match s {
-        "project" => Ok(Generality::Project),
-        "task" => Ok(Generality::Task),
-        _ => anyhow::bail!("Unknown generality: {}", s),
-    }
-}
-
-fn parse_visibility(s: &str) -> Result<Visibility> {
-    match s {
-        "shared" => Ok(Visibility::Shared),
-        "personal" => Ok(Visibility::Personal),
-        _ => anyhow::bail!("Unknown visibility: {}", s),
-    }
-}
-
-fn parse_provenance_source(s: &str) -> Result<ProvenanceSource> {
-    match s {
-        "human" => Ok(ProvenanceSource::Human),
-        "agent" => Ok(ProvenanceSource::Agent),
-        "inferred" => Ok(ProvenanceSource::Inferred),
-        "imported" => Ok(ProvenanceSource::Imported),
-        _ => anyhow::bail!("Unknown provenance source: {}", s),
-    }
-}
-
 /// Read counters for the tests that pin how many index reads a write makes.
 /// Process-wide, which nextest's process-per-test model makes per-test.
 #[cfg(test)]
@@ -3496,35 +3421,11 @@ pub(crate) mod test_counters {
     pub(crate) static STATS_SCANS: AtomicUsize = AtomicUsize::new(0);
 }
 
-/// Fold one chunk's distance into its memory's best score (the max over its
-/// chunks), as [`LanceIndex::vector_search`] ranks memories.
-fn fold_chunk_score(score_map: &mut HashMap<String, f64>, memory_id: String, distance: f32) {
-    let score = 1.0 / (1.0 + distance as f64);
-    let entry = score_map.entry(memory_id).or_insert(0.0);
-    if score > *entry {
-        *entry = score;
-    }
-}
-
-/// The memories by score, best first, cut at `limit`.
-fn rank_vector_matches(score_map: HashMap<String, f64>, limit: usize) -> Vec<VectorMatch> {
-    let mut matches: Vec<VectorMatch> = score_map
-        .into_iter()
-        .map(|(id, score)| VectorMatch { id, score })
-        .collect();
-    matches.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    matches.truncate(limit);
-    matches
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use engram_types::{Memory, MemoryType, Provenance};
+    use engram_types::{ProvenanceSource, Status, Visibility};
     use tempfile::TempDir;
 
     /// Library code projects through [`project_columns`], never
