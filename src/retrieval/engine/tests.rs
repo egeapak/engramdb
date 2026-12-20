@@ -1106,14 +1106,14 @@ async fn test_retrieve_filters_by_type() {
 
 /// The LanceDB scalar-filter pushdown must be a pure narrowing: for a mixed
 /// store (multiple types, varied criticality, some expired), the id set
-/// surviving `list_for_filtering_where(predicate)` + the Rust filters must
+/// surviving `list_for_filtering_matching(filter)` + the Rust filters must
 /// be byte-identical to the pre-pushdown path (`list_for_filtering()` with
 /// no predicate + the same Rust filters). If the predicate ever dropped a
 /// row the Rust gate would have kept, the result set — and every downstream
 /// score — would change.
 #[tokio::test]
 async fn test_filter_pushdown_matches_rust_path() {
-    use crate::retrieval::filters::build_filter_predicate;
+    use crate::retrieval::filters::index_filter;
     use crate::types::{Memory, MemoryType, Provenance, Visibility};
     use chrono::{Duration, Utc};
     use std::collections::BTreeSet;
@@ -1175,15 +1175,18 @@ async fn test_filter_pushdown_matches_rust_path() {
     let baseline_ids = apply_rust(store.list_for_filtering().await.unwrap());
 
     // Pushdown: predicate pre-narrows the scan, then the identical Rust gate.
-    let predicate = build_filter_predicate(
+    let pushdown = index_filter(
         Some(&types),
         None,
         min_criticality,
         (!include_expired).then(Utc::now),
         None,
     );
-    assert!(predicate.is_some(), "expected a non-empty predicate");
-    let pushdown_entries = store.list_for_filtering_where(predicate).await.unwrap();
+    assert!(!pushdown.is_empty(), "expected a non-empty filter");
+    let pushdown_entries = store
+        .list_for_filtering_matching(&pushdown, crate::storage::FilterProjection::Full)
+        .await
+        .unwrap();
     let pushdown_ids = apply_rust(pushdown_entries);
 
     assert_eq!(

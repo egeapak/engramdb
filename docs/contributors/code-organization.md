@@ -232,7 +232,7 @@ Black-box CLI integration tests live in `crates/engram-cli/tests/cli/` (see
 | Add a new embedding provider | `crates/engram-models/src/embeddings/<provider>.rs` + extend `provider_specs` in `src/ops/mod.rs` (see [extending.md](./extending.md)) |
 | Add a new config field | `crates/engram-types/src/config.rs` (with `#[serde(default)]` + a `default_*` fn) + extend `provider_cache_key` if it affects model loading |
 | Change scoring | `src/scoring/composite.rs` (formula) or `src/scoring/decay.rs`, `src/scoring/trust.rs` (the multipliers) |
-| Change the retrieval pipeline | `src/retrieval/engine/mod.rs` (stages) or `src/retrieval/filters.rs` (LanceDB filter mapping) |
+| Change the retrieval pipeline | `src/retrieval/engine/mod.rs` (stages) or `src/retrieval/filters.rs` (the `IndexFilter` it builds; `crates/engram-storage/src/index_filter.rs` renders it for LanceDB) |
 | Add a hook | `crates/engram-cli/src/commands/hook/` (`events.rs` + `execute_hook` in `mod.rs`) + `crates/engram-cli/src/app.rs::HookCommand` + plugin manifest `.claude-plugin/plugin.json` + setup writer `crates/engram-cli/src/commands/setup.rs` |
 | Add a daemon RPC | `src/daemon/protocol.rs` (wire) + `src/daemon/server.rs` (handler) + `src/daemon/remote.rs` (client) + bump `PROTOCOL_VERSION` if breaking |
 | Add a dashboard API endpoint | `crates/engram-dashboard/src/api.rs` (or a new module beside `graph.rs`) + the route in `src/lib.rs` + a test in `src/tests.rs`. A GET must write nothing. Read [dashboard.md](./dashboard.md) first. |

@@ -19,6 +19,7 @@ pub mod env;
 mod epistemic;
 pub mod handoff;
 pub mod hex;
+mod index_filter;
 mod link;
 mod memory;
 pub mod normalize;
@@ -47,6 +48,7 @@ pub use decay::{CompactDecay, Decay, DecayStrategy};
 pub use env::in_process_override;
 pub use epistemic::{Epistemic, Generality, Situation, Validity};
 pub use handoff::HandoffMeta;
+pub use index_filter::IndexFilter;
 pub use link::{Link, LinkKind, LinkOrigin, LinkStatus};
 pub use memory::{
     default_decay, Memory, MemoryType, MemoryUpdate, Status, UnknownType, Visibility,

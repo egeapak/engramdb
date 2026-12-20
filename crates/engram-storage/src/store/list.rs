@@ -273,6 +273,21 @@ impl MemoryStore {
             .map_err(StorageError::index("list_for_filtering_where"))
     }
 
+    /// The filtering rows that pass `filter`, which the index applies while
+    /// it reads (see [`crate::index_filter`]). An empty filter reads every
+    /// row. The filter only narrows: callers still run their own Rust
+    /// filters, so the final result does not depend on it.
+    pub async fn list_for_filtering_matching(
+        &self,
+        filter: &engram_types::IndexFilter,
+        proj: crate::lance_index::FilterProjection,
+    ) -> Result<Vec<IndexForFiltering>> {
+        self.lance_index
+            .list_for_filtering_where_projected(crate::index_filter::to_sql(filter), proj)
+            .await
+            .map_err(StorageError::index("list_for_filtering_matching"))
+    }
+
     /// Every filtering row from the process's row cache, or `None` when the
     /// cache is off. See [`LanceIndex::list_for_filtering_cached`].
     pub async fn list_for_filtering_cached(&self) -> Result<Option<Vec<IndexForFiltering>>> {
