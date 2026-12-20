@@ -192,7 +192,7 @@ impl Default for EnvOptions {
 }
 
 /// One open environment, shared by every handle in the process.
-struct Shared {
+pub(super) struct Shared {
     /// The registry key: the environment folder, canonical.
     key: PathBuf,
     spec: &'static EnvSpec,
@@ -252,8 +252,17 @@ impl Shared {
             .clone()
     }
 
-    fn set_tables(&self, tables: Tables) {
-        *self.tables.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(tables);
+    /// Stores `tables`, keeping every handle already known: a slow
+    /// read-only refresh that opened fewer tables must not undo a writable
+    /// setup that finished meanwhile. A name's handle never changes, so
+    /// keeping the old one is always right.
+    fn set_tables(&self, mut tables: Tables) {
+        let mut slot = self.tables.write().unwrap_or_else(PoisonError::into_inner);
+        tables.meta = tables.meta.or(slot.meta);
+        for (new, old) in tables.dbs.iter_mut().zip(slot.dbs.iter()) {
+            *new = new.or(*old);
+        }
+        *slot = Arc::new(tables);
     }
 
     /// Runs `attempt` under a read guard, retrying what a retry can fix:
@@ -399,6 +408,11 @@ impl Shared {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn store_empty_tables_for_test(&self) {
+        self.set_tables(Tables::empty(self.spec));
+    }
+
     fn tables_from(&self, meta: Option<Db>, dbs: &[Option<Db>; MAX_TABLES]) -> Tables {
         Tables {
             spec: self.spec,
@@ -421,15 +435,31 @@ impl Shared {
         let (meta, dbs) = self.run("lmdb open", |env| {
             let wtxn = env.write_txn()?;
             let created = env.create_databases_and_commit(wtxn, |dbo, wtxn| {
+                // Check again inside this transaction: a newer binary may have
+                // stamped a higher layout since step 1.
+                if let Some(meta) = dbo.open_database::<Bytes, Bytes>(wtxn, Some(META))? {
+                    let checked = self
+                        .stored_layout(wtxn, meta)?
+                        .and_then(|found| match found {
+                            Some(found) => self.check_layout(found, true),
+                            None => Ok(()),
+                        });
+                    if let Err(err) = checked {
+                        return Ok(CommitOrAbort::Abort(err));
+                    }
+                }
                 let meta = Some(dbo.create_database::<Bytes, Bytes>(wtxn, Some(META))?);
                 let mut dbs: [Option<Database<'_, Bytes, Bytes>>; MAX_TABLES] = [None; MAX_TABLES];
                 for (slot, table) in dbs.iter_mut().zip(self.spec.tables) {
                     *slot = Some(dbo.create_database::<Bytes, Bytes>(wtxn, Some(table))?);
                 }
                 let setup: SetupDbs<'_> = (meta, dbs);
-                Ok::<_, heed::Error>(CommitOrAbort::<_, ()>::Commit(setup))
+                Ok::<_, heed::Error>(CommitOrAbort::Commit(setup))
             })?;
-            Ok(Ok(created.unwrap_commit()))
+            Ok(match created {
+                CommitOrAbort::Commit(dbs) => Ok(dbs),
+                CommitOrAbort::Abort(err) => Err(Halt::Layout(err)),
+            })
         })?;
         let tables = self.tables_from(meta, &dbs);
         let meta = tables.meta.expect("created above");
@@ -456,7 +486,8 @@ impl Shared {
                         }
                         EnvClass::Kept => {
                             for step in found..self.spec.layout {
-                                // A layout 0 (never written) has no migration.
+                                // Layouts start at 1: a recorded 0 is not one
+                                // this code wrote, so it is refused as unreadable.
                                 let migration = (step as usize)
                                     .checked_sub(1)
                                     .and_then(|i| self.spec.migrations.get(i));
@@ -498,6 +529,19 @@ fn read_generation(txn: &heed::RoTxn<'_>, meta: Db) -> heed::Result<u64> {
     })
 }
 
+/// Refuses a `db/` folder on a network file system (Unix only: the check
+/// names none on Windows, so an SMB share is not refused there).
+fn refuse_network_fs(db_dir: &Path, options: &EnvOptions) -> Result<()> {
+    match (options.network_check)(db_dir) {
+        Some(fs) => Err(StorageError::index("lmdb open")(anyhow::anyhow!(
+            "{} is on a network file system ({fs}); the store needs a local disk, \
+             because LMDB's locks do not work across machines",
+            db_dir.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The registry's open: the one `unsafe` open of an LMDB environment.
 fn open_env(path: &Path, options: &EnvOptions) -> heed::Result<heed::Env<WithoutTls>> {
     let mut open = EnvOpenOptions::new().read_txn_without_tls();
@@ -508,7 +552,7 @@ fn open_env(path: &Path, options: &EnvOptions) -> heed::Result<heed::Env<Without
     // the registry lock, for a path no live handle of this process has open,
     // so this process maps the file once. (2) Nothing in this code base writes
     // `data.mdb` or `lock.mdb` other than through LMDB, and LMDB's own locks
-    // order the other processes. (3) A writable open refuses a network file
+    // order the other processes. (3) Every open refuses a network file (on Unix; Windows names none)
     // system, where those locks do not hold. (4) No `NO_LOCK` or other unsafe
     // flag is set: full sync, LMDB's lock file.
     let env = unsafe { open.open(path)? };
@@ -570,7 +614,9 @@ fn acquire(dir: &Path, spec: &'static EnvSpec, options: &EnvOptions) -> Result<A
                     Some(closing) => {
                         closing.wait_timeout(CLOSE_WAIT);
                     }
-                    None => std::thread::yield_now(),
+                    // No event under this spelling (heed keys Windows paths
+                    // without the `\\?\` prefix): wait a little and look again.
+                    None => std::thread::sleep(Duration::from_millis(5)),
                 }
             }
             Err(err) => return Err(StorageError::index("lmdb open")(err)),
@@ -610,13 +656,7 @@ impl LmdbEnv {
         spec: &'static EnvSpec,
         options: &EnvOptions,
     ) -> Result<(LmdbEnv, Opened)> {
-        if let Some(fs) = (options.network_check)(db_dir) {
-            return Err(StorageError::index("lmdb open")(anyhow::anyhow!(
-                "{} is on a network file system ({fs}); the store needs a local disk, \
-                 because LMDB's locks do not work across machines",
-                db_dir.display()
-            )));
-        }
+        refuse_network_fs(db_dir, options)?;
         crate::paths::ensure_private_dir(db_dir)?;
         let dir = db_dir.join(spec.dir);
         crate::paths::ensure_private_dir(&dir)?;
@@ -650,6 +690,8 @@ impl LmdbEnv {
         options: &EnvOptions,
     ) -> Result<Option<LmdbEnv>> {
         let dir = db_dir.join(spec.dir);
+        // A reader takes a slot in `lock.mdb` too, so the same rule applies.
+        refuse_network_fs(db_dir, options)?;
         match std::fs::metadata(dir.join("data.mdb")) {
             Ok(meta) if meta.is_file() => {}
             Ok(_) => return Ok(None),
@@ -666,6 +708,11 @@ impl LmdbEnv {
         }))
     }
 
+    #[cfg(test)]
+    pub(super) fn shared_for_test(&self) -> &Shared {
+        &self.shared
+    }
+
     /// The environment folder (canonical).
     pub(crate) fn path(&self) -> &Path {
         &self.shared.key
@@ -678,12 +725,23 @@ impl LmdbEnv {
 
     /// The current map size in bytes (address space, not disk).
     pub(crate) fn map_size(&self) -> usize {
+        // `info` reads the meta pages inside the map: never during a resize.
+        let _txn = self
+            .shared
+            .gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         self.shared.env.info().map_size
     }
 
     /// The highest page the file uses: how far `data.mdb` has grown, the same
     /// on every platform (the file length is not: Windows extends it in steps).
     pub(crate) fn last_page(&self) -> usize {
+        let _txn = self
+            .shared
+            .gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         self.shared.env.info().last_page_number
     }
 

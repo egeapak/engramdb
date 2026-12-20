@@ -375,6 +375,28 @@ fn a_network_file_system_is_refused_before_anything_is_created() {
         "{err}"
     );
     assert!(!db.exists());
+    // A reader takes a slot in lock.mdb too: refused the same way.
+    LmdbEnv::open_writable(&db, &INDEX).unwrap();
+    let err = LmdbEnv::open_read_only_with(&db, &INDEX, &options).unwrap_err();
+    assert!(
+        err.to_string().contains("network file system (nfs)"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_stale_table_refresh_never_drops_handles_a_setup_stored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    let (writer, _) = LmdbEnv::open_writable(&db, &INDEX).unwrap();
+    // A read-only refresh that opened before the setup finished stores fewer
+    // tables; the handles the setup stored must survive it.
+    writer.shared_for_test().store_empty_tables_for_test();
+    put(&writer, "memories", b"id", b"row");
+    assert_eq!(
+        get(&writer, "memories", b"id").as_deref(),
+        Some(&b"row"[..])
+    );
 }
 
 #[test]
