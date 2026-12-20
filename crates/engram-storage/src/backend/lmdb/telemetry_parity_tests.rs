@@ -180,6 +180,109 @@ async fn a_prune_with_nothing_to_prune_commits_nothing() {
 }
 
 #[tokio::test]
+async fn a_frozen_row_keeps_its_events_and_a_second_prune_commits_nothing() {
+    let (_tmp, t) = lmdb().await;
+    let now = Utc::now();
+    let mut rng = Rng(5);
+    let rows: Vec<EventRow> = (0..40)
+        .map(|i| {
+            let mut e = usage_event(&mut rng, "s", i, now);
+            e.memory_id = format!("m{}", i % 2);
+            e.ts = now - Duration::days(30) - Duration::seconds(i as i64);
+            e
+        })
+        .collect();
+    t.ingest_rows("s", &rows, false).await.unwrap();
+    t.freeze_row("s", "m1").unwrap();
+    let before = t.load_table_usage(Some("m1")).await.unwrap();
+    t.prune_at("s", now - Duration::days(1)).await.unwrap();
+    // m0's events are folded and gone; m1's stay.
+    let after = t.load_table_usage(Some("m1")).await.unwrap();
+    assert_eq!(
+        after.finish("s"),
+        before.finish("s"),
+        "frozen row untouched"
+    );
+    let all = t.load_table_usage(None).await.unwrap().finish("s");
+    assert!(
+        all["m0"].counts != Default::default(),
+        "m0 counted from its base"
+    );
+    // Only frozen events are left before the cut: nothing to commit.
+    let start = t.generation().unwrap();
+    t.prune_at("s", now - Duration::days(1)).await.unwrap();
+    assert_eq!(t.generation().unwrap(), start);
+}
+
+#[tokio::test]
+async fn long_memory_ids_match_lance_or_are_refused() {
+    let store = lance_store().await;
+    let (_tmp, t) = lmdb().await;
+    let now = Utc::now();
+    let mut rng = Rng(8);
+    // 200 bytes: the index key hashes it; it matches Lance through a prune.
+    let long = "l".repeat(200);
+    let rows: Vec<EventRow> = (0..60)
+        .map(|i| {
+            let mut e = usage_event(&mut rng, &store, i, now);
+            if i % 3 == 0 {
+                e.memory_id = long.clone();
+            }
+            e
+        })
+        .collect();
+    memory_events::ingest_rows(&store, &rows, false)
+        .await
+        .unwrap();
+    t.ingest_rows(&store, &rows, false).await.unwrap();
+    let cutoff = now - Duration::days(30);
+    memory_events::prune_at(&store, cutoff).await.unwrap();
+    t.prune_at(&store, cutoff).await.unwrap();
+    for memory in [None, Some(long.as_str())] {
+        let lance = memory_events::load_table_usage(&store, memory)
+            .await
+            .unwrap();
+        let ours = t.load_table_usage(memory).await.unwrap();
+        assert_eq!(ours.finish(&store), lance.finish(&store), "{memory:?}");
+    }
+
+    // 600 bytes cannot key a rollup row: refused at ingest, not lost later.
+    let huge = "h".repeat(600);
+    let mut e = usage_event(&mut rng, "s", 900, now);
+    e.memory_id = huge.clone();
+    t.ingest_rows("s", &[e], false).await.unwrap();
+    let usage = t.load_table_usage(Some(&huge)).await.unwrap().finish("s");
+    assert!(!usage.contains_key(&huge), "refused");
+}
+
+#[tokio::test]
+async fn an_overwrite_moves_the_event_to_its_new_memory() {
+    let (_tmp, t) = lmdb().await;
+    let now = Utc::now();
+    let mut rng = Rng(9);
+    let mut e = usage_event(&mut rng, "s", 1, now);
+    e.memory_id = "a".to_owned();
+    e.kind = UsageKind::Fetched.as_str().to_owned();
+    t.ingest_rows("s", std::slice::from_ref(&e), false)
+        .await
+        .unwrap();
+    e.memory_id = "b".to_owned();
+    t.ingest_rows("s", std::slice::from_ref(&e), false)
+        .await
+        .unwrap();
+    let a = t.load_table_usage(Some("a")).await.unwrap().finish("s");
+    assert!(
+        a.get("a").is_none_or(|u| u.counts.fetched == 0),
+        "a lost its event: {a:?}"
+    );
+    let b = t.load_table_usage(Some("b")).await.unwrap().finish("s");
+    assert_eq!(b["b"].counts.fetched, 1);
+    let rollup = t.load_rollup_entries().await.unwrap();
+    assert_eq!(rollup["a"].usage.counts.fetched, 0, "a's rollup refreshed");
+    assert_eq!(rollup["b"].usage.counts.fetched, 1);
+}
+
+#[tokio::test]
 async fn a_read_only_open_creates_nothing() {
     let tmp = tempfile::TempDir::new().unwrap();
     let db = tmp.path().join("db");

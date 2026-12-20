@@ -26,8 +26,14 @@
 //!
 //! Timestamps keep Lance's precision: microseconds, from the key. Declared
 //! losses: an event whose id makes a key over LMDB's 511-byte limit is not
-//! stored (warned; ids are UUIDs), and a prune leaves every frozen memory's
-//! raw events (Lance prunes nothing at all past [`MAX_IN_LIST`] frozen rows).
+//! stored (warned; ids are UUIDs), nor is a usage event whose memory id
+//! cannot key a rollup row (over 511 bytes or empty; warned), since its
+//! counts would be lost at the next prune; and a prune leaves every frozen
+//! memory's raw events (Lance prunes nothing at all past [`MAX_IN_LIST`]
+//! frozen rows). Declared difference: the dedupe is on the key, time and id
+//! together, where Lance's is on the id alone, so a re-sent event with the
+//! same id at another time is stored twice. The drains re-send a line as it
+//! was written, with its own time, so this does not happen there.
 //! `optimize` is a no-op here: an environment is compacted by maintenance.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -327,20 +333,32 @@ fn for_each_event(
             }
         }
         EventScope::Memories(ids, since) => {
-            let since = since.map(micros);
             for id in ids {
                 let prefix = tag_prefix(id);
+                // With a time, the scan starts at it: the index key is the
+                // memory's prefix, then the event key, which starts with
+                // the time.
+                let mut start = prefix.clone();
+                if let Some(s) = since {
+                    start.extend_from_slice(&time_key(micros(s)));
+                }
+                let range = (Bound::Included(&start[..]), Bound::Unbounded);
                 for item in dbs
                     .memory_event_ix
                     .lazily_decode_data()
-                    .prefix_iter(txn, &prefix)?
+                    .range(txn, &range)?
                 {
                     let (k, _) = item?;
-                    let ev_key = &k[prefix.len()..];
-                    if since.is_some_and(|s| time_of_key(ev_key).is_none_or(|t| t < s)) {
+                    let Some(ev_key) = k.strip_prefix(&prefix[..]) else {
+                        break;
+                    };
+                    let Some(v) = dbs.memory_events.get(txn, ev_key)? else {
                         continue;
-                    }
-                    if let Some(v) = dbs.memory_events.get(txn, ev_key)? {
+                    };
+                    // A stale index entry (the event now names another
+                    // memory) is not this memory's.
+                    let e: StoredEvent = codec::decode(v)?;
+                    if e.memory_id == *id {
                         one(ev_key, v)?;
                     }
                 }
@@ -545,6 +563,23 @@ impl LmdbTelemetry {
         Ok(self.env.generation()?)
     }
 
+    /// Gives `memory`'s rollup row a base that does not parse, which
+    /// freezes it.
+    #[cfg(test)]
+    pub(super) fn freeze_row(&self, store_id: &str, memory: &str) -> Result<()> {
+        let value = codec::encode(&StoredRollup {
+            store_id: store_id.to_owned(),
+            totals: StoredCounts::from(&UsageCounts::default()),
+            watermark: None,
+            base: Some("{not json".to_owned()),
+            refreshed_at: 0,
+        })?;
+        self.write("lmdb test freeze", |txn, dbs| {
+            dbs.memory_usage
+                .put(txn, super::memories::id_key(memory).unwrap(), &value)
+        })
+    }
+
     // ---- memory_events + memory_usage --------------------------------------
 
     /// Writes `rows` (with `dedupe`, only those whose key is new) and
@@ -565,12 +600,14 @@ impl LmdbTelemetry {
                 continue;
             };
             let ix = ix_key(&row.memory_id, &key);
-            if ix.len() > MAX_KEY_BYTES {
+            // A memory id that cannot key its rollup row would lose its
+            // counts at the next prune, so its events are refused here.
+            if super::memories::id_key(&row.memory_id).is_none() || ix.len() > MAX_KEY_BYTES {
                 tracing::warn!(
-                    "memory_events: event {} of memory {} cannot be indexed by memory; it is \
-                     not stored",
+                    "memory_events: event {} names a memory id of {} bytes, which cannot be \
+                     an LMDB key; the event is not stored",
                     row.id,
-                    row.memory_id
+                    row.memory_id.len()
                 );
                 continue;
             }
@@ -593,14 +630,31 @@ impl LmdbTelemetry {
         let store_id = store_id.to_owned();
         self.blocking(move |this| {
             this.write("lmdb ingest memory_events", |txn, dbs| {
+                let mut moved = Vec::new();
                 for (key, ix, value) in &prepared {
-                    if dedupe && dbs.memory_events.get(txn, key)?.is_some() {
-                        continue;
+                    if let Some(old) = dbs.memory_events.get(txn, key)? {
+                        if dedupe {
+                            continue;
+                        }
+                        // An overwrite: drop the old event's index entry,
+                        // which may name another memory.
+                        let old: StoredEvent = codec::decode(old)?;
+                        dbs.memory_event_ix
+                            .delete(txn, &ix_key(&old.memory_id, key))?;
+                        if !ids.contains(&old.memory_id) {
+                            moved.push(old.memory_id);
+                        }
                     }
                     dbs.memory_events.put(txn, key, value)?;
                     dbs.memory_event_ix.put(txn, ix, &[])?;
                 }
-                refresh_in(txn, dbs, &store_id, Some(&ids))
+                // The memories an overwrite took an event from are
+                // refreshed too.
+                let mut all = ids.clone();
+                all.append(&mut moved);
+                all.sort();
+                all.dedup();
+                refresh_in(txn, dbs, &store_id, Some(&all))
             })
         })
         .await
@@ -622,17 +676,16 @@ impl LmdbTelemetry {
     /// them, in one transaction. Lance's `prune_at`.
     pub(crate) async fn prune_at(&self, store_id: &str, cutoff: DateTime<Utc>) -> Result<()> {
         let cutoff = trunc_us(cutoff);
-        let bound = time_key(micros(cutoff));
-        let any = self.read(
-            "lmdb memory_events prune check",
-            || false,
-            |txn, dbs| any_before(txn, dbs.memory_events, &bound),
-        )?;
-        if !any {
-            return Ok(());
-        }
         let store_id = store_id.to_owned();
         self.blocking(move |this| {
+            let needed = this.read(
+                "lmdb memory_events prune check",
+                || false,
+                |txn, dbs| prune_needed(txn, dbs, cutoff),
+            )?;
+            if !needed {
+                return Ok(());
+            }
             this.write("lmdb prune memory_events", |txn, dbs| {
                 prune_in(txn, dbs, &store_id, cutoff)
             })
@@ -932,11 +985,18 @@ impl LmdbTelemetry {
     ) -> Result<()> {
         let now = Utc::now();
         self.put_metrics(now, pid, uptime_secs, snap).await?;
-        self.delete_before(
-            DAEMON_METRICS,
-            now - chrono::Duration::days(SNAPSHOT_RETENTION_DAYS),
-        )
-        .await
+        // The snapshot is stored; a failed prune of old ones is retried on
+        // the next persist and never fails this one.
+        if let Err(e) = self
+            .delete_before(
+                DAEMON_METRICS,
+                now - chrono::Duration::days(SNAPSHOT_RETENTION_DAYS),
+            )
+            .await
+        {
+            tracing::debug!("daemon_metrics: pruning old snapshots failed: {e}");
+        }
+        Ok(())
     }
 
     pub(super) async fn put_metrics(
@@ -1040,6 +1100,25 @@ impl LmdbTelemetry {
         })
         .await
     }
+}
+
+/// Whether a prune at `cutoff` has an event to fold: one before it whose
+/// memory's rollup row is not frozen. Without one the prune commits nothing.
+fn prune_needed(txn: &RoTxn<'_>, dbs: Dbs, cutoff: DateTime<Utc>) -> heed::Result<bool> {
+    let bound = time_key(micros(cutoff));
+    if !any_before(txn, dbs.memory_events, &bound)? {
+        return Ok(false);
+    }
+    let rows = load_rollup_rows(txn, dbs, None)?;
+    let range = (Bound::Unbounded, Bound::Excluded(&bound[..]));
+    for item in dbs.memory_events.range(txn, &range)? {
+        let (_, v) = item?;
+        let e: StoredEvent = codec::decode(v)?;
+        if !rows.get(&e.memory_id).is_some_and(|r| r.base_unreadable) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Lance's `prune_at` inside one write transaction.
