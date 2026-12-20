@@ -97,6 +97,7 @@ Feature flags from `Cargo.toml`:
 - `ollama` (default) — Ollama embedding backend via `reqwest`. Disable for a build with local models only.
 
 - `custom-models` (default; root crate and `engram-cli`, implies `burn`, turns on `engram-models/engw`) — models activated with `engramdb train` are used at runtime (`src/ops/custom_models.rs`; see "Local LoRA training"). Off, an activated model is ignored. It adds `engram-infer` (pure Rust, no Burn) to the binary.
+- `store-lmdb` (`engram-storage` only, off by default) — the LMDB backend being built to replace LanceDB (`crates/engram-storage/src/backend/lmdb/`; Phase 2 of the plan). Nothing reads or writes through it yet. Its open is the one `unsafe` LMDB open, in `env.rs`'s registry (one open environment per folder per process); every transaction runs under that environment's gate, so a closure passed to `LmdbEnv::read` / `write` must never call either again. Every open refuses a network file system (Unix only: `volume::network_filesystem` names none on Windows), a writable open clears stale reader slots, and never writes a lower layout over a newer one. Its multi-process tests run the test binary again as a child (`process_tests::child`).
 - `engw` (`engram-models` only) — pure-Rust `engram-infer` backend (`EngwEmbeddingProvider`, `EngwReranker`, `EngwNliProvider`, and SHA-256-verified custom `manifest.toml` resolution in `crates/engram-models/src/custom.rs`).
 
 ## CLI snapshot tests (insta)

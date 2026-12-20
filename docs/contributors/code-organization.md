@@ -74,6 +74,11 @@ re-exported from it).
 │   ├── conversations.rs # ConversationIndex: the conversations table
 │   └── telemetry/       # the telemetry tables: stats_events, hook_events, memory_events +
 │                        #   memory_usage, daemon_metrics; the shared per-store connection
+├── backend/lmdb/        # the LMDB backend (feature `store-lmdb`, off by default; crate-private)
+│   ├── env.rs           # the environment registry (the one unsafe open), read/write transactions,
+│   │                    #   map growth, layout versions, the generation counter
+│   ├── spec.rs          # the db/index, db/conversations and db/telemetry environments
+│   └── codec.rs         # the value encoding (version byte + postcard) and time keys
 ├── manifest.rs          # manifest.toml (committed, project identity): Manifest, EmbeddingFingerprint
 ├── index_state.rs       # index_state.toml beside lancedb/ (per machine): stamps, fingerprint, stats
 ├── memory_file/         # frontmatter+markdown serializer (v1 YAML, v2 TOML)
