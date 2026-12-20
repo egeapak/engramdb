@@ -2,9 +2,9 @@
 //! directory.
 //!
 //! Counters are cumulative across daemon restarts: at startup the daemon
-//! seeds its in-memory counters (`engramdb::daemon::metrics::Counters`) from
-//! the most recent persisted snapshot, and it appends a fresh snapshot row
-//! periodically and on graceful shutdown. The data lives in a
+//! seeds its in-memory counters from the most recent persisted snapshot,
+//! and it appends a fresh snapshot row periodically and on graceful
+//! shutdown. The data lives in a
 //! `daemon_metrics` table inside the *global* store's LanceDB directory, so
 //! `engramdb stats --daemon` can report figures even when no daemon is
 //! running.
@@ -136,7 +136,7 @@ pub async fn persist(pid: u32, uptime_secs: u64, snap: MetricsSnapshot) {
 /// restarts is preserved even after long idle gaps (pruning only runs when
 /// a newer row has just landed). Prune/compaction failures never fail the
 /// persist itself.
-pub async fn persist_at(
+pub(crate) async fn persist_at(
     dir: &std::path::Path,
     pid: u32,
     uptime_secs: u64,
@@ -270,7 +270,7 @@ pub async fn load_latest() -> Option<PersistedMetrics> {
 /// surviving row after a long daemon idle gap. The scan stays cheap because
 /// `persist_at` prunes rows older than [`SNAPSHOT_RETENTION_DAYS`] on every
 /// persist, bounding the table to ~8.6 k rows.
-pub async fn load_latest_at(dir: &std::path::Path) -> Result<Option<PersistedMetrics>> {
+pub(crate) async fn load_latest_at(dir: &std::path::Path) -> Result<Option<PersistedMetrics>> {
     let path = match dir.to_str() {
         Some(p) => p,
         None => return Ok(None),
