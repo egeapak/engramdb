@@ -317,6 +317,24 @@ jobs:
       - name: No bare print macro in engram-cli, no stdout write in the library crates
         run: python3 .github/scripts/check_print_macros.py
 
+  # engram-storage is the only crate that may know LanceDB, Arrow or
+  # DataFusion: the plan to replace LanceDB needs one seam to change. The
+  # scanner reads every bare `pub` item and field in crates/engram-storage/src
+  # (test modules and test_support.rs skipped) and fails on a LanceDB, Arrow or
+  # DataFusion type. Its `--self-test` runs first, as above. The dependency
+  # side (no other crate depends on lancedb or arrow) is a step in `check`,
+  # which has the toolchain.
+  storage-api:
+    name: Storage API names no LanceDB or Arrow type
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The scanner detects what it is meant to detect
+        run: python3 .github/scripts/check_storage_api.py --self-test
+      - name: engram-storage's public API names no LanceDB, Arrow or DataFusion type
+        run: python3 .github/scripts/check_storage_api.py
+
   # The dashboard frontend is vanilla ES modules with no bundler and no build
   # step, so no tool looked at the JavaScript before a browser did. Cheap
   # checks, no dependencies installed:
@@ -419,6 +437,34 @@ jobs:
             exit 1
           fi
           echo "OK: burn is not in the release build graph"
+
+      - name: Only engram-storage depends on LanceDB, Lance, Arrow or DataFusion
+        # Reads the declared dependencies of every workspace member from
+        # `cargo metadata`, so a crate that is not in the graph, or two
+        # versions of one, cannot make the check pass by failing. Normal
+        # dependencies only (`kind == null`): benches and examples of the
+        # root crate take lancedb and arrow as dev-dependencies.
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --format-version 1 --all-features > "$RUNNER_TEMP/metadata.json"
+          bad=$(jq -r '
+            . as $m | $m.packages[]
+            | select(.id as $id | $m.workspace_members | index($id))
+            | select(.name != "engram-storage")
+            | .name as $p | .dependencies[] | select(.kind == null)
+            | select(.name | test("^(lancedb|lance(-.+)?|arrow(-.+)?|datafusion(-.+)?)$"))
+            | "\($p) -> \(.name)"' "$RUNNER_TEMP/metadata.json")
+          members=$(jq '.workspace_members | length' "$RUNNER_TEMP/metadata.json")
+          if [ "$members" -lt 10 ]; then
+            echo "::error::cargo metadata lists only $members workspace members; the check would see too little"
+            exit 1
+          fi
+          if [ -n "$bad" ]; then
+            echo "::error::a crate other than engram-storage depends on the storage engine:"
+            echo "$bad"
+            exit 1
+          fi
+          echo "OK: of $members workspace members, only engram-storage depends on the storage engine"
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -1147,6 +1193,7 @@ jobs:
       - fuzz-lockfile-parity
       - fuzz-check
       - formatter-output
+      - storage-api
       - frontend
       - frontend-browser
       - deny

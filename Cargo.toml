@@ -171,9 +171,8 @@ harness = false
 name = "daemon_lifecycle"
 harness = false
 
-# Measures the three LanceDB leverage options (scalar indexes, typed filter
-# expressions, tag pushdown via the FM index) plus the in-Rust keyword scorer
-# they would replace. Kept separate from `benchmarks` so it can be run alone.
+# Measures the LanceDB leverage options (scalar indexes, tag pushdown via the
+# FM index) plus the in-Rust keyword scorer they would replace. Kept separate from `benchmarks` so it can be run alone.
 [[bench]]
 name = "index_leverage"
 harness = false

@@ -1,11 +1,11 @@
 //! Renders an [`IndexFilter`] for the LanceDB memories table.
 //!
 //! [`IndexFilter`] is the backend-neutral form the retrieval engine builds;
-//! this module is the one place that turns it into a LanceDB predicate. Two
-//! renderings exist: [`to_sql`] (a `WHERE` string, what the engine pushes
-//! down today) and [`to_expr`] (a DataFusion expression, whose literals need
-//! no escaping). Both mean exactly what [`IndexFilter::matches`] means; the
-//! tests below check that on a real table.
+//! this module is the one place that turns it into a LanceDB predicate:
+//! [`to_sql`], a `WHERE` string the engine pushes down. A second rendering,
+//! `to_expr` (a DataFusion expression), is kept for the tests only. Both mean
+//! exactly what [`IndexFilter::matches`] means; the tests below check that on
+//! a real table.
 //!
 //! Only clean scalar columns are filtered here. `tags` (a JSON-encoded Utf8
 //! column with no SQL `contains`), `physical` (glob matching) and `logical`
@@ -13,6 +13,7 @@
 
 use crate::sql::sql_str;
 use engram_types::IndexFilter;
+#[cfg(test)]
 use lancedb::expr::{col, is_in, lit, DfExpr};
 
 /// The filter as a LanceDB `WHERE` clause, or `None` when it filters
@@ -81,8 +82,10 @@ pub fn to_sql(filter: &IndexFilter) -> Option<String> {
 }
 
 /// The filter as a DataFusion expression, or `None` when it filters
-/// nothing. The same predicate as [`to_sql`], with typed literals.
-pub fn to_expr(filter: &IndexFilter) -> Option<DfExpr> {
+/// nothing. The same predicate as [`to_sql`], with typed literals. Only
+/// the tests use it, to check that both renderings select the same rows.
+#[cfg(test)]
+pub(crate) fn to_expr(filter: &IndexFilter) -> Option<DfExpr> {
     let mut clauses: Vec<DfExpr> = Vec::new();
 
     if !filter.types.is_empty() {

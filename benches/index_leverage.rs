@@ -1,14 +1,12 @@
-//! Benchmarks for the three LanceDB "leverage" options.
+//! Benchmarks for the LanceDB "leverage" options.
 //!
 //! Each group answers one question with a measurement instead of an opinion:
 //!
 //! 1. `leverage_scalar_index` — does building Bitmap/BTree indexes on the
 //!    columns the retrieval pushdown filters on make the pushdown faster?
-//! 2. `leverage_typed_filter` — does swapping the hand-escaped SQL predicate
-//!    for a typed Datafusion expression cost anything at query time?
-//! 3. `leverage_tag_pushdown` — tags are filtered in Rust today. Does pushing
+//! 2. `leverage_tag_pushdown` — tags are filtered in Rust today. Does pushing
 //!    them into LanceDB (with an FM substring index) beat that?
-//! 4. `leverage_keyword` — what does the current in-Rust keyword scorer
+//! 3. `leverage_keyword` — what does the current in-Rust keyword scorer
 //!    actually cost, i.e. how much is on the table for an FTS swap?
 //!
 //! Seeding is untimed and shared per group. Every group runs at
@@ -26,7 +24,7 @@ use criterion::{criterion_group, criterion_main, Criterion};
 use engramdb::retrieval::filters::index_filter;
 use engramdb::retrieval::{apply_index_filters, SearchFilters};
 use engramdb::search::{keyword_search, keyword_search_stems};
-use engramdb::storage::index_filter::{to_expr, to_sql};
+use engramdb::storage::index_filter::to_sql;
 use engramdb::storage::lance_index::LanceIndex;
 use engramdb::storage::MemoryStore;
 use engramdb::types::{KeywordStems, Memory, MemoryType};
@@ -55,17 +53,6 @@ fn bench_filter_args() -> (Vec<MemoryType>, f64, chrono::DateTime<chrono::Utc>) 
 fn sql_predicate() -> Option<String> {
     let (types, min_crit, now) = bench_filter_args();
     to_sql(&index_filter(
-        Some(&types),
-        None,
-        Some(min_crit),
-        Some(now),
-        Some(now),
-    ))
-}
-
-fn expr_predicate() -> Option<lancedb::expr::DfExpr> {
-    let (types, min_crit, now) = bench_filter_args();
-    to_expr(&index_filter(
         Some(&types),
         None,
         Some(min_crit),
@@ -144,50 +131,7 @@ fn leverage_scalar_index(c: &mut Criterion) {
 }
 
 // ===========================================================================
-// Group 2: does the typed predicate cost anything vs the SQL string?
-// ===========================================================================
-
-fn leverage_typed_filter(c: &mut Criterion) {
-    let mut group = c.benchmark_group("leverage_typed_filter");
-    group.sample_size(10);
-    group.warm_up_time(Duration::from_secs(1));
-    group.measurement_time(Duration::from_secs(5));
-    let rt = runtime();
-
-    let (_td, store) = rt.block_on(seeded_store());
-
-    let sql = sql_predicate();
-    let expr = expr_predicate();
-    assert!(expr.is_some(), "expr predicate must be non-trivial");
-
-    // Predicate construction only — the part that differs on the hot path per
-    // query. Both are trivial, but a regression here would be silent.
-    group.bench_function("build_sql_predicate", |b| {
-        b.iter(|| std::hint::black_box(sql_predicate()));
-    });
-    group.bench_function("build_expr_predicate", |b| {
-        b.iter(|| std::hint::black_box(expr_predicate()));
-    });
-
-    // End-to-end: same logical filter, two encodings.
-    group.bench_function("query_via_sql_string", |b| {
-        b.to_async(&rt)
-            .iter(|| async { store.list_for_filtering_where(sql.clone()).await.unwrap() });
-    });
-    group.bench_function("query_via_typed_expr", |b| {
-        b.to_async(&rt).iter(|| async {
-            store
-                .list_for_filtering_where_expr(expr.clone().unwrap())
-                .await
-                .unwrap()
-        });
-    });
-
-    group.finish();
-}
-
-// ===========================================================================
-// Group 3: tag filtering — Rust-side today vs pushed down with an FM index
+// Group 2: tag filtering — Rust-side today vs pushed down with an FM index
 // ===========================================================================
 
 fn leverage_tag_pushdown(c: &mut Criterion) {
@@ -249,7 +193,7 @@ fn leverage_tag_pushdown(c: &mut Criterion) {
 }
 
 // ===========================================================================
-// Group 4: what the in-Rust keyword scorer costs (the FTS-swap budget)
+// Group 3: what the in-Rust keyword scorer costs (the FTS-swap budget)
 // ===========================================================================
 
 fn leverage_keyword(c: &mut Criterion) {
@@ -297,7 +241,6 @@ fn leverage_keyword(c: &mut Criterion) {
 criterion_group!(
     leverage,
     leverage_scalar_index,
-    leverage_typed_filter,
     leverage_tag_pushdown,
     leverage_keyword,
 );

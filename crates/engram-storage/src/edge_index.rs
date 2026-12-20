@@ -17,7 +17,7 @@
 //! `owner_id` is the memory whose file produced the row. It is usually the
 //! source, but not always: `B.superseded_by = A` is declared in **B**'s file
 //! and describes the edge A → B. Every write replaces exactly the rows its
-//! memory owns ([`replace_owned`]), so a rewrite of A can never delete the
+//! memory owns (`replace_owned`), so a rewrite of A can never delete the
 //! row B's file contributes. The price is that one logical edge can appear
 //! twice — `A.supersedes = [B]` and `B.superseded_by = A` both describe
 //! A → B — which [`dedupe`] folds on read. That is the mirror the plan asks
@@ -27,7 +27,7 @@
 //! # Lifecycle
 //!
 //! - Created lazily, under the write lock, by the first write or reindex
-//!   that needs it — never on open, so a read-only consumer ([`open`]) sees a
+//!   that needs it — never on open, so a read-only consumer (`open`) sees a
 //!   missing table as "no edges" and leaves it missing.
 //! - A deleted memory's *own* rows go with it; edges *into* it stay, now
 //!   dangling, which is legal (it always was for `supersedes`).
@@ -411,7 +411,7 @@ fn reader(rows: &[EdgeRow]) -> Result<Box<dyn arrow_array::RecordBatchReader + S
 
 /// Open the table if it exists, creating nothing. `Ok(None)` = no table =
 /// no edges (a store not migrated to 0.9.0 yet, or a read-only view).
-pub async fn open(conn: &Connection) -> Result<Option<Table>> {
+pub(crate) async fn open(conn: &Connection) -> Result<Option<Table>> {
     let names = conn
         .table_names()
         .execute()
@@ -481,7 +481,7 @@ fn owner_filter(owner_ids: &[String]) -> lancedb::expr::DfExpr {
 /// One `merge_insert` keyed on `row_key` that also deletes the owners' rows
 /// absent from `rows` — so a rewrite is atomic: a reader sees the old rows or
 /// the new ones, never neither. With nothing to insert it is a plain delete.
-pub async fn replace_owned(
+pub(crate) async fn replace_owned(
     conn: &Connection,
     owner_ids: &[String],
     rows: &[EdgeRow],
@@ -540,7 +540,7 @@ pub async fn replace_owned(
 /// half-written manifest) is dropped and created again. The table is derived
 /// from the `.md` files, so nothing is lost, and `reindex` is the documented
 /// repair for it: refusing here left the store with no way back.
-pub async fn rebuild(conn: &Connection, rows: &[EdgeRow]) -> Result<()> {
+pub(crate) async fn rebuild(conn: &Connection, rows: &[EdgeRow]) -> Result<()> {
     let exists = match open(conn).await {
         Ok(table) => table.is_some(),
         Err(e) => {
@@ -568,7 +568,7 @@ pub async fn rebuild(conn: &Connection, rows: &[EdgeRow]) -> Result<()> {
 }
 
 /// Drop the rows owned by `owner_ids` (their memories were deleted).
-pub async fn delete_owned(conn: &Connection, owner_ids: &[String]) -> Result<()> {
+pub(crate) async fn delete_owned(conn: &Connection, owner_ids: &[String]) -> Result<()> {
     let Some(table) = open(conn).await? else {
         return Ok(());
     };
@@ -585,7 +585,7 @@ pub async fn delete_owned(conn: &Connection, owner_ids: &[String]) -> Result<()>
 }
 
 /// Every row in the table (not deduped). Empty when the table is missing.
-pub async fn load_all(conn: &Connection) -> Result<Vec<EdgeRow>> {
+pub(crate) async fn load_all(conn: &Connection) -> Result<Vec<EdgeRow>> {
     let Some(table) = open(conn).await? else {
         return Ok(Vec::new());
     };
@@ -600,7 +600,7 @@ pub async fn load_all(conn: &Connection) -> Result<Vec<EdgeRow>> {
 }
 
 /// The rows touching `id` from either end (not deduped).
-pub async fn load_touching(conn: &Connection, id: &str) -> Result<Vec<EdgeRow>> {
+pub(crate) async fn load_touching(conn: &Connection, id: &str) -> Result<Vec<EdgeRow>> {
     let Some(table) = open(conn).await? else {
         return Ok(Vec::new());
     };
@@ -622,7 +622,7 @@ pub async fn load_touching(conn: &Connection, id: &str) -> Result<Vec<EdgeRow>> 
 /// candidate set that large is most of a store anyway, and one scan beats
 /// `n / 500` round trips. What retrieval's graph signals read for a whole
 /// candidate set. Empty when the table is missing.
-pub async fn load_touching_any(conn: &Connection, ids: &[String]) -> Result<Vec<EdgeRow>> {
+pub(crate) async fn load_touching_any(conn: &Connection, ids: &[String]) -> Result<Vec<EdgeRow>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
