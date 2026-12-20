@@ -53,7 +53,9 @@ impl IndexFilter {
     /// Whether a row with these column values passes the filter.
     ///
     /// This is the reference meaning of the filter. A row whose
-    /// `criticality` is `NaN` fails a bound, as it does in SQL.
+    /// `criticality` is `NaN` passes any bound: Arrow orders floats by IEEE
+    /// total order, where `NaN` is above every number, and the engine's own
+    /// Rust gate (`NaN < bound` is false) keeps it too.
     pub fn matches(
         &self,
         type_: MemoryType,
@@ -69,7 +71,7 @@ impl IndexFilter {
             return false;
         }
         if let Some(bound) = self.criticality_bound() {
-            if criticality.is_nan() || criticality < bound {
+            if !criticality.is_nan() && criticality < bound {
                 return false;
             }
         }
@@ -136,7 +138,7 @@ mod tests {
             None
         ));
         assert!(!ok(MemoryType::Decision, Epistemic::Fact, 0.49, None, None));
-        assert!(!ok(
+        assert!(ok(
             MemoryType::Decision,
             Epistemic::Fact,
             f64::NAN,

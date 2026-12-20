@@ -252,6 +252,16 @@ mod tests {
         let specs: &[Spec] = &[
             (MemoryType::Decision, Epistemic::Decision, 0.95, None, None),
             (MemoryType::Decision, Epistemic::Fact, 0.30, None, None),
+            // NaN passes every bound (Arrow's total order puts it above
+            // every number); -0.0 passes a bound of 0.
+            (
+                MemoryType::Decision,
+                Epistemic::Decision,
+                f64::NAN,
+                None,
+                None,
+            ),
+            (MemoryType::Decision, Epistemic::Fact, -0.0, None, None),
             (MemoryType::Decision, Epistemic::Decision, 0.95, past, None),
             (
                 MemoryType::Decision,
@@ -300,6 +310,10 @@ mod tests {
             },
             IndexFilter {
                 min_criticality: Some(0.9),
+                ..Default::default()
+            },
+            IndexFilter {
+                min_criticality: Some(0.0),
                 ..Default::default()
             },
             IndexFilter {
@@ -352,8 +366,9 @@ mod tests {
             };
             assert_eq!(by_expr, expected, "expression differs for {filter:?}");
         }
-        // The combined filter keeps only the two live, critical
-        // decision/observation rows of type Decision or Hazard.
+        // The combined filter keeps the two live, critical
+        // decision/observation rows of type Decision or Hazard, and the NaN
+        // one.
         let combined = filters.last().unwrap();
         let kept = rows
             .iter()
@@ -367,6 +382,6 @@ mod tests {
                 )
             })
             .count();
-        assert_eq!(kept, 2);
+        assert_eq!(kept, 3);
     }
 }

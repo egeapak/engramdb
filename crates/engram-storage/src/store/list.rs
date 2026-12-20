@@ -285,7 +285,7 @@ impl MemoryStore {
         self.lance_index
             .list_for_filtering_where_projected(crate::index_filter::to_sql(filter), proj)
             .await
-            .map_err(StorageError::index("list_for_filtering_matching"))
+            .map_err(StorageError::index("list_for_filtering_where"))
     }
 
     /// Every filtering row from the process's row cache, or `None` when the
