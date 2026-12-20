@@ -34,8 +34,7 @@
 
 use chrono::{DateTime, Utc};
 
-/// The handle on one project's `conversations` table. Its storage is the
-/// active backend's (`crate::backend::lance::conversations`).
+// The handle; its storage is the active backend's.
 pub use crate::backend::lance::conversations::ConversationIndex;
 
 /// One indexed conversation, as written.

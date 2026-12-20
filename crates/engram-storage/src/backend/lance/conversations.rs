@@ -14,6 +14,8 @@ use lancedb::query::{ExecutableQuery, QueryBase};
 use lancedb::{connect, Connection, Table};
 use std::sync::Arc;
 
+use crate::index::conversations::{ConversationHit, ConversationRow, MatchedOn};
+
 /// Name of the table inside the project's LanceDB directory.
 const TABLE: &str = "conversations";
 
@@ -26,8 +28,6 @@ const MODEL_KEY: &str = "engramdb.embedding_model";
 /// conversations will always take.
 const NPROBES: usize = 48;
 const REFINE_FACTOR: u32 = 4;
-
-use crate::index::conversations::{ConversationHit, ConversationRow, MatchedOn};
 
 /// Handle on one project's `conversations` table.
 #[derive(Clone)]

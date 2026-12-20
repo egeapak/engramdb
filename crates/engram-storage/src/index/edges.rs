@@ -17,7 +17,7 @@
 //! `owner_id` is the memory whose file produced the row. It is usually the
 //! source, but not always: `B.superseded_by = A` is declared in **B**'s file
 //! and describes the edge A → B. Every write replaces exactly the rows its
-//! memory owns (`replace_owned`), so a rewrite of A can never delete the
+//! memory owns (`replace_owned` in `backend::lance::edges`), so a rewrite of A can never delete the
 //! row B's file contributes. The price is that one logical edge can appear
 //! twice — `A.supersedes = [B]` and `B.superseded_by = A` both describe
 //! A → B — which [`dedupe`] folds on read. That is the mirror the plan asks
@@ -27,7 +27,7 @@
 //! # Lifecycle
 //!
 //! - Created lazily, under the write lock, by the first write or reindex
-//!   that needs it — never on open, so a read-only consumer (`open`) sees a
+//!   that needs it — never on open, so a read-only consumer (`backend::lance::edges::open`) sees a
 //!   missing table as "no edges" and leaves it missing.
 //! - A deleted memory's *own* rows go with it; edges *into* it stay, now
 //!   dangling, which is legal (it always was for `supersedes`).
@@ -330,4 +330,139 @@ pub fn dedupe(rows: Vec<EdgeRow>) -> Vec<EdgeRow> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engram_types::{MemoryType, Provenance};
+
+    fn mem(id: &str) -> Memory {
+        let mut m = Memory::new(MemoryType::Decision, "s", "c", Provenance::human());
+        m.id = id.to_string();
+        m
+    }
+
+    #[test]
+    fn supersedes_fields_are_mirrored_and_folded_with_a_link() {
+        let mut a = mem("a");
+        a.supersedes = vec!["b".into()];
+        let mut link = Link::new("b", LinkKind::Supersedes, LinkOrigin::Nli);
+        link.note = Some("reviewed".into());
+        a.links.push(link);
+        let rows = edges_of(&a);
+        assert_eq!(rows.len(), 1, "link and canonical field describe one edge");
+        assert_eq!(rows[0].field, EdgeField::Links);
+        assert_eq!(rows[0].note.as_deref(), Some("reviewed"));
+
+        let mut b = mem("b");
+        b.superseded_by = Some("a".into());
+        let b_rows = edges_of(&b);
+        assert_eq!(b_rows[0].src_id, "a");
+        assert_eq!(b_rows[0].dst_id, "b");
+        assert_eq!(b_rows[0].owner_id, "b");
+
+        // The two files describe the same edge; the source's row wins.
+        let folded = dedupe(b_rows.into_iter().chain(rows).collect());
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].owner_id, "a");
+    }
+
+    /// A handoff's chain is mirrored from both files as `continues` rows,
+    /// which fold into one edge from the successor to the predecessor.
+    #[test]
+    fn handoff_chains_are_mirrored_and_folded() {
+        let mut h = mem("h");
+        h.predecessors = vec!["p".into()];
+        let mut p = mem("p");
+        p.successors = vec!["h".into()];
+        // A hand-written `continues` link entry is inert.
+        p.links
+            .push(Link::new("x", LinkKind::Continues, LinkOrigin::Human));
+        let (rh, rp) = (edges_of(&h), edges_of(&p));
+        assert_eq!(rh.len(), 1);
+        assert_eq!(rp.len(), 1);
+        assert_eq!(rh[0].field, EdgeField::Predecessors);
+        assert_eq!(rp[0].field, EdgeField::Successors);
+        assert_eq!((rp[0].src_id.as_str(), rp[0].dst_id.as_str()), ("h", "p"));
+        assert_eq!(rp[0].owner_id, "p");
+        for r in rh.iter().chain(&rp) {
+            assert_eq!(r.kind, LinkKind::Continues);
+            assert_eq!(EdgeField::parse(r.field.as_str()), r.field);
+        }
+        let folded = dedupe(rp.into_iter().chain(rh).collect());
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].owner_id, "h");
+    }
+
+    /// Two copies of one symmetric edge with the same status fold to the
+    /// same row whichever the scan returns first.
+    #[test]
+    fn symmetric_copies_fold_to_the_same_row_in_any_order() {
+        let mut a = mem("a");
+        a.links
+            .push(Link::new("b", LinkKind::RelatedTo, LinkOrigin::Human));
+        let mut b = mem("b");
+        b.links
+            .push(Link::new("a", LinkKind::RelatedTo, LinkOrigin::Human));
+        let (ra, rb) = (edges_of(&a), edges_of(&b));
+        let one = dedupe(ra.iter().cloned().chain(rb.iter().cloned()).collect());
+        let two = dedupe(rb.into_iter().chain(ra).collect());
+        assert_eq!((one.len(), two.len()), (1, 1));
+        assert_eq!(one[0].owner_id, "a");
+        assert_eq!(two[0].owner_id, "a");
+    }
+
+    /// Review p3-storage #4: `MemoryUpdate.supersedes` replaces the field
+    /// wholesale and can leave a `supersedes` link entry behind; that entry
+    /// must not keep claiming an edge the canonical field no longer records.
+    /// Likewise a non-confirmed `supersedes` entry (hand-written) is inert.
+    #[test]
+    fn a_supersedes_entry_without_its_field_is_not_an_edge() {
+        let mut a = mem("a");
+        a.links
+            .push(Link::new("b", LinkKind::Supersedes, LinkOrigin::Human));
+        assert!(edges_of(&a).is_empty(), "{:?}", edges_of(&a));
+        a.supersedes = vec!["b".into()];
+        a.links[0].status = LinkStatus::Rejected;
+        let rows = edges_of(&a);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].field,
+            EdgeField::Supersedes,
+            "the field row, confirmed"
+        );
+        assert_eq!(rows[0].status, LinkStatus::Confirmed);
+    }
+
+    /// Review p3-storage #9: two concurrent opposite links of a symmetric
+    /// kind can each store a copy; they are one edge.
+    #[test]
+    fn swapped_symmetric_copies_fold_into_one_edge() {
+        let mut a = mem("a");
+        let mut l = Link::new("b", LinkKind::Contradicts, LinkOrigin::Nli);
+        l.status = LinkStatus::Proposed;
+        a.links.push(l);
+        let mut b = mem("b");
+        b.links
+            .push(Link::new("a", LinkKind::Contradicts, LinkOrigin::Human));
+        let folded = dedupe(edges_of(&a).into_iter().chain(edges_of(&b)).collect());
+        assert_eq!(folded.len(), 1, "{folded:?}");
+        assert_eq!(
+            folded[0].status,
+            LinkStatus::Confirmed,
+            "the decided copy wins"
+        );
+        // A directed kind in both directions is two edges.
+        let mut c = mem("c");
+        c.links
+            .push(Link::new("d", LinkKind::Supports, LinkOrigin::Human));
+        let mut d = mem("d");
+        d.links
+            .push(Link::new("c", LinkKind::Supports, LinkOrigin::Human));
+        assert_eq!(
+            dedupe(edges_of(&c).into_iter().chain(edges_of(&d)).collect()).len(),
+            2
+        );
+    }
 }
