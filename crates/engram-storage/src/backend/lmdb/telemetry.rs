@@ -575,6 +575,14 @@ pub(crate) struct LegacyCounts {
 }
 
 impl LegacyCounts {
+    pub(crate) fn add(&mut self, other: LegacyCounts) {
+        self.events += other.events;
+        self.rollup += other.rollup;
+        self.hooks += other.hooks;
+        self.stats += other.stats;
+        self.metrics += other.metrics;
+    }
+
     pub(crate) fn total(&self) -> usize {
         self.events + self.rollup + self.hooks + self.stats + self.metrics
     }

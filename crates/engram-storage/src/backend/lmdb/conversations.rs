@@ -416,7 +416,8 @@ impl LmdbConversationIndex {
     }
 
     /// Writes each row whose session has none here, in one transaction, and
-    /// records `model` when no model is recorded; returns how many rows were
+    /// records `model` when no model is recorded (rows of another model than
+    /// the recorded one are not written); returns how many rows were
     /// written. The import of an upgraded store's LanceDB rows (plan phase
     /// 3), which never replaces a row this index already holds.
     pub(crate) async fn fill_missing(
@@ -447,8 +448,20 @@ impl LmdbConversationIndex {
                     None => return Err(to_heed(dropped())),
                 }
                 if let Some(model) = &model {
-                    if dbs.meta.get(txn, MODEL_KEY)?.is_none() {
-                        dbs.meta.put(txn, MODEL_KEY, model.as_bytes())?;
+                    match dbs.meta.get(txn, MODEL_KEY)? {
+                        None => dbs.meta.put(txn, MODEL_KEY, model.as_bytes())?,
+                        // Rows of another model would be searched as if
+                        // they were this one's: they are left out.
+                        Some(stored) if stored != model.as_bytes() => {
+                            tracing::warn!(
+                                "the LanceDB conversations were embedded by {model}, this \
+                                 index by {}; they are not imported (`engramdb reindex \
+                                 --archive-only` rebuilds them from the transcript copies)",
+                                String::from_utf8_lossy(stored)
+                            );
+                            return Ok(0);
+                        }
+                        Some(_) => {}
                     }
                 }
                 let mut n = 0;

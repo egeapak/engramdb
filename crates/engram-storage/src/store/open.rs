@@ -419,10 +419,13 @@ impl MemoryStore {
                     r.vectors,
                     r.conversations,
                     r.telemetry.total(),
-                    if r.failed.is_empty() {
-                        String::new()
-                    } else {
-                        format!("; not read: {}", r.failed.join(", "))
+                    match (r.failed.is_empty(), r.retry.is_empty()) {
+                        (true, true) => String::new(),
+                        _ => format!(
+                            "; not read: [{}]; to try again: [{}]",
+                            r.failed.join(", "),
+                            r.retry.join(", ")
+                        ),
                     }
                 ),
                 Ok(None) => {}

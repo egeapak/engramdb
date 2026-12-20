@@ -16,30 +16,36 @@
 //! `memories` and `edges` are derived from the `.md` files and are not read.
 //! `lancedb/` is never written.
 //!
-//! **It runs again when LanceDB moves.** An older process that was running
+//! **It runs again when a table moves.** An older process that was running
 //! during the upgrade (an MCP server of an open session, a hook) may still
-//! write to `lancedb/` after the copy. The import records what it read (the
-//! modification time of each table's version folder) in the index
-//! environment's meta, and a later open whose tables moved imports again.
-//! Every write fills only what is missing, so a second run writes nothing
-//! twice and never replaces newer data: a memory that has vectors keeps them
-//! (a memory an older process embedded again after the copy keeps the copy's
-//! vectors until `reindex` finds their digest stale), a session that has a
-//! row keeps it, an event that is here is not written again. A re-import
-//! brings vectors only to memories that have a row, so a deleted memory's
-//! vectors do not come back.
+//! write to `lancedb/` after the copy. The import records, per table, what
+//! it read (the modification time of the table's version folder; for
+//! `chunks` also the configured width) and when, in the index environment's
+//! meta (a backup carries it with the vectors), after each table. A later
+//! open reads again only the tables that moved. Every write fills only what
+//! is missing, so a second run writes nothing twice and never replaces newer
+//! data, and a re-import takes only what is new since that table's last
+//! import: the vectors of memories whose row was created since (a memory
+//! whose vectors were cleared on purpose, or re-embedded by an older process,
+//! does not get the old ones back; `reindex` finds a stale digest), the
+//! conversations indexed since (a row deleted here does not come back), and
+//! the events this environment lacks (events a prune here already folded are
+//! stored again but not counted, until the next prune deletes them).
 //!
 //! **A table that cannot be read is skipped**, warned, and recorded as
-//! failed in the stamp: the store still opens, and that table is read again
-//! only when it moves. A file system whose modification times are coarser
-//! than a write can miss a write made in the same tick as the import
-//! (declared).
+//! failed: the store still opens, and that table is read again only when it
+//! moves. A failed **write** here (a full disk, a refused layout) records
+//! nothing, so the next open tries that table again. A file system whose
+//! modification times are coarser than a write can miss a write made in the
+//! same tick as the import (declared). Two `stats_events` rows identical to
+//! the microsecond become one (they have no id; declared).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::conversations::LmdbConversationIndex;
@@ -47,16 +53,42 @@ use super::memories::LmdbIndex;
 use super::telemetry::{LegacyCounts, LegacyTelemetry, LmdbTelemetry};
 use crate::backend::lance;
 
-/// What an import read, recorded after it ran.
+/// What the import read of one table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TableStamp {
+    /// The table's fingerprint ([`fingerprints`]) when it was read.
+    pub(crate) fp: String,
+    /// When it was read (RFC 3339).
+    pub(crate) at: String,
+    /// Whether it could not be read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) failed: bool,
+}
+
+/// What the imports read, per LanceDB table.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Stamp {
-    /// When the import ran (RFC 3339).
-    pub(crate) at: String,
-    /// Each LanceDB table's fingerprint ([`fingerprints`]) when it was read.
-    pub(crate) tables: BTreeMap<String, String>,
-    /// The tables that could not be read.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) failed: Vec<String>,
+    pub(crate) tables: BTreeMap<String, TableStamp>,
+}
+
+impl Stamp {
+    /// When `table` was last read with success.
+    fn read_at(&self, table: &str) -> Option<DateTime<Utc>> {
+        self.tables
+            .get(table)
+            .filter(|t| !t.failed)
+            .and_then(|t| DateTime::parse_from_rfc3339(&t.at).ok())
+            .map(|t| t.with_timezone(&Utc))
+    }
+
+    /// The tables that failed.
+    pub(crate) fn failed(&self) -> Vec<String> {
+        self.tables
+            .iter()
+            .filter(|(_, t)| t.failed)
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
 }
 
 /// What one import wrote.
@@ -70,14 +102,18 @@ pub(crate) struct ImportReport {
     pub(crate) telemetry: LegacyCounts,
     /// The tables that could not be read.
     pub(crate) failed: Vec<String>,
-    /// Whether this was the first import of the store.
+    /// The tables whose write failed here (tried again by the next open).
+    pub(crate) retry: Vec<String>,
+    /// Whether this was the store's first import.
     pub(crate) first: bool,
 }
 
 /// Each table of the LanceDB folder by name, with the modification time of
-/// its version folder (every commit adds a file there), or `None` when there
-/// is no LanceDB folder. Blocking: a directory read and a `stat` per table.
-pub(crate) fn fingerprints(lance_dir: &Path) -> Option<BTreeMap<String, String>> {
+/// its version folder (every commit adds a file there; `chunks` also
+/// carries the width `dims` it is imported at, so a corrected width reads it
+/// again), or `None` when there is no LanceDB folder. Blocking: a directory
+/// read and a `stat` per table.
+pub(crate) fn fingerprints(lance_dir: &Path, dims: usize) -> Option<BTreeMap<String, String>> {
     let entries = std::fs::read_dir(lance_dir).ok()?;
     let mut out = BTreeMap::new();
     for entry in entries.flatten() {
@@ -88,73 +124,92 @@ pub(crate) fn fingerprints(lance_dir: &Path) -> Option<BTreeMap<String, String>>
         let path = entry.path();
         let versions = path.join("_versions");
         let meta = std::fs::metadata(&versions).or_else(|_| std::fs::metadata(&path));
-        let fp = match meta.and_then(|m| m.modified()) {
+        let mut fp = match meta.and_then(|m| m.modified()) {
             Ok(t) => match t.duration_since(UNIX_EPOCH) {
                 Ok(d) => format!("{}.{:09}", d.as_secs(), d.subsec_nanos()),
                 Err(_) => "0".to_owned(),
             },
             Err(_) => "unreadable".to_owned(),
         };
+        if table == "chunks" {
+            fp.push_str(&format!("@{dims}"));
+        }
         out.insert(table.to_owned(), fp);
     }
     Some(out)
 }
 
-/// The stamp the index holds, if it holds one that parses.
-async fn recorded(index: &LmdbIndex) -> Result<Option<Stamp>> {
+/// The stamp the index holds (an empty one when none parses).
+pub(crate) async fn recorded(index: &LmdbIndex) -> Result<Option<Stamp>> {
     Ok(index
         .lance_import_stamp()
         .await?
         .and_then(|s| serde_json::from_str(&s).ok()))
 }
 
-/// The LanceDB fingerprints when an import is due: the store has a LanceDB
-/// folder, and it was never imported or one of its tables moved since.
+/// The tables to import, with their fingerprints, when any is due: the
+/// store has a LanceDB folder, and a table was never read or moved since it
+/// was read (a table that failed is read again only once it moved).
 pub(crate) async fn due(
     lance_dir: &Path,
     index: &LmdbIndex,
 ) -> Result<Option<BTreeMap<String, String>>> {
     let dir = lance_dir.to_path_buf();
-    let Some(now) = tokio::task::spawn_blocking(move || fingerprints(&dir))
+    let dims = index.dimensions();
+    let Some(now) = tokio::task::spawn_blocking(move || fingerprints(&dir, dims))
         .await
         .context("fingerprint task failed")?
     else {
         return Ok(None);
     };
-    match recorded(index).await? {
-        Some(stamp) if stamp.tables == now => Ok(None),
-        _ => Ok(Some(now)),
-    }
+    let stamp = recorded(index).await?.unwrap_or_default();
+    let moved: BTreeMap<String, String> = now
+        .into_iter()
+        .filter(|(table, fp)| stamp.tables.get(table).map(|t| &t.fp) != Some(fp))
+        .collect();
+    Ok((!moved.is_empty()).then_some(moved))
 }
 
-/// Imports what is missing from `lance_dir` into the store's LMDB
-/// environments, then records the stamp. The caller holds the store's write
-/// lock and checked [`due`] under it. `store_id` is the store's id (the
-/// telemetry rollup rows carry it).
+/// Where an import of one table failed.
+enum Failure {
+    /// Reading LanceDB: recorded, read again once the table moves.
+    Read(anyhow::Error),
+    /// Writing here: nothing recorded, so the next open tries again.
+    Write(anyhow::Error),
+}
+
+fn read<T>(r: Result<T>) -> std::result::Result<T, Failure> {
+    r.map_err(Failure::Read)
+}
+
+fn write<T>(r: Result<T>) -> std::result::Result<T, Failure> {
+    r.map_err(Failure::Write)
+}
+
+/// The telemetry tables, in the groups they are imported in: a usage event
+/// and its rollup row are read together.
+const TELEMETRY_GROUPS: &[&[&str]] = &[
+    &["memory_events", "memory_usage"],
+    &["hook_events"],
+    &["stats_events"],
+    &["daemon_metrics"],
+];
+
+/// Imports what is missing from the `due` tables of `lance_dir` into the
+/// store's LMDB environments, recording each table after it is done. The
+/// caller holds the store's write lock and found them [`due`] under it.
+/// `store_id` is the store's id (the telemetry rollup rows carry it).
 pub(crate) async fn run(
     lance_dir: &Path,
     index: &LmdbIndex,
     store_id: &str,
-    tables: BTreeMap<String, String>,
+    due: BTreeMap<String, String>,
 ) -> Result<ImportReport> {
-    let previous = recorded(index).await?;
+    let mut stamp = recorded(index).await?.unwrap_or_default();
     let mut report = ImportReport {
-        first: previous.is_none(),
+        first: stamp.tables.is_empty(),
         ..ImportReport::default()
     };
-    // A table whose last read failed and that has not moved since is not
-    // read again: the failure is recorded, and the store must still open.
-    let skip: Vec<String> = previous
-        .as_ref()
-        .map(|p| {
-            p.failed
-                .iter()
-                .filter(|t| p.tables.get(*t) == tables.get(*t))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    let wanted = |t: &str| tables.contains_key(t) && !skip.iter().any(|s| s == t);
     let db_dir = super::db_dir_beside(lance_dir);
     let path = lance_dir
         .to_str()
@@ -164,68 +219,112 @@ pub(crate) async fn run(
         .await
         .context("opening the LanceDB folder")?;
 
-    let mut failed: Vec<String> = skip.clone();
-    let mut fail = |table: &str, e: anyhow::Error| {
-        tracing::warn!(
-            "importing {}'s LanceDB table {table} into LMDB failed: {e:#}. The store \
-             opens without it; the table is read again when it changes",
-            lance_dir.display()
-        );
-        failed.push(table.to_owned());
-    };
-
-    // Vectors first: the rebuild from the files that follows keeps them.
-    if wanted("chunks") {
-        match import_vectors(&conn, index).await {
-            Ok(n) => report.vectors = n,
-            Err(e) => fail("chunks", e),
+    let mut groups: Vec<Vec<&str>> = Vec::new();
+    for table in due.keys() {
+        let table = table.as_str();
+        if let Some(group) = TELEMETRY_GROUPS.iter().find(|g| g.contains(&table)) {
+            if !groups.iter().any(|g| g.contains(&table)) {
+                groups.push(group.to_vec());
+            }
+        } else {
+            groups.push(vec![table]);
         }
     }
-    if wanted("conversations") {
-        match import_conversations(lance_dir, &db_dir).await {
-            Ok(n) => report.conversations = n,
-            Err(e) => fail("conversations", e),
-        }
-    }
-    let telemetry_tables = [
-        "memory_events",
-        "memory_usage",
-        "hook_events",
-        "stats_events",
-        "daemon_metrics",
-    ];
-    if telemetry_tables.iter().any(|t| wanted(t)) {
-        match import_telemetry(&conn, lance_dir, &db_dir, store_id, &wanted).await {
-            Ok(counts) => report.telemetry = counts,
-            Err(e) => {
-                for t in telemetry_tables.iter().filter(|t| wanted(t)) {
-                    fail(t, anyhow::anyhow!("{e:#}"));
+    for group in groups {
+        let name = group[0];
+        let since = stamp.read_at(name);
+        let outcome: std::result::Result<(), Failure> = match name {
+            "chunks" => import_vectors(&conn, index, since)
+                .await
+                .map(|n| report.vectors += n),
+            "conversations" => import_conversations(lance_dir, &db_dir, since)
+                .await
+                .map(|n| report.conversations += n),
+            "memory_events" | "hook_events" | "stats_events" | "daemon_metrics" => {
+                import_telemetry(&conn, lance_dir, &db_dir, store_id, name)
+                    .await
+                    .map(|c| report.telemetry.add(c))
+            }
+            // `memories` and `edges` are rebuilt from the files; a table
+            // this build does not know holds nothing it reads.
+            _ => Ok(()),
+        };
+        let now = Utc::now().to_rfc3339();
+        match outcome {
+            Ok(()) => {
+                for t in &group {
+                    if let Some(fp) = due.get(*t) {
+                        stamp.tables.insert(
+                            (*t).to_owned(),
+                            TableStamp {
+                                fp: fp.clone(),
+                                at: now.clone(),
+                                failed: false,
+                            },
+                        );
+                    }
                 }
             }
+            Err(Failure::Read(e)) => {
+                tracing::warn!(
+                    "{}: LanceDB table {} could not be read for the import into LMDB: {e:#}. \
+                     The store opens without it; it is read again when it changes",
+                    lance_dir.display(),
+                    group.join(" + ")
+                );
+                for t in &group {
+                    if let Some(fp) = due.get(*t) {
+                        // The last good read's time is kept, so a later
+                        // read still takes only what is new since.
+                        let at = stamp
+                            .tables
+                            .get(*t)
+                            .map_or_else(|| now.clone(), |p| p.at.clone());
+                        stamp.tables.insert(
+                            (*t).to_owned(),
+                            TableStamp {
+                                fp: fp.clone(),
+                                at,
+                                failed: true,
+                            },
+                        );
+                    }
+                }
+            }
+            Err(Failure::Write(e)) => {
+                tracing::warn!(
+                    "{}: importing LanceDB table {} into LMDB failed: {e:#}. The next open \
+                     tries again",
+                    lance_dir.display(),
+                    group.join(" + ")
+                );
+                report.retry.extend(group.iter().map(|t| (*t).to_owned()));
+                continue;
+            }
         }
+        index
+            .set_lance_import_stamp(serde_json::to_string(&stamp)?)
+            .await?;
     }
-    failed.sort();
-    failed.dedup();
-    report.failed = failed.clone();
-    let stamp = Stamp {
-        at: chrono::Utc::now().to_rfc3339(),
-        tables,
-        failed,
-    };
-    index
-        .set_lance_import_stamp(serde_json::to_string(&stamp)?)
-        .await?;
+    report.failed = stamp.failed();
     Ok(report)
 }
 
-async fn import_vectors(conn: &lancedb::Connection, index: &LmdbIndex) -> Result<usize> {
-    let Some((width, chunks)) = lance::memories::LanceIndex::read_all_chunks(conn).await? else {
+async fn import_vectors(
+    conn: &lancedb::Connection,
+    index: &LmdbIndex,
+    since: Option<DateTime<Utc>>,
+) -> std::result::Result<usize, Failure> {
+    let Some((width, mut chunks)) = read(lance::memories::LanceIndex::read_all_chunks(conn).await)?
+    else {
         return Ok(0);
     };
     if chunks.is_empty() {
         return Ok(0);
     }
     if width != index.dimensions() {
+        // Recorded as read: the fingerprint carries the configured width,
+        // so a corrected configuration reads the table again.
         tracing::warn!(
             "the LanceDB vectors are {width}-dimensional and this store is configured for {}; \
              they are not imported (`engramdb reindex --embeddings-only` embeds the memories \
@@ -234,52 +333,74 @@ async fn import_vectors(conn: &lancedb::Connection, index: &LmdbIndex) -> Result
         );
         return Ok(0);
     }
-    // While the rows are still owed a rebuild (the first import), every
-    // memory's vectors come: the rebuild keeps those whose file it indexes
-    // and prunes the rest.
-    index
-        .fill_missing_vectors(chunks, !index.rebuild_owed())
-        .await
+    let require_row = match since {
+        // A re-import: only memories created since the last one, which an
+        // older process embedded after it. A memory that had vectors then
+        // and has none now lost them on purpose (a re-embed under way).
+        Some(since) => {
+            let new: HashSet<String> = write(index.list_for_filtering().await)?
+                .into_iter()
+                .filter(|row| row.created_at >= since)
+                .map(|row| row.id)
+                .collect();
+            chunks.retain(|(id, _, _)| new.contains(id));
+            true
+        }
+        // The first import: while the rows are still owed a rebuild, every
+        // memory's vectors come, and the rebuild keeps those whose file it
+        // indexes and prunes the rest.
+        None => !index.rebuild_owed(),
+    };
+    write(index.fill_missing_vectors(chunks, require_row).await)
 }
 
-async fn import_conversations(lance_dir: &Path, db_dir: &Path) -> Result<usize> {
-    let Some(table) = lance::conversations::ConversationIndex::open_existing_at(lance_dir).await?
+async fn import_conversations(
+    lance_dir: &Path,
+    db_dir: &Path,
+    since: Option<DateTime<Utc>>,
+) -> std::result::Result<usize, Failure> {
+    let Some(table) =
+        read(lance::conversations::ConversationIndex::open_existing_at(lance_dir).await)?
     else {
         return Ok(0);
     };
-    let rows = table.all_rows().await?;
+    let mut rows = read(table.all_rows().await)?;
+    // A re-import takes only the sessions indexed since the last one: a row
+    // deleted here (`harvest ledger rm`, a forgotten session) is still in
+    // LanceDB, which nothing writes any more, and must not come back.
+    if let Some(since) = since {
+        rows.retain(|r| r.indexed_at >= since);
+    }
     if rows.is_empty() {
-        // No environment is created for an empty table: an index nobody
-        // wrote would keep the store from `projects prune`.
+        // No environment is created for nothing: an index nobody wrote
+        // would keep the store from `projects prune`.
         return Ok(0);
     }
-    let model = table.stored_model().await?;
-    let target = LmdbConversationIndex::open_at(db_dir, table.dimensions()).await?;
-    target.fill_missing(&rows, model).await
+    let model = read(table.stored_model().await)?;
+    let target = write(LmdbConversationIndex::open_at(db_dir, table.dimensions()).await)?;
+    write(target.fill_missing(&rows, model).await)
 }
 
+/// Imports one telemetry group ([`TELEMETRY_GROUPS`], named by its first
+/// table).
 async fn import_telemetry(
     conn: &lancedb::Connection,
     lance_dir: &Path,
     db_dir: &Path,
     store_id: &str,
-    wanted: &(dyn Fn(&str) -> bool + Sync),
-) -> Result<LegacyCounts> {
+    group: &str,
+) -> std::result::Result<LegacyCounts, Failure> {
     use lance::telemetry::{daemon_metrics, hook_events, memory_events, stats_events};
     let mut legacy = LegacyTelemetry::default();
-    if wanted("memory_events") || wanted("memory_usage") {
-        let (events, rollup) = memory_events::read_all(conn).await?;
-        legacy.events = events;
-        legacy.rollup = rollup;
-    }
-    if wanted("hook_events") {
-        legacy.hooks = hook_events::read_all(conn).await?;
-    }
-    if wanted("stats_events") {
-        legacy.stats = stats_events::read_all(conn).await?;
-    }
-    if wanted("daemon_metrics") {
-        legacy.metrics = daemon_metrics::load_latest_at(lance_dir).await?;
+    match group {
+        "memory_events" => {
+            let (events, rollup) = read(memory_events::read_all(conn).await)?;
+            legacy.events = events;
+            legacy.rollup = rollup;
+        }
+        "hook_events" => legacy.hooks = read(hook_events::read_all(conn).await)?,
+        "stats_events" => legacy.stats = read(stats_events::read_all(conn).await)?,
+        _ => legacy.metrics = read(daemon_metrics::load_latest_at(lance_dir).await)?,
     }
     if legacy.events.is_empty()
         && legacy.rollup.is_empty()
@@ -289,6 +410,6 @@ async fn import_telemetry(
     {
         return Ok(LegacyCounts::default());
     }
-    let target = LmdbTelemetry::open_at(db_dir).await?;
-    target.fill_missing(store_id, legacy).await
+    let target = write(LmdbTelemetry::open_at(db_dir).await)?;
+    write(target.fill_missing(store_id, legacy).await)
 }

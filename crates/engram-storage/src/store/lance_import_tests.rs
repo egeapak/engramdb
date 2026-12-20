@@ -266,26 +266,63 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
 
     let stamp: Stamp =
         serde_json::from_str(&store.index.lance_import_stamp().await.unwrap().unwrap()).unwrap();
-    assert!(stamp.failed.is_empty(), "{stamp:?}");
+    assert!(stamp.failed().is_empty(), "{stamp:?}");
     assert!(stamp.tables.contains_key("chunks"));
+
+    // A backup carries the stamp with the vectors, so a restored store does
+    // not import its `lancedb/` copy as if it never had.
+    let export = store.index.export_vectors().await.unwrap();
+    let restored_dir = TempDir::new().unwrap();
+    let restored = crate::backend::lmdb::memories::LmdbIndex::new(restored_dir.path(), dims)
+        .await
+        .unwrap();
+    restored
+        .import_prepared_vectors(
+            crate::backend::lmdb::memories::LmdbIndex::prepare_vectors(export, dims).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        restored.lance_import_stamp().await.unwrap(),
+        store.index.lance_import_stamp().await.unwrap()
+    );
+    drop(restored);
 
     // An open with nothing changed imports nothing.
     assert!(lance_import::due(&lance_dir, &store.index)
         .await
         .unwrap()
         .is_none());
+    // After the upgrade: a session's row is deleted here, a memory is
+    // written, and mem-b's vectors are cleared (a re-embed under way).
+    assert!(conv.delete("sess-1").await.unwrap());
+    store.create(&memory("mem-d")).await.unwrap();
+    store
+        .index
+        .upsert_chunks_batch(&[("mem-b".into(), Vec::new(), None)])
+        .await
+        .unwrap();
     drop((store, conv, tel));
 
     // An older process still running writes to LanceDB after the copy:
-    // mem-c's vectors, more events (and the same ones again), a hook call.
+    // vectors, a new conversation, more events (and the same ones again),
+    // a hook call.
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let old = lance::memories::LanceIndex::new(&lance_dir, dims)
         .await
         .unwrap();
     old.upsert_chunks_batch(&[
+        // A memory created since the copy gets the vectors an older
+        // process wrote for it.
+        (
+            "mem-d".into(),
+            vec![vector(dims, 7)],
+            Some("digest-d".into()),
+        ),
+        // One that existed then does not (`reindex` embeds it).
         (
             "mem-c".into(),
-            vec![vector(dims, 7)],
+            vec![vector(dims, 10)],
             Some("digest-c".into()),
         ),
         // A deleted memory's vectors are not brought back by a re-import.
@@ -306,11 +343,22 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
     lance::telemetry::hook_events::append(&store_id, &[hook(20)], false)
         .await
         .unwrap();
-    drop(old);
+    let conversations = lance::conversations::ConversationIndex::open_at(&lance_dir, dims)
+        .await
+        .unwrap();
+    let mut newer = conversation("sess-2", dims);
+    newer.indexed_at = Utc::now();
+    conversations.upsert(&newer).await.unwrap();
+    drop((old, conversations));
 
     let store = MemoryStore::open(tmp.path()).await.unwrap();
     let digests = store.index.list_embed_digests().await.unwrap();
-    assert_eq!(digests.get("mem-c"), Some(&Some("digest-c".to_owned())));
+    assert_eq!(digests.get("mem-d"), Some(&Some("digest-d".to_owned())));
+    assert!(!digests.contains_key("mem-c"), "{digests:?}");
+    assert!(
+        !digests.contains_key("mem-b"),
+        "vectors cleared here on purpose do not come back"
+    );
     assert_eq!(
         digests.get("mem-a"),
         Some(&Some("digest-a".to_owned())),
@@ -325,7 +373,16 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
         .into_iter()
         .map(|e| (e.id, e.has_embedding))
         .collect();
-    assert!(flags["mem-c"], "the row's flag follows its vectors");
+    assert!(flags["mem-d"], "the row's flag follows its vectors");
+    let conv = LmdbConversationIndex::open_existing_at(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        conv.fetch("sess-1").await.unwrap().is_none(),
+        "a row deleted here does not come back"
+    );
+    assert!(conv.fetch("sess-2").await.unwrap().is_some());
     let (lance_rollup, lmdb_rollup) = rollups(&store_id, &db).await;
     assert_eq!(lance_rollup, lmdb_rollup, "new events counted once");
     let tel = LmdbTelemetry::open_at(&db).await.unwrap();
@@ -367,12 +424,41 @@ async fn an_unreadable_table_does_not_stop_the_open() {
     );
     let stamp: Stamp =
         serde_json::from_str(&store.index.lance_import_stamp().await.unwrap().unwrap()).unwrap();
-    assert_eq!(stamp.failed, vec!["chunks".to_owned()]);
+    assert_eq!(stamp.failed(), vec!["chunks".to_owned()]);
     assert!(
         lance_import::due(&lance_dir, &store.index)
             .await
             .unwrap()
             .is_none(),
         "a failed table is not read again until it changes"
+    );
+}
+
+/// A daemon of this build seeds its totals from an older binary's snapshot
+/// while its own table is empty (the global store may not have been
+/// imported yet).
+#[tokio::test]
+async fn the_daemon_totals_fall_back_to_the_lancedb_snapshot() {
+    let tmp = TempDir::new().unwrap();
+    let lance_dir = tmp.path().join("lancedb");
+    let snap = MetricsSnapshot {
+        embed: 9,
+        classify: 0,
+        rerank: 0,
+        meta: 0,
+        status: 0,
+        title: 0,
+    };
+    lance::telemetry::daemon_metrics::persist_at(&lance_dir, 1, 60, snap)
+        .await
+        .unwrap();
+    let got = crate::backend::lmdb::telemetry_api::daemon_metrics::load_latest_at(&lance_dir)
+        .await
+        .unwrap()
+        .expect("the LanceDB snapshot");
+    assert_eq!(got.snapshot.embed, 9);
+    assert!(
+        !crate::backend::lmdb::db_dir_beside(&lance_dir).exists(),
+        "a read creates nothing"
     );
 }

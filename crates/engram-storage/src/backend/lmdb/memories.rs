@@ -1591,7 +1591,16 @@ fn cache_key(path: &Path, what: &str) -> Option<String> {
 }
 
 /// Parsed and checked vectors, not written yet.
-pub(crate) struct VectorsImport(Vec<(String, Vec<u8>)>);
+pub(crate) struct VectorsImport {
+    rows: Vec<(String, Vec<u8>)>,
+    /// The LanceDB import stamp the backed-up index held, so a restored
+    /// store does not import its `lancedb/` copy as if it had never been
+    /// imported (that would bring back rows deleted since).
+    lance_import: Option<String>,
+}
+
+/// The export header's key of the LanceDB import stamp.
+const LANCE_IMPORT_META: &str = "lance_import";
 
 /// One exported memory's vectors: its id (the key), then the value spelled
 /// out ([`super::export::VectorJson`]).
@@ -1610,10 +1619,14 @@ impl LmdbIndex {
     /// vectors whose embed digest still matches, so it embeds nothing again.
     pub(crate) async fn export_vectors(&self) -> Result<super::export::TableExport> {
         self.blocking(|this| {
-            let (lines, width) = this.env.read("lmdb vectors export", |txn, t| {
+            let (lines, width, stamp) = this.env.read("lmdb vectors export", |txn, t| {
                 let Some(dbs) = Dbs::of(t) else {
-                    return Ok((Vec::new(), None));
+                    return Ok((Vec::new(), None, None));
                 };
+                let stamp = dbs
+                    .meta
+                    .get(txn, LANCE_IMPORT_KEY)?
+                    .map(|b| String::from_utf8_lossy(b).into_owned());
                 let width = dbs
                     .meta
                     .get(txn, VECTOR_DIMS_KEY)?
@@ -1632,12 +1645,18 @@ impl LmdbIndex {
                     Ok(lines)
                 };
                 run()
-                    .map(|lines| (lines, width))
+                    .map(|lines| (lines, width, stamp))
                     .map_err(|e| heed::Error::Decoding(format!("{e:#}").into()))
             })?;
             let mut export = super::export::TableExport::new(VECTORS_TABLE, INDEX.layout, lines);
             if let Some(w) = width {
                 export.header.meta.insert("vector_dims".into(), w.into());
+            }
+            if let Some(stamp) = stamp {
+                export
+                    .header
+                    .meta
+                    .insert(LANCE_IMPORT_META.into(), stamp.into());
             }
             Ok(export)
         })
@@ -1675,6 +1694,12 @@ impl LmdbIndex {
                 INDEX.layout
             );
         }
+        let lance_import = export
+            .header
+            .meta
+            .get(LANCE_IMPORT_META)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
         let rows = super::export::parse_lines::<VectorRecord>(VECTORS_TABLE, &export.lines)?
             .into_iter()
             .map(|r| {
@@ -1694,13 +1719,13 @@ impl LmdbIndex {
                 Ok((r.memory_id.clone(), r.vector.bytes()?))
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(VectorsImport(rows))
+        Ok(VectorsImport { rows, lance_import })
     }
 
     /// Writes prepared vectors in one transaction, refused when the table
     /// already holds a row.
     pub(crate) async fn import_prepared_vectors(&self, prepared: VectorsImport) -> Result<usize> {
-        let rows = prepared.0;
+        let VectorsImport { rows, lance_import } = prepared;
         let n = rows.len();
         self.blocking(move |this| {
             this.write("lmdb vectors import", |txn, dbs| {
@@ -1712,6 +1737,9 @@ impl LmdbIndex {
                 }
                 for (id, value) in &rows {
                     dbs.vectors.put(txn, put_key(id)?, value)?;
+                }
+                if let Some(stamp) = &lance_import {
+                    dbs.meta.put(txn, LANCE_IMPORT_KEY, stamp.as_bytes())?;
                 }
                 Ok(())
             })

@@ -293,10 +293,17 @@ pub(crate) mod daemon_metrics {
             .await
     }
 
+    /// The newest snapshot; with none here, the one an older binary left in
+    /// the LanceDB folder `dir` (a daemon of this build seeds its totals
+    /// from it, even before the global store's import has run).
     pub(crate) async fn load_latest_at(dir: &Path) -> Result<Option<PersistedMetrics>> {
-        match readable(&super::super::db_dir_beside(dir)).await? {
-            Some(t) => t.load_latest_metrics().await,
-            None => Ok(None),
+        let here = match readable(&super::super::db_dir_beside(dir)).await? {
+            Some(t) => t.load_latest_metrics().await?,
+            None => None,
+        };
+        if here.is_some() || !dir.join("daemon_metrics.lance").is_dir() {
+            return Ok(here);
         }
+        crate::backend::lance::telemetry::daemon_metrics::load_latest_at(dir).await
     }
 }
