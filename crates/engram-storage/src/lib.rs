@@ -103,12 +103,11 @@ fn the_data_and_config_dirs_are_isolated() {
 
 /// `serde_json` is built **with** its `preserve_order` feature, so a
 /// `serde_json::Map` (every `json!{}` object) keeps its keys in insertion
-/// order. lancedb (0.41 and later) turns the feature on, and Cargo unifies
-/// features across the build, so every crate sees it. CLI and MCP JSON
-/// output, the insta snapshots and the dashboard's pinned layout digests all
-/// depend on that order. If a lancedb release drops the feature, this test
-/// fails before those do: then decide whether to enable `preserve_order` in
-/// the workspace yourself (to keep today's order) or to re-record them.
+/// order. The workspace turns serde_json's `preserve_order` feature on itself
+/// (root `Cargo.toml`; lancedb turns it on too, and Cargo unifies features
+/// across the build). CLI and MCP JSON output, the insta snapshots and the
+/// dashboard's pinned layout digests all depend on that order.
+/// `engram_types` has the same test in a crate without lancedb.
 #[cfg(test)]
 #[test]
 fn serde_json_maps_keep_insertion_order() {
@@ -116,7 +115,8 @@ fn serde_json_maps_keep_insertion_order() {
     assert_eq!(
         map.to_string(),
         r#"{"b":1,"a":2}"#,
-        "serde_json's preserve_order feature is off: did a lancedb upgrade drop it? \
+        "serde_json's preserve_order feature is off: the workspace `serde_json` \
+         dependency in the root Cargo.toml must enable it \
          (see `cargo tree -e features -i serde_json`)"
     );
 }

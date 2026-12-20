@@ -86,8 +86,8 @@ pub(super) fn defang_json(value: &mut serde_json::Value) {
 ///
 /// `body` must be a JSON object; its keys keep their names. `trust` leads
 /// because the wrapper is a struct: inside a `json!{}` object its place would
-/// depend on serde_json's `preserve_order` feature (on since lancedb 0.41;
-/// without it, `trust` sorted behind `total`). The harvest listings are
+/// depend on serde_json's `preserve_order` feature (on: the workspace enables
+/// it; without it, `trust` sorted behind `total`). The harvest listings are
 /// structs for the same reason.
 pub(super) fn trusted_payload(mut body: serde_json::Value) -> Result<String, String> {
     #[derive(serde::Serialize)]
@@ -192,7 +192,7 @@ pub(super) struct ScoredMemoryOutput {
 // `preserve_order` feature a `json!{}` object serializes its keys
 // alphabetically — which would bury `trust` in the middle of the payload it is
 // supposed to introduce. A derived `Serialize` writes fields in declaration
-// order whether the feature is on (it is, since lancedb 0.41) or off.
+// order whether the feature is on (it is: the workspace enables it) or off.
 
 /// `harvest_list`.
 #[derive(Serialize)]

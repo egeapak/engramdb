@@ -1159,7 +1159,7 @@ fn defang_event_for_json(event: &Event) -> Event {
 /// `events` and `markdown` *before* `trust`, defeating the point of having a
 /// dedicated trust field at all. A derived `Serialize` writes fields in
 /// declaration order, so `trust` leads and `trust_end` trails no matter what
-/// the field names are, and whether or not the feature is on (lancedb 0.41
+/// the field names are, and whether or not the feature is on (the workspace
 /// turns it on).
 #[derive(Debug, Serialize)]
 pub struct DigestJson<'a> {
