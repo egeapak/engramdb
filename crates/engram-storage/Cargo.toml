@@ -15,6 +15,10 @@ path = "src/lib.rs"
 # crates' test builds. `#[cfg(test)]` items are not visible across crates, so
 # consumers enable this in their `dev-dependencies` instead.
 test-support = []
+# The LMDB storage backend (`backend/lmdb/`), being built to replace LanceDB.
+# Off by default: nothing reads or writes through it yet (Phase 2 of the plan
+# to replace LanceDB with an embedded store).
+store-lmdb = ["dep:heed", "dep:postcard"]
 
 [dependencies]
 engram-types = { path = "../engram-types" }
@@ -35,6 +39,13 @@ serde_json.workspace = true
 # so the default `comments` feature is off.
 serde-saphyr = { version = "2", default-features = false, features = ["serialize", "deserialize"] }
 toml.workspace = true
+
+# LMDB through heed; lmdb-master-sys builds LMDB's C source with `cc` (no
+# system library, so a static build works). No default features: heed's own
+# serde codecs are not used, values go through `backend::lmdb::codec`.
+heed = { version = "0.23.1", default-features = false, optional = true }
+# The value encoding of the LMDB backend (a version byte, then postcard).
+postcard = { version = "1.2", default-features = false, features = ["alloc"], optional = true }
 
 uuid.workspace = true
 chrono.workspace = true

@@ -31,7 +31,7 @@ emptied first, so neither a brace nor a type name inside them counts. Then:
 A signature fails when it names:
 
   - a path into `lancedb`, `lance`, `lance_*`, `arrow`, `arrow_*` or
-    `datafusion*` (`lancedb::Table`, `arrow_array::RecordBatch`, ...), or one
+    `datafusion*`, `heed*` or `lmdb*` (`lancedb::Table`, `arrow_array::RecordBatch`, ...), or one
     of those crates as a whole (`pub use lancedb;`, `pub extern crate ...`);
   - a bare name from `ALWAYS_BANNED`;
   - a capitalized name the same file imports from one of those crates
@@ -58,7 +58,7 @@ SKIP_FILES = {"test_support.rs"}
 # `lance_index` is excluded: it was this crate's own module name (the
 # `lance-index` crate is not a direct dependency). `backend::lance::` paths are
 # ours too; the `(?<!::)` lookbehind below keeps them out.
-CRATE = r"(?:lancedb|lance(?!_index\b)(?:_\w+)?|arrow(?:_\w+)?|datafusion(?:_\w+)?)"
+CRATE = r"(?:lancedb|lance(?!_index\b)(?:_\w+)?|arrow(?:_\w+)?|datafusion(?:_\w+)?|heed(?:_\w+)?|lmdb(?:_\w+)?)"
 BANNED_PATH = re.compile(r"(?<!crate::)(?<!super::)(?<!self::)(?<!::)\b" + CRATE + r"::")
 WHOLE_CRATE = re.compile(r"^\s*pub\s+(?:use|extern\s+crate)\s+(?:::)?" + CRATE + r"\b(?!::)")
 ALWAYS_BANNED = {
@@ -343,6 +343,8 @@ SELF_TEST = [
     ("use arrow_array::FixedSizeListArray;\npub fn v(&self) -> &FixedSizeListArray {", True),
     ("use lancedb::{connect, Connection};\npub fn f(connect: u32) {}", False),
     ("pub use lancedb;", True),
+    ("pub fn env(&self) -> &heed::Env<heed::WithoutTls> {", True),
+    ("pub fn sys() -> lmdb_master_sys::MDB_env {", True),
     ("pub use arrow_array as arrow;", True),
     ("pub extern crate lancedb;", True),
     ("use lancedb::Table as LTable;\npub fn f() -> LTable {}", True),
