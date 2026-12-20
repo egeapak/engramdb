@@ -47,8 +47,10 @@ your stores, their op logs and the transcript copies.
 
 **Use a local disk.** The data directory must be on a local filesystem: the
 write lock is `flock`, and the op log and every file write rely on fsync and
-rename. NFS, SMB and FUSE network mounts do not guarantee these. The server
-warns at start when its data directory is on a network filesystem.
+rename. NFS, SMB and FUSE network mounts do not guarantee these, and the
+index's locks (LMDB) do not work across machines. The server warns at start
+when its data directory is on a network filesystem, and since 0.11 a store
+there does not open (Linux and macOS).
 
 ### With systemd
 
@@ -253,8 +255,12 @@ be cut and such a file can be caught half-written or missed; stop the server
 first for an exact copy. The backup directory is mode 0700 and holds
 every memory and conversation: keep it as private as the data directory.
 
-The backup leaves out what can be made again: the search index (the
-`memories`, `chunks` and `edges` tables) and the model cache.
+The backup leaves out what can be made again: the index rows and relations
+(the `memories` and `edges` tables, rebuilt from the memory files) and the
+model cache. Since 0.11 it keeps the memory vectors, so a restore embeds
+nothing again, and each store's tables are JSON Lines files compressed with
+zstd (`tables/<store>/<table>.jsonl.zst`, backup format 2). 0.11 restores a
+backup that 0.10 or earlier made (format 1); 0.10 refuses a format 2 backup.
 
 To restore, on a machine with an empty data and config directory and the
 server stopped:
@@ -265,8 +271,9 @@ engramdb sync restore --from /backups/engramdb-2026-12-14
 
 The restore checks every file it will write before it writes one, and
 refuses when one is already there. Then it copies everything back and
-rebuilds each store's index, which embeds every memory again (minutes for
-thousands of memories). A restore that stops partway (a crash, a full disk)
+rebuilds each store's index. A backup from 0.10 or earlier holds no vectors,
+so restoring one embeds every memory again (minutes for thousands of
+memories). A restore that stops partway (a crash, a full disk)
 leaves a partial copy, which the next restore refuses: delete the contents of
 the data directory and the registry file, then run the restore again.
 

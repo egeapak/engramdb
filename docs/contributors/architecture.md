@@ -90,26 +90,35 @@ src/ops/create.rs                      # the actual logic: validate, embed, pers
 
 If you put logic in `crates/engram-cli/src/commands/add.rs` instead of `src/ops/create.rs`, the MCP tool will diverge from the CLI command. This has happened — don't repeat it. The single-ops-impl rule prevents silent skew.
 
-## Storage and LanceDB
+## Storage and the index
 
 `MemoryStore` (in `crates/engram-storage/src/store/`) is the orchestrator. It owns:
 
 - the project's `.engramdb/` directory,
-- a single LanceDB table holding **both** metadata-for-filtering and vectors,
+- the index: since 0.11 LMDB environments in a `db/` folder beside the
+  store's `lancedb/` (rows, vectors, edges, conversations, telemetry;
+  `crates/engram-storage/src/backend/lmdb/`), before that LanceDB tables in
+  `lancedb/`, which the first writable open of 0.11 copies
+  (`backend/lmdb/lance_import.rs`) and never writes,
 - the committed manifest (project identity only) and this machine's index
-  state beside `lancedb/` (`index_state.toml`: schema and normalizer stamps,
+  state beside the index (`index_state.toml`: schema and normalizer stamps,
   the embedding fingerprint, the stats; `crate::index_state`),
 - the advisory file lock for per-project write serialization.
 
-### One table, not two
+### One index, not two
 
-There is no separate metadata DB. The LanceDB table has both the columns we filter on (`type`, `tags`, `criticality`, `physical`, `logical`, `status`, …) and the vector column. Filtering happens at the LanceDB layer; vector search is the same table with an ANN query. The `IndexFilterable` / `VectorMatch` / `IndexSummary` row types are the API into that one table. They live in `crates/engram-storage/src/index/` and name no LanceDB type; the LanceDB code that reads and writes them is `crates/engram-storage/src/backend/lance/memories.rs`, private to the crate.
+There is no separate metadata DB. On LMDB a row is split over two
+databases (`filter`: the query columns; `memories`: the rest) and a memory's
+vectors are a third (`vectors`: int8 with a scale per chunk and f32 norm²),
+all in one environment, so a write that changes them commits them together.
+What follows describes the LanceDB layout of 0.10, which the LMDB backend
+keeps to through the same API (`parity_tests.rs`). The LanceDB table has both the columns we filter on (`type`, `tags`, `criticality`, `physical`, `logical`, `status`, …) and the vector column. Filtering happens at the LanceDB layer; vector search is the same table with an ANN query. The `IndexFilterable` / `VectorMatch` / `IndexSummary` row types are the API into that one table. They live in `crates/engram-storage/src/index/` and name no LanceDB type; the LanceDB code that reads and writes them is `crates/engram-storage/src/backend/lance/memories.rs`, private to the crate.
 
 ### Concurrency model
 
 Mutating ops (`create`, `update`, `delete`, `reindex`, `upsert_chunks`, `delete_chunks`) take a **per-project** advisory `flock(2)` from `crates/engram-storage/src/write_lock.rs`. This serializes concurrent writes across processes — multiple Claude Code sessions can safely write to the same store.
 
-Reads are lock-free. LanceDB's MVCC handles concurrent readers.
+Reads are lock-free. LMDB's read transactions (and LanceDB's MVCC before 0.11) see one committed state each.
 
 File writes use atomic temp-then-rename to prevent partial reads — even a hard kill mid-write leaves either the old file or the new file, never half of each.
 

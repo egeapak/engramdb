@@ -1591,6 +1591,52 @@ impl LanceIndex {
             .collect())
     }
 
+    /// The ids of the memories in the `memories` table of the LanceDB folder
+    /// `conn` opened that were created at or after `since` (an older
+    /// process wrote them after the last import read); empty when there is
+    /// no table. A row whose time does not parse is left out. One scan of
+    /// two columns: the re-import into LMDB (plan phase 3).
+    #[cfg(feature = "store-lmdb")]
+    pub(crate) async fn read_ids_created_since(
+        conn: &Connection,
+        since: DateTime<Utc>,
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut out = std::collections::HashSet::new();
+        let table = match conn.open_table("memories").execute().await {
+            Ok(t) => t,
+            Err(lancedb::Error::TableNotFound { .. }) => return Ok(out),
+            Err(e) => return Err(e).context("opening the memories table"),
+        };
+        let mut stream = table
+            .query()
+            .select(project_columns(vec![
+                "id".to_string(),
+                "created_at".to_string(),
+            ]))
+            .execute()
+            .await
+            .context("Failed to scan the memories table")?;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.context("Failed to read memories batch")?;
+            let id_col = batch
+                .column_by_name("id")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+                .context("memories: no 'id' column of strings")?;
+            let at_col = batch
+                .column_by_name("created_at")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+                .context("memories: no 'created_at' column of strings")?;
+            for i in 0..batch.num_rows() {
+                let created =
+                    DateTime::parse_from_rfc3339(at_col.value(i)).map(|t| t.with_timezone(&Utc));
+                if created.is_ok_and(|t| t >= since) {
+                    out.insert(id_col.value(i).to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Every memory's vectors in the `chunks` table of the LanceDB folder
     /// `conn` opened, in chunk order with its embed digest (a table from
     /// before the digest column gives none), and the table's vector width;

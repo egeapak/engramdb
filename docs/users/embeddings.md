@@ -1,6 +1,6 @@
 # Embedding Models
 
-Every memory is embedded as one **metadata vector** (`"{title}. {summary}. tags: …"`) plus its content chunked into one or more content vectors, stored alongside metadata in a single LanceDB table; at query time the best-matching vector represents the memory (max-score aggregation). Set `embeddings.metadata_vector = false` to revert to the legacy single `summary + content` composition (then run `engramdb reindex --embeddings-only`). Embeddings are **optional** — with `--no-embeddings` or a failed model load, query degrades to relevance-only (keyword search still works).
+Every memory is embedded as one **metadata vector** (`"{title}. {summary}. tags: …"`) plus its content chunked into one or more content vectors, stored beside the metadata in the store's index; at query time the best-matching vector represents the memory (max-score aggregation). Set `embeddings.metadata_vector = false` to revert to the legacy single `summary + content` composition (then run `engramdb reindex --embeddings-only`). Embeddings are **optional** — with `--no-embeddings` or a failed model load, query degrades to relevance-only (keyword search still works).
 
 ## Available models
 
@@ -33,7 +33,7 @@ Each store records the embedding model it was built with. The fingerprint includ
 - `model_id()` from the provider (e.g. `onnx/all-MiniLM-L12-v2-u8`, `onnx/all-MiniLM-L6-v2-u8` — the suffix names the quantization, and the layer count is part of the id),
 - the dimensionality,
 
-and lives in the store's `index_state.toml`, beside its `lancedb/` in the data directory (`<global_data_dir>/projects/<id>/index_state.toml` for a project). It describes this machine's vectors, so it is not committed: two developers on different embedding backends each keep their own. (Before 0.10 it was in `<project>/.engramdb/manifest.toml`; the first open with 0.10 moves it.)
+and lives in the store's `index_state.toml`, beside its index in the data directory (`<global_data_dir>/projects/<id>/index_state.toml` for a project). It describes this machine's vectors, so it is not committed: two developers on different embedding backends each keep their own. (Before 0.10 it was in `<project>/.engramdb/manifest.toml`; the first open with 0.10 moves it.)
 
 When the MCP server (or any CLI command that opens a store) starts, it compares the stored fingerprint to the live provider's. The `[embeddings].reindex_on_model_change` setting decides what happens on a mismatch:
 
@@ -49,7 +49,7 @@ When the MCP server (or any CLI command that opens a store) starts, it compares 
 Reindexing is the recovery path for any embedding change. Three forms:
 
 ```bash
-# Re-embed everything + rebuild the LanceDB index (default)
+# Re-embed everything + rebuild the index (default)
 engramdb reindex
 
 # Re-embed only — index is fine, vectors are not
@@ -62,7 +62,7 @@ engramdb reindex --index-only
 engramdb reindex --global
 ```
 
-Use `--embeddings-only` when you've changed `[embeddings].provider` or `[embeddings].dimensions`. Use `--index-only` when you suspect the LanceDB index is stale or corrupt but vectors are fine (e.g. after a process crash mid-write).
+Use `--embeddings-only` when you've changed `[embeddings].provider` or `[embeddings].dimensions`. Use `--index-only` when you suspect the index is stale or corrupt but vectors are fine (e.g. after a process crash mid-write).
 
 After a successful reindex, the stored fingerprint is updated to match.
 

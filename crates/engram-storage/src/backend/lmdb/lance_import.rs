@@ -438,15 +438,23 @@ async fn import_vectors(
     let require_row = match since {
         // A re-import: only memories created since the last one, which an
         // older process embedded after it. A memory that had vectors then
-        // and has none now lost them on purpose (a re-embed under way).
+        // and has none now lost them on purpose (a re-embed under way). An
+        // older process that creates a memory writes its LanceDB row and its
+        // file, and this index has no row for it until the file is indexed
+        // (after this import), so the LanceDB row's time decides too, and
+        // the vectors go in without a row: the row that indexes the file
+        // later sets its flag from them.
         Some(since) => {
-            let new: HashSet<String> = write(index.list_for_filtering().await)?
+            let mut new: HashSet<String> = write(index.list_for_filtering().await)?
                 .into_iter()
                 .filter(|row| row.created_at >= since)
                 .map(|row| row.id)
                 .collect();
+            new.extend(read(
+                lance::memories::LanceIndex::read_ids_created_since(conn, since).await,
+            )?);
             chunks.retain(|(id, _, _)| new.contains(id));
-            true
+            false
         }
         // The first import: while the rows are still owed a rebuild, every
         // memory's vectors come, and the rebuild keeps those whose file it

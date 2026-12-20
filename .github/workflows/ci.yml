@@ -596,18 +596,18 @@ jobs:
           + test(=concurrency::concurrent_adds_from_separate_processes_all_persist)
           + test(=app::tests::the_command_tree_builds_on_a_small_stack)'
 
-      - name: Build (full workspace, default features, LanceDB)
-        # `--all-features` turns on `store-lmdb`, so the steps above run on
-        # LMDB. The default build, which still ships LanceDB until the plan's
-        # phase 3, gets the same platform filter below.
-        run: cargo nextest run --workspace --locked --no-run
+      - name: Build (full workspace, LanceDB)
+        # The steps above run on LMDB, the shipped backend. The LanceDB
+        # build (the default features without `store-lmdb`; it stays until
+        # the plan's phase 4) gets the same platform filter below.
+        run: cargo nextest run --workspace --locked --no-default-features --features engram-cli/ollama,engram-cli/burn,engram-cli/custom-models,engram-infer/parallel --no-run
 
       - name: Test platform-gated IPC and filesystem code (LanceDB)
         # The filter of the step above, on the default features: backups and
         # restores of the LanceDB tables under Windows `LockFileEx`, index
         # writes while a reader holds the files, the daemon end to end.
         run: >-
-          cargo nextest run --workspace --locked
+          cargo nextest run --workspace --locked --no-default-features --features engram-cli/ollama,engram-cli/burn,engram-cli/custom-models,engram-infer/parallel
           -E 'test(daemon::transport) + test(paths::tests) + test(write_lock::tests)
           + test(volume::) + test(state_file::) + test(registry::) + test(harvest_state::)
           + test(replace_file::)
@@ -818,16 +818,22 @@ jobs:
   # job above runs on LMDB (Linux in `test`, macOS and Windows in
   # `check-cross`, whose filter includes `backend::lmdb::`: the killed
   # writers and readers, map growth under another process, compaction under
-  # another holder). The shipped default build still uses LanceDB until the
-  # plan's phase 3, so this job runs the whole suite and clippy on the
-  # default features, which leave `store-lmdb` off. On macOS and Windows,
-  # `check-cross` runs its platform filter on the default features too.
+  # another holder). The default features ship LMDB since the plan's phase 3;
+  # LanceDB stays compiled until phase 4 (the import reads it). This job runs
+  # the whole suite and clippy on the default features without `store-lmdb`
+  # (`LANCE_FEATURES`). On macOS and Windows, `check-cross` runs its platform
+  # filter on that build too.
   test-lance:
     name: Test (LanceDB backend)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       ENGRAMDB_TEST_REQUIRE_MODELS: "1"
+      # The default features without `store-lmdb`. Every package's own
+      # default goes off with `--no-default-features`, so the features the
+      # default build has are named again, through engram-cli (which turns
+      # them on in engramdb, engram-mcp, engram-dashboard and engram-server).
+      LANCE_FEATURES: --no-default-features --features engram-cli/ollama,engram-cli/burn,engram-cli/custom-models,engram-infer/parallel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -855,33 +861,38 @@ jobs:
             models-v1-
             onnx-models-v1-
 
-      - name: The default features leave LMDB off
+      - name: The default features ship LMDB, this job's features do not
         # If a dependency ever turned `store-lmdb` on, this job would run
-        # LMDB a second time and LanceDB nowhere.
+        # LMDB a second time and LanceDB nowhere; if the defaults lost it,
+        # the release would ship LanceDB.
         run: |
-          if cargo tree --workspace --locked -e features -i engram-storage | grep -q 'store-lmdb'; then
-            echo "::error::store-lmdb is on in the default build"
+          if cargo tree --workspace --locked $LANCE_FEATURES -e features -i engram-storage | grep -q 'store-lmdb'; then
+            echo "::error::store-lmdb is on in the LanceDB build"
+            exit 1
+          fi
+          if ! cargo tree -p engram-cli --locked -e features -i engram-storage | grep -q 'store-lmdb'; then
+            echo "::error::store-lmdb is off in the default build"
             exit 1
           fi
 
-      - name: Clippy (default features, LanceDB)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy (LanceDB)
+        run: cargo clippy --workspace --all-targets --locked $LANCE_FEATURES -- -D warnings
 
       # Every other LMDB build in CI is `--all-features`, which also turns on
-      # `test-support`: this is the LMDB binary as it would ship, no tests.
-      - name: Clippy (the engramdb binary on LMDB, as it ships)
-        run: cargo clippy -p engram-cli --features store-lmdb --locked -- -D warnings
+      # `test-support`: this is the LMDB binary as it ships, no tests.
+      - name: Clippy (the engramdb binary as it ships)
+        run: cargo clippy -p engram-cli --locked -- -D warnings
 
-      - name: Build the tests (default features, LanceDB)
-        run: cargo nextest run --workspace --locked --no-run
+      - name: Build the tests (LanceDB)
+        run: cargo nextest run --workspace --locked $LANCE_FEATURES --no-run
 
       - name: Stage the models
         run: >-
-          cargo nextest run --workspace --locked
+          cargo nextest run --workspace --locked $LANCE_FEATURES
           --run-ignored only -E 'test(=staging::stage_default_models)'
 
-      - name: Run tests (default features, LanceDB)
-        run: cargo nextest run --workspace --locked
+      - name: Run tests (LanceDB)
+        run: cargo nextest run --workspace --locked $LANCE_FEATURES
 
       - name: Upload the JUnit report
         if: always()
@@ -891,6 +902,70 @@ jobs:
           path: target/nextest/ci/junit.xml
           retention-days: 7
           if-no-files-found: warn
+
+  # The upgrade from the last release (plan phase 3.4): the released 0.10.0
+  # binary (LanceDB) builds a store, this build (the shipped features, LMDB)
+  # opens it and must find its vectors and usage, then picks up what 0.10.0
+  # writes after the upgrade, and 0.10.0 still reads the store afterwards.
+  # The test is `upgrade::` in engram-cli's tier 2, ignored without
+  # `ENGRAMDB_UPGRADE_FROM`. Bump the tag when a release changes the index.
+  upgrade:
+    name: Upgrade from 0.10.0
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ENGRAMDB_TEST_REQUIRE_MODELS: "1"
+      UPGRADE_FROM_TAG: v0.10.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Install protobuf compiler and lld linker
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler lld
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Install nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: nextest
+
+      - name: Restore the model cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/engramdb/models
+          key: models-v1-${{ hashFiles('crates/engram-models/src/embeddings/burn.rs', 'crates/engram-models/src/nli/local.rs', 'crates/engram-models/src/title/t5.rs', 'crates/engram-models/src/rerank.rs', 'crates/engram-models/src/integrity.rs') }}
+          restore-keys: |
+            models-v1-
+            onnx-models-v1-
+
+      - name: Download the released binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/old"
+          cd "$RUNNER_TEMP/old"
+          asset=engramdb-x86_64-unknown-linux-gnu.tar.gz
+          gh release download "$UPGRADE_FROM_TAG" -R "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256"
+          sha256sum -c "$asset.sha256"
+          tar xzf "$asset"
+          ./engramdb --version
+          echo "ENGRAMDB_UPGRADE_FROM=$RUNNER_TEMP/old/engramdb" >> "$GITHUB_ENV"
+
+      - name: Stage the models
+        run: >-
+          cargo nextest run -p engram-models --all-features --locked
+          --run-ignored only -E 'test(=staging::stage_default_models)'
+
+      - name: Run the upgrade test
+        run: >-
+          cargo nextest run -p engram-cli --locked --test cli
+          --run-ignored only -E 'test(upgrade::)'
 
   # `ops::compress::dot_unit` is `fearless_simd`, whose `dispatch!` normalises
   # *up* to the best SIMD level the CPU supports and offers no runtime way down.
@@ -1304,6 +1379,7 @@ jobs:
       - test-build
       - test
       - test-lance
+      - upgrade
       - simd-levels
       - kernels-arm
       - coverage

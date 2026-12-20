@@ -77,8 +77,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// The backup format this binary writes and reads.
-pub const FORMAT: u32 = 1;
+/// The backup format this binary writes. Format 2 (0.11) records the index
+/// backend, whose tables an LMDB build dumps as JSON Lines: a 0.10 binary
+/// reads only format 1, so it refuses such a backup rather than restore it
+/// without its tables.
+pub const FORMAT: u32 = 2;
+
+/// The backup formats this binary reads: format 1 is a LanceDB backup of
+/// 0.10 or earlier (no `index_backend`).
+pub const READS_FORMATS: std::ops::RangeInclusive<u32> = 1..=FORMAT;
 
 /// The top-level data directory entries that belong to stores and are
 /// copied per store, under the store's lock.
@@ -382,11 +389,20 @@ pub fn read_manifest(from: &Path) -> Result<Manifest> {
     let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let m: Manifest =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
-    if m.format != FORMAT {
+    if !READS_FORMATS.contains(&m.format) {
         bail!(
-            "{} is backup format {}; this engramdb reads format {FORMAT}",
+            "{} is backup format {}; this engramdb reads formats {} to {}",
             path.display(),
-            m.format
+            m.format,
+            READS_FORMATS.start(),
+            READS_FORMATS.end()
+        );
+    }
+    if m.format == 1 && m.index_backend.as_deref().is_some_and(|b| b != "lance") {
+        bail!(
+            "{} is backup format 1 with the {} index backend, which format 1 cannot hold",
+            path.display(),
+            m.index_backend.as_deref().unwrap_or_default()
         );
     }
     let backend = m.index_backend.as_deref().unwrap_or("lance");
