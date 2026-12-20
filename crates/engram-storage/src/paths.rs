@@ -611,7 +611,7 @@ pub async fn holds_irreplaceable_data(dir: &Path) -> bool {
     holds_files_with_extension(&dir.join("personal").join("memories"), "md").await
         || holds_files_with_extension(&dir.join("transcripts"), transcript_archive::ARCHIVE_EXT)
             .await
-        || crate::conversation_index::ConversationIndex::table_path_in(&dir.join("lancedb"))
+        || crate::index::conversations::ConversationIndex::table_path_in(&dir.join("lancedb"))
             .try_exists()
             .unwrap_or(true)
 }

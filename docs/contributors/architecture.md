@@ -177,8 +177,8 @@ Two rules govern the block:
 
 ### The `edges` table
 
-`crates/engram-storage/src/edge_index.rs` keeps one LanceDB table per store,
-derived from the files exactly like the memories table: rebuilt by `reindex`
+`crates/engram-storage/src/backend/lance/edges.rs` keeps one LanceDB table per
+store (its rows are in `index/edges.rs`), derived from the files exactly like the memories table: rebuilt by `reindex`
 (and by the 0.9.0 schema migration), maintained on every write path under the
 write lock (`sync_edges_locked`, `delete_edges_locked`). Each row is owned by
 the file that declares it (`owner_id`), so a rewrite replaces precisely that

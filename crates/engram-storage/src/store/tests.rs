@@ -1432,7 +1432,7 @@ async fn downgrade_to_0_8_0(dir: &Path) {
         .execute()
         .await
         .unwrap();
-    conn.drop_table(crate::edge_index::EDGES_TABLE, &[])
+    conn.drop_table(crate::backend::lance::edges::EDGES_TABLE, &[])
         .await
         .unwrap();
     let state_path = index_state_of(dir);
@@ -1471,7 +1471,10 @@ async fn schema_migration_to_0_9_0_builds_edges_from_a_real_0_8_0_store() {
         .await
         .unwrap();
         assert!(
-            crate::edge_index::open(&conn).await.unwrap().is_none(),
+            crate::backend::lance::edges::open(&conn)
+                .await
+                .unwrap()
+                .is_none(),
             "fixture still has the edges table, so the test proves nothing"
         );
     }
@@ -1678,7 +1681,7 @@ async fn migration_from_0_5_0_leaves_the_conversations_table_to_harvest() {
         .await
         .unwrap();
     let lance = paths::lancedb_dir(&project_id::compute_project_id(tmp.path())).unwrap();
-    let table_dir = crate::conversation_index::ConversationIndex::table_path_in(&lance);
+    let table_dir = crate::index::conversations::ConversationIndex::table_path_in(&lance);
     let _ = std::fs::remove_dir_all(&table_dir);
     let state_path = index_state_of(tmp.path());
     let mut m = load_state(&state_path).await.unwrap();
@@ -2020,7 +2023,10 @@ async fn reindex_refuses_when_an_unparseable_files_edges_cannot_be_read() {
     // Break the edges table so it lists but will not open.
     let versions = paths::lancedb_dir(&store.project_id)
         .unwrap()
-        .join(format!("{}.lance", crate::edge_index::EDGES_TABLE))
+        .join(format!(
+            "{}.lance",
+            crate::backend::lance::edges::EDGES_TABLE
+        ))
         .join("_versions");
     assert!(versions.is_dir(), "fixture: no edges table at {versions:?}");
     std::fs::remove_dir_all(&versions).unwrap();
@@ -2129,7 +2135,10 @@ async fn store_with_a_broken_edges_table(tmp: &TempDir) -> MemoryStore {
         .unwrap();
     let versions = paths::lancedb_dir(&store.project_id)
         .unwrap()
-        .join(format!("{}.lance", crate::edge_index::EDGES_TABLE))
+        .join(format!(
+            "{}.lance",
+            crate::backend::lance::edges::EDGES_TABLE
+        ))
         .join("_versions");
     assert!(versions.is_dir(), "fixture: no edges table at {versions:?}");
     std::fs::remove_dir_all(&versions).unwrap();

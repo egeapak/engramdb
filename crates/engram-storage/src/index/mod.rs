@@ -1,9 +1,13 @@
-//! The backend-neutral rows of the memories index.
+//! The backend-neutral rows of the store's index tables: memories (here),
+//! edges and conversations (submodules).
 //!
 //! These are the types the rest of the crate, and the crates above it, read
 //! and write the memories index with. They name no storage-engine type; the
 //! LanceDB backend (`crate::backend::lance::memories`) converts them to and
 //! from its tables.
+
+pub mod conversations;
+pub mod edges;
 
 use std::sync::Arc;
 

@@ -1,7 +1,7 @@
 //! Typed memory edges: link, unlink, review, and the read views over them.
 //!
 //! The file format and the derived `edges` table are storage's business
-//! (`engram_types::Link`, `engram_storage::edge_index`); this module is the
+//! (`engram_types::Link`, `engram_storage::index::edges`); this module is the
 //! policy both front ends share. Every write here is a read-modify-write
 //! through [`MemoryStore::update_with`] that **adds or removes one edge** —
 //! there is deliberately no `MemoryUpdate` field for `links`, because a
@@ -59,7 +59,7 @@ use serde::Serialize;
 use crate::storage::{MemoryStore, OpenMode, StorageError};
 use crate::types::{Memory, MemoryType, Status, Visibility};
 
-pub use crate::storage::edge_index::{EdgeField, EdgeRow};
+pub use crate::storage::index::edges::{EdgeField, EdgeRow};
 pub use crate::types::{Link, LinkKind, LinkOrigin, LinkStatus};
 
 /// Most outbound edges one memory may hold. A guard against an automatic
@@ -632,7 +632,7 @@ async fn plan_link(store: &MemoryStore, params: LinkParams) -> Result<Plan> {
         // This read is outside the write lock and spans two files, so two
         // concurrent opposite links can each store a copy; the edge index
         // keys a symmetric edge on its sorted endpoints, so readers still see
-        // one edge (`edge_index::EdgeRow::edge_key`).
+        // one edge (`index::edges::EdgeRow::edge_key`).
         if let Some(other) = &target.memory {
             let reverse = Link {
                 to: src.id.clone(),
@@ -2305,7 +2305,7 @@ pub async fn edge_health(store: &MemoryStore) -> Result<EdgeHealth> {
     let parsed: HashSet<&str> = memories.iter().map(|(id, _)| id.as_str()).collect();
     let expected: HashSet<String> = memories
         .iter()
-        .flat_map(|(_, m)| crate::storage::edge_index::edges_of(m))
+        .flat_map(|(_, m)| crate::storage::index::edges::edges_of(m))
         .map(|r| r.row_key())
         .collect();
     let actual: HashSet<String> = raw
@@ -2315,7 +2315,7 @@ pub async fn edge_health(store: &MemoryStore) -> Result<EdgeHealth> {
         .collect();
     let table_drift = expected.symmetric_difference(&actual).count();
 
-    let edges = crate::storage::edge_index::dedupe(raw.clone());
+    let edges = crate::storage::index::edges::dedupe(raw.clone());
     let mut health = EdgeHealth {
         total: edges.len(),
         table_drift,

@@ -202,7 +202,7 @@ impl LanceIndex {
     }
 
     /// The underlying connection, for the tables this struct does not own
-    /// (`edge_index`'s `edges`), so they share one connection and one
+    /// (`backend::lance::edges`' `edges`), so they share one connection and one
     /// `lancedb/` directory with `memories` and `chunks`.
     pub(crate) fn connection(&self) -> &Connection {
         &self.connection
@@ -2278,7 +2278,7 @@ impl LanceIndex {
         ];
         // The derived edges table (schema 0.9.0) takes a version per edge
         // write too. Only when it exists — optimize must not create it.
-        if let Some(edges) = crate::edge_index::open(&self.connection).await? {
+        if let Some(edges) = crate::backend::lance::edges::open(&self.connection).await? {
             tables.push((edges, "edges"));
         }
         for (table, label) in tables {

@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 
 use crate::scoring::{ScoreSignals, UsageSignal};
-use crate::storage::edge_index::EdgeRow;
+use crate::storage::index::edges::EdgeRow;
 use crate::storage::{IndexForFiltering, MemoryStore};
 use crate::types::{LinkKind, LinkStatus};
 
@@ -340,7 +340,7 @@ async fn load_usage_signals(store: &MemoryStore) -> HashMap<String, UsageSignal>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::edge_index::EdgeField;
+    use crate::storage::index::edges::EdgeField;
     use crate::types::LinkOrigin;
 
     fn row(src: &str, kind: LinkKind, dst: &str) -> EdgeRow {

@@ -79,7 +79,7 @@ cannot prove. A prefilter also reads fewer rows.
 ```rust
 // Don't: search with `limit`, then drop rows outside `since` in Rust.
 
-// Do (crates/engram-storage/src/conversation_index.rs): resolve `since` to a
+// Do (crates/engram-storage/src/backend/lance/conversations.rs): resolve `since` to a
 // session-id set, then push it into the query. Emit the shorter list.
 Window::Only(format!("session_id IN ({})", quoted_list(&inside)))
 Window::Only(format!("session_id NOT IN ({})", quoted_list(&outside)))

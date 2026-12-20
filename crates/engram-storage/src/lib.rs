@@ -12,9 +12,7 @@ pub(crate) mod backend;
 pub mod backup_tables;
 pub mod bash_retry;
 pub mod config;
-pub mod conversation_index;
 pub mod digest;
-pub mod edge_index;
 pub mod error;
 pub mod handoff_state;
 pub mod harvest_state;
@@ -60,10 +58,10 @@ pub fn release_idle_caches() -> usize {
         + store::sync::release_idle_folds(row_cache::IDLE)
 }
 
-pub use conversation_index::{ConversationHit, ConversationIndex, ConversationRow, MatchedOn};
 pub use digest::FileDigest;
-pub use edge_index::{EdgeField, EdgeRow};
 pub use error::{Result, StorageError};
+pub use index::conversations::{ConversationHit, ConversationIndex, ConversationRow, MatchedOn};
+pub use index::edges::{EdgeField, EdgeRow};
 pub use index::{
     FilterProjection, Fragmentation, IndexFilterable, IndexForFiltering, IndexOptimizeStats,
     IndexSummary, VectorMatch, WatchedEntry,
