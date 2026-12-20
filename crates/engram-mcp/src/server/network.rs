@@ -270,7 +270,9 @@ impl NetworkState {
     async fn read_store(&self, key: &StoreKey) -> engramdb::storage::Result<MemoryStore> {
         {
             let mut cache = self.read_stores.lock().unwrap_or_else(|e| e.into_inner());
-            cache.retain(|_, (_, at)| at.elapsed() < READ_STORE_TTL);
+            // An LMDB index folder deleted and created again is opened anew:
+            // the old handle maps the unlinked file.
+            cache.retain(|_, (store, at)| at.elapsed() < READ_STORE_TTL && !store.index_replaced());
             if let Some((store, _)) = cache.get(key) {
                 return Ok(store.clone());
             }

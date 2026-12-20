@@ -182,7 +182,12 @@ async fn a_backup_restores_into_an_empty_machine() {
 
 #[test]
 fn the_store_walk_leaves_out_the_index_and_the_feed() {
-    assert!(skip_in_store(Path::new("lancedb")));
+    // On LMDB `lancedb/` is copied: until the phase-3 import it holds an
+    // upgraded store's only copy of its conversations and telemetry.
+    assert_eq!(
+        skip_in_store(Path::new("lancedb")),
+        crate::storage::INDEX_BACKEND == "lance"
+    );
     assert!(skip_in_store(Path::new("db")));
     assert!(!skip_in_store(Path::new("transcripts/db")));
     assert!(skip_in_store(Path::new("index_state.toml")));
@@ -348,6 +353,7 @@ fn a_manifest_of_another_format_is_refused() {
         format: FORMAT + 1,
         created_at: chrono::Utc::now(),
         version: "9.9.9".into(),
+        index_backend: None,
         stores: vec![],
         checkouts: vec![],
     };
@@ -508,4 +514,88 @@ async fn a_restore_until_a_time_a_snapshot_folded_past_is_refused() {
         !paths::project_dir(&project).exists(),
         "a refused restore wrote the checkout"
     );
+}
+
+/// On LMDB a backup carries the memory vectors (plan D14), and the restore's
+/// reindex keeps them instead of dropping or re-embedding them.
+#[cfg(feature = "store-lmdb")]
+#[tokio::test]
+async fn the_memory_vectors_come_back_from_a_restore() {
+    const { assert!(backup_tables::RESTORES_VECTORS) };
+    let registry = FileRegistry::new(paths::registry_path().unwrap());
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let store = MemoryStore::init(&project, &registry).await.unwrap();
+    store.create(&memory("v1", "a decision")).await.unwrap();
+    let dims = 384;
+    let chunk: Vec<f32> = (0..dims).map(|i| ((i % 7) as f32 - 3.0) / 10.0).collect();
+    store
+        .upsert_chunks("v1", vec![chunk.clone()])
+        .await
+        .unwrap();
+    let before = store.export_chunks("v1").await.unwrap();
+    assert_eq!(before.len(), 1);
+
+    let out = tmp.path().join("backup");
+    backup(&registry, &out).await.unwrap();
+    assert!(out
+        .join("tables")
+        .join(&store.project_id)
+        .join(format!("vectors.{}", backup_tables::DUMP_EXTENSION))
+        .is_file());
+
+    let data = paths::global_data_dir().unwrap();
+    let config = paths::global_config_dir().unwrap();
+    drop(store);
+    empty_dir(&data);
+    empty_dir(&config);
+    std::fs::remove_dir_all(paths::project_dir(&project)).unwrap();
+
+    let restored = restore(&registry, &out, None, None).await.unwrap();
+    assert!(restored.tables >= 1, "{restored:?}");
+    let store = MemoryStore::open(&project).await.unwrap();
+    assert_eq!(store.get("v1").await.unwrap().id, "v1");
+    assert_eq!(
+        store.export_chunks("v1").await.unwrap(),
+        before,
+        "the restore's reindex kept the restored vectors"
+    );
+}
+
+/// A backup records the index backend that wrote it, and a restore by
+/// another backend is refused before anything is written.
+#[tokio::test]
+async fn a_backup_of_another_index_backend_is_refused() {
+    let tmp = TempDir::new().unwrap();
+    let other = if crate::storage::INDEX_BACKEND == "lmdb" {
+        "lance"
+    } else {
+        "lmdb"
+    };
+    let m = Manifest {
+        format: FORMAT,
+        created_at: chrono::Utc::now(),
+        version: "0.10.0".into(),
+        index_backend: Some(other.into()),
+        stores: vec![],
+        checkouts: vec![],
+    };
+    std::fs::write(
+        tmp.path().join("manifest.json"),
+        serde_json::to_vec(&m).unwrap(),
+    )
+    .unwrap();
+    let err = read_manifest(tmp.path()).unwrap_err().to_string();
+    assert!(err.contains("index backend"), "{err}");
+    let mine = Manifest {
+        index_backend: Some(crate::storage::INDEX_BACKEND.into()),
+        ..m
+    };
+    std::fs::write(
+        tmp.path().join("manifest.json"),
+        serde_json::to_vec(&mine).unwrap(),
+    )
+    .unwrap();
+    read_manifest(tmp.path()).unwrap();
 }

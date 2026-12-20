@@ -6,8 +6,10 @@
 //! One value per session, keyed by the session id. Both vectors are int8 with
 //! a scale and an f32 norm² ([`super::vectors`], one chunk each), like the
 //! memories' vectors (plan D12); [`LmdbConversationIndex::fetch`] gives them
-//! back dequantized, and quantizing those again gives the same bytes, so a
-//! summary update that writes the whole row back changes no vector.
+//! back dequantized, and quantizing those again gives the same int8 values
+//! and scale, so a summary update that writes the whole row back keeps the
+//! vector's direction. Its norm² is computed again from the dequantized
+//! values, so the first such write moves its distances by about 1e-3.
 //!
 //! `meta` holds the vector width (`vector_dims`, set when the environment is
 //! created, as Lance fixed it at table creation) and the embedding model id
@@ -685,6 +687,7 @@ impl LmdbConversationIndex {
             .map(|w| w as usize)
     }
 
+    #[cfg(test)]
     /// Writes an exported table back into this (empty) index: every line is
     /// parsed first, then one transaction writes the rows and the model id.
     pub(crate) async fn import(&self, export: TableExport) -> Result<usize> {

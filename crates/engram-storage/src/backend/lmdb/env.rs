@@ -151,6 +151,7 @@ pub(crate) enum LayoutError {
     Unreadable { env: &'static str },
 }
 
+#[cfg(test)]
 /// The [`LayoutError`] behind a failed open, if that is why it failed.
 pub(crate) fn layout_error(err: &StorageError) -> Option<&LayoutError> {
     match err {
@@ -192,6 +193,7 @@ impl Tables {
         self.meta.is_some() && self.dbs.iter().all(Option::is_some)
     }
 
+    #[allow(dead_code)] // no layout step uses it yet; the first derived one will
     /// For a derived environment's [`Step::Rewrite`]: clears `tables` and
     /// records the rebuild the store then owes, in the migration's
     /// transaction. The tables it does not name are kept.
@@ -234,6 +236,10 @@ pub(crate) struct EnvOptions {
     /// Names the network file system `path` is on, if any (a writable open
     /// refuses one).
     pub network_check: fn(&Path) -> Option<&'static str>,
+    /// An environment this open creates is owed a rebuild: the mark is
+    /// written in the transaction that stamps the layout, so an open killed
+    /// after creating it still leaves the rebuild owed.
+    pub owes_rebuild_if_created: bool,
 }
 
 impl Default for EnvOptions {
@@ -241,6 +247,7 @@ impl Default for EnvOptions {
         EnvOptions {
             map_size: START_MAP_SIZE,
             network_check: crate::volume::network_filesystem,
+            owes_rebuild_if_created: false,
         }
     }
 }
@@ -557,7 +564,7 @@ impl Shared {
 
     /// The writable setup: check, create, then stamp / clear / migrate. Once
     /// per process.
-    fn prepare_writable(&self) -> Result<Opened> {
+    fn prepare_writable(&self, owes_rebuild_if_created: bool) -> Result<Opened> {
         let mut prepared = self.prepared.lock().unwrap_or_else(PoisonError::into_inner);
         if *prepared {
             return Ok(Opened::Existing);
@@ -669,7 +676,12 @@ impl Shared {
                         }
                     }
                 }
-                None => Opened::Created,
+                None => {
+                    if owes_rebuild_if_created {
+                        meta.put(&mut wtxn, REBUILD_PENDING_KEY, &[])?;
+                    }
+                    Opened::Created
+                }
             };
             meta.put(&mut wtxn, LAYOUT_KEY, &self.spec.layout.to_be_bytes())?;
             bump_generation(&mut wtxn, meta)?;
@@ -749,6 +761,7 @@ fn acquire(
     );
     let key = dir.canonicalize()?;
     let deadline = std::time::Instant::now() + CLOSE_WAIT;
+    let open_deadline = std::time::Instant::now() + OPEN_LOCK_WAIT;
     let mut evicted = false;
     loop {
         let mut map = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
@@ -802,7 +815,20 @@ fn acquire(
                 Err(err) => tracing::warn!("could not compact {}: {err}", key.display()),
             }
         }
-        let open_lock = hold_open_lock(&key, writable)?;
+        let open_lock = match hold_open_lock(&key, writable)? {
+            OpenLock::Held(lock) => lock,
+            OpenLock::Busy if std::time::Instant::now() < open_deadline => {
+                drop(map);
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            OpenLock::Busy => {
+                return Err(StorageError::index("lmdb open")(anyhow::anyhow!(
+                    "{} is being compacted by another process; try again",
+                    key.display()
+                )))
+            }
+        };
         match open_env(&key, options) {
             Ok(env) => {
                 let shared = Arc::new(Shared {
@@ -841,7 +867,7 @@ fn acquire(
 /// file; a read-only one creates nothing and goes without when it is
 /// missing (no compaction ever ran or was wanted there, see
 /// [`compact_alone`]).
-fn hold_open_lock(key: &Path, writable: bool) -> Result<Option<std::fs::File>> {
+fn hold_open_lock(key: &Path, writable: bool) -> Result<OpenLock> {
     let path = key.join(OPEN_LOCK);
     let file = if writable {
         std::fs::File::options()
@@ -852,28 +878,29 @@ fn hold_open_lock(key: &Path, writable: bool) -> Result<Option<std::fs::File>> {
     } else {
         match std::fs::File::open(&path) {
             Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(OpenLock::Held(None))
+            }
             Err(err) => return Err(err.into()),
         }
     };
     // Bounded: a compaction takes seconds, and an open that waited for
-    // ever would hang a command behind a stuck process.
-    let deadline = std::time::Instant::now() + OPEN_LOCK_WAIT;
-    loop {
-        match file.try_lock_shared() {
-            Ok(()) => return Ok(Some(file)),
-            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(StorageError::index("lmdb open")(anyhow::anyhow!(
-                    "{} is being compacted by another process; try again",
-                    key.display()
-                )))
-            }
-            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
-        }
+    // ever would hang a command behind a stuck process. The caller waits,
+    // outside the registry lock: every open and every last-handle drop in
+    // this process takes that lock, for every store.
+    match file.try_lock_shared() {
+        Ok(()) => Ok(OpenLock::Held(Some(file))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(OpenLock::Busy),
+        Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
     }
+}
+
+/// What [`hold_open_lock`] found.
+enum OpenLock {
+    /// Held shared (`None`: a read-only open found no lock file).
+    Held(Option<std::fs::File>),
+    /// Another process holds it exclusively: a compaction is running.
+    Busy,
 }
 
 /// Whether any process has the environment at `key` open by LMDB's own
@@ -1123,7 +1150,7 @@ impl LmdbEnv {
                 dir.display()
             );
         }
-        let opened = shared.prepare_writable()?;
+        let opened = shared.prepare_writable(options.owes_rebuild_if_created)?;
         Ok((
             LmdbEnv {
                 shared,
@@ -1178,6 +1205,7 @@ impl LmdbEnv {
         self.writable
     }
 
+    #[cfg(test)]
     /// The current map size in bytes (address space, not disk).
     pub(crate) fn map_size(&self) -> usize {
         // `info` reads the meta pages inside the map: never during a resize.
@@ -1189,6 +1217,7 @@ impl LmdbEnv {
         self.shared.env.info().map_size
     }
 
+    #[cfg(test)]
     /// The highest page the file uses: how far `data.mdb` has grown, the same
     /// on every platform (the file length is not: Windows extends it in steps).
     pub(crate) fn last_page(&self) -> usize {
@@ -1279,6 +1308,7 @@ impl LmdbEnv {
         })
     }
 
+    #[cfg(test)]
     /// The layout version the environment records (`None`: never set up).
     pub(crate) fn layout(&self) -> Result<Option<u32>> {
         self.read("lmdb layout", |txn, tables| match tables.meta {

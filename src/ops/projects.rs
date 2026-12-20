@@ -343,8 +343,18 @@ pub async fn delete_project(
     let mut failed_to_reclaim: Vec<(String, String)> = Vec::new();
     let global_data_removed = if global_project_dir.exists() {
         if purge {
-            async_fs::remove_dir_all(&global_project_dir).await?;
-            true
+            // Windows refuses to delete a mapped index file: this process
+            // lets its kept handles go first. Another process (a daemon, a
+            // server) may still map one; the registry entry is already gone,
+            // so a failure is reported, not returned half done.
+            crate::storage::release_index_handles();
+            match async_fs::remove_dir_all(&global_project_dir).await {
+                Ok(()) => true,
+                Err(e) => {
+                    failed_to_reclaim.push((project_id.to_string(), e.to_string()));
+                    false
+                }
+            }
         } else {
             match reclaim_data_dir(&global_project_dir).await {
                 Reclaim::Removed => true,
@@ -370,7 +380,10 @@ pub async fn delete_project(
                 // Best-effort: don't abort the whole delete if one child's
                 // data dir can't be removed.
                 if purge {
-                    let _ = async_fs::remove_dir_all(&dir).await;
+                    crate::storage::release_index_handles();
+                    if let Err(e) = async_fs::remove_dir_all(&dir).await {
+                        failed_to_reclaim.push((desc_id.clone(), e.to_string()));
+                    }
                 } else {
                     match reclaim_data_dir(&dir).await {
                         Reclaim::Removed => {}

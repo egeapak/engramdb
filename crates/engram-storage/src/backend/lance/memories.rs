@@ -2294,6 +2294,11 @@ impl LanceIndex {
         Ok(out)
     }
 
+    /// Never: every LanceDB call opens its table from the path again.
+    pub fn index_replaced(&self) -> bool {
+        false
+    }
+
     /// The disk space of the store's index files. LanceDB reclaims its own
     /// space in [`Self::optimize`], so there is nothing to report.
     pub async fn index_space(&self) -> Result<Vec<crate::index::IndexSpace>> {

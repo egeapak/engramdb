@@ -405,6 +405,14 @@ impl MemoryStore {
             .map_err(StorageError::index("optimize"))
     }
 
+    /// Whether this handle's index folder was deleted or created again
+    /// since it was opened (LMDB maps the file it opened; LanceDB reopens
+    /// its tables on every call, so never there). A cache that keeps a
+    /// store open drops such a handle and opens the store again.
+    pub fn index_replaced(&self) -> bool {
+        self.index.index_replaced()
+    }
+
     /// The disk space of this store's index files, for `doctor`. Empty on
     /// LanceDB, whose space `optimize` reclaims itself. Reads only.
     pub async fn index_space(&self) -> Result<Vec<crate::index::IndexSpace>> {

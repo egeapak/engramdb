@@ -63,7 +63,15 @@ pub(crate) fn encode(
             bail!("chunk of {} values in a {dims}-value index", chunk.len());
         }
         let scale = dot_i8::quantize(chunk, &mut q);
-        let norm2: f32 = chunk.iter().filter(|v| v.is_finite()).map(|v| v * v).sum();
+        // Saturated, never +inf: a vector of huge values (an Ollama model's
+        // unnormalized output) must still be written to a backup, and JSON
+        // has no infinity.
+        let norm2 = chunk
+            .iter()
+            .filter(|v| v.is_finite())
+            .map(|v| v * v)
+            .sum::<f32>()
+            .min(f32::MAX);
         out.extend_from_slice(&scale.to_le_bytes());
         out.extend_from_slice(&norm2.to_le_bytes());
         out.extend(q.iter().map(|&v| v as u8));

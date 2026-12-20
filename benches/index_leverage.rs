@@ -73,6 +73,11 @@ async fn seeded_store() -> (tempfile::TempDir, MemoryStore) {
 // ===========================================================================
 
 fn leverage_scalar_index(c: &mut Criterion) {
+    // An SQL predicate is a LanceDB pushdown; LMDB refuses one.
+    if engramdb::storage::INDEX_BACKEND != "lance" {
+        eprintln!("leverage_scalar_index: LanceDB only, skipped on LMDB");
+        return;
+    }
     let mut group = c.benchmark_group("leverage_scalar_index");
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));
@@ -134,6 +139,11 @@ fn leverage_scalar_index(c: &mut Criterion) {
 // ===========================================================================
 
 fn leverage_tag_pushdown(c: &mut Criterion) {
+    // An SQL predicate is a LanceDB pushdown; LMDB refuses one.
+    if engramdb::storage::INDEX_BACKEND != "lance" {
+        eprintln!("leverage_tag_pushdown: LanceDB only, skipped on LMDB");
+        return;
+    }
     let mut group = c.benchmark_group("leverage_tag_pushdown");
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));

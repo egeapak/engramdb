@@ -13,9 +13,6 @@
 //! Like every module under `backend/`, nothing here may appear in the crate's
 //! public API (`.github/scripts/check_storage_api.py`).
 
-// PR 2.1 lays the foundation; the tables that use it arrive in PRs 2.2 to 2.4.
-#![cfg_attr(not(test), allow(dead_code))]
-
 pub(crate) mod codec;
 pub(crate) mod conversations;
 pub(crate) mod edges;

@@ -83,6 +83,11 @@ pub struct Manifest {
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// The `engramdb` version that wrote the backup.
     pub version: String,
+    /// The index backend that wrote the tables (`lance` or `lmdb`,
+    /// `engram_storage::INDEX_BACKEND`): each reads only its own dump
+    /// format. Absent in a backup from before the field, which LanceDB wrote.
+    #[serde(default)]
+    pub index_backend: Option<String>,
     pub stores: Vec<StoreEntry>,
     pub checkouts: Vec<CheckoutEntry>,
 }
@@ -92,7 +97,7 @@ pub struct Manifest {
 pub struct StoreEntry {
     /// The store's id: a project id, a group id or the global store's id.
     pub id: String,
-    /// The LanceDB tables dumped under `tables/<id>/`.
+    /// The tables dumped under `tables/<id>/`.
     pub tables: Vec<String>,
 }
 
@@ -212,6 +217,7 @@ pub async fn backup_with(
         format: FORMAT,
         created_at: chrono::Utc::now(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        index_backend: Some(crate::storage::INDEX_BACKEND.to_string()),
         stores: Vec::new(),
         checkouts: Vec::new(),
     };
@@ -375,6 +381,16 @@ pub fn read_manifest(from: &Path) -> Result<Manifest> {
             m.format
         );
     }
+    let backend = m.index_backend.as_deref().unwrap_or("lance");
+    if backend != crate::storage::INDEX_BACKEND {
+        bail!(
+            "{} was written by an engramdb with the {backend} index backend; this one uses \
+             {}, which cannot read that backup's tables. Restore it with an engramdb of the \
+             same backend",
+            path.display(),
+            crate::storage::INDEX_BACKEND
+        );
+    }
     Ok(m)
 }
 
@@ -459,6 +475,18 @@ pub async fn restore_with(
         );
     }
 
+    // Every store's tables are read and checked before anything is written:
+    // a damaged, newer or other-backend dump refuses the restore here, not
+    // after the files were copied.
+    for s in &manifest.stores {
+        let dump = from.join("tables").join(&s.id);
+        backup_tables::check_tables(&s.id, &dump, &s.tables)
+            .await
+            .with_context(|| {
+                format!("checking the tables of store {}; nothing was written", s.id)
+            })?;
+    }
+
     let mut report = RestoreReport::default();
     let (from2, data2, config2) = (from.to_path_buf(), data.clone(), dirs.config.clone());
     let s = tokio::task::spawn_blocking(move || -> Result<CopyStats> {
@@ -522,7 +550,7 @@ pub async fn restore_with(
 
     for s in &manifest.stores {
         let dump = from.join("tables").join(&s.id);
-        report.tables += backup_tables::load_tables(&s.id, &dump)
+        report.tables += backup_tables::load_tables(&s.id, &dump, &s.tables)
             .await
             .with_context(|| format!("restoring the tables of store {} ({RESTORE_AGAIN})", s.id))?
             .len();
@@ -738,8 +766,8 @@ fn store_ids(data: &Path) -> Result<BTreeSet<String>> {
     Ok(ids)
 }
 
-/// Inside a store's directory: the LanceDB directory (its tables are dumped
-/// apart), the index state that describes it (`index_state.toml`: the
+/// Inside a store's directory: the index directory (`lancedb/` on LanceDB,
+/// `db/` on LMDB; their tables are dumped apart), the index state that describes it (`index_state.toml`: the
 /// restore rebuilds the derived tables, and the open that creates them
 /// writes a new one; a copied one would claim vectors the restored machine
 /// does not have), a server's numbered feed, and lock files (empty; the
@@ -752,8 +780,13 @@ fn skip_in_store(rel: &Path) -> bool {
     let mut parts = rel.components().map(|c| c.as_os_str());
     match (parts.next(), parts.next(), parts.next()) {
         (Some(a), None, None) => {
-            // `db/` is LMDB's: its tables go through the logical export.
-            a == "lancedb" || a == "db" || a == paths::INDEX_STATE_FILE
+            // `db/` is LMDB's: its tables go through the logical export. On
+            // LMDB, `lancedb/` is copied as it is: until the one-time import
+            // (plan phase 3) it is the only copy of an upgraded store's
+            // conversations and telemetry, and nothing here writes it.
+            (a == "lancedb" && crate::storage::INDEX_BACKEND == "lance")
+                || a == "db"
+                || a == paths::INDEX_STATE_FILE
         }
         (Some(a), Some(b), None) => a == "oplog" && b == "feed",
         _ => false,

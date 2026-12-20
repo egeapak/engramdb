@@ -719,8 +719,6 @@ mod tests {
         assert_eq!(top_memories(&view, 1, UsageSort::Fetched).len(), 1);
     }
 
-    // Reads the LanceDB table directly.
-    #[cfg(not(feature = "store-lmdb"))]
     /// A newer binary's line (unknown kind and surface) survives a drain
     /// instead of being deleted as unreadable.
     #[tokio::test]
@@ -752,15 +750,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((report.events, report.skipped_lines), (2, 0));
-        let conn = crate::backend::lance::telemetry::connect_for(&sid)
-            .await
-            .unwrap();
-        let table = conn
-            .open_table(crate::telemetry::memory_events::MEMORY_EVENTS_TABLE)
-            .execute()
-            .await
-            .unwrap();
-        assert_eq!(table.count_rows(None).await.unwrap(), 2);
+        // The stored row count, read from the LanceDB table directly.
+        #[cfg(not(feature = "store-lmdb"))]
+        {
+            let conn = crate::backend::lance::telemetry::connect_for(&sid)
+                .await
+                .unwrap();
+            let table = conn
+                .open_table(crate::telemetry::memory_events::MEMORY_EVENTS_TABLE)
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(table.count_rows(None).await.unwrap(), 2);
+        }
     }
 
     #[tokio::test]
