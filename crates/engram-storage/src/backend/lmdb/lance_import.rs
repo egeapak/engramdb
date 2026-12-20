@@ -58,7 +58,11 @@ use crate::backend::lance;
 pub(crate) struct TableStamp {
     /// The table's fingerprint ([`fingerprints`]) when it was read.
     pub(crate) fp: String,
-    /// When it was read (RFC 3339).
+    /// When it was last read with success (RFC 3339); empty when never:
+    /// a failed read keeps the last good time, so the read after it still
+    /// takes only what is new since, and a table left unread on purpose (a
+    /// width that does not match) records none, so its next read is a first
+    /// one.
     pub(crate) at: String,
     /// Whether it could not be read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -83,11 +87,11 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
-    /// When `table` was last read with success.
+    /// When `table` was last read with success (a later failed read keeps
+    /// it).
     fn read_at(&self, table: &str) -> Option<DateTime<Utc>> {
         self.tables
             .get(table)
-            .filter(|t| !t.failed)
             .and_then(|t| DateTime::parse_from_rfc3339(&t.at).ok())
             .map(|t| t.with_timezone(&Utc))
     }
@@ -280,39 +284,60 @@ pub(crate) async fn run(
     for group in groups {
         let name = group[0];
         let since = stamp.read_at(name);
-        // Rows written, per table of the group.
-        let outcome: std::result::Result<Vec<(&str, usize)>, Failure> = match name {
+        // Rows written, per table of the group; `None` for a table left
+        // unread on purpose (recorded with no read time).
+        let outcome: std::result::Result<Option<Vec<(&str, usize)>>, Failure> = match name {
             "chunks" => import_vectors(&conn, index, since).await.map(|n| {
-                report.vectors += n;
-                vec![("chunks", n)]
+                n.map(|n| {
+                    report.vectors += n;
+                    vec![("chunks", n)]
+                })
             }),
             "conversations" => import_conversations(lance_dir, &db_dir, since)
                 .await
                 .map(|n| {
                     report.conversations += n;
-                    vec![("conversations", n)]
+                    Some(vec![("conversations", n)])
                 }),
             "memory_events" | "hook_events" | "stats_events" | "daemon_metrics" => {
                 import_telemetry(&conn, lance_dir, &db_dir, store_id, name)
                     .await
                     .map(|c| {
                         report.telemetry.add(c);
-                        vec![
+                        Some(vec![
                             ("memory_events", c.events),
                             ("memory_usage", c.rollup),
                             ("hook_events", c.hooks),
                             ("stats_events", c.stats),
                             ("daemon_metrics", c.metrics),
-                        ]
+                        ])
                     })
             }
             // `memories` and `edges` are rebuilt from the files; a table
             // this build does not know holds nothing it reads.
-            _ => Ok(Vec::new()),
+            _ => Ok(Some(Vec::new())),
         };
         let now = Utc::now().to_rfc3339();
         match outcome {
-            Ok(written) => {
+            Ok(None) => {
+                for t in &group {
+                    if let Some(fp) = due.get(*t) {
+                        // Not read: the next read (once the fingerprint
+                        // moves) is a first one, and `doctor` says so.
+                        stamp.tables.insert(
+                            (*t).to_owned(),
+                            TableStamp {
+                                fp: fp.clone(),
+                                at: String::new(),
+                                failed: false,
+                                rows: 0,
+                                again: 0,
+                            },
+                        );
+                    }
+                }
+            }
+            Ok(Some(written)) => {
                 for t in &group {
                     if let Some(fp) = due.get(*t) {
                         let n = written
@@ -352,7 +377,7 @@ pub(crate) async fn run(
                         // The last good read's time is kept, so a later
                         // read still takes only what is new since.
                         let prev = stamp.tables.get(*t);
-                        let at = prev.map_or_else(|| now.clone(), |p| p.at.clone());
+                        let at = prev.map_or_else(String::new, |p| p.at.clone());
                         let (rows, again) = prev.map_or((0, 0), |p| (p.rows, p.again));
                         stamp.tables.insert(
                             (*t).to_owned(),
@@ -390,24 +415,25 @@ async fn import_vectors(
     conn: &lancedb::Connection,
     index: &LmdbIndex,
     since: Option<DateTime<Utc>>,
-) -> std::result::Result<usize, Failure> {
+) -> std::result::Result<Option<usize>, Failure> {
     let Some((width, mut chunks)) = read(lance::memories::LanceIndex::read_all_chunks(conn).await)?
     else {
-        return Ok(0);
+        return Ok(Some(0));
     };
     if chunks.is_empty() {
-        return Ok(0);
+        return Ok(Some(0));
     }
     if width != index.dimensions() {
-        // Recorded as read: the fingerprint carries the configured width,
-        // so a corrected configuration reads the table again.
+        // Recorded as not read: the fingerprint carries the configured
+        // width, so a corrected configuration reads the table again, as a
+        // first read (every memory's vectors).
         tracing::warn!(
             "the LanceDB vectors are {width}-dimensional and this store is configured for {}; \
              they are not imported (`engramdb reindex --embeddings-only` embeds the memories \
              again)",
             index.dimensions()
         );
-        return Ok(0);
+        return Ok(None);
     }
     let require_row = match since {
         // A re-import: only memories created since the last one, which an
@@ -427,7 +453,7 @@ async fn import_vectors(
         // indexes and prunes the rest.
         None => !index.rebuild_owed(),
     };
-    write(index.fill_missing_vectors(chunks, require_row).await)
+    write(index.fill_missing_vectors(chunks, require_row).await).map(Some)
 }
 
 async fn import_conversations(
@@ -436,7 +462,7 @@ async fn import_conversations(
     since: Option<DateTime<Utc>>,
 ) -> std::result::Result<usize, Failure> {
     let Some(table) =
-        read(lance::conversations::ConversationIndex::open_existing_at(lance_dir).await)?
+        read(lance::conversations::ConversationIndex::open_for_import_at(lance_dir).await)?
     else {
         return Ok(0);
     };

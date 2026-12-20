@@ -3064,7 +3064,13 @@ fn storage_migration_check(status: &crate::storage::StorageMigration) -> Environ
             };
             let mut line = format!("{}: {state}", t.name);
             if t.rows > 0 || t.again > 0 {
-                line.push_str(&format!(", {} rows", t.rows));
+                // The vectors are counted by memory, everything else by row.
+                let unit = if t.name == "chunks" {
+                    "memories with vectors"
+                } else {
+                    "rows"
+                };
+                line.push_str(&format!(", {} {unit}", t.rows));
                 if t.again > 0 {
                     line.push_str(&format!(" (+{} copied later)", t.again));
                 }
@@ -3105,7 +3111,8 @@ fn storage_migration_check(status: &crate::storage::StorageMigration) -> Environ
                 .to_string(),
             suggestion: Some(
                 "The next command that opens the store for writing copies it (for example \
-                 `engramdb reindex`)"
+                 `engramdb reindex`); if it is still not copied after that, that command's \
+                 warning names the cause"
                     .to_string(),
             ),
             details,
@@ -3135,15 +3142,16 @@ fn storage_migration_check(status: &crate::storage::StorageMigration) -> Environ
         passed: true,
         message: if again > 0 {
             format!(
-                "Migrated from LanceDB: {rows} rows copied, {again} more copied later from an \
-                 older engramdb that kept writing"
+                "Migrated from LanceDB: {rows} records copied, {again} more copied later from \
+                 an older engramdb that kept writing"
             )
         } else {
-            format!("Migrated from LanceDB: {rows} rows copied")
+            format!("Migrated from LanceDB: {rows} records copied")
         },
         suggestion: Some(
-            "This version no longer reads lancedb/. Keep it while you may go back to 0.10 or \
-             earlier; after that you can delete it"
+            "Everything in lancedb/ is copied; this version reads it again only when an older \
+             engramdb writes there. Keep it while you may go back to 0.10 or earlier; after that \
+             you can delete it"
                 .to_string(),
         ),
         details,
@@ -3752,7 +3760,7 @@ mod tests {
         assert_eq!(done.status, Some(CheckStatus::Info));
         assert_eq!(
             done.message,
-            "Migrated from LanceDB: 20 rows copied, 2 more copied later from an older \
+            "Migrated from LanceDB: 20 records copied, 2 more copied later from an older \
              engramdb that kept writing"
         );
         assert_eq!(done.details.len(), 2, "{:?}", done.details);
@@ -3789,6 +3797,17 @@ mod tests {
             "1 LanceDB table(s) in lancedb/ could not be read: chunks"
         );
         assert_eq!(failed.details[0], "chunks: could not be read");
+        assert_eq!(
+            done.details[0],
+            "chunks: copied on 2025-12-17 19:33 UTC, 10 memories with vectors"
+        );
+
+        // A failed read after a good one keeps the good one's time.
+        let again = migration(vec![table("conversations", true, true, true, 0)]);
+        assert_eq!(
+            again.details[0],
+            "conversations: could not be read (last read 2025-12-17 19:33 UTC), 10 rows"
+        );
     }
 
     /// An edge row missing from the derived table (what a failed edge write

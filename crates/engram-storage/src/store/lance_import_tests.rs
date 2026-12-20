@@ -496,3 +496,99 @@ async fn the_daemon_totals_fall_back_to_the_lancedb_snapshot() {
         "a read creates nothing"
     );
 }
+
+/// A read that fails between two good ones does not turn the next good one
+/// into a first import: a conversation deleted here stays deleted, and the
+/// first copy's count is kept.
+#[tokio::test]
+async fn a_failed_read_keeps_the_last_good_read() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    let store_id = store.project_id.clone();
+    let dims = store.index.dimensions();
+    let lance_dir = paths::lancedb_dir(&store_id).unwrap();
+    drop(store);
+    let table = lance::conversations::ConversationIndex::open_at(&lance_dir, dims)
+        .await
+        .unwrap();
+    table.upsert(&conversation("sess-a", dims)).await.unwrap();
+    table.upsert(&conversation("sess-b", dims)).await.unwrap();
+    drop(table);
+    forget_lmdb(&lance_dir).await;
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    let db = crate::backend::lmdb::db_dir_beside(&lance_dir);
+    let conv = LmdbConversationIndex::open_existing_at(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(conv.delete("sess-a").await.unwrap());
+    let first = migrated(&store).await["conversations"].clone();
+    assert_eq!(first.rows, 2);
+    drop((store, conv));
+
+    // The table cannot be read for one open, then can again (it moved).
+    let real = lance_dir.join("conversations.lance");
+    let aside = lance_dir.join("conversations.aside");
+    std::fs::rename(&real, &aside).unwrap();
+    std::fs::create_dir_all(real.join("_versions")).unwrap();
+    std::fs::write(real.join("_versions/1.manifest"), b"junk").unwrap();
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    let failed = migrated(&store).await["conversations"].clone();
+    assert!(failed.failed, "{failed:?}");
+    assert_eq!(
+        failed.read_at, first.read_at,
+        "the good read's time is kept"
+    );
+    drop(store);
+    std::fs::remove_dir_all(&real).unwrap();
+    std::fs::rename(&aside, &real).unwrap();
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    let conv = LmdbConversationIndex::open_existing_at(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        conv.fetch("sess-a").await.unwrap().is_none(),
+        "a row deleted here does not come back after a failed read"
+    );
+    let after = &migrated(&store).await["conversations"];
+    assert!(!after.failed && !after.changed, "{after:?}");
+    assert_eq!((after.rows, after.again), (2, 0), "{after:?}");
+}
+
+/// Vectors of another width are not imported, and the table is recorded as
+/// not read (not as copied): once the configured width matches, its next
+/// read is a first one, for every memory.
+#[tokio::test]
+async fn vectors_of_another_width_are_recorded_as_not_read() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    store.create(&memory("mem-a")).await.unwrap();
+    let store_id = store.project_id.clone();
+    let dims = store.index.dimensions() + 8;
+    let lance_dir = paths::lancedb_dir(&store_id).unwrap();
+    drop(store);
+    let old = lance::memories::LanceIndex::new(&lance_dir, dims)
+        .await
+        .unwrap();
+    old.upsert_chunks_batch(&[("mem-a".into(), vec![vector(dims, 1)], None)])
+        .await
+        .unwrap();
+    drop(old);
+    forget_lmdb(&lance_dir).await;
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert!(store.index.list_embed_digests().await.unwrap().is_empty());
+    let chunks = &migrated(&store).await["chunks"];
+    assert!(
+        chunks.read_at.is_none() && !chunks.failed && !chunks.changed,
+        "{chunks:?}"
+    );
+    let stamp: Stamp =
+        serde_json::from_str(&store.index.lance_import_stamp().await.unwrap().unwrap()).unwrap();
+    assert_eq!(stamp.tables["chunks"].at, "");
+}
