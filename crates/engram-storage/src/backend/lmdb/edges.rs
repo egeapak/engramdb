@@ -23,7 +23,7 @@ use engram_types::{LinkKind, LinkOrigin, LinkStatus};
 
 use super::codec;
 use super::memories::{delete_id, get_id, key_str, put_key, Dbs, LmdbIndex};
-use super::rows::{tag_prefix, Ts};
+use super::rows::{tag_prefix, Ts, MAX_KEYED_TAG_BYTES};
 use crate::index::edges::{EdgeField, EdgeRow};
 
 /// One stored row: an [`EdgeRow`] without its owner (the key), with every
@@ -117,10 +117,25 @@ fn put_owned(txn: &mut RwTxn<'_>, dbs: Dbs, owner: &str, rows: &[StoredEdge]) ->
     Ok(())
 }
 
-/// `rows` grouped by owner, in the order given within each owner.
+/// The longest owner id whose keys fit LMDB's 511-byte key limit: an
+/// `edge_ends` key is the end's prefix (4 + at most 128 bytes) and the owner.
+const MAX_OWNER_BYTES: usize = 511 - 4 - MAX_KEYED_TAG_BYTES;
+
+/// `rows` grouped by owner, in the order given within each owner. An owner
+/// id that is empty or too long for a key is left out with a warning (a
+/// declared loss: the table is derived, and no memory id is that long), so
+/// one bad id cannot fail the write for every other owner.
 fn by_owner(rows: &[EdgeRow]) -> BTreeMap<&str, Vec<StoredEdge>> {
     let mut out: BTreeMap<&str, Vec<StoredEdge>> = BTreeMap::new();
     for row in rows {
+        let owner = row.owner_id.as_str();
+        if owner.is_empty() || owner.len() > MAX_OWNER_BYTES {
+            tracing::warn!(
+                "edge owner id of {} bytes cannot be keyed in LMDB; its edge is not indexed",
+                owner.len()
+            );
+            continue;
+        }
         out.entry(row.owner_id.as_str())
             .or_default()
             .push(StoredEdge::of(row));

@@ -442,6 +442,16 @@ async fn a_width_change_is_refused_until_the_index_is_dropped() {
     existing.drop_table().await.unwrap();
     assert_eq!(existing.count().await.unwrap(), 0);
     assert_eq!(existing.stored_model().await.unwrap(), None);
+    // Dropped: absent to a probe, and a stale handle cannot write a row or
+    // a model with no width behind it.
+    assert!(!LmdbConversationIndex::exists_at(&db));
+    assert!(LmdbConversationIndex::open_existing_at(&db)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(existing.upsert(&row).await.is_err());
+    assert!(existing.record_model("m").await.is_err());
+    assert_eq!(existing.count().await.unwrap(), 0);
 
     let wider = LmdbConversationIndex::open_at(&db, DIMS * 2).await.unwrap();
     let mut row = row.clone();
@@ -452,4 +462,24 @@ async fn a_width_change_is_refused_until_the_index_is_dropped() {
     let mut old = row.clone();
     old.digest_vec = vec![0.5; DIMS];
     assert!(index.upsert(&old).await.is_err());
+}
+
+#[tokio::test]
+async fn an_owner_too_long_for_a_key_is_left_out_not_fatal() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let lmdb = LmdbIndex::new(&tmp.path().join("db"), DIMS).await.unwrap();
+    let mut rng = Rng(11);
+    let good = edge(&mut rng, 0, 4);
+    let mut long = edge(&mut rng, 1, 4);
+    long.owner_id = "x".repeat(400);
+    long.src_id = long.owner_id.clone();
+    let owner = long.owner_id.clone();
+    lmdb.edges_rebuild(&[good.clone(), long.clone()])
+        .await
+        .unwrap();
+    let all = lmdb.edges_load_all().await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].owner_id, good.owner_id);
+    lmdb.edges_replace_owned(&[owner], &[long]).await.unwrap();
+    assert_eq!(lmdb.edges_load_all().await.unwrap().len(), 1);
 }

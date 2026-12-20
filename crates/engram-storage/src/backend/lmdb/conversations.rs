@@ -153,6 +153,13 @@ fn width_mismatch(stored: usize, configured: usize) -> anyhow::Error {
     )
 }
 
+/// The error for a write through a handle whose index was dropped.
+fn dropped() -> anyhow::Error {
+    anyhow::anyhow!(
+        "the conversation index was dropped after this handle was opened; open it again"
+    )
+}
+
 /// Handle on one project's harvest index in LMDB.
 #[derive(Clone)]
 pub(crate) struct LmdbConversationIndex {
@@ -162,13 +169,19 @@ pub(crate) struct LmdbConversationIndex {
 
 impl LmdbConversationIndex {
     /// Whether the store under `db_dir` (its `db/` folder) has a harvest
-    /// index. Creates nothing.
+    /// index: an environment with a recorded width, so a dropped index is
+    /// absent. Creates nothing; a failed read is "no index", as on Lance.
+    /// Blocking: it opens the environment read-only.
     pub(crate) fn exists_at(db_dir: &Path) -> bool {
-        db_dir
-            .join(CONVERSATIONS.dir)
-            .join("data.mdb")
-            .try_exists()
-            .unwrap_or(true)
+        match LmdbEnv::open_read_only(db_dir, &CONVERSATIONS) {
+            Ok(Some(env)) => env
+                .read("lmdb conversation width", |txn, t| match t.meta() {
+                    Some(meta) => stored_width(txn, meta),
+                    None => Ok(None),
+                })
+                .is_ok_and(|width| width.is_some()),
+            _ => false,
+        }
     }
 
     /// Opens (creating if absent) the index under `db_dir`, refusing one set
@@ -210,11 +223,11 @@ impl LmdbConversationIndex {
     /// Opens an **existing** index at whatever width it was set up with, or
     /// `None` when there is none. Never creates one.
     pub(crate) async fn open_existing_at(db_dir: &Path) -> Result<Option<Self>> {
-        if !Self::exists_at(db_dir) {
-            return Ok(None);
-        }
         let db_dir = db_dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
+            if !Self::exists_at(&db_dir) {
+                return Ok(None);
+            }
             let (env, _) = LmdbEnv::open_writable(&db_dir, &CONVERSATIONS)?;
             let stored = env.read("lmdb conversation width", |txn, t| match t.meta() {
                 Some(meta) => stored_width(txn, meta),
@@ -321,6 +334,9 @@ impl LmdbConversationIndex {
         let model = model.to_owned();
         self.blocking(move |this| {
             this.write("lmdb record conversation model", |txn, dbs| {
+                if stored_width(txn, dbs.meta)?.is_none() {
+                    return Err(to_heed(dropped()));
+                }
                 dbs.meta.put(txn, MODEL_KEY, model.as_bytes())
             })
         })
@@ -375,8 +391,14 @@ impl LmdbConversationIndex {
             this.write("lmdb upsert conversation", |txn, dbs| {
                 // The width can change under a long-lived handle (a
                 // `drop_table` and a new open at another width).
-                if let Some(stored) = stored_width(txn, dbs.meta)?.filter(|s| *s != width) {
-                    return Err(to_heed(width_mismatch(stored, width)));
+                match stored_width(txn, dbs.meta)? {
+                    Some(stored) if stored != width => {
+                        return Err(to_heed(width_mismatch(stored, width)));
+                    }
+                    Some(_) => {}
+                    // Dropped under this handle: a row now would have no
+                    // width, and a later open could record another one.
+                    None => return Err(to_heed(dropped())),
                 }
                 dbs.rows.put(txn, put_key(&id)?, &value)
             })
@@ -529,7 +551,9 @@ fn search(
         let (key, value) = item?;
         let stored: Stored<'_> = codec::decode_borrowed(value)?;
         if let Some(cutoff) = since {
-            if !opt_at(stored.ended_at)?.is_some_and(|end| end >= cutoff) {
+            // An unreadable end time is outside the window, as on Lance.
+            let end = opt_at(stored.ended_at).ok().flatten();
+            if !end.is_some_and(|end| end >= cutoff) {
                 continue;
             }
         }
