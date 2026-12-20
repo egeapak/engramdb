@@ -110,6 +110,31 @@ impl ConversationIndex {
         }))
     }
 
+    /// [`Self::open_existing_at`] for the LMDB import, which must tell a
+    /// table that is not there (`None`) from one that will not open (an
+    /// error): reading the second as "no conversations" would record it as
+    /// copied.
+    #[cfg(feature = "store-lmdb")]
+    pub(crate) async fn open_for_import_at(db_dir: &std::path::Path) -> Result<Option<Self>> {
+        if !db_dir.join(format!("{TABLE}.lance")).exists() {
+            return Ok(None);
+        }
+        let probe = Self::connect_at(db_dir, 1).await?;
+        let table = match probe.connection.open_table(TABLE).execute().await {
+            Ok(table) => table,
+            Err(lancedb::Error::TableNotFound { .. }) => return Ok(None),
+            Err(e) => return Err(e).context("opening the conversations table"),
+        };
+        let dimensions = table_dimensions(&table).await?.context(
+            "the conversations table has no fixed-width digest_vec column; it was not written \
+             by this program",
+        )?;
+        Ok(Some(Self {
+            connection: probe.connection,
+            dimensions,
+        }))
+    }
+
     /// [`Self::open_existing_at`] for a **root** project id.
     pub async fn open_existing(root_project_id: &str) -> Result<Option<Self>> {
         if !Self::exists(root_project_id) {

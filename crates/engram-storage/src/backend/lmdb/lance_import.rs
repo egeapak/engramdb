@@ -58,11 +58,26 @@ use crate::backend::lance;
 pub(crate) struct TableStamp {
     /// The table's fingerprint ([`fingerprints`]) when it was read.
     pub(crate) fp: String,
-    /// When it was read (RFC 3339).
+    /// When it was last read with success (RFC 3339); empty when never:
+    /// a failed read keeps the last good time, so the read after it still
+    /// takes only what is new since, and a table left unread on purpose (a
+    /// width that does not match) records none, so its next read is a first
+    /// one.
     pub(crate) at: String,
     /// Whether it could not be read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) failed: bool,
+    /// Rows the first good read wrote here.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) rows: u64,
+    /// Rows the later reads wrote (what an older process added after the
+    /// first copy).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) again: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// What the imports read, per LanceDB table.
@@ -72,11 +87,11 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
-    /// When `table` was last read with success.
+    /// When `table` was last read with success (a later failed read keeps
+    /// it).
     fn read_at(&self, table: &str) -> Option<DateTime<Utc>> {
         self.tables
             .get(table)
-            .filter(|t| !t.failed)
             .and_then(|t| DateTime::parse_from_rfc3339(&t.at).ok())
             .map(|t| t.with_timezone(&Utc))
     }
@@ -170,6 +185,42 @@ pub(crate) async fn due(
     Ok((!moved.is_empty()).then_some(moved))
 }
 
+/// What `doctor` reports of the import: every table of the LanceDB folder
+/// with what the import recorded of it, or `None` when the store has no
+/// LanceDB table (a store this backend created). Reads only.
+pub(crate) async fn status(
+    lance_dir: &Path,
+    index: &LmdbIndex,
+) -> Result<Option<crate::index::StorageMigration>> {
+    let dir = lance_dir.to_path_buf();
+    let dims = index.dimensions();
+    let Some(now) = tokio::task::spawn_blocking(move || fingerprints(&dir, dims))
+        .await
+        .context("fingerprint task failed")?
+    else {
+        return Ok(None);
+    };
+    if now.is_empty() {
+        return Ok(None);
+    }
+    let stamp = recorded(index).await?.unwrap_or_default();
+    let tables = now
+        .into_iter()
+        .map(|(name, fp)| {
+            let seen = stamp.tables.get(&name);
+            crate::index::MigratedTable {
+                read_at: stamp.read_at(&name),
+                failed: seen.is_some_and(|t| t.failed),
+                changed: seen.map(|t| &t.fp) != Some(&fp),
+                rows: seen.map_or(0, |t| t.rows),
+                again: seen.map_or(0, |t| t.again),
+                name,
+            }
+        })
+        .collect();
+    Ok(Some(crate::index::StorageMigration { tables }))
+}
+
 /// Where an import of one table failed.
 enum Failure {
     /// Reading LanceDB: recorded, read again once the table moves.
@@ -233,33 +284,82 @@ pub(crate) async fn run(
     for group in groups {
         let name = group[0];
         let since = stamp.read_at(name);
-        let outcome: std::result::Result<(), Failure> = match name {
-            "chunks" => import_vectors(&conn, index, since)
-                .await
-                .map(|n| report.vectors += n),
+        // Rows written, per table of the group; `None` for a table left
+        // unread on purpose (recorded with no read time).
+        let outcome: std::result::Result<Option<Vec<(&str, usize)>>, Failure> = match name {
+            "chunks" => import_vectors(&conn, index, since).await.map(|n| {
+                n.map(|n| {
+                    report.vectors += n;
+                    vec![("chunks", n)]
+                })
+            }),
             "conversations" => import_conversations(lance_dir, &db_dir, since)
                 .await
-                .map(|n| report.conversations += n),
+                .map(|n| {
+                    report.conversations += n;
+                    Some(vec![("conversations", n)])
+                }),
             "memory_events" | "hook_events" | "stats_events" | "daemon_metrics" => {
                 import_telemetry(&conn, lance_dir, &db_dir, store_id, name)
                     .await
-                    .map(|c| report.telemetry.add(c))
+                    .map(|c| {
+                        report.telemetry.add(c);
+                        Some(vec![
+                            ("memory_events", c.events),
+                            ("memory_usage", c.rollup),
+                            ("hook_events", c.hooks),
+                            ("stats_events", c.stats),
+                            ("daemon_metrics", c.metrics),
+                        ])
+                    })
             }
             // `memories` and `edges` are rebuilt from the files; a table
             // this build does not know holds nothing it reads.
-            _ => Ok(()),
+            _ => Ok(Some(Vec::new())),
         };
         let now = Utc::now().to_rfc3339();
         match outcome {
-            Ok(()) => {
+            Ok(None) => {
                 for t in &group {
                     if let Some(fp) = due.get(*t) {
+                        // Not read: the next read (once the fingerprint
+                        // moves) is a first one, and `doctor` says so.
+                        stamp.tables.insert(
+                            (*t).to_owned(),
+                            TableStamp {
+                                fp: fp.clone(),
+                                at: String::new(),
+                                failed: false,
+                                rows: 0,
+                                again: 0,
+                            },
+                        );
+                    }
+                }
+            }
+            Ok(Some(written)) => {
+                for t in &group {
+                    if let Some(fp) = due.get(*t) {
+                        let n = written
+                            .iter()
+                            .find(|(w, _)| w == t)
+                            .map_or(0, |(_, n)| *n as u64);
+                        // A table read with success before counts this
+                        // read's rows as copied again.
+                        let (rows, again) = match stamp.tables.get(*t) {
+                            Some(prev) if stamp.read_at(t).is_some() => {
+                                (prev.rows, prev.again.saturating_add(n))
+                            }
+                            _ => (n, 0),
+                        };
                         stamp.tables.insert(
                             (*t).to_owned(),
                             TableStamp {
                                 fp: fp.clone(),
                                 at: now.clone(),
                                 failed: false,
+                                rows,
+                                again,
                             },
                         );
                     }
@@ -276,16 +376,17 @@ pub(crate) async fn run(
                     if let Some(fp) = due.get(*t) {
                         // The last good read's time is kept, so a later
                         // read still takes only what is new since.
-                        let at = stamp
-                            .tables
-                            .get(*t)
-                            .map_or_else(|| now.clone(), |p| p.at.clone());
+                        let prev = stamp.tables.get(*t);
+                        let at = prev.map_or_else(String::new, |p| p.at.clone());
+                        let (rows, again) = prev.map_or((0, 0), |p| (p.rows, p.again));
                         stamp.tables.insert(
                             (*t).to_owned(),
                             TableStamp {
                                 fp: fp.clone(),
                                 at,
                                 failed: true,
+                                rows,
+                                again,
                             },
                         );
                     }
@@ -314,24 +415,25 @@ async fn import_vectors(
     conn: &lancedb::Connection,
     index: &LmdbIndex,
     since: Option<DateTime<Utc>>,
-) -> std::result::Result<usize, Failure> {
+) -> std::result::Result<Option<usize>, Failure> {
     let Some((width, mut chunks)) = read(lance::memories::LanceIndex::read_all_chunks(conn).await)?
     else {
-        return Ok(0);
+        return Ok(Some(0));
     };
     if chunks.is_empty() {
-        return Ok(0);
+        return Ok(Some(0));
     }
     if width != index.dimensions() {
-        // Recorded as read: the fingerprint carries the configured width,
-        // so a corrected configuration reads the table again.
+        // Recorded as not read: the fingerprint carries the configured
+        // width, so a corrected configuration reads the table again, as a
+        // first read (every memory's vectors).
         tracing::warn!(
             "the LanceDB vectors are {width}-dimensional and this store is configured for {}; \
              they are not imported (`engramdb reindex --embeddings-only` embeds the memories \
              again)",
             index.dimensions()
         );
-        return Ok(0);
+        return Ok(None);
     }
     let require_row = match since {
         // A re-import: only memories created since the last one, which an
@@ -351,7 +453,7 @@ async fn import_vectors(
         // indexes and prunes the rest.
         None => !index.rebuild_owed(),
     };
-    write(index.fill_missing_vectors(chunks, require_row).await)
+    write(index.fill_missing_vectors(chunks, require_row).await).map(Some)
 }
 
 async fn import_conversations(
@@ -360,7 +462,7 @@ async fn import_conversations(
     since: Option<DateTime<Utc>>,
 ) -> std::result::Result<usize, Failure> {
     let Some(table) =
-        read(lance::conversations::ConversationIndex::open_existing_at(lance_dir).await)?
+        read(lance::conversations::ConversationIndex::open_for_import_at(lance_dir).await)?
     else {
         return Ok(0);
     };

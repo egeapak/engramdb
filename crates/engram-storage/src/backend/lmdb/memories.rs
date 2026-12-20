@@ -418,6 +418,11 @@ impl LmdbIndex {
         self.env.path()
     }
 
+    /// The environment folder (`<store>/db/index`).
+    pub(crate) fn env_path(&self) -> &Path {
+        self.env.path()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     /// The generation counter: changes with every committed write.
     pub(crate) async fn generation(&self) -> Result<u64> {

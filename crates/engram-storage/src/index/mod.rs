@@ -371,6 +371,33 @@ pub struct Fragmentation {
     pub total_fragments: usize,
 }
 
+/// What `doctor` reports of an upgraded store's copy of its LanceDB data
+/// into LMDB (`MemoryStore::storage_migration`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageMigration {
+    /// Each table of the store's `lancedb/` folder, by name.
+    pub tables: Vec<MigratedTable>,
+}
+
+/// One LanceDB table of an upgraded store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigratedTable {
+    /// The table's name (`chunks`, `conversations`, `memory_events`, ...).
+    /// `memories` and `edges` are rebuilt from the files, never copied.
+    pub name: String,
+    /// When it was last read with success; `None` when never.
+    pub read_at: Option<DateTime<Utc>>,
+    /// Whether its last read failed (it is read again once it changes).
+    pub failed: bool,
+    /// Whether it changed since it was last read, or was never read: the
+    /// next writable open reads it.
+    pub changed: bool,
+    /// Rows the first read copied.
+    pub rows: u64,
+    /// Rows later reads copied (an older process kept writing).
+    pub again: u64,
+}
+
 /// The disk space of one of a store's index files
 /// ([`crate::MemoryStore::index_space`]).
 #[derive(Debug, Clone, PartialEq, Eq)]

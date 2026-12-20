@@ -74,6 +74,15 @@ impl LmdbIndex {
         .await
     }
 
+    /// What the import of the store's `lancedb/` folder (beside `db/`)
+    /// recorded ([`super::lance_import::status`]).
+    pub(crate) async fn storage_migration(&self) -> Result<Option<crate::index::StorageMigration>> {
+        let Some(store_dir) = self.env_path().parent().and_then(|db| db.parent()) else {
+            return Ok(None);
+        };
+        super::lance_import::status(&store_dir.join("lancedb"), self).await
+    }
+
     /// The disk space of the store's environments that exist.
     pub(crate) async fn index_space(&self) -> Result<Vec<crate::index::IndexSpace>> {
         self.blocking(|this| {

@@ -619,18 +619,20 @@ pub async fn holds_irreplaceable_data(dir: &Path) -> bool {
     holds_files_with_extension(&dir.join("personal").join("memories"), "md").await
         || holds_files_with_extension(&dir.join("transcripts"), transcript_archive::ARCHIVE_EXT)
             .await
-        || crate::index::conversations::ConversationIndex::table_path_in(&dir.join("lancedb"))
-            .try_exists()
-            .unwrap_or(true)
-        // A LanceDB `conversations` table left by a build of the other
-        // backend holds the same curated summaries (the LMDB build imports
-        // it on the store's next writable open and leaves it in place).
-        || dir
-            .join("lancedb")
-            .join("conversations.lance")
-            .try_exists()
-            .unwrap_or(true)
+        || CONVERSATION_INDEXES
+            .iter()
+            .any(|rel| dir.join(rel).try_exists().unwrap_or(true))
 }
+
+/// Where each backend keeps a store's harvest index, relative to its data
+/// directory: the LanceDB `conversations` table and the LMDB
+/// `db/conversations/` environment. Both are checked whichever backend this
+/// binary uses: an upgraded store keeps its LanceDB table (the LMDB build
+/// imports it and leaves it in place), and a store an LMDB build wrote must
+/// stay protected from a LanceDB build sharing the data directory.
+/// `conversation_index_paths_name_both_backends` holds the list to the
+/// backends' own paths.
+const CONVERSATION_INDEXES: [&str; 2] = ["lancedb/conversations.lance", "db/conversations"];
 
 /// Whether a directory holds at least one file with the given extension.
 ///
@@ -756,6 +758,36 @@ mod tests {
         assert!(!holds_irreplaceable_data(&dir).await);
         assert_eq!(reclaim_project_data_dir(&dir).await, Reclaim::Removed);
         assert!(!dir.exists());
+    }
+
+    // Each backend's harvest index keeps the directory, in either build: an
+    // upgraded store still has its LanceDB table, and an LMDB index must not
+    // read as derived to a LanceDB build.
+    #[tokio::test]
+    async fn either_backends_conversation_index_keeps_a_data_directory() {
+        for rel in CONVERSATION_INDEXES {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("proj");
+            tokio::fs::create_dir_all(dir.join(rel)).await.unwrap();
+            assert!(holds_irreplaceable_data(&dir).await, "{rel}");
+            assert_eq!(reclaim_project_data_dir(&dir).await, Reclaim::Retained);
+        }
+    }
+
+    #[test]
+    fn conversation_index_paths_name_both_backends() {
+        let dir = Path::new("/data/projects/p");
+        let lance = dir.join("lancedb");
+        let own = crate::index::conversations::ConversationIndex::table_path_in(&lance);
+        assert!(
+            CONVERSATION_INDEXES.iter().any(|rel| dir.join(rel) == own),
+            "{} is not in CONVERSATION_INDEXES",
+            own.display()
+        );
+        assert_eq!(
+            crate::backend::lance::conversations::ConversationIndex::table_path_in(&lance),
+            dir.join(CONVERSATION_INDEXES[0])
+        );
     }
 
     // A removal that FAILS is not retention. The two shared one `false`, and
