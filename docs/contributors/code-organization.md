@@ -71,7 +71,9 @@ re-exported from it).
 ├── backend/lance/       # the LanceDB backend (crate-private)
 │   ├── memories.rs      # LanceIndex: memories + chunks tables, Arrow schema, batch decoders
 │   ├── edges.rs         # the edges table
-│   └── conversations.rs # ConversationIndex: the conversations table
+│   ├── conversations.rs # ConversationIndex: the conversations table
+│   └── telemetry/       # the telemetry tables: stats_events, hook_events, memory_events +
+│                        #   memory_usage, daemon_metrics; the shared per-store connection
 ├── manifest.rs          # manifest.toml (committed, project identity): Manifest, EmbeddingFingerprint
 ├── index_state.rs       # index_state.toml beside lancedb/ (per machine): stamps, fingerprint, stats
 ├── memory_file/         # frontmatter+markdown serializer (v1 YAML, v2 TOML)
@@ -82,7 +84,7 @@ re-exported from it).
 ├── worktree.rs          # resolve_project_root, consolidate_worktree_into_main
 ├── write_lock.rs        # per-project advisory flock
 ├── config.rs            # load_config from config.toml
-├── telemetry/           # StatsCollector + LanceDB persistence
+├── telemetry/           # StatsCollector, JSONL logs, usage policy; table I/O in backend/lance/telemetry/
 ├── error.rs             # storage::Result, StorageError
 └── test_support.rs      # cfg(test) helpers
 ```
