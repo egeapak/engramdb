@@ -77,14 +77,24 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// The backup format this binary writes. Format 2 (0.11) records the index
-/// backend, whose tables an LMDB build dumps as JSON Lines: a 0.10 binary
-/// reads only format 1, so it refuses such a backup rather than restore it
-/// without its tables.
+/// The newest backup format: 2 (0.11), written by the LMDB build, whose
+/// tables are JSON Lines. A 0.10 binary reads only format 1, so it refuses
+/// such a backup rather than restore it without its tables. The LanceDB
+/// build still writes format 1 (Arrow tables, which 0.10 reads).
 pub const FORMAT: u32 = 2;
 
-/// The backup formats this binary reads: format 1 is a LanceDB backup of
-/// 0.10 or earlier (no `index_backend`).
+/// The format this build writes.
+pub fn writes_format() -> u32 {
+    if crate::storage::INDEX_BACKEND == "lmdb" {
+        FORMAT
+    } else {
+        1
+    }
+}
+
+/// The backup formats this binary reads. Format 1 is a LanceDB backup of
+/// 0.10 or earlier (no `index_backend`), or one from a pre-release LMDB
+/// build (`index_backend` says so).
 pub const READS_FORMATS: std::ops::RangeInclusive<u32> = 1..=FORMAT;
 
 /// The top-level data directory entries that belong to stores and are
@@ -229,7 +239,7 @@ pub async fn backup_with(
     let ids = store_ids(&data)?;
     let mut stats = CopyStats::default();
     let mut manifest = Manifest {
-        format: FORMAT,
+        format: writes_format(),
         created_at: chrono::Utc::now(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         index_backend: Some(crate::storage::INDEX_BACKEND.to_string()),
@@ -396,13 +406,6 @@ pub fn read_manifest(from: &Path) -> Result<Manifest> {
             m.format,
             READS_FORMATS.start(),
             READS_FORMATS.end()
-        );
-    }
-    if m.format == 1 && m.index_backend.as_deref().is_some_and(|b| b != "lance") {
-        bail!(
-            "{} is backup format 1 with the {} index backend, which format 1 cannot hold",
-            path.display(),
-            m.index_backend.as_deref().unwrap_or_default()
         );
     }
     let backend = m.index_backend.as_deref().unwrap_or("lance");

@@ -36,6 +36,18 @@ impl Machine {
     }
 
     fn run(&self, binary: &Path, args: &[&str]) -> Output {
+        let out = self.run_unchecked(binary, args);
+        assert!(
+            out.status.success(),
+            "{} {args:?} failed: {}\n{}",
+            binary.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    fn run_unchecked(&self, binary: &Path, args: &[&str]) -> Output {
         let mut c = Command::new(binary);
         c.env(
             "ENGRAMDB_REGISTRY_PATH",
@@ -52,15 +64,7 @@ impl Machine {
         // The models come from the staged cache; nothing is downloaded.
         c.env("ENGRAMDB_OFFLINE", "1");
         c.arg("--dir").arg(self.project.path()).args(args);
-        let out = c.output().expect("run engramdb");
-        assert!(
-            out.status.success(),
-            "{} {args:?} failed: {}\n{}",
-            binary.display(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        out
+        c.output().expect("run engramdb")
     }
 
     fn add(&self, binary: &Path, summary: &str, content: &str) -> String {
@@ -178,12 +182,16 @@ fn a_store_from_the_last_release_keeps_its_vectors_and_usage() {
     // An older process keeps writing after the upgrade (an MCP server of an
     // open session): the next writable open of the new binary copies it.
     let late = m.add(&old, "Tabs are off", "Indent with four spaces.");
-    m.run(&new, &["reindex"]);
-    let report = m.doctor(&new);
+    // `doctor` fails here, rightly: the new file is not indexed yet (and its
+    // copied vectors have no row until it is), which `reindex` fixes.
+    let report = m.run_unchecked(&new, &["--format", "json", "doctor"]);
+    let report = String::from_utf8_lossy(&report.stdout);
     assert!(
-        report.contains("copied later"),
-        "the late vectors were not copied: {report}"
+        report.contains("3 memories with vectors (+1 copied later)"),
+        "the late memory's vectors were not copied: {report}"
     );
+    // The copy made them current: indexing the file embeds nothing.
+    m.run(&new, &["reindex"]);
     let found = m.run(
         &new,
         &[

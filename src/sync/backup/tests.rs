@@ -367,8 +367,9 @@ fn a_manifest_of_another_format_is_refused() {
 }
 
 /// Format 1 is what 0.10 and earlier wrote (LanceDB, no `index_backend`):
-/// still read. This binary writes format 2, which 0.10 refuses, so a 0.10
-/// restore never drops an LMDB backup's tables without a word.
+/// still read. The LMDB build writes format 2, which 0.10 refuses, so a 0.10
+/// restore never drops an LMDB backup's tables without a word; the LanceDB
+/// build still writes format 1.
 #[test]
 fn a_format_1_backup_is_read_and_format_2_is_written() {
     let tmp = TempDir::new().unwrap();
@@ -388,12 +389,14 @@ fn a_format_1_backup_is_read_and_format_2_is_written() {
         .unwrap();
     };
     assert_eq!(FORMAT, 2);
+    let lmdb = crate::storage::INDEX_BACKEND == "lmdb";
+    assert_eq!(writes_format(), if lmdb { 2 } else { 1 });
     write(1, None);
     // Both builds read a LanceDB backup.
     read_manifest(tmp.path()).unwrap();
+    // A pre-release LMDB build wrote format 1 with its backend named.
     write(1, Some("lmdb"));
-    let err = read_manifest(tmp.path()).unwrap_err().to_string();
-    assert!(err.contains("format 1"), "{err}");
+    assert_eq!(read_manifest(tmp.path()).is_ok(), lmdb);
     write(0, None);
     assert!(read_manifest(tmp.path()).is_err());
 }
