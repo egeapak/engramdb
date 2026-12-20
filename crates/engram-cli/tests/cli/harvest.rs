@@ -1578,6 +1578,8 @@ fn a_sweep_that_cannot_enumerate_pins_evicts_nothing() {
         .join("projects")
         .join(c.project_id(&c.main))
         .join("lancedb");
+    // The active backend's index folder (`db/` beside `lancedb/` on LMDB).
+    let lance = engramdb::storage::paths::index_dir_for(&lance);
     std::fs::remove_dir_all(&lance).unwrap();
     std::fs::write(&lance, b"not a directory").unwrap();
 

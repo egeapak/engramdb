@@ -71,6 +71,31 @@ pub(crate) fn encode(
     Ok(out)
 }
 
+/// Encodes a value from its parts as [`View`] gives them back: per chunk
+/// the scale, the norm² and the int8 values (as bytes). What a restore of
+/// the logical export writes.
+pub(crate) fn encode_parts(
+    embed_sha256: Option<&str>,
+    dims: u32,
+    blocks: &[(f32, f32, Vec<u8>)],
+) -> Result<Vec<u8>> {
+    let header = Header {
+        embed_sha256: embed_sha256.map(str::to_owned),
+        dims,
+        count: u32::try_from(blocks.len()).context("too many chunks")?,
+    };
+    let mut out = codec::encode(&header).context("Failed to encode a vectors header")?;
+    for (scale, norm2, values) in blocks {
+        if values.len() != dims as usize {
+            bail!("chunk of {} values in a {dims}-value index", values.len());
+        }
+        out.extend_from_slice(&scale.to_le_bytes());
+        out.extend_from_slice(&norm2.to_le_bytes());
+        out.extend_from_slice(values);
+    }
+    Ok(out)
+}
+
 /// A decoded view of one value: its header and its chunk blocks.
 pub(crate) struct View<'a> {
     pub header: Header,

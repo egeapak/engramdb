@@ -98,13 +98,13 @@ async fn a_backup_restores_into_an_empty_machine() {
         assert!(!out
             .join("tables")
             .join(&store.project_id)
-            .join(format!("{derived}.arrow"))
+            .join(format!("{derived}.{}", backup_tables::DUMP_EXTENSION))
             .exists());
     }
     assert!(out
         .join("tables")
         .join(&store.project_id)
-        .join("memory_events.arrow")
+        .join(format!("memory_events.{}", backup_tables::DUMP_EXTENSION))
         .is_file());
     // A second backup into the same directory is refused.
     assert!(backup(&registry, &out).await.is_err());
@@ -144,6 +144,7 @@ async fn a_backup_restores_into_an_empty_machine() {
     let personal_after = files(&data.join("projects").join(&store.project_id));
     for (path, bytes) in &personal_before {
         if path.starts_with("lancedb")
+            || path.starts_with("db")
             || path.starts_with("oplog/feed")
             || path.extension().is_some_and(|e| e == "lock")
         {
@@ -179,6 +180,8 @@ async fn a_backup_restores_into_an_empty_machine() {
 #[test]
 fn the_store_walk_leaves_out_the_index_and_the_feed() {
     assert!(skip_in_store(Path::new("lancedb")));
+    assert!(skip_in_store(Path::new("db")));
+    assert!(!skip_in_store(Path::new("transcripts/db")));
     assert!(skip_in_store(Path::new("index_state.toml")));
     assert!(!skip_in_store(Path::new("personal/index_state.toml")));
     assert!(skip_in_store(Path::new("oplog/feed")));
@@ -329,7 +332,10 @@ async fn the_backup_is_owner_only() {
     let tables = out.join("tables").join(&store.project_id);
     assert_eq!(mode(&out.join("tables")), 0o700);
     assert_eq!(mode(&tables), 0o700);
-    assert_eq!(mode(&tables.join("memory_events.arrow")), 0o600);
+    assert_eq!(
+        mode(&tables.join(format!("memory_events.{}", backup_tables::DUMP_EXTENSION))),
+        0o600
+    );
 }
 
 #[test]

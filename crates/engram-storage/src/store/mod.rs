@@ -193,6 +193,14 @@ static FAIL_CHUNK_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 #[cfg(test)]
 static MIGRATION_REBUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(any(test, feature = "test-support"))]
+impl MemoryStore {
+    /// The store's index, for test fixtures that break it on purpose.
+    pub(crate) fn index_for_test(&self) -> &MemoryIndex {
+        &self.index
+    }
+}
+
 impl MemoryStore {
     // ---- Helper methods ----
 

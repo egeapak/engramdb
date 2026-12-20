@@ -5,7 +5,8 @@
 //! (`telemetry::persistence::lancedb_root`).
 //!
 //! Like Lance's connection cache, a writable handle is kept per folder for
-//! the process's life. A read with no cached handle opens read-only and
+//! the process's life, unless the folder is deleted or created again (it is
+//! then opened again). A read with no cached handle opens read-only and
 //! creates nothing; a prune or refresh of a store with no telemetry
 //! environment does nothing, as on Lance.
 
@@ -20,9 +21,28 @@ use super::telemetry::LmdbTelemetry;
 
 static HANDLES: Mutex<Option<HashMap<PathBuf, LmdbTelemetry>>> = Mutex::new(None);
 
+/// The kept handle for `dir`, unless its folder was deleted or created
+/// again since (`projects delete --purge`, a prune, a re-init): such a
+/// handle writes into a file no path names, so it is dropped and the folder
+/// opened again.
 fn cached(dir: &Path) -> Option<LmdbTelemetry> {
-    let guard = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref().and_then(|m| m.get(dir).cloned())
+    let mut guard = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.as_mut()?;
+    let t = map.get(dir)?;
+    if t.is_replaced() {
+        map.remove(dir);
+        return None;
+    }
+    Some(t.clone())
+}
+
+/// Drops every kept handle whose folder was deleted or created again, so
+/// the registry can open the new folder (heed allows one open per path).
+pub(super) fn evict_replaced() {
+    let mut guard = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.retain(|_, t| !t.is_replaced());
+    }
 }
 
 /// The `db/` folder of the store whose telemetry `project_id` names.

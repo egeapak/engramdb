@@ -55,9 +55,10 @@ impl LmdbIndex {
     }
 
     /// Whether the rows lack a column this binary writes. On LMDB a layout
-    /// change clears the environment at open, so this is that open's answer.
+    /// change clears the environment at open and records the rebuild it
+    /// owes in the environment, until [`LmdbIndex::schema_rebuilt`].
     pub(crate) async fn memories_schema_is_behind(&self) -> Result<bool> {
-        Ok(self.memories_schema_was_behind())
+        self.rebuild_pending().await
     }
 
     /// LanceDB adds new chunks columns in place. LMDB's layout covers them.

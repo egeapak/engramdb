@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use super::codec;
 use super::env::{Db, LmdbEnv, Tables};
+use super::export::{checked_line, parse_lines, TableExport, VectorJson};
 use super::memories::{delete_id, get_id, key_str, put_key, to_heed};
 use super::rows::{RawBytes, Ts};
 use super::spec::CONVERSATIONS;
@@ -592,6 +593,168 @@ fn search(
         }
     }
     Ok(out)
+}
+
+/// One exported row: the session id (the key), then the row's fields, its
+/// vectors spelled out ([`VectorJson`]).
+#[derive(Serialize, Deserialize)]
+struct Record {
+    session_id: String,
+    project_id: String,
+    cwd: Option<String>,
+    git_branch: Option<String>,
+    started_at: Option<Ts>,
+    ended_at: Option<Ts>,
+    indexed_at: Ts,
+    user_turns: u32,
+    assistant_turns: u32,
+    first_prompt: Option<String>,
+    indexed_chars: u32,
+    indexed_complete: bool,
+    digest_sha256: String,
+    summary: Option<String>,
+    summary_updated_at: Option<Ts>,
+    digest_vec: VectorJson,
+    summary_vec: Option<VectorJson>,
+}
+
+const META_WIDTH: &str = "vector_dims";
+const META_MODEL: &str = "embedding_model";
+
+impl LmdbConversationIndex {
+    /// The rows, with the width and the model id in the header's meta.
+    pub(crate) async fn export(&self) -> Result<TableExport> {
+        self.blocking(|this| {
+            let (lines, width, model) = this.env.read("lmdb conversations export", |txn, t| {
+                let Some(dbs) = Dbs::of(t) else {
+                    return Ok((Vec::new(), None, None));
+                };
+                let run = || -> Result<(Vec<String>, Option<usize>, Option<String>)> {
+                    let mut lines = Vec::new();
+                    for item in dbs.rows.iter(txn)? {
+                        let (k, v) = item?;
+                        let r: Stored<'_> = codec::decode_borrowed(v)?;
+                        let record = Record {
+                            session_id: key_str(k)?.to_owned(),
+                            project_id: r.project_id,
+                            cwd: r.cwd,
+                            git_branch: r.git_branch,
+                            started_at: r.started_at,
+                            ended_at: r.ended_at,
+                            indexed_at: r.indexed_at,
+                            user_turns: r.user_turns,
+                            assistant_turns: r.assistant_turns,
+                            first_prompt: r.first_prompt,
+                            indexed_chars: r.indexed_chars,
+                            indexed_complete: r.indexed_complete,
+                            digest_sha256: r.digest_sha256,
+                            summary: r.summary,
+                            summary_updated_at: r.summary_updated_at,
+                            digest_vec: VectorJson::of(r.digest_vec.0)?,
+                            summary_vec: r.summary_vec.map(|v| VectorJson::of(v.0)).transpose()?,
+                        };
+                        lines.push(checked_line(TABLE, &record)?);
+                    }
+                    let model = dbs
+                        .meta
+                        .get(txn, MODEL_KEY)?
+                        .map(|b| String::from_utf8_lossy(b).into_owned());
+                    Ok((lines, stored_width(txn, dbs.meta)?, model))
+                };
+                run().map_err(|e| heed::Error::Decoding(format!("{e:#}").into()))
+            })?;
+            let mut export = TableExport::new(TABLE, CONVERSATIONS.layout, lines);
+            if let Some(w) = width {
+                export.header.meta.insert(META_WIDTH.into(), w.into());
+            }
+            if let Some(m) = model {
+                export.header.meta.insert(META_MODEL.into(), m.into());
+            }
+            Ok(export)
+        })
+        .await
+    }
+
+    /// The vector width an export was written at, when it recorded one.
+    pub(crate) fn export_width(export: &TableExport) -> Option<usize> {
+        export
+            .header
+            .meta
+            .get(META_WIDTH)
+            .and_then(serde_json::Value::as_u64)
+            .map(|w| w as usize)
+    }
+
+    /// Writes an exported table back into this (empty) index: every line is
+    /// parsed first, then one transaction writes the rows and the model id.
+    pub(crate) async fn import(&self, export: TableExport) -> Result<usize> {
+        if export.header.layout != CONVERSATIONS.layout {
+            bail!(
+                "{TABLE}: written at layout {}, this binary reads {}",
+                export.header.layout,
+                CONVERSATIONS.layout
+            );
+        }
+        let model = export
+            .header
+            .meta
+            .get(META_MODEL)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let dims = self.dimensions;
+        let rows = parse_lines::<Record>(TABLE, &export.lines)?
+            .into_iter()
+            .map(|r| {
+                let digest = r.digest_vec.bytes()?;
+                let summary = r.summary_vec.as_ref().map(VectorJson::bytes).transpose()?;
+                for v in std::iter::once(&r.digest_vec).chain(r.summary_vec.as_ref()) {
+                    if v.dims as usize != dims {
+                        bail!("{TABLE}: a {}-value vector in a {dims}-value index", v.dims);
+                    }
+                }
+                let stored = Stored {
+                    project_id: r.project_id,
+                    cwd: r.cwd,
+                    git_branch: r.git_branch,
+                    started_at: r.started_at,
+                    ended_at: r.ended_at,
+                    indexed_at: r.indexed_at,
+                    user_turns: r.user_turns,
+                    assistant_turns: r.assistant_turns,
+                    first_prompt: r.first_prompt,
+                    indexed_chars: r.indexed_chars,
+                    indexed_complete: r.indexed_complete,
+                    digest_sha256: r.digest_sha256,
+                    summary: r.summary,
+                    summary_updated_at: r.summary_updated_at,
+                    digest_vec: RawBytes(&digest),
+                    summary_vec: summary.as_deref().map(RawBytes),
+                };
+                Ok((r.session_id, codec::encode(&stored)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let n = rows.len();
+        self.blocking(move |this| {
+            this.write("lmdb conversations import", |txn, dbs| {
+                if !dbs.rows.is_empty(txn)? {
+                    return Err(heed::Error::Decoding(
+                        "the conversations table already holds rows; restore into an empty data \
+                         directory"
+                            .into(),
+                    ));
+                }
+                for (id, value) in &rows {
+                    dbs.rows.put(txn, put_key(id)?, value)?;
+                }
+                if let Some(m) = &model {
+                    dbs.meta.put(txn, MODEL_KEY, m.as_bytes())?;
+                }
+                Ok(())
+            })
+        })
+        .await?;
+        Ok(n)
+    }
 }
 
 /// The public handle, under the name and calls LanceDB's has

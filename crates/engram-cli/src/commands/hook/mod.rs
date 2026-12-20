@@ -3398,9 +3398,15 @@ mod daemon_executor_tests {
             engramdb::types::Provenance::human(),
         );
         store.create(&mem).await.unwrap();
-        let lancedb = engramdb::storage::paths::lancedb_dir(&store.project_id).unwrap();
+        // The orphan sweep takes the whole data directory (index state
+        // included), not only the index.
+        let data = engramdb::storage::paths::lancedb_dir(&store.project_id)
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
         drop(store);
-        std::fs::remove_dir_all(lancedb).unwrap();
+        std::fs::remove_dir_all(data).unwrap();
 
         let registry = InMemoryRegistry::new();
         let notice = registration_notice(tmp.path(), Some(&registry))

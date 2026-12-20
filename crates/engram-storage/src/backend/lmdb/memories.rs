@@ -27,7 +27,7 @@ use anyhow::{bail, Context, Result};
 use engram_types::{IndexFilter, MemoryType};
 use heed::{RoTxn, RwTxn};
 
-use super::env::{read_generation, Db, LmdbEnv, Opened, Tables};
+use super::env::{read_generation, Db, LmdbEnv, Opened, Tables, REBUILD_PENDING_KEY};
 use super::rows::{self, decode_filter, decode_rest, encode_entry, tag_key, tag_prefix};
 use super::spec::INDEX;
 use super::vectors::{self, Candidate, Query, TopK};
@@ -140,7 +140,7 @@ pub(super) fn key_str(key: &[u8]) -> heed::Result<&str> {
 pub(crate) struct LmdbIndex {
     env: LmdbEnv,
     dimensions: usize,
-    rebuild_needed: bool,
+    rebuild_needed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for LmdbIndex {
@@ -150,6 +150,25 @@ impl std::fmt::Debug for LmdbIndex {
             .field("dimensions", &self.dimensions)
             .finish()
     }
+}
+
+/// Whether the store whose `db/` folder this is was indexed before this
+/// index existed: its index state or its LanceDB folder is beside it.
+fn store_was_indexed(db_dir: &Path) -> bool {
+    db_dir.parent().is_some_and(|store| {
+        store.join(crate::paths::INDEX_STATE_FILE).exists() || store.join("lancedb").exists()
+    })
+}
+
+/// Records a rebuild as owed in the index at `db_dir`, as a cleared older
+/// layout does (test fixtures).
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn mark_rebuild_pending_for_test(db_dir: &Path) {
+    let (env, _) = LmdbEnv::open_writable(db_dir, &INDEX).unwrap();
+    env.write("test rebuild pending", |txn, t| {
+        Dbs::need(t)?.meta.put(txn, REBUILD_PENDING_KEY, &[])
+    })
+    .unwrap();
 }
 
 impl LmdbIndex {
@@ -184,10 +203,24 @@ impl LmdbIndex {
                 Ok(())
             })?;
         }
+        // A new index beside a store that was indexed before (its index
+        // state or a LanceDB folder is there) holds none of its rows: it is
+        // owed a rebuild from the files like a cleared one. (The vectors and
+        // the other LanceDB tables come over in the one-time import of plan
+        // phase 3; until then they are re-embedded and re-harvested.)
+        if matches!(opened, Opened::Created) && store_was_indexed(db_dir) {
+            env.write("lmdb rebuild pending", |txn, t| {
+                Dbs::need(t)?.meta.put(txn, REBUILD_PENDING_KEY, &[])
+            })?;
+        }
+        let rebuild_needed = env.read("lmdb rebuild pending", |txn, t| match t.meta() {
+            Some(meta) => Ok(meta.get(txn, REBUILD_PENDING_KEY)?.is_some()),
+            None => Ok(false),
+        })?;
         Ok(LmdbIndex {
             env,
             dimensions,
-            rebuild_needed: matches!(opened, Opened::Cleared { .. }),
+            rebuild_needed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(rebuild_needed)),
         })
     }
 
@@ -196,13 +229,23 @@ impl LmdbIndex {
     pub(crate) async fn open_existing(db_dir: &Path, dimensions: usize) -> Result<Option<Self>> {
         let db_dir = db_dir.to_path_buf();
         tokio::task::spawn_blocking(move || -> Result<Option<Self>> {
-            Ok(
-                LmdbEnv::open_read_only(&db_dir, &INDEX)?.map(|env| LmdbIndex {
-                    env,
-                    dimensions,
-                    rebuild_needed: false,
-                }),
-            )
+            LmdbEnv::open_read_only(&db_dir, &INDEX)?
+                .map(|env| -> Result<Self> {
+                    // A read-only view reports a rebuild still owed (the
+                    // dashboard's "schema behind"), never does it.
+                    let pending = env.read("lmdb rebuild pending", |txn, t| match t.meta() {
+                        Some(meta) => Ok(meta.get(txn, REBUILD_PENDING_KEY)?.is_some()),
+                        None => Ok(false),
+                    })?;
+                    Ok(LmdbIndex {
+                        env,
+                        dimensions,
+                        rebuild_needed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                            pending,
+                        )),
+                    })
+                })
+                .transpose()
         })
         .await
         .context("LMDB open task failed")?
@@ -213,6 +256,36 @@ impl LmdbIndex {
     /// behind").
     pub(crate) fn memories_schema_was_behind(&self) -> bool {
         self.rebuild_needed
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether a rebuild is still owed, read from the environment (another
+    /// process may have finished it, or cleared the index, since this open).
+    pub(crate) async fn rebuild_pending(&self) -> Result<bool> {
+        self.blocking(|this| {
+            this.read(
+                "lmdb rebuild pending",
+                || false,
+                |txn, dbs| Ok(dbs.meta.get(txn, REBUILD_PENDING_KEY)?.is_some()),
+            )
+        })
+        .await
+    }
+
+    /// The store rebuilt this index from its files and stamped its state:
+    /// the rebuild is no longer owed.
+    pub(crate) async fn schema_rebuilt(&self) -> Result<()> {
+        self.rebuild_needed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.blocking(|this| {
+            this.write("lmdb rebuild done", |txn, dbs| {
+                if dbs.meta.get(txn, REBUILD_PENDING_KEY)?.is_some() {
+                    dbs.meta.delete(txn, REBUILD_PENDING_KEY)?;
+                }
+                Ok(())
+            })
+        })
+        .await
     }
 
     /// The environment folder.
@@ -1245,21 +1318,117 @@ fn stored_width(txn: &RoTxn<'_>, dbs: Dbs) -> heed::Result<Option<usize>> {
 /// deleted and created again at the same path starts its generation over).
 /// `None` where the identity cannot be read (the caches are then not used).
 fn cache_key(path: &Path, what: &str) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    let born = meta
-        .created()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos());
-    #[cfg(unix)]
-    let identity = {
-        use std::os::unix::fs::MetadataExt;
-        format!("{}.{}", meta.ino(), born.unwrap_or(0))
-    };
-    // No inode in std on Windows: the folder's creation time alone tells a
-    // re-created environment (which restarts its generation) from the old
-    // one, and without it there is no safe key.
-    #[cfg(not(unix))]
-    let identity = born?.to_string();
+    let identity = super::env::folder_identity(path)?;
     Some(format!("{}#lmdb-{what}#{identity}", path.display()))
+}
+
+/// One exported memory's vectors: its id (the key), then the value spelled
+/// out ([`super::export::VectorJson`]).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct VectorRecord {
+    memory_id: String,
+    #[serde(flatten)]
+    vector: super::export::VectorJson,
+}
+
+/// The table name of the exported vectors.
+pub(crate) const VECTORS_TABLE: &str = "vectors";
+
+impl LmdbIndex {
+    /// The `vectors` database (plan D14): a restore keeps every memory's
+    /// vectors whose embed digest still matches, so it embeds nothing again.
+    pub(crate) async fn export_vectors(&self) -> Result<super::export::TableExport> {
+        self.blocking(|this| {
+            let (lines, width) = this.env.read("lmdb vectors export", |txn, t| {
+                let Some(dbs) = Dbs::of(t) else {
+                    return Ok((Vec::new(), None));
+                };
+                let width = dbs
+                    .meta
+                    .get(txn, VECTOR_DIMS_KEY)?
+                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                    .map(|b| u32::from_be_bytes(b) as usize);
+                let run = || -> Result<Vec<String>> {
+                    let mut lines = Vec::new();
+                    for item in dbs.vectors.iter(txn)? {
+                        let (k, v) = item?;
+                        let record = VectorRecord {
+                            memory_id: key_str(k)?.to_owned(),
+                            vector: super::export::VectorJson::of(v)?,
+                        };
+                        lines.push(super::export::checked_line(VECTORS_TABLE, &record)?);
+                    }
+                    Ok(lines)
+                };
+                run()
+                    .map(|lines| (lines, width))
+                    .map_err(|e| heed::Error::Decoding(format!("{e:#}").into()))
+            })?;
+            let mut export = super::export::TableExport::new(VECTORS_TABLE, INDEX.layout, lines);
+            if let Some(w) = width {
+                export.header.meta.insert("vector_dims".into(), w.into());
+            }
+            Ok(export)
+        })
+        .await
+    }
+
+    /// The vector width an export of [`Self::export_vectors`] was written at.
+    pub(crate) fn export_width(export: &super::export::TableExport) -> Option<usize> {
+        export
+            .header
+            .meta
+            .get("vector_dims")
+            .and_then(serde_json::Value::as_u64)
+            .map(|w| w as usize)
+    }
+
+    /// Writes exported vectors into this index, which must hold none. Every
+    /// line is parsed first; one transaction writes them.
+    pub(crate) async fn import_vectors(&self, export: super::export::TableExport) -> Result<usize> {
+        if export.header.layout != INDEX.layout {
+            anyhow::bail!(
+                "{VECTORS_TABLE}: written at layout {}, this binary reads {}",
+                export.header.layout,
+                INDEX.layout
+            );
+        }
+        let dims = self.dimensions;
+        let rows = super::export::parse_lines::<VectorRecord>(VECTORS_TABLE, &export.lines)?
+            .into_iter()
+            .map(|r| {
+                if r.vector.dims as usize != dims {
+                    anyhow::bail!(
+                        "{VECTORS_TABLE}: memory {} has {}-value vectors, this index holds {dims}",
+                        r.memory_id,
+                        r.vector.dims
+                    );
+                }
+                if id_key(&r.memory_id).is_none() {
+                    anyhow::bail!(
+                        "{VECTORS_TABLE}: memory id {:?} cannot be a key",
+                        r.memory_id
+                    );
+                }
+                Ok((r.memory_id.clone(), r.vector.bytes()?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let n = rows.len();
+        self.blocking(move |this| {
+            this.write("lmdb vectors import", |txn, dbs| {
+                if !dbs.vectors.is_empty(txn)? {
+                    return Err(heed::Error::Decoding(
+                        "the vectors table already holds rows; restore into an empty data directory"
+                            .into(),
+                    ));
+                }
+                for (id, value) in &rows {
+                    dbs.vectors.put(txn, put_key(id)?, value)?;
+                }
+                Ok(())
+            })
+        })
+        .await?;
+        Ok(n)
+    }
 }

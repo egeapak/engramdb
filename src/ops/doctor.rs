@@ -3256,7 +3256,13 @@ async fn check_project_disk_usage(dir: &Path, project_id: &str) -> EnvironmentCh
     };
 
     let shared = dir_stats(&shared_dir, Some("md"));
-    let lance_size = dir_size(&lancedb_dir);
+    // The active backend's index (`db/` beside `lancedb/` on LMDB) and a
+    // LanceDB folder a build of the other backend left.
+    let index_dir = crate::storage::paths::index_dir_for(&lancedb_dir);
+    let mut lance_size = dir_size(&index_dir);
+    if index_dir != lancedb_dir {
+        lance_size += dir_size(&lancedb_dir);
+    }
     let personal = dir_stats(&personal_dir, Some("md"));
     let total = shared.total_size + lance_size + personal.total_size;
 

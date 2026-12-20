@@ -637,6 +637,8 @@ fn projects_repair_reports_an_index_failure_without_losing_the_document() {
         .join("projects")
         .join(&new_id)
         .join("lancedb");
+    // The active backend's index folder (`db/` beside `lancedb/` on LMDB).
+    let lancedb = engramdb::storage::paths::index_dir_for(&lancedb);
     let _ = std::fs::remove_dir_all(&lancedb);
     std::fs::write(&lancedb, b"not a directory").unwrap();
 

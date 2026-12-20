@@ -9,6 +9,16 @@
 //! `storage` / `telemetry` module paths.
 
 pub(crate) mod backend;
+
+/// The index backend this build stores in: `"lmdb"` with the `store-lmdb`
+/// feature, else `"lance"`. For tests whose expected output depends on it
+/// (the LMDB vectors are int8, so semantic scores differ in the second
+/// decimal).
+pub const INDEX_BACKEND: &str = if cfg!(feature = "store-lmdb") {
+    "lmdb"
+} else {
+    "lance"
+};
 pub mod backup_tables;
 pub mod bash_retry;
 pub mod config;

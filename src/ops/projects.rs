@@ -1025,11 +1025,13 @@ mod tests {
         async_fs::write(&only_copy, "personal memory body")
             .await
             .unwrap();
-        let lancedb = paths::global_data_dir()
-            .unwrap()
-            .join("projects")
-            .join(&pid)
-            .join("lancedb");
+        let lancedb = paths::index_dir_for(
+            &paths::global_data_dir()
+                .unwrap()
+                .join("projects")
+                .join(&pid)
+                .join("lancedb"),
+        );
         assert!(lancedb.exists(), "init must have created an index");
 
         let result = delete_project(&registry, &pid, false, false).await.unwrap();

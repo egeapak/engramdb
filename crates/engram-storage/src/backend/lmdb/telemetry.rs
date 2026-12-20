@@ -43,10 +43,12 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use heed::{RoTxn, RwTxn};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::codec::{self, event_key, time_key, time_of_key};
 use super::env::{Db, LmdbEnv, Tables};
+use super::export::{checked_line, parse_lines, IdJson, TableExport};
 use super::memories::{get_id, key_str, MAX_KEY_BYTES};
 use super::rows::tag_prefix;
 use super::spec::TELEMETRY;
@@ -514,6 +516,12 @@ impl LmdbTelemetry {
         })
         .await
         .context("LMDB open task failed")?
+    }
+
+    /// Whether the environment's folder was deleted or replaced since it was
+    /// opened ([`LmdbEnv::is_replaced`]).
+    pub(crate) fn is_replaced(&self) -> bool {
+        self.env.is_replaced()
     }
 
     /// Opens an existing environment for reading, or `None` when there is
@@ -1119,6 +1127,223 @@ fn prune_needed(txn: &RoTxn<'_>, dbs: Dbs, cutoff: DateTime<Utc>) -> heed::Resul
         }
     }
     Ok(false)
+}
+
+// ---------------------------------------------------------------------------
+// Logical export (backups)
+// ---------------------------------------------------------------------------
+
+/// An event table's record: the key's time and id, then the value's fields.
+#[derive(Serialize, Deserialize)]
+struct EventRecord<T> {
+    ts_micros: i64,
+    id: IdJson,
+    #[serde(flatten)]
+    value: T,
+}
+
+/// A `memory_usage` record: the memory id (the key), then the value's fields.
+#[derive(Serialize, Deserialize)]
+struct UsageRecord {
+    memory_id: String,
+    #[serde(flatten)]
+    value: StoredRollup,
+}
+
+/// The exported tables, in this order. `memory_event_ix` is left out: a
+/// restore rebuilds it from `memory_events`.
+pub(crate) const EXPORTED_TABLES: &[&str] = &[
+    DAEMON_METRICS,
+    HOOK_EVENTS,
+    MEMORY_EVENTS,
+    MEMORY_USAGE,
+    STATS_EVENTS,
+];
+
+fn export_events<T: Serialize + DeserializeOwned>(
+    txn: &RoTxn<'_>,
+    db: Db,
+    table: &str,
+) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    let mut skipped = 0usize;
+    for item in db.iter(txn)? {
+        let (k, v) = item?;
+        let ts_micros = time_of_key(k).with_context(|| format!("{table}: a key is too short"))?;
+        let record = EventRecord {
+            ts_micros,
+            id: IdJson::of(&k[8..]),
+            value: codec::decode::<T>(v)?,
+        };
+        // A measured duration that is not a number cannot be written as
+        // JSON. One telemetry row must not fail the whole backup: it is
+        // left out, and said so (a declared loss).
+        match checked_line(table, &record) {
+            Ok(line) => lines.push(line),
+            Err(e) => {
+                if skipped == 0 {
+                    tracing::warn!("backup leaves out a {table} row: {e:#}");
+                }
+                skipped += 1;
+            }
+        }
+    }
+    if skipped > 0 {
+        tracing::warn!("backup left out {skipped} {table} row(s) that JSON cannot hold");
+    }
+    Ok(lines)
+}
+
+/// An imported event: its key, its encoded value, and the value.
+type KeyedRecord<T> = (Vec<u8>, Vec<u8>, T);
+
+fn import_events<T: Serialize + DeserializeOwned>(
+    table: &str,
+    lines: &[String],
+) -> Result<Vec<KeyedRecord<T>>> {
+    parse_lines::<EventRecord<T>>(table, lines)?
+        .into_iter()
+        .map(|r| {
+            let id = r.id.bytes().with_context(|| format!("{table}: an id"))?;
+            if 8 + id.len() > MAX_KEY_BYTES {
+                anyhow::bail!("{table}: an id of {} bytes cannot be a key", id.len());
+            }
+            let value = codec::encode(&r.value)?;
+            Ok((event_key(r.ts_micros, &id), value, r.value))
+        })
+        .collect()
+}
+
+impl LmdbTelemetry {
+    /// Every exported table ([`EXPORTED_TABLES`]), read in one transaction,
+    /// so the usage events and their rollup come from one moment.
+    pub(crate) async fn export(&self) -> Result<Vec<TableExport>> {
+        self.blocking(|this| {
+            Ok(this.env.read("lmdb telemetry export", |txn, t| {
+                let Some(dbs) = Dbs::of(t) else {
+                    return Ok(Vec::new());
+                };
+                let run = || -> Result<Vec<TableExport>> {
+                    let mut out = Vec::new();
+                    for &table in EXPORTED_TABLES {
+                        let lines = match table {
+                            MEMORY_EVENTS => {
+                                export_events::<StoredEvent>(txn, dbs.memory_events, table)?
+                            }
+                            HOOK_EVENTS => {
+                                export_events::<StoredHook>(txn, dbs.hook_events, table)?
+                            }
+                            STATS_EVENTS => {
+                                export_events::<StoredStat>(txn, dbs.stats_events, table)?
+                            }
+                            DAEMON_METRICS => {
+                                export_events::<StoredMetrics>(txn, dbs.daemon_metrics, table)?
+                            }
+                            _ => {
+                                let mut lines = Vec::new();
+                                for item in dbs.memory_usage.iter(txn)? {
+                                    let (k, v) = item?;
+                                    let record = UsageRecord {
+                                        memory_id: key_str(k)?.to_owned(),
+                                        value: codec::decode(v)?,
+                                    };
+                                    lines.push(checked_line(table, &record)?);
+                                }
+                                lines
+                            }
+                        };
+                        out.push(TableExport::new(table, TELEMETRY.layout, lines));
+                    }
+                    Ok(out)
+                };
+                run().map_err(|e| heed::Error::Decoding(format!("{e:#}").into()))
+            })?)
+        })
+        .await
+    }
+
+    /// Writes exported tables back, refusing any table that already holds a
+    /// row. Every line is parsed before anything is written; the write is
+    /// one transaction, which also rebuilds `memory_event_ix`.
+    pub(crate) async fn import(&self, tables: Vec<TableExport>) -> Result<Vec<String>> {
+        let mut events = Vec::new();
+        let mut hooks = Vec::new();
+        let mut stats = Vec::new();
+        let mut metrics = Vec::new();
+        let mut usage = Vec::new();
+        let mut names = Vec::new();
+        for t in &tables {
+            let table = t.header.table.as_str();
+            if t.header.layout != TELEMETRY.layout {
+                anyhow::bail!(
+                    "{table}: written at layout {}, this binary reads {}",
+                    t.header.layout,
+                    TELEMETRY.layout
+                );
+            }
+            match table {
+                MEMORY_EVENTS => events = import_events::<StoredEvent>(table, &t.lines)?,
+                HOOK_EVENTS => hooks = import_events::<StoredHook>(table, &t.lines)?,
+                STATS_EVENTS => stats = import_events::<StoredStat>(table, &t.lines)?,
+                DAEMON_METRICS => metrics = import_events::<StoredMetrics>(table, &t.lines)?,
+                MEMORY_USAGE => {
+                    usage = parse_lines::<UsageRecord>(table, &t.lines)?
+                        .into_iter()
+                        .map(|r| {
+                            if super::memories::id_key(&r.memory_id).is_none() {
+                                anyhow::bail!(
+                                    "{table}: memory id {:?} cannot be a key",
+                                    r.memory_id
+                                );
+                            }
+                            Ok((r.memory_id.clone(), codec::encode(&r.value)?))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                }
+                other => anyhow::bail!("{other} is not a telemetry table"),
+            }
+            names.push(table.to_owned());
+        }
+        names.sort();
+        let names_out = names.clone();
+        self.blocking(move |this| {
+            this.write("lmdb telemetry import", |txn, dbs| {
+                for (table, db) in [
+                    (MEMORY_EVENTS, dbs.memory_events),
+                    (HOOK_EVENTS, dbs.hook_events),
+                    (STATS_EVENTS, dbs.stats_events),
+                    (DAEMON_METRICS, dbs.daemon_metrics),
+                    (MEMORY_USAGE, dbs.memory_usage),
+                ] {
+                    if names.iter().any(|n| n == table) && !db.is_empty(txn)? {
+                        return Err(heed::Error::Decoding(
+                            format!("the {table} table already holds rows; restore into an empty data directory")
+                                .into(),
+                        ));
+                    }
+                }
+                for (key, value, e) in &events {
+                    dbs.memory_events.put(txn, key, value)?;
+                    dbs.memory_event_ix.put(txn, &ix_key(&e.memory_id, key), &[])?;
+                }
+                for (key, value, _) in &hooks {
+                    dbs.hook_events.put(txn, key, value)?;
+                }
+                for (key, value, _) in &stats {
+                    dbs.stats_events.put(txn, key, value)?;
+                }
+                for (key, value, _) in &metrics {
+                    dbs.daemon_metrics.put(txn, key, value)?;
+                }
+                for (id, value) in &usage {
+                    dbs.memory_usage.put(txn, super::memories::put_key(id)?, value)?;
+                }
+                Ok(())
+            })
+        })
+        .await?;
+        Ok(names_out)
+    }
 }
 
 /// Lance's `prune_at` inside one write transaction.

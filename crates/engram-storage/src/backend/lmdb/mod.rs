@@ -20,6 +20,7 @@ pub(crate) mod codec;
 pub(crate) mod conversations;
 pub(crate) mod edges;
 pub(crate) mod env;
+pub(crate) mod export;
 pub(crate) mod memories;
 pub(crate) mod rows;
 pub(crate) mod spec;
@@ -28,6 +29,8 @@ pub(crate) mod telemetry;
 pub(crate) mod telemetry_api;
 pub(crate) mod vectors;
 
+#[cfg(test)]
+mod export_tests;
 #[cfg(test)]
 mod harvest_parity_tests;
 #[cfg(test)]

@@ -4,14 +4,16 @@
 //!
 //! - `manifest.json`: the format, when and by which version it was made, the
 //!   stores, their dumped tables and the checkouts (see [`Manifest`]).
-//! - `data/`: the data directory, without the derived LanceDB tables and
-//!   without the servers' feeds. It holds every personal memory, op log and
+//! - `data/`: the data directory, without the index (`lancedb/`, or LMDB's
+//!   `db/`) and without the servers' feeds. It holds every personal memory, op log and
 //!   snapshot, harvest ledger of a hosted project, transcript copy, uploaded
 //!   blob and custom model manifest.
-//! - `tables/<store id>/<table>.arrow`: each store's LanceDB tables that
-//!   cannot be rebuilt from its files (usage events and their rollup, hook
-//!   calls, tool statistics, daemon metrics, the conversation index with its
-//!   curated summaries). See `engram_storage::backup_tables`.
+//! - `tables/<store id>/<table>.<ext>`: each store's tables that cannot be
+//!   rebuilt from its files (usage events and their rollup, hook calls, tool
+//!   statistics, daemon metrics, the conversation index with its curated
+//!   summaries). On LanceDB `<ext>` is `arrow` (Arrow IPC); on LMDB it is
+//!   `jsonl.zst`, a logical export that also holds the memory vectors. See
+//!   `engram_storage::backup_tables`.
 //! - `config/`: the global config directory (`config.toml`, `registry.json`).
 //! - `checkouts/<n>/`: the `.engramdb/` directory of each registered checkout
 //!   (shared memories, the project config, the harvest ledger).
@@ -29,7 +31,9 @@
 //! Left out on purpose:
 //!
 //! - The `memories`, `chunks` and `edges` tables. A restore rebuilds them
-//!   with `reindex`, which embeds every memory again.
+//!   with `reindex`. On LanceDB that embeds every memory again; on LMDB the
+//!   vectors are in the dump and every one whose embed digest still matches
+//!   is kept.
 //! - A server's numbered feed (`oplog/feed/`). A restored server starts a new
 //!   feed with a new epoch; every device sees the new epoch, gets
 //!   `snapshot_required` and bootstraps again from the restored state.
@@ -585,8 +589,10 @@ pub async fn restore_with(
             Some(cache) => Some(super::stores::engine_for(store.clone(), cache).await),
             None => None,
         };
+        // When the dump put the memory vectors back, the reindex keeps every
+        // one whose embed digest still matches instead of embedding again.
         let options = ReindexOptions {
-            force: true,
+            force: !backup_tables::RESTORES_VECTORS,
             ..ReindexOptions::default()
         };
         match crate::ops::reindex(&store, engine.as_ref(), options).await {
@@ -745,7 +751,10 @@ fn skip_in_store(rel: &Path) -> bool {
     }
     let mut parts = rel.components().map(|c| c.as_os_str());
     match (parts.next(), parts.next(), parts.next()) {
-        (Some(a), None, None) => a == "lancedb" || a == paths::INDEX_STATE_FILE,
+        (Some(a), None, None) => {
+            // `db/` is LMDB's: its tables go through the logical export.
+            a == "lancedb" || a == "db" || a == paths::INDEX_STATE_FILE
+        }
         (Some(a), Some(b), None) => a == "oplog" && b == "feed",
         _ => false,
     }

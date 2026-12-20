@@ -1,6 +1,8 @@
-//! Dump and load the LanceDB tables of a store that cannot be rebuilt from
-//! its files, for `engramdb sync backup` / `sync restore`
-//! (`engramdb::ops::backup` holds the policy).
+//! Dump and load the tables of a store that cannot be rebuilt from its
+//! files, for `engramdb sync backup` / `sync restore`
+//! (`engramdb::ops::backup` holds the policy). On LanceDB (this text) the
+//! dump is Arrow IPC; on LMDB (`store-lmdb`) it is the logical export of
+//! [`lmdb`] below.
 //!
 //! A store's `memories`, `chunks` and `edges` tables are derived: `reindex`
 //! rebuilds them from the `.md` files ([`DERIVED_TABLES`]). Every other
@@ -17,249 +19,499 @@
 //! under the store's rollup lock, so a prune cannot fall between the two
 //! reads.
 
-use std::path::{Path, PathBuf};
+#[cfg(not(feature = "store-lmdb"))]
+pub use self::lance::*;
+#[cfg(feature = "store-lmdb")]
+pub use self::lmdb::*;
 
-use anyhow::{Context, Result};
-use arrow_array::{RecordBatch, RecordBatchIterator};
-use futures_util::stream::StreamExt;
-use lancedb::query::ExecutableQuery;
+#[cfg(not(feature = "store-lmdb"))]
+mod lance {
+    use std::path::{Path, PathBuf};
 
-use crate::telemetry::persistence::lancedb_root;
+    use anyhow::{Context, Result};
+    use arrow_array::{RecordBatch, RecordBatchIterator};
+    use futures_util::stream::StreamExt;
+    use lancedb::query::ExecutableQuery;
 
-/// The tables `reindex` rebuilds from a store's files. A backup leaves them
-/// out.
-pub const DERIVED_TABLES: &[&str] = &["memories", "chunks", "edges"];
+    use crate::telemetry::persistence::lancedb_root;
 
-/// The file extension of a dumped table.
-pub const DUMP_EXTENSION: &str = "arrow";
+    /// A restore puts no memory vectors back: `reindex` embeds every memory.
+    pub const RESTORES_VECTORS: bool = false;
 
-/// The LanceDB directory of a store (`global`, a group id, a project id).
-pub fn store_lancedb_dir(store_id: &str) -> Result<PathBuf> {
-    lancedb_root(store_id)
-}
+    /// The tables `reindex` rebuilds from a store's files. A backup leaves them
+    /// out.
+    pub const DERIVED_TABLES: &[&str] = &["memories", "chunks", "edges"];
 
-async fn connect(dir: &Path) -> Result<lancedb::Connection> {
-    let path = dir
-        .to_str()
-        .with_context(|| format!("{} is not valid UTF-8", dir.display()))?;
-    lancedb::connect(path)
-        .execute()
-        .await
-        .with_context(|| format!("opening LanceDB at {}", dir.display()))
-}
+    /// The file extension of a dumped table.
+    pub const DUMP_EXTENSION: &str = "arrow";
 
-/// Write every table of `store_id` that is not derived into `out_dir`, one
-/// `<table>.arrow` file each. Returns the names written, sorted. A store with
-/// no LanceDB directory has nothing to dump.
-pub async fn dump_tables(store_id: &str, out_dir: &Path) -> Result<Vec<String>> {
-    let dir = lancedb_root(store_id)?;
-    if !tokio::fs::metadata(&dir)
-        .await
-        .map(|m| m.is_dir())
-        .unwrap_or(false)
-    {
-        return Ok(Vec::new());
+    /// The LanceDB directory of a store (`global`, a group id, a project id).
+    pub fn store_lancedb_dir(store_id: &str) -> Result<PathBuf> {
+        lancedb_root(store_id)
     }
-    // The usage events and their rollup must come from one consistent
-    // moment: a prune writes the rollup first and deletes the raw events
-    // after, so reading the rollup before a prune and the events after it
-    // would lose the pruned counts.
-    let _rollup = crate::telemetry::memory_events::rollup_lock_for_backup(store_id).await?;
-    let conn = connect(&dir).await?;
-    let mut names = conn
-        .table_names()
-        .execute()
-        .await
-        .context("listing LanceDB tables")?;
-    names.retain(|n| !DERIVED_TABLES.contains(&n.as_str()));
-    names.sort();
-    if names.is_empty() {
-        return Ok(names);
-    }
-    create_private_dir(out_dir)?;
-    for name in &names {
-        let table = conn
-            .open_table(name)
+
+    async fn connect(dir: &Path) -> Result<lancedb::Connection> {
+        let path = dir
+            .to_str()
+            .with_context(|| format!("{} is not valid UTF-8", dir.display()))?;
+        lancedb::connect(path)
             .execute()
             .await
-            .with_context(|| format!("opening table {name}"))?;
-        let schema = table.schema().await?;
-        let mut batches = Vec::new();
-        let mut stream = table
-            .query()
+            .with_context(|| format!("opening LanceDB at {}", dir.display()))
+    }
+
+    /// Write every table of `store_id` that is not derived into `out_dir`, one
+    /// `<table>.arrow` file each. Returns the names written, sorted. A store with
+    /// no LanceDB directory has nothing to dump.
+    pub async fn dump_tables(store_id: &str, out_dir: &Path) -> Result<Vec<String>> {
+        let dir = lancedb_root(store_id)?;
+        if !tokio::fs::metadata(&dir)
+            .await
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+        {
+            return Ok(Vec::new());
+        }
+        // The usage events and their rollup must come from one consistent
+        // moment: a prune writes the rollup first and deletes the raw events
+        // after, so reading the rollup before a prune and the events after it
+        // would lose the pruned counts.
+        let _rollup = crate::telemetry::memory_events::rollup_lock_for_backup(store_id).await?;
+        let conn = connect(&dir).await?;
+        let mut names = conn
+            .table_names()
             .execute()
             .await
-            .with_context(|| format!("reading table {name}"))?;
-        while let Some(batch) = stream.next().await {
-            batches.push(batch.with_context(|| format!("reading table {name}"))?);
+            .context("listing LanceDB tables")?;
+        names.retain(|n| !DERIVED_TABLES.contains(&n.as_str()));
+        names.sort();
+        if names.is_empty() {
+            return Ok(names);
         }
-        let path = out_dir.join(format!("{name}.{DUMP_EXTENSION}"));
-        tokio::task::spawn_blocking(move || write_ipc(&path, &schema, &batches)).await??;
-    }
-    Ok(names)
-}
-
-fn write_ipc(path: &Path, schema: &arrow_schema::SchemaRef, batches: &[RecordBatch]) -> Result<()> {
-    // The dump holds usage events and conversation summaries: owner-only.
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
-    let mut writer = arrow_ipc::writer::FileWriter::try_new(std::io::BufWriter::new(file), schema)?;
-    for b in batches {
-        // A scan can return batches whose schema differs in metadata only;
-        // the file takes the table's schema.
-        let b = RecordBatch::try_new(schema.clone(), b.columns().to_vec())?;
-        writer.write(&b)?;
-    }
-    writer.finish()?;
-    let mut inner = writer.into_inner()?;
-    std::io::Write::flush(&mut inner)?;
-    inner.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-    Ok(())
-}
-
-/// Create `dir` and its missing parents, owner-only on Unix.
-fn create_private_dir(dir: &Path) -> Result<()> {
-    let mut b = std::fs::DirBuilder::new();
-    b.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        b.mode(0o700);
-    }
-    b.create(dir)
-        .with_context(|| format!("creating {}", dir.display()))
-}
-
-fn read_ipc(path: &Path) -> Result<(arrow_schema::SchemaRef, Vec<RecordBatch>)> {
-    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let reader = arrow_ipc::reader::FileReader::try_new(std::io::BufReader::new(file), None)
-        .with_context(|| format!("reading {}", path.display()))?;
-    let schema = reader.schema();
-    let batches = reader.collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok((schema, batches))
-}
-
-/// Create the tables dumped in `dump_dir` in `store_id`'s LanceDB directory.
-/// A table that already exists there is refused: a restore goes into an
-/// empty data directory. Returns the names created, sorted.
-pub async fn load_tables(store_id: &str, dump_dir: &Path) -> Result<Vec<String>> {
-    let mut files = Vec::new();
-    let mut entries = match tokio::fs::read_dir(dump_dir).await {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
-    while let Some(e) = entries.next_entry().await? {
-        let path = e.path();
-        if path.extension().and_then(|x| x.to_str()) != Some(DUMP_EXTENSION) {
-            continue;
+        create_private_dir(out_dir)?;
+        for name in &names {
+            let table = conn
+                .open_table(name)
+                .execute()
+                .await
+                .with_context(|| format!("opening table {name}"))?;
+            let schema = table.schema().await?;
+            let mut batches = Vec::new();
+            let mut stream = table
+                .query()
+                .execute()
+                .await
+                .with_context(|| format!("reading table {name}"))?;
+            while let Some(batch) = stream.next().await {
+                batches.push(batch.with_context(|| format!("reading table {name}"))?);
+            }
+            let path = out_dir.join(format!("{name}.{DUMP_EXTENSION}"));
+            tokio::task::spawn_blocking(move || write_ipc(&path, &schema, &batches)).await??;
         }
-        if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
-            files.push((name.to_string(), path.clone()));
+        Ok(names)
+    }
+
+    fn write_ipc(
+        path: &Path,
+        schema: &arrow_schema::SchemaRef,
+        batches: &[RecordBatch],
+    ) -> Result<()> {
+        // The dump holds usage events and conversation summaries: owner-only.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-    }
-    files.sort();
-    if files.is_empty() {
-        return Ok(Vec::new());
-    }
-    let dir = lancedb_root(store_id)?;
-    if let Some(parent) = dir.parent() {
-        crate::paths::ensure_private_dir(parent)?;
-    }
-    tokio::fs::create_dir_all(&dir).await?;
-    let conn = connect(&dir).await?;
-    let existing = conn.table_names().execute().await?;
-    let mut created = Vec::new();
-    for (name, path) in files {
-        if DERIVED_TABLES.contains(&name.as_str()) {
-            continue;
+        let file = options
+            .open(path)
+            .with_context(|| format!("creating {}", path.display()))?;
+        let mut writer =
+            arrow_ipc::writer::FileWriter::try_new(std::io::BufWriter::new(file), schema)?;
+        for b in batches {
+            // A scan can return batches whose schema differs in metadata only;
+            // the file takes the table's schema.
+            let b = RecordBatch::try_new(schema.clone(), b.columns().to_vec())?;
+            writer.write(&b)?;
         }
-        if existing.contains(&name) {
-            anyhow::bail!(
+        writer.finish()?;
+        let mut inner = writer.into_inner()?;
+        std::io::Write::flush(&mut inner)?;
+        inner.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        Ok(())
+    }
+
+    /// Create `dir` and its missing parents, owner-only on Unix.
+    fn create_private_dir(dir: &Path) -> Result<()> {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        b.create(dir)
+            .with_context(|| format!("creating {}", dir.display()))
+    }
+
+    fn read_ipc(path: &Path) -> Result<(arrow_schema::SchemaRef, Vec<RecordBatch>)> {
+        let file =
+            std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let reader = arrow_ipc::reader::FileReader::try_new(std::io::BufReader::new(file), None)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let schema = reader.schema();
+        let batches = reader.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok((schema, batches))
+    }
+
+    /// Create the tables dumped in `dump_dir` in `store_id`'s LanceDB directory.
+    /// A table that already exists there is refused: a restore goes into an
+    /// empty data directory. Returns the names created, sorted.
+    pub async fn load_tables(store_id: &str, dump_dir: &Path) -> Result<Vec<String>> {
+        let mut files = Vec::new();
+        let mut entries = match tokio::fs::read_dir(dump_dir).await {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        while let Some(e) = entries.next_entry().await? {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some(DUMP_EXTENSION) {
+                continue;
+            }
+            if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
+                files.push((name.to_string(), path.clone()));
+            }
+        }
+        files.sort();
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dir = lancedb_root(store_id)?;
+        if let Some(parent) = dir.parent() {
+            crate::paths::ensure_private_dir(parent)?;
+        }
+        tokio::fs::create_dir_all(&dir).await?;
+        let conn = connect(&dir).await?;
+        let existing = conn.table_names().execute().await?;
+        let mut created = Vec::new();
+        for (name, path) in files {
+            if DERIVED_TABLES.contains(&name.as_str()) {
+                continue;
+            }
+            if existing.contains(&name) {
+                anyhow::bail!(
                 "store {store_id} already has a {name} table at {}; restore into an empty data directory",
                 dir.display()
             );
+            }
+            let (schema, batches) = tokio::task::spawn_blocking(move || read_ipc(&path)).await??;
+            if batches.iter().all(|b| b.num_rows() == 0) {
+                conn.create_empty_table(&name, schema)
+                    .execute()
+                    .await
+                    .with_context(|| format!("creating table {name}"))?;
+            } else {
+                let reader: Box<dyn arrow_array::RecordBatchReader + Send> = Box::new(
+                    RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+                );
+                conn.create_table(&name, reader)
+                    .execute()
+                    .await
+                    .with_context(|| format!("creating table {name}"))?;
+            }
+            created.push(name);
         }
-        let (schema, batches) = tokio::task::spawn_blocking(move || read_ipc(&path)).await??;
-        if batches.iter().all(|b| b.num_rows() == 0) {
-            conn.create_empty_table(&name, schema)
-                .execute()
-                .await
-                .with_context(|| format!("creating table {name}"))?;
-        } else {
-            let reader: Box<dyn arrow_array::RecordBatchReader + Send> = Box::new(
-                RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
-            );
-            conn.create_table(&name, reader)
-                .execute()
-                .await
-                .with_context(|| format!("creating table {name}"))?;
-        }
-        created.push(name);
+        Ok(created)
     }
-    Ok(created)
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use arrow_array::{Int64Array, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use std::sync::Arc;
+
+        #[tokio::test]
+        async fn a_dump_round_trips_and_leaves_out_derived_tables() {
+            let store_id = "00000000000000d1";
+            let dir = lancedb_root(store_id).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            let conn = connect(&dir).await.unwrap();
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("n", DataType::Int64, true),
+            ]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(vec!["a", "b"])),
+                    Arc::new(Int64Array::from(vec![Some(1), None])),
+                ],
+            )
+            .unwrap();
+            for name in ["memory_events", "memories"] {
+                let reader: Box<dyn arrow_array::RecordBatchReader + Send> = Box::new(
+                    RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone()),
+                );
+                conn.create_table(name, reader).execute().await.unwrap();
+            }
+            conn.create_empty_table("hook_events", schema.clone())
+                .execute()
+                .await
+                .unwrap();
+
+            let out = tempfile::TempDir::new().unwrap();
+            let dumped = dump_tables(store_id, out.path()).await.unwrap();
+            assert_eq!(dumped, vec!["hook_events", "memory_events"]);
+
+            // Into another store's (empty) directory.
+            let other = "00000000000000d2";
+            let loaded = load_tables(other, out.path()).await.unwrap();
+            assert_eq!(loaded, dumped);
+            let conn2 = connect(&lancedb_root(other).unwrap()).await.unwrap();
+            let t = conn2.open_table("memory_events").execute().await.unwrap();
+            assert_eq!(t.count_rows(None).await.unwrap(), 2);
+            assert_eq!(t.schema().await.unwrap(), schema);
+            let t = conn2.open_table("hook_events").execute().await.unwrap();
+            assert_eq!(t.count_rows(None).await.unwrap(), 0);
+
+            // A second load is refused: the tables exist.
+            assert!(load_tables(other, out.path()).await.is_err());
+        }
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use arrow_array::{Int64Array, StringArray};
-    use arrow_schema::{DataType, Field, Schema};
-    use std::sync::Arc;
+/// The LMDB dump: one `<table>.jsonl.zst` per exported table (plan D13),
+/// written by `backend::lmdb::export`; the memory vectors included (D14).
+#[cfg(feature = "store-lmdb")]
+mod lmdb {
+    use std::io::{BufRead, Write};
+    use std::path::{Path, PathBuf};
 
-    #[tokio::test]
-    async fn a_dump_round_trips_and_leaves_out_derived_tables() {
-        let store_id = "00000000000000d1";
-        let dir = lancedb_root(store_id).unwrap();
-        std::fs::create_dir_all(&dir).unwrap();
-        let conn = connect(&dir).await.unwrap();
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Utf8, false),
-            Field::new("n", DataType::Int64, true),
-        ]));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(StringArray::from(vec!["a", "b"])),
-                Arc::new(Int64Array::from(vec![Some(1), None])),
-            ],
-        )
-        .unwrap();
-        for name in ["memory_events", "memories"] {
-            let reader: Box<dyn arrow_array::RecordBatchReader + Send> = Box::new(
-                RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone()),
-            );
-            conn.create_table(name, reader).execute().await.unwrap();
-        }
-        conn.create_empty_table("hook_events", schema.clone())
-            .execute()
+    use anyhow::{bail, Context, Result};
+
+    use crate::backend::lmdb::conversations::LmdbConversationIndex;
+    use crate::backend::lmdb::export::{Header, TableExport};
+    use crate::backend::lmdb::memories::{LmdbIndex, VECTORS_TABLE};
+    use crate::backend::lmdb::telemetry::{LmdbTelemetry, EXPORTED_TABLES};
+    use crate::telemetry::persistence::lancedb_root;
+
+    /// The databases `reindex` rebuilds from a store's files, or a restore
+    /// rebuilds from another table. A backup leaves them out.
+    pub const DERIVED_TABLES: &[&str] = &[
+        "memories",
+        "filter",
+        "tags",
+        "edges",
+        "edge_ends",
+        "memory_event_ix",
+    ];
+
+    /// The file extension of a dumped table.
+    pub const DUMP_EXTENSION: &str = "jsonl.zst";
+
+    /// A restore puts the memory vectors back (plan D14): `reindex` keeps
+    /// every one whose embed digest still matches.
+    pub const RESTORES_VECTORS: bool = true;
+
+    const CONVERSATIONS: &str = "conversations";
+
+    /// The `lancedb/` directory of a store (`global`, a group id, a project
+    /// id); its LMDB environments are in `db/` beside it.
+    pub fn store_lancedb_dir(store_id: &str) -> Result<PathBuf> {
+        lancedb_root(store_id)
+    }
+
+    fn db_dir(store_id: &str) -> Result<PathBuf> {
+        Ok(crate::backend::lmdb::db_dir_beside(&lancedb_root(
+            store_id,
+        )?))
+    }
+
+    /// Write every exported table of `store_id` into `out_dir`. Returns the
+    /// names written, sorted. A store with no `db/` folder has nothing.
+    pub async fn dump_tables(store_id: &str, out_dir: &Path) -> Result<Vec<String>> {
+        let db = db_dir(store_id)?;
+        if !tokio::fs::metadata(&db)
             .await
-            .unwrap();
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+        {
+            return Ok(Vec::new());
+        }
+        // The usage events and their rollup are read in one transaction;
+        // the lock keeps the rule every backend follows.
+        let _rollup = crate::telemetry::memory_events::rollup_lock_for_backup(store_id).await?;
+        let mut tables = Vec::new();
+        if let Some(t) = LmdbTelemetry::open_existing_at(&db).await? {
+            tables.extend(t.export().await?);
+        }
+        if let Some(c) = LmdbConversationIndex::open_existing_at(&db).await? {
+            tables.push(c.export().await?);
+        }
+        if let Some(i) = LmdbIndex::open_existing(&db, 0).await? {
+            tables.push(i.export_vectors().await?);
+        }
+        if tables.is_empty() {
+            return Ok(Vec::new());
+        }
+        create_private_dir(out_dir)?;
+        let mut names = Vec::new();
+        for t in tables {
+            let path = out_dir.join(format!("{}.{DUMP_EXTENSION}", t.header.table));
+            names.push(t.header.table.clone());
+            tokio::task::spawn_blocking(move || write_table(&path, &t)).await??;
+        }
+        names.sort();
+        Ok(names)
+    }
 
-        let out = tempfile::TempDir::new().unwrap();
-        let dumped = dump_tables(store_id, out.path()).await.unwrap();
-        assert_eq!(dumped, vec!["hook_events", "memory_events"]);
+    fn write_table(path: &Path, t: &TableExport) -> Result<()> {
+        // The dump holds usage events and conversation summaries: owner-only.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(path)
+            .with_context(|| format!("creating {}", path.display()))?;
+        let mut z = zstd::Encoder::new(std::io::BufWriter::new(file), 3)?;
+        serde_json::to_writer(&mut z, &t.header)?;
+        z.write_all(b"\n")?;
+        for line in &t.lines {
+            z.write_all(line.as_bytes())?;
+            z.write_all(b"\n")?;
+        }
+        let mut inner = z.finish()?;
+        inner.flush()?;
+        inner.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        Ok(())
+    }
 
-        // Into another store's (empty) directory.
-        let other = "00000000000000d2";
-        let loaded = load_tables(other, out.path()).await.unwrap();
-        assert_eq!(loaded, dumped);
-        let conn2 = connect(&lancedb_root(other).unwrap()).await.unwrap();
-        let t = conn2.open_table("memory_events").execute().await.unwrap();
-        assert_eq!(t.count_rows(None).await.unwrap(), 2);
-        assert_eq!(t.schema().await.unwrap(), schema);
-        let t = conn2.open_table("hook_events").execute().await.unwrap();
-        assert_eq!(t.count_rows(None).await.unwrap(), 0);
+    /// Reads one dumped table: its header must name the file's table and
+    /// count exactly the lines that follow.
+    fn read_table(path: &Path, name: &str) -> Result<TableExport> {
+        let file =
+            std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let reader = std::io::BufReader::new(zstd::Decoder::new(file)?);
+        let mut lines = reader.lines();
+        let header: Header = serde_json::from_str(
+            &lines
+                .next()
+                .with_context(|| format!("{} is empty", path.display()))??,
+        )
+        .with_context(|| format!("{}: the header line is damaged", path.display()))?;
+        if header.table != name {
+            bail!(
+                "{} holds table {}, not {name}",
+                path.display(),
+                header.table
+            );
+        }
+        let lines = lines
+            .collect::<std::io::Result<Vec<String>>>()
+            .with_context(|| format!("reading {}", path.display()))?;
+        if lines.len() as u64 != header.rows {
+            bail!(
+                "{}: the header counts {} records, the file holds {}",
+                path.display(),
+                header.rows,
+                lines.len()
+            );
+        }
+        Ok(TableExport { header, lines })
+    }
 
-        // A second load is refused: the tables exist.
-        assert!(load_tables(other, out.path()).await.is_err());
+    /// Create `dir` and its missing parents, owner-only on Unix.
+    fn create_private_dir(dir: &Path) -> Result<()> {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        b.create(dir)
+            .with_context(|| format!("creating {}", dir.display()))
+    }
+
+    /// Write the tables dumped in `dump_dir` into `store_id`'s environments.
+    /// Every file is read and every line parsed before anything is written;
+    /// a table that already holds a row is refused (a restore goes into an
+    /// empty data directory). Returns the names written, sorted.
+    pub async fn load_tables(store_id: &str, dump_dir: &Path) -> Result<Vec<String>> {
+        let mut files = Vec::new();
+        let mut entries = match tokio::fs::read_dir(dump_dir).await {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let suffix = format!(".{DUMP_EXTENSION}");
+        while let Some(e) = entries.next_entry().await? {
+            let path = e.path();
+            let Some(name) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(&suffix))
+            else {
+                continue;
+            };
+            if DERIVED_TABLES.contains(&name) {
+                continue;
+            }
+            files.push((name.to_string(), path.clone()));
+        }
+        files.sort();
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut telemetry = Vec::new();
+        let mut conversations = None;
+        let mut vectors = None;
+        for (name, path) in files {
+            let n = name.clone();
+            let t = tokio::task::spawn_blocking(move || read_table(&path, &n)).await??;
+            match name.as_str() {
+                CONVERSATIONS => conversations = Some(t),
+                VECTORS_TABLE => vectors = Some(t),
+                n if EXPORTED_TABLES.contains(&n) => telemetry.push(t),
+                other => bail!(
+                    "store {store_id}: the backup holds a table {other} this binary does not \
+                     know; restore it with the binary that wrote it"
+                ),
+            }
+        }
+        let db = db_dir(store_id)?;
+        if let Some(parent) = db.parent() {
+            crate::paths::ensure_private_dir(parent)?;
+        }
+        let mut names = Vec::new();
+        if !telemetry.is_empty() {
+            let t = LmdbTelemetry::open_at(&db).await?;
+            names.extend(t.import(telemetry).await?);
+        }
+        if let Some(export) = conversations {
+            let width = LmdbConversationIndex::export_width(&export)
+                .context("the conversations dump names no vector width")?;
+            let c = LmdbConversationIndex::open_at(&db, width).await?;
+            c.import(export).await?;
+            names.push(CONVERSATIONS.to_owned());
+        }
+        if let Some(export) = vectors {
+            if let Some(width) = LmdbIndex::export_width(&export) {
+                let i = LmdbIndex::new(&db, width).await?;
+                i.import_vectors(export).await?;
+                names.push(VECTORS_TABLE.to_owned());
+            } else if !export.lines.is_empty() {
+                bail!("the vectors dump names no vector width");
+            }
+        }
+        names.sort();
+        Ok(names)
     }
 }

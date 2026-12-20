@@ -156,6 +156,11 @@ impl MemoryStore {
         // binary then rebuilds once, and this one does not rebuild back.
         state.normalizer = Some(engram_types::NORMALIZER_STAMP.to_string());
         crate::index_state::save(&path, &state).await?;
+        // Only now: a rebuild cut short before the stamp is still owed.
+        self.index
+            .schema_rebuilt()
+            .await
+            .map_err(StorageError::index("index rebuild record"))?;
         Ok(())
     }
 

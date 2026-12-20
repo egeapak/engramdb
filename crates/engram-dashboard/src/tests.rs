@@ -855,6 +855,13 @@ async fn a_long_summary_never_breaks_the_summary_sort_cursor() {
 
 #[tokio::test]
 async fn a_store_with_a_genuinely_old_table_answers_409_not_400() {
+    // An LMDB index of an older layout is cleared at its next writable open
+    // and has no missing columns to fail a read on; its read-only answer is
+    // part of the dashboard's LMDB read path (plan phase 2, PR 2.5b).
+    if engramdb::storage::INDEX_BACKEND == "lmdb" {
+        eprintln!("skipped: a LanceDB fixture");
+        return;
+    }
     let fx = fixture().await;
     // The pre-0.3.0 shape: the epistemic columns are not in the table.
     engramdb::storage::test_support::downgrade_dropping(
@@ -1250,6 +1257,12 @@ fn tree(root: &Path, out: &mut Snapshot) {
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
             continue;
         };
+        // LMDB's reader table changes on every read, a read-only one too:
+        // its presence counts, never its size or time.
+        if p.file_name().is_some_and(|n| n == "lock.mdb") {
+            out.insert(p.clone(), (0, std::time::UNIX_EPOCH));
+            continue;
+        }
         out.insert(p.clone(), (meta.len(), meta.modified().unwrap()));
         if meta.is_dir() {
             tree(&p, out);

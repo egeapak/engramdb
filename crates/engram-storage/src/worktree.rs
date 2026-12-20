@@ -810,7 +810,10 @@ mod tests {
         assert_eq!(consolidate_untracked(&wt, &main).await.unwrap(), 1);
 
         // Simulate the partial-run leftover: the stray store reappears with
-        // the ORIGINAL (now stale) snapshot still in it.
+        // the ORIGINAL (now stale) snapshot still in it. (The old handle goes
+        // first: an LMDB index whose folder was deleted is not opened again
+        // while a handle on the old copy is alive.)
+        drop(wt_store);
         let wt_store = MemoryStore::init(&wt, &registry).await.unwrap();
         wt_store.create(&mem).await.unwrap();
         wt_store

@@ -17,6 +17,12 @@
 //! and each decay shape is one whose factor is constant at that age (a step
 //! not yet reached, a linear or exponential decay already at its floor).
 //!
+//! The LMDB backend (`store-lmdb`) keeps its own golden
+//! (`text_query_pinned.lmdb.golden`): its vectors are int8, so the semantic
+//! and rerank sections score differently (a declared ranking change, plan
+//! D2), while the keyword sections must stay equal to Lance's. Its int8
+//! kernels give the same integers on every CPU, so it is pinned the same way.
+//!
 //! Regenerate (only when a change is *meant* to alter output) with
 //! `ENGRAMDB_PIN_REGEN=1 cargo nextest run -p engramdb --lib -E
 //! 'test(text_query_output_is_pinned)'`.
@@ -31,7 +37,12 @@ use crate::types::{
 use chrono::TimeZone;
 use std::fmt::Write as _;
 
-const GOLDEN_PATH: &str = "src/retrieval/testdata/text_query_pinned.golden";
+fn golden_path() -> &'static str {
+    match crate::storage::INDEX_BACKEND {
+        "lmdb" => "src/retrieval/testdata/text_query_pinned.lmdb.golden",
+        _ => "src/retrieval/testdata/text_query_pinned.golden",
+    }
+}
 const DIMS: usize = 384;
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -334,7 +345,7 @@ async fn check_against_golden(row_cache: bool) {
         }
     }
 
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(GOLDEN_PATH);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(golden_path());
     if std::env::var_os("ENGRAMDB_PIN_REGEN").is_some() && !row_cache {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &out).unwrap();
@@ -513,5 +524,41 @@ async fn skip_load_keeps_rank_positions() {
             // Two fewer reads: the stem-less rows' files are read either way.
             assert_eq!(read, read_full - 2, "skipped files were read");
         }
+    }
+}
+
+/// The two backends' goldens differ only where vectors are scored: every
+/// keyword section is byte-identical, and every section returns the same
+/// memories in the same order (int8 vectors move scores, not rankings, on
+/// this matrix).
+#[test]
+fn the_lmdb_golden_differs_from_lance_only_in_vector_scores() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
+    let sections = |text: String| -> Vec<(String, Vec<String>)> {
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for line in text.lines() {
+            if let Some(h) = line.strip_prefix("## ") {
+                out.push((h.to_owned(), Vec::new()));
+            } else if let Some(last) = out.last_mut() {
+                last.1.push(line.to_owned());
+            }
+        }
+        out
+    };
+    let lance = sections(read("src/retrieval/testdata/text_query_pinned.golden"));
+    let lmdb = sections(read("src/retrieval/testdata/text_query_pinned.lmdb.golden"));
+    assert_eq!(lance.len(), lmdb.len());
+    for ((ha, la), (hb, lb)) in lance.iter().zip(&lmdb) {
+        assert_eq!(ha, hb);
+        if ha.contains(" keyword ") {
+            assert_eq!(la, lb, "keyword section {ha}");
+        }
+        let ids = |ls: &[String]| -> Vec<String> {
+            ls.iter()
+                .filter_map(|l| l.split_whitespace().next().map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(ids(la), ids(lb), "order in {ha}");
     }
 }

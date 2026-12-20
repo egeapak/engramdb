@@ -1942,8 +1942,6 @@ async fn a_stale_group_store_migrates_on_open() {
     assert!(has_embedding_flag(&store, "group-stale").await);
 }
 
-// Builds or breaks a LanceDB table as its fixture.
-#[cfg(not(feature = "store-lmdb"))]
 /// A real merge conflict in a hidden block must not cost the memory its
 /// row, its vectors or its edges on ANY reindex — full, incremental, or the
 /// schema migration's forced rebuild — and every one must report it.
@@ -2011,15 +2009,21 @@ async fn reindex_keeps_row_vectors_and_edges_of_a_conflicted_file() {
     assert_eq!(counts.unparseable.len(), 1);
     check("incremental").await;
 
-    drop(store);
-    downgrade_to_0_8_0(tmp.path()).await;
-    let store = MemoryStore::open(tmp.path()).await.unwrap();
-    let ids = store.list_ids().await.unwrap();
-    assert!(ids.contains(&m.id), "migration dropped the row");
-    assert!(
-        store.has_chunks_for(&m.id).await.unwrap(),
-        "migration pruned vectors"
-    );
+    // The migration half builds a real 0.8.0 LanceDB table. (An LMDB index
+    // of an older layout is cleared at open, vectors included: its layout
+    // migrations are plan phase 2, PR 2.5b.)
+    #[cfg(not(feature = "store-lmdb"))]
+    {
+        drop(store);
+        downgrade_to_0_8_0(tmp.path()).await;
+        let store = MemoryStore::open(tmp.path()).await.unwrap();
+        let ids = store.list_ids().await.unwrap();
+        assert!(ids.contains(&m.id), "migration dropped the row");
+        assert!(
+            store.has_chunks_for(&m.id).await.unwrap(),
+            "migration pruned vectors"
+        );
+    }
     // The file itself is untouched throughout.
     assert_eq!(async_fs::read_to_string(&path).await.unwrap(), conflicted);
 }

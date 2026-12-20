@@ -392,6 +392,12 @@ impl LanceIndex {
         self.memories_schema_behind
     }
 
+    /// The store rebuilt the memories table and stamped its state. LanceDB
+    /// reads the answer from the table's schema each time: nothing to do.
+    pub async fn schema_rebuilt(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Re-read the `memories` table's columns now (one table open), for the
     /// re-check under the write lock.
     pub async fn memories_schema_is_behind(&self) -> Result<bool> {

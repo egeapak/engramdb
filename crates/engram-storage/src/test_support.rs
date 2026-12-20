@@ -116,6 +116,30 @@ pub async fn downgrade_dropping_at(
     drop_cols: &[&str],
     version: &str,
 ) {
+    // LMDB has no columns to drop: an index of an older layout is cleared at
+    // open and owes a rebuild. The fixture is that state: the rebuild owed,
+    // and the index state stamped at `version`.
+    #[cfg(feature = "store-lmdb")]
+    {
+        let _ = drop_cols;
+        let db = crate::backend::lmdb::db_dir_beside(lance_path);
+        crate::backend::lmdb::memories::mark_rebuild_pending_for_test(&db);
+        let mut m = crate::index_state::load(state_path).await.unwrap().unwrap();
+        m.schema_version = version.to_string();
+        m.normalizer = Some(engram_types::NORMALIZER_STAMP.to_string());
+        crate::index_state::save(state_path, &m).await.unwrap();
+    }
+    #[cfg(not(feature = "store-lmdb"))]
+    downgrade_lance(lance_path, state_path, drop_cols, version).await
+}
+
+#[cfg(not(feature = "store-lmdb"))]
+async fn downgrade_lance(
+    lance_path: &std::path::Path,
+    state_path: &std::path::Path,
+    drop_cols: &[&str],
+    version: &str,
+) {
     use arrow_array::RecordBatchIterator;
     use futures_util::stream::StreamExt;
     use lancedb::query::ExecutableQuery;
@@ -167,36 +191,80 @@ pub async fn downgrade_dropping_at(
     crate::index_state::save(state_path, &m).await.unwrap();
 }
 
-async fn edges_connection(store: &crate::MemoryStore) -> lancedb::Connection {
-    let lance = crate::paths::lancedb_dir(&store.project_id).unwrap();
-    lancedb::connect(lance.to_str().unwrap())
-        .execute()
-        .await
-        .unwrap()
-}
-
 /// Delete the `edges` rows the given memories declare, leaving their files
 /// alone: what a failed edge write leaves behind. Project stores only.
 pub async fn delete_edge_rows_owned_by(store: &crate::MemoryStore, owners: &[String]) {
-    let conn = edges_connection(store).await;
-    crate::backend::lance::edges::delete_owned(&conn, owners)
+    store
+        .index_for_test()
+        .edges_delete_owned(owners)
         .await
         .unwrap();
 }
 
-/// Drop a project store's `edges` table.
+/// Drop a project store's `edges` table (on LMDB, empty its edge
+/// databases: the environment's tables always exist).
 pub async fn drop_edges_table(store: &crate::MemoryStore) {
-    let conn = edges_connection(store).await;
-    conn.drop_table(crate::backend::lance::edges::EDGES_TABLE, &[])
-        .await
-        .unwrap();
+    #[cfg(not(feature = "store-lmdb"))]
+    {
+        let lance = crate::paths::lancedb_dir(&store.project_id).unwrap();
+        let conn = lancedb::connect(lance.to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        conn.drop_table(crate::backend::lance::edges::EDGES_TABLE, &[])
+            .await
+            .unwrap();
+    }
+    #[cfg(feature = "store-lmdb")]
+    store.index_for_test().edges_rebuild(&[]).await.unwrap();
 }
 
-/// Whether a project store's `edges` table exists.
+/// Whether a project store's `edges` table exists (on LMDB: holds a row,
+/// since its databases always exist).
 pub async fn edges_table_exists(store: &crate::MemoryStore) -> bool {
-    let conn = edges_connection(store).await;
-    crate::backend::lance::edges::open(&conn)
-        .await
-        .unwrap()
-        .is_some()
+    #[cfg(not(feature = "store-lmdb"))]
+    {
+        let lance = crate::paths::lancedb_dir(&store.project_id).unwrap();
+        let conn = lancedb::connect(lance.to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        crate::backend::lance::edges::open(&conn)
+            .await
+            .unwrap()
+            .is_some()
+    }
+    #[cfg(feature = "store-lmdb")]
+    {
+        !store
+            .index_for_test()
+            .edges_load_all()
+            .await
+            .unwrap()
+            .is_empty()
+    }
+}
+
+/// Break the index of the store whose `lancedb/` folder is `lance_dir`, so
+/// every later read fails, through handles already open too: on LanceDB the
+/// folder is replaced by a file, on LMDB every transaction of its
+/// environments is refused (an open LMDB environment keeps reading a deleted
+/// file).
+pub fn break_index_at(lance_dir: &std::path::Path) {
+    #[cfg(feature = "store-lmdb")]
+    {
+        let db = crate::backend::lmdb::db_dir_beside(lance_dir);
+        for spec in [
+            &crate::backend::lmdb::spec::INDEX,
+            &crate::backend::lmdb::spec::CONVERSATIONS,
+            &crate::backend::lmdb::spec::TELEMETRY,
+        ] {
+            crate::backend::lmdb::env::break_for_test(&db.join(spec.dir));
+        }
+    }
+    #[cfg(not(feature = "store-lmdb"))]
+    {
+        let _ = std::fs::remove_dir_all(lance_dir);
+        std::fs::write(lance_dir, b"not a directory").unwrap();
+    }
 }
