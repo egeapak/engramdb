@@ -3036,9 +3036,13 @@ fn storage_migration_check(status: &crate::storage::StorageMigration) -> Environ
         .filter(|t| !matches!(t.name.as_str(), "memories" | "edges"))
         .collect();
     let failed: Vec<_> = copied.iter().filter(|t| t.failed).collect();
+    let skipped: Vec<_> = copied
+        .iter()
+        .filter(|t| t.skipped.is_some() && !t.failed)
+        .collect();
     let never: Vec<_> = copied
         .iter()
-        .filter(|t| t.read_at.is_none() && !t.failed)
+        .filter(|t| t.read_at.is_none() && !t.failed && t.skipped.is_none())
         .collect();
     let changed: Vec<_> = copied
         .iter()
@@ -3054,6 +3058,9 @@ fn storage_migration_check(status: &crate::storage::StorageMigration) -> Environ
                 .read_at
                 .map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string());
             let state = match (t.failed, when) {
+                (false, None) if t.skipped.is_some() => {
+                    format!("not copied: {}", t.skipped.as_deref().unwrap_or_default())
+                }
                 (true, Some(when)) => format!("could not be read (last read {when})"),
                 (true, None) => "could not be read".to_string(),
                 (false, Some(when)) if t.changed => {
@@ -3097,6 +3104,31 @@ fn storage_migration_check(status: &crate::storage::StorageMigration) -> Environ
                 "A table is read again when it changes. Without its data the store still \
                  works: `engramdb reindex --embeddings-only` embeds memories that have no \
                  vectors; lost telemetry only resets usage counts"
+                    .to_string(),
+            ),
+            details,
+            status: Some(CheckStatus::Warn),
+        };
+    }
+    if !skipped.is_empty() {
+        return EnvironmentCheck {
+            name,
+            passed: true,
+            message: format!(
+                "{} LanceDB table(s) in lancedb/ were not copied because their vector width \
+                 does not match: {}",
+                skipped.len(),
+                skipped
+                    .iter()
+                    .map(|t| t.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            suggestion: Some(
+                "To copy them, set `[embeddings].dimensions` back to their width. To go on \
+                 at the new width instead, run `engramdb reindex --embeddings-only` (embeds \
+                 memories that have no vectors) and `engramdb reindex --archive-only` \
+                 (rebuilds the conversation index from the transcript copies)"
                     .to_string(),
             ),
             details,
@@ -3741,6 +3773,7 @@ mod tests {
             changed,
             rows: if read { 10 } else { 0 },
             again,
+            skipped: None,
         }
     }
 
@@ -3807,6 +3840,32 @@ mod tests {
         assert_eq!(
             again.details[0],
             "conversations: could not be read (last read 2025-12-17 19:33 UTC), 10 rows"
+        );
+
+        // A table left unread because its width does not match says so,
+        // and names the remedy, never "not migrated yet".
+        let mut wide = table("chunks", false, false, false, 0);
+        wide.skipped = Some("its vectors are 384-dimensional".to_string());
+        let skipped = migration(vec![wide, table("hook_events", true, false, false, 0)]);
+        assert_eq!(skipped.status, Some(CheckStatus::Warn));
+        assert!(
+            skipped
+                .message
+                .contains("vector width does not match: chunks"),
+            "{}",
+            skipped.message
+        );
+        assert!(
+            skipped
+                .suggestion
+                .as_deref()
+                .is_some_and(|s| s.contains("--embeddings-only")),
+            "{:?}",
+            skipped.suggestion
+        );
+        assert_eq!(
+            skipped.details[0],
+            "chunks: not copied: its vectors are 384-dimensional"
         );
     }
 

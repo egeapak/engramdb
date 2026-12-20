@@ -954,10 +954,24 @@ impl LmdbTelemetry {
                 let mut counts = LegacyCounts::default();
                 let mut touched: Vec<String> = Vec::new();
                 for (id, row) in &rollup {
-                    if super::memories::id_key(id).is_none()
-                        || get_id(dbs.memory_usage, txn, id)?.is_some()
-                    {
+                    if super::memories::id_key(id).is_none() {
                         continue;
+                    }
+                    // A row here that folded nothing yet (made by a drain
+                    // of the usage log before this import: another
+                    // project's maintenance drains a shared store's log
+                    // without opening it) takes the folded counts; any
+                    // other row here is kept, and it already holds them.
+                    let folded_nothing = |r: &RollupRow| {
+                        r.watermark.is_none()
+                            && r.base == UsageCounts::default()
+                            && r.base_extra.is_empty()
+                            && !r.base_unreadable
+                    };
+                    if let Some(here) = get_id(dbs.memory_usage, txn, id)? {
+                        if !folded_nothing(&decode_rollup(id, here)?) || folded_nothing(row) {
+                            continue;
+                        }
                     }
                     write_rollup(txn, dbs, std::slice::from_ref(&(id.clone(), row.clone())))?;
                     touched.push(id.clone());

@@ -535,7 +535,9 @@ pub async fn restore_with(
         let mut s = CopyStats::default();
         if from2.join("data").is_dir() {
             create_private_dir(&data2)?;
-            copy_tree(&from2.join("data"), &data2, &|_| false, &mut s)?;
+            // Every store's `lancedb/` comes last, after its tables (see
+            // below).
+            copy_tree(&from2.join("data"), &data2, &in_lancedb, &mut s)?;
         }
         if from2.join("config").is_dir() {
             // A config.toml written for this machine wins over the backup's.
@@ -601,6 +603,26 @@ pub async fn restore_with(
             .with_context(|| format!("restoring the tables of store {} ({RESTORE_AGAIN})", s.id))?
             .len();
     }
+
+    // A store's `lancedb/` is copied after its tables are loaded: a process
+    // that opens the store in between (a hook of an open session) would
+    // otherwise import it as never imported (the stamp comes with the
+    // tables), and the load would then refuse a table that holds rows.
+    let (from2, data2) = (from.to_path_buf(), data.clone());
+    let s = tokio::task::spawn_blocking(move || -> Result<CopyStats> {
+        let mut s = CopyStats::default();
+        let src = from2.join("data");
+        if src.is_dir() {
+            let only_lancedb = |rel: &Path| !in_lancedb(rel) && src.join(rel).is_file();
+            copy_tree(&src, &data2, &only_lancedb, &mut s)?;
+        }
+        Ok(s)
+    })
+    .await?
+    .with_context(|| format!("copying the backup ({RESTORE_AGAIN})"))?;
+    report.files += s.files;
+    report.bytes += s.bytes;
+    report.warnings.extend(s.skipped);
 
     // The restored checkouts' working trees are not the ones their logs last
     // scanned (a fresh clone at the same path keeps its own committed
@@ -1034,6 +1056,12 @@ fn walk(
         }
     }
     Ok(())
+}
+
+/// Whether a path of the backup's `data/` is in a store's `lancedb/`
+/// folder (or is that folder).
+fn in_lancedb(rel: &Path) -> bool {
+    rel.components().any(|c| c.as_os_str() == "lancedb")
 }
 
 /// Copy one file, refusing to replace one, keeping its permission bits.

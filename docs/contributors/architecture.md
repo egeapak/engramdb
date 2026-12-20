@@ -110,7 +110,10 @@ If you put logic in `crates/engram-cli/src/commands/add.rs` instead of `src/ops/
 There is no separate metadata DB. On LMDB a row is split over two
 databases (`filter`: the query columns; `memories`: the rest) and a memory's
 vectors are a third (`vectors`: int8 with a scale per chunk and f32 norm²),
-all in one environment, so a write that changes them commits them together.
+all in one environment. A write of a row commits its two halves together;
+the synchronous create writes the row, then the vectors with the row's flag,
+in two transactions (a crash between them leaves a row with no vectors,
+which `doctor`'s "Memory vectors" check reports and `reindex` embeds).
 What follows describes the LanceDB layout of 0.10, which the LMDB backend
 keeps to through the same API (`parity_tests.rs`). The LanceDB table has both the columns we filter on (`type`, `tags`, `criticality`, `physical`, `logical`, `status`, …) and the vector column. Filtering happens at the LanceDB layer; vector search is the same table with an ANN query. The `IndexFilterable` / `VectorMatch` / `IndexSummary` row types are the API into that one table. They live in `crates/engram-storage/src/index/` and name no LanceDB type; the LanceDB code that reads and writes them is `crates/engram-storage/src/backend/lance/memories.rs`, private to the crate.
 
