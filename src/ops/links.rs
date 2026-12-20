@@ -2173,7 +2173,7 @@ pub async fn load_graph(store: &MemoryStore, filter: &GraphFilter) -> Result<Sto
 /// deduplicated edges (`MemoryStore::list_edges`). Pure, so a reader that
 /// needs the projection anyway (the dashboard) reads it once, not twice.
 pub fn graph_of(
-    rows: &[crate::storage::lance_index::IndexFilterable],
+    rows: &[crate::storage::index::IndexFilterable],
     edges: Vec<EdgeRow>,
     filter: &GraphFilter,
 ) -> StoreGraph {

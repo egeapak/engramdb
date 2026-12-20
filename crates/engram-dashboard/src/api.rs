@@ -17,7 +17,7 @@ use axum::Router;
 use chrono::{DateTime, Duration, Utc};
 use engramdb::ops::parsing::{parse_epistemic, parse_memory_type, parse_status};
 use engramdb::ops::usage::{DailyUsage, UsageCounts};
-use engramdb::storage::lance_index::IndexFilterable;
+use engramdb::storage::index::IndexFilterable;
 use engramdb::types::{Memory, Status};
 use serde::Serialize;
 

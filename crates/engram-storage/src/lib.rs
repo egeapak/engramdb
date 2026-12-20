@@ -8,6 +8,7 @@
 //! It is re-exported by the top-level `engramdb` crate under its historical
 //! `storage` / `telemetry` module paths.
 
+pub(crate) mod backend;
 pub mod backup_tables;
 pub mod bash_retry;
 pub mod config;
@@ -18,9 +19,9 @@ pub mod error;
 pub mod handoff_state;
 pub mod harvest_state;
 pub mod hook_seen;
+pub mod index;
 pub mod index_filter;
 pub mod index_state;
-pub mod lance_index;
 pub mod manifest;
 pub mod memory_file;
 pub mod oplog;
@@ -63,7 +64,7 @@ pub use conversation_index::{ConversationHit, ConversationIndex, ConversationRow
 pub use digest::FileDigest;
 pub use edge_index::{EdgeField, EdgeRow};
 pub use error::{Result, StorageError};
-pub use lance_index::{
+pub use index::{
     FilterProjection, Fragmentation, IndexFilterable, IndexForFiltering, IndexOptimizeStats,
     IndexSummary, VectorMatch, WatchedEntry,
 };

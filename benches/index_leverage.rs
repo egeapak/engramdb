@@ -24,8 +24,7 @@ use criterion::{criterion_group, criterion_main, Criterion};
 use engramdb::retrieval::filters::index_filter;
 use engramdb::retrieval::{apply_index_filters, SearchFilters};
 use engramdb::search::{keyword_search, keyword_search_stems};
-use engramdb::storage::index_filter::to_sql;
-use engramdb::storage::lance_index::LanceIndex;
+use engramdb::storage::index_filter::{scalar_index_count, tag_contains_sql, to_sql};
 use engramdb::storage::MemoryStore;
 use engramdb::types::{KeywordStems, Memory, MemoryType};
 
@@ -91,7 +90,7 @@ fn leverage_scalar_index(c: &mut Criterion) {
             .expect("failed to build scalar indexes");
         assert_eq!(
             built.len(),
-            LanceIndex::SCALAR_INDEX_PLAN.len(),
+            scalar_index_count(),
             "expected every planned column to be indexed on a fresh store"
         );
         s.optimize().await.expect("failed to optimize after index");
@@ -156,7 +155,7 @@ fn leverage_tag_pushdown(c: &mut Criterion) {
 
     // `generate_memory` assigns tag-{i%5}, so this selects ~1/5 of the store.
     let tag = "tag-3";
-    let tag_pred = LanceIndex::tag_contains_predicate(tag);
+    let tag_pred = tag_contains_sql(tag);
     let filters = SearchFilters {
         tags: Some(vec![tag.to_string()]),
         ..Default::default()

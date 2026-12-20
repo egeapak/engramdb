@@ -65,7 +65,9 @@ re-exported from it).
 ```
 ├── lib.rs               # public re-exports
 ├── store/               # MemoryStore orchestrator (the central type)
-├── lance_index.rs       # LanceDB table: schema, IndexEntry, VectorMatch
+├── index/               # backend-neutral index rows: IndexEntry, IndexForFiltering, VectorMatch, ...
+├── backend/lance/       # the LanceDB backend (crate-private)
+│   └── memories.rs      # LanceIndex: memories + chunks tables, Arrow schema, batch decoders
 ├── manifest.rs          # manifest.toml (committed, project identity): Manifest, EmbeddingFingerprint
 ├── index_state.rs       # index_state.toml beside lancedb/ (per machine): stamps, fingerprint, stats
 ├── memory_file/         # frontmatter+markdown serializer (v1 YAML, v2 TOML)
@@ -227,7 +229,7 @@ Black-box CLI integration tests live in `crates/engram-cli/tests/cli/` (see
 |--------------|------|
 | Add a new CLI subcommand | `crates/engram-cli/src/app.rs` (Clap), `crates/engram-cli/src/commands/<new>.rs`, `crates/engram-cli/src/lib.rs` (dispatch), and the `src/ops/<new>.rs` it calls |
 | Add a new MCP tool | `crates/engram-mcp/src/server.rs` (the `#[tool]` macro) calling into the same `src/ops/<new>.rs` |
-| Change a memory field | `crates/engram-types/src/memory.rs` + `crates/engram-storage/src/lance_index.rs` (schema) + `crates/engram-storage/src/memory_file/` (serializer) + `crates/engram-types/src/config.rs` if it has a default |
+| Change a memory field | `crates/engram-types/src/memory.rs` + `crates/engram-storage/src/index/mod.rs` (row) + `crates/engram-storage/src/backend/lance/memories.rs` (schema) + `crates/engram-storage/src/memory_file/` (serializer) + `crates/engram-types/src/config.rs` if it has a default |
 | Add a new memory type variant | `crates/engram-types/src/memory.rs::MemoryType` + the default_decay and default_epistemic matches + `src/ops/parsing.rs::parse_memory_type` |
 | Add a new embedding provider | `crates/engram-models/src/embeddings/<provider>.rs` + extend `provider_specs` in `src/ops/mod.rs` (see [extending.md](./extending.md)) |
 | Add a new config field | `crates/engram-types/src/config.rs` (with `#[serde(default)]` + a `default_*` fn) + extend `provider_cache_key` if it affects model loading |
@@ -238,7 +240,7 @@ Black-box CLI integration tests live in `crates/engram-cli/tests/cli/` (see
 | Add a dashboard API endpoint | `crates/engram-dashboard/src/api.rs` (or a new module beside `graph.rs`) + the route in `src/lib.rs` + a test in `src/tests.rs`. A GET must write nothing. Read [dashboard.md](./dashboard.md) first. |
 | Change a dashboard layout | `crates/engram-dashboard/src/layout/` + bump `LAYOUT_VERSION` when the output changes + `src/layout/tests.rs`. See [dashboard.md](./dashboard.md#server-side-layout-and-cache). |
 | Add a graph style | See "Add a graph style" in [extending.md](./extending.md) |
-| Touch the LanceDB schema | `crates/engram-storage/src/lance_index.rs` (Arrow schema) + a migration in `crates/engram-cli/src/commands/migrate.rs` |
+| Touch the LanceDB schema | `crates/engram-storage/src/backend/lance/memories.rs` (Arrow schema) + a migration in `crates/engram-cli/src/commands/migrate.rs` |
 
 ## Keep the DAG a DAG
 

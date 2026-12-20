@@ -31,7 +31,7 @@
 //! The cardinality agrees: a memory comes from one session, occasionally a few.
 //! Both directions stay cheap — memory→sessions is on the row you already
 //! loaded, and session→memories is one narrow column scan per eviction pass
-//! ([`crate::storage::lance_index::LanceIndex::list_source_session_links`]).
+//! (`LanceIndex::list_source_session_links` in engram-storage's LanceDB backend).
 //!
 //! # Root scope
 //!

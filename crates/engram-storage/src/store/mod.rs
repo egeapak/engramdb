@@ -17,15 +17,15 @@
 //! ID matching supports prefix matching for convenience (e.g., "abcd" matches
 //! "abcd1234-5678-..."), with ambiguity detection.
 
+use super::backend::lance::memories::LanceIndex;
 use super::error::{Result, StorageError};
-use super::lance_index::{
-    IndexDigest, IndexEntry, IndexFilterable, IndexForFiltering, IndexSummary, LanceIndex,
-    VectorMatch,
-};
 use super::registry::RegistryBackend;
-use super::{lance_index, manifest, memory_file, paths, project_id, registry, write_lock};
+use super::{manifest, memory_file, paths, project_id, registry, write_lock};
 use crate::config::{load_config, load_config_or_default};
 use crate::digest::FileDigest;
+use crate::index::{
+    IndexDigest, IndexEntry, IndexFilterable, IndexForFiltering, IndexSummary, VectorMatch,
+};
 use crate::staleness::StalenessFindings;
 use chrono::{DateTime, Utc};
 use engram_types::config::{IndexConfig, StalenessCheck};

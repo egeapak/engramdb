@@ -1,7 +1,7 @@
 //! List memories with filtering, sorting, and limiting.
 
 use crate::ops::parsing::{parse_memory_type, parse_status};
-use crate::storage::lance_index::IndexFilterable;
+use crate::storage::index::IndexFilterable;
 use crate::storage::MemoryStore;
 use crate::types::MemoryType;
 use anyhow::{anyhow, Result};

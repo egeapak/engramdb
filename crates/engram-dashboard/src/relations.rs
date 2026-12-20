@@ -63,7 +63,7 @@ use std::sync::Arc;
 use axum::extract::{Path, RawQuery, State};
 use chrono::{DateTime, Utc};
 use engramdb::ops::links::{GraphEdge, GraphFilter, LinkKind, LinkOrigin, LinkStatus};
-use engramdb::storage::lance_index::IndexFilterable;
+use engramdb::storage::index::IndexFilterable;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{

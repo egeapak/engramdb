@@ -10,7 +10,7 @@
 //! exit, so they leave it off.
 //!
 //! Freshness: every read still opens the table and reads its version
-//! ([`crate::lance_index::LanceIndex::list_for_filtering_cached`]); a different
+//! (`LanceIndex::list_for_filtering_cached`); a different
 //! version rebuilds the entry. Rows are scanned *after* the version is read,
 //! so an entry never holds rows older than its key. A newer write lands under
 //! a newer version, which the next read sees.
@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::lance_index::IndexForFiltering;
+use crate::index::IndexForFiltering;
 
 /// An entry unused this long is dropped on the next insert.
 pub const IDLE: Duration = Duration::from_secs(600);

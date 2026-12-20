@@ -80,7 +80,7 @@ pub async fn clear_content_digests(store: &crate::MemoryStore) -> crate::Result<
         let Ok(memory) = store.get(&id).await else {
             continue;
         };
-        let mut entry = crate::lance_index::IndexEntry::without_digest(&memory);
+        let mut entry = crate::index::IndexEntry::without_digest(&memory);
         entry.has_embedding = store.has_chunks_for(&id).await?;
         store.upsert_index_entry_for_test(&entry).await?;
     }

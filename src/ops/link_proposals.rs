@@ -607,7 +607,7 @@ mod tests {
                 x.clone(),
                 crate::nli::NliResult::from_probs(0.05, 0.05, 0.9),
             )],
-            neighbours: vec![crate::storage::lance_index::VectorMatch {
+            neighbours: vec![crate::storage::index::VectorMatch {
                 id: y.clone(),
                 score: 0.99,
             }],

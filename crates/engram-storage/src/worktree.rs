@@ -168,7 +168,7 @@ async fn migrate_dir(
     // batched commit there is no mid-loop to crash in — either every memory
     // is in main or none is, and in the latter case every source file is
     // still present for a re-run.
-    let mut relocate: Vec<crate::lance_index::GuardedChunkWrite> = Vec::new();
+    let mut relocate: Vec<crate::index::GuardedChunkWrite> = Vec::new();
     for (path, memory) in &to_migrate {
         if let Some(chunks) = chunks_by_id.remove(&memory.id) {
             if !chunks.is_empty() {

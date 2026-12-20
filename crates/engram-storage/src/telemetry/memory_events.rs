@@ -985,7 +985,7 @@ async fn for_each_event_and_other(
 ) -> Result<()> {
     let mut query = table
         .query()
-        .select(crate::lance_index::project_columns(vec![
+        .select(crate::backend::lance::memories::project_columns(vec![
             "memory_id".into(),
             "kind".into(),
             "ts".into(),

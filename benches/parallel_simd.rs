@@ -458,7 +458,7 @@ fn cosine_benchmarks(c: &mut Criterion) {
 /// decided the whole incremental-reindex phasing.
 fn reindex_cpu_benchmarks(c: &mut Criterion) {
     use engramdb::storage::digest::FileDigest;
-    use engramdb::storage::lance_index::IndexEntry;
+    use engramdb::storage::index::IndexEntry;
 
     let mut group = c.benchmark_group("reindex_cpu");
     group.sample_size(10);
