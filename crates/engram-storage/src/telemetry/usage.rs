@@ -750,7 +750,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((report.events, report.skipped_lines), (2, 0));
-        let conn = crate::telemetry::persistence::connect_for(&sid)
+        let conn = crate::backend::lance::telemetry::connect_for(&sid)
             .await
             .unwrap();
         let table = conn

@@ -24,6 +24,10 @@
 //! Persistence is handled by [`persistence`]: events are appended to a
 //! per-project LanceDB `stats_events` table so counters survive restarts.
 //!
+//! Every table's LanceDB code (schemas, batches, queries, the per-store
+//! connection cache) is in `crate::backend::lance::telemetry`; the modules
+//! here hold the types, the policy and the functions callers use.
+//!
 //! Public surface is curated below. The `collector` and `persistence`
 //! submodules are `pub(crate)` so internal types like `EventRow` and
 //! `ToolCounters` aren't part of the library API.
