@@ -80,11 +80,12 @@ pub(crate) static CONVERSATIONS: EnvSpec = EnvSpec {
 };
 
 /// `db/telemetry/`: usage, hook and tool events (`daemon_metrics` in the global
-/// store only).
+/// store only). `memory_event_ix` indexes the usage events by memory.
 pub(crate) static TELEMETRY: EnvSpec = EnvSpec {
     dir: "telemetry",
     tables: &[
         "memory_events",
+        "memory_event_ix",
         "memory_usage",
         "hook_events",
         "stats_events",
