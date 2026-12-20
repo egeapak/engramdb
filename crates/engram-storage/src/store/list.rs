@@ -405,6 +405,15 @@ impl MemoryStore {
             .map_err(StorageError::index("optimize"))
     }
 
+    /// The disk space of this store's index files, for `doctor`. Empty on
+    /// LanceDB, whose space `optimize` reclaims itself. Reads only.
+    pub async fn index_space(&self) -> Result<Vec<crate::index::IndexSpace>> {
+        self.index
+            .index_space()
+            .await
+            .map_err(StorageError::index("index space"))
+    }
+
     /// Return the count of memories without loading data.
     /// Count memories grouped by type in one single-column index scan.
     ///

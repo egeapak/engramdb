@@ -83,7 +83,7 @@ pub use index::conversations::{ConversationHit, ConversationIndex, ConversationR
 pub use index::edges::{EdgeField, EdgeRow};
 pub use index::{
     FilterProjection, Fragmentation, IndexFilterable, IndexForFiltering, IndexOptimizeStats,
-    IndexSummary, VectorMatch, WatchedEntry,
+    IndexSpace, IndexSummary, VectorMatch, WatchedEntry,
 };
 pub use manifest::{embedding_status, EmbeddingFingerprint, EmbeddingModelStatus, Manifest};
 pub use project_id::detect_worktree_main;

@@ -658,6 +658,9 @@ pub async fn doctor_environment(
             if let Some(check) = check_store_data_dir(s) {
                 project_checks.push(check);
             }
+            if let Some(check) = check_index_space(s).await {
+                project_checks.push(check);
+            }
             if let Some(check) = check_memory_edges(s).await {
                 project_checks.push(check);
             }
@@ -2970,6 +2973,43 @@ fn check_store_data_dir(store: &MemoryStore) -> Option<EnvironmentCheck> {
         )),
         details: vec![],
         status: Some(CheckStatus::Warn),
+    })
+}
+
+/// Reports index files with a quarter or more of their bytes free. Shown
+/// only then: free pages are reused by later writes, so this is a note on
+/// disk use, never a fault. A failed read shows nothing (the store checks
+/// above already report an index that does not read).
+async fn check_index_space(store: &MemoryStore) -> Option<EnvironmentCheck> {
+    let spaces = store.index_space().await.ok()?;
+    let due: Vec<_> = spaces.iter().filter(|s| s.compaction_due).collect();
+    if due.is_empty() {
+        return None;
+    }
+    let free: u64 = due.iter().map(|s| s.free_bytes).sum();
+    let file: u64 = due.iter().map(|s| s.file_bytes).sum();
+    Some(EnvironmentCheck {
+        name: "Index files".to_string(),
+        passed: true,
+        message: format!(
+            "{} free of {}; the file shrinks at the first writable open after a maintenance \
+             pass that finds no other engramdb process using the store",
+            format_bytes(free),
+            format_bytes(file)
+        ),
+        suggestion: None,
+        details: due
+            .iter()
+            .map(|s| {
+                format!(
+                    "{}: {} free of {}",
+                    s.name,
+                    format_bytes(s.free_bytes),
+                    format_bytes(s.file_bytes)
+                )
+            })
+            .collect(),
+        status: Some(CheckStatus::Info),
     })
 }
 

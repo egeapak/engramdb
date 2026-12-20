@@ -49,19 +49,47 @@ impl LmdbIndex {
     }
 
     /// LanceDB's compaction and version prune. An LMDB environment reuses
-    /// its free pages; maintenance frees the reader slots dead processes
-    /// left (a writable open does too), which would otherwise keep old
-    /// pages from being reused. Shrinking the file is not done yet.
+    /// its free pages, and a file is shrunk by a compacting copy that can
+    /// only run while no process has it open. So maintenance frees the
+    /// reader slots dead processes left (a stale slot keeps old pages from
+    /// being reused) and records, per environment of the store, whether a
+    /// compaction is worth it; the next writable open that finds the
+    /// environment held by no other process does it.
     pub(crate) async fn optimize(&self) -> Result<IndexOptimizeStats> {
-        if self.is_writable() {
-            let cleared = self
-                .blocking(|this| Ok(this.clear_stale_readers()?))
-                .await?;
+        if !self.is_writable() {
+            return Ok(IndexOptimizeStats::default());
+        }
+        self.blocking(|this| {
+            let cleared = this.clear_stale_readers()?;
             if cleared > 0 {
                 tracing::debug!("lmdb: freed {cleared} stale reader slot(s)");
             }
-        }
-        Ok(IndexOptimizeStats::default())
+            for env in this.store_envs()? {
+                if let Err(err) = env.note_compaction() {
+                    tracing::warn!("lmdb: could not measure {}: {err}", env.path().display());
+                }
+            }
+            Ok(IndexOptimizeStats::default())
+        })
+        .await
+    }
+
+    /// The disk space of the store's environments that exist.
+    pub(crate) async fn index_space(&self) -> Result<Vec<crate::index::IndexSpace>> {
+        self.blocking(|this| {
+            let mut out = Vec::new();
+            for env in this.store_envs()? {
+                let (file, used) = env.space()?;
+                out.push(crate::index::IndexSpace {
+                    name: env.spec_dir().to_string(),
+                    file_bytes: file,
+                    free_bytes: file - used,
+                    compaction_due: super::env::worth_compacting(file, used),
+                });
+            }
+            Ok(out)
+        })
+        .await
     }
 
     /// Whether the rows lack a column this binary writes. On LMDB a layout
