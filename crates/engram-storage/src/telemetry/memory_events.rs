@@ -661,7 +661,7 @@ pub const OTHER_KINDS_KEY: &str = "other_kinds";
 
 /// The JSON keys [`UsageCounts`] reads and writes (all of them, including
 /// the optional ones it omits when empty).
-pub(crate) const USAGE_COUNTS_KEYS: &[&str] = &[
+const USAGE_COUNTS_KEYS: &[&str] = &[
     "returned",
     "injected",
     "fetched",

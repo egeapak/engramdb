@@ -6,6 +6,10 @@
 //! [`StatsCollector`] writes to LanceDB asynchronously through an mpsc
 //! channel so the hot path stays I/O-free.
 //!
+//! The table's code (schema, batches, queries) is in
+//! `crate::backend::lance::telemetry::stats_events`; this module holds the
+//! flush task, hydration and the functions callers use.
+//!
 //! ## Why LanceDB and not a JSON snapshot
 //!
 //! - LanceDB is already a project dependency and its per-project directory
@@ -315,8 +319,8 @@ mod tests {
     }
 
     /// Tests use synthetic project IDs without going through `MemoryStore::init`,
-    /// so we have to pre-create the project directory ourselves — `connect_for`
-    /// refuses to create LanceDB scaffolding under a parent that doesn't exist.
+    /// so we have to pre-create the project directory ourselves — the backend's
+    /// `connect_for` refuses to create LanceDB scaffolding under a parent that doesn't exist.
     async fn ensure_project_dir(pid: &str) {
         let parent = lancedb_root(pid).unwrap().parent().unwrap().to_path_buf();
         tokio::fs::create_dir_all(&parent).await.unwrap();
