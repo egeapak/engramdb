@@ -422,6 +422,16 @@ impl MemoryStore {
             .map_err(StorageError::index("index space"))
     }
 
+    /// What this store's copy of its LanceDB data into LMDB recorded, for
+    /// `doctor`: `None` on LanceDB, and for a store with no LanceDB table.
+    /// Reads only.
+    pub async fn storage_migration(&self) -> Result<Option<crate::index::StorageMigration>> {
+        self.index
+            .storage_migration()
+            .await
+            .map_err(StorageError::index("storage migration"))
+    }
+
     /// Return the count of memories without loading data.
     /// Count memories grouped by type in one single-column index scan.
     ///

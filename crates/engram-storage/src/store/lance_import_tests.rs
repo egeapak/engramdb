@@ -268,6 +268,13 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
         serde_json::from_str(&store.index.lance_import_stamp().await.unwrap().unwrap()).unwrap();
     assert!(stamp.failed().is_empty(), "{stamp:?}");
     assert!(stamp.tables.contains_key("chunks"));
+    // What `doctor` reports: every table copied once, nothing changed since.
+    let first = migrated(&store).await;
+    for table in ["chunks", "conversations", "memory_events", "hook_events"] {
+        let t = &first[table];
+        assert!(t.read_at.is_some() && !t.failed && !t.changed, "{t:?}");
+        assert!(t.rows > 0 && t.again == 0, "{t:?}");
+    }
 
     // A backup carries the stamp with the vectors, so a restored store does
     // not import its `lancedb/` copy as if it never had.
@@ -390,6 +397,27 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
     let calls: u64 = lmdb_hooks.values().map(|g| g.calls).sum();
     assert_eq!(calls, 10, "one new hook call, none twice");
     assert_eq!(tel.load_recent_stats(100).await.unwrap().len(), 5);
+    // `doctor` counts what the second copy added apart from the first.
+    let second = migrated(&store).await;
+    for (table, again) in [("chunks", 1), ("conversations", 1), ("hook_events", 1)] {
+        let t = &second[table];
+        assert_eq!(t.rows, first[table].rows, "{t:?}");
+        assert_eq!(t.again, again, "{t:?}");
+        assert!(!t.changed, "{t:?}");
+    }
+}
+
+/// `MemoryStore::storage_migration` by table name.
+async fn migrated(store: &MemoryStore) -> HashMap<String, crate::index::MigratedTable> {
+    store
+        .storage_migration()
+        .await
+        .unwrap()
+        .expect("a store with LanceDB tables reports them")
+        .tables
+        .into_iter()
+        .map(|t| (t.name.clone(), t))
+        .collect()
 }
 
 /// A store with no `lancedb/` folder (a new one) is never due, and a
@@ -406,6 +434,10 @@ async fn an_unreadable_table_does_not_stop_the_open() {
         .await
         .unwrap()
         .is_none());
+    assert!(
+        store.storage_migration().await.unwrap().is_none(),
+        "a store with no LanceDB table has nothing to report"
+    );
     drop(store);
 
     // A `chunks` table that is not a Lance table.
@@ -432,6 +464,8 @@ async fn an_unreadable_table_does_not_stop_the_open() {
             .is_none(),
         "a failed table is not read again until it changes"
     );
+    let chunks = &migrated(&store).await["chunks"];
+    assert!(chunks.failed && !chunks.changed && chunks.read_at.is_none());
 }
 
 /// A daemon of this build seeds its totals from an older binary's snapshot

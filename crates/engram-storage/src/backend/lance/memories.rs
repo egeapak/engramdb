@@ -2387,6 +2387,11 @@ impl LanceIndex {
         false
     }
 
+    /// Nothing to report: a LanceDB store is not migrated.
+    pub async fn storage_migration(&self) -> Result<Option<crate::index::StorageMigration>> {
+        Ok(None)
+    }
+
     /// The disk space of the store's index files. LanceDB reclaims its own
     /// space in [`Self::optimize`], so there is nothing to report.
     pub async fn index_space(&self) -> Result<Vec<crate::index::IndexSpace>> {

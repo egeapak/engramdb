@@ -63,6 +63,17 @@ pub(crate) struct TableStamp {
     /// Whether it could not be read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) failed: bool,
+    /// Rows the first good read wrote here.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) rows: u64,
+    /// Rows the later reads wrote (what an older process added after the
+    /// first copy).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) again: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// What the imports read, per LanceDB table.
@@ -170,6 +181,42 @@ pub(crate) async fn due(
     Ok((!moved.is_empty()).then_some(moved))
 }
 
+/// What `doctor` reports of the import: every table of the LanceDB folder
+/// with what the import recorded of it, or `None` when the store has no
+/// LanceDB table (a store this backend created). Reads only.
+pub(crate) async fn status(
+    lance_dir: &Path,
+    index: &LmdbIndex,
+) -> Result<Option<crate::index::StorageMigration>> {
+    let dir = lance_dir.to_path_buf();
+    let dims = index.dimensions();
+    let Some(now) = tokio::task::spawn_blocking(move || fingerprints(&dir, dims))
+        .await
+        .context("fingerprint task failed")?
+    else {
+        return Ok(None);
+    };
+    if now.is_empty() {
+        return Ok(None);
+    }
+    let stamp = recorded(index).await?.unwrap_or_default();
+    let tables = now
+        .into_iter()
+        .map(|(name, fp)| {
+            let seen = stamp.tables.get(&name);
+            crate::index::MigratedTable {
+                read_at: stamp.read_at(&name),
+                failed: seen.is_some_and(|t| t.failed),
+                changed: seen.map(|t| &t.fp) != Some(&fp),
+                rows: seen.map_or(0, |t| t.rows),
+                again: seen.map_or(0, |t| t.again),
+                name,
+            }
+        })
+        .collect();
+    Ok(Some(crate::index::StorageMigration { tables }))
+}
+
 /// Where an import of one table failed.
 enum Failure {
     /// Reading LanceDB: recorded, read again once the table moves.
@@ -233,33 +280,61 @@ pub(crate) async fn run(
     for group in groups {
         let name = group[0];
         let since = stamp.read_at(name);
-        let outcome: std::result::Result<(), Failure> = match name {
-            "chunks" => import_vectors(&conn, index, since)
-                .await
-                .map(|n| report.vectors += n),
+        // Rows written, per table of the group.
+        let outcome: std::result::Result<Vec<(&str, usize)>, Failure> = match name {
+            "chunks" => import_vectors(&conn, index, since).await.map(|n| {
+                report.vectors += n;
+                vec![("chunks", n)]
+            }),
             "conversations" => import_conversations(lance_dir, &db_dir, since)
                 .await
-                .map(|n| report.conversations += n),
+                .map(|n| {
+                    report.conversations += n;
+                    vec![("conversations", n)]
+                }),
             "memory_events" | "hook_events" | "stats_events" | "daemon_metrics" => {
                 import_telemetry(&conn, lance_dir, &db_dir, store_id, name)
                     .await
-                    .map(|c| report.telemetry.add(c))
+                    .map(|c| {
+                        report.telemetry.add(c);
+                        vec![
+                            ("memory_events", c.events),
+                            ("memory_usage", c.rollup),
+                            ("hook_events", c.hooks),
+                            ("stats_events", c.stats),
+                            ("daemon_metrics", c.metrics),
+                        ]
+                    })
             }
             // `memories` and `edges` are rebuilt from the files; a table
             // this build does not know holds nothing it reads.
-            _ => Ok(()),
+            _ => Ok(Vec::new()),
         };
         let now = Utc::now().to_rfc3339();
         match outcome {
-            Ok(()) => {
+            Ok(written) => {
                 for t in &group {
                     if let Some(fp) = due.get(*t) {
+                        let n = written
+                            .iter()
+                            .find(|(w, _)| w == t)
+                            .map_or(0, |(_, n)| *n as u64);
+                        // A table read with success before counts this
+                        // read's rows as copied again.
+                        let (rows, again) = match stamp.tables.get(*t) {
+                            Some(prev) if stamp.read_at(t).is_some() => {
+                                (prev.rows, prev.again.saturating_add(n))
+                            }
+                            _ => (n, 0),
+                        };
                         stamp.tables.insert(
                             (*t).to_owned(),
                             TableStamp {
                                 fp: fp.clone(),
                                 at: now.clone(),
                                 failed: false,
+                                rows,
+                                again,
                             },
                         );
                     }
@@ -276,16 +351,17 @@ pub(crate) async fn run(
                     if let Some(fp) = due.get(*t) {
                         // The last good read's time is kept, so a later
                         // read still takes only what is new since.
-                        let at = stamp
-                            .tables
-                            .get(*t)
-                            .map_or_else(|| now.clone(), |p| p.at.clone());
+                        let prev = stamp.tables.get(*t);
+                        let at = prev.map_or_else(|| now.clone(), |p| p.at.clone());
+                        let (rows, again) = prev.map_or((0, 0), |p| (p.rows, p.again));
                         stamp.tables.insert(
                             (*t).to_owned(),
                             TableStamp {
                                 fp: fp.clone(),
                                 at,
                                 failed: true,
+                                rows,
+                                again,
                             },
                         );
                     }
