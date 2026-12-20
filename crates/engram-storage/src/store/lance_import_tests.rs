@@ -760,3 +760,40 @@ async fn conversations_of_another_width_are_recorded_as_not_read() {
         "not tried again until the table moves"
     );
 }
+
+/// A table's fingerprint moves with every commit, whatever Lance's
+/// manifest naming, also when a cleanup removes as many old versions as the
+/// commit adds; it does not move with the folder's modification time.
+#[test]
+fn the_fingerprint_follows_the_newest_version() {
+    let tmp = TempDir::new().unwrap();
+    let fp = |dir: &Path| lance_import::fingerprints(dir, 384).unwrap()["t"].clone();
+    // Lance's first naming: `<version>.manifest`, where "9" sorts after "12".
+    let v1 = tmp.path().join("v1");
+    let versions = v1.join("t.lance/_versions");
+    std::fs::create_dir_all(&versions).unwrap();
+    for v in 5..=12 {
+        std::fs::write(versions.join(format!("{v}.manifest")), b"").unwrap();
+    }
+    let before = fp(&v1);
+    std::fs::write(versions.join("13.manifest"), b"").unwrap();
+    std::fs::remove_file(versions.join("5.manifest")).unwrap();
+    assert_ne!(fp(&v1), before, "a commit and a cleanup of one version");
+    // Its second: `u64::MAX - version` in 20 digits.
+    let v2 = tmp.path().join("v2");
+    let versions = v2.join("t.lance/_versions");
+    std::fs::create_dir_all(&versions).unwrap();
+    let name = |v: u64| format!("{:020}.manifest", u64::MAX - v);
+    for v in 1..=3 {
+        std::fs::write(versions.join(name(v)), b"").unwrap();
+    }
+    let before = fp(&v2);
+    std::fs::write(versions.join(name(4)), b"").unwrap();
+    std::fs::remove_file(versions.join(name(1))).unwrap();
+    assert_ne!(fp(&v2), before);
+    // A file that is no manifest, and a new folder time, change nothing.
+    let after = fp(&v2);
+    std::fs::write(versions.join("restored.tmp"), b"").unwrap();
+    std::fs::remove_file(versions.join("restored.tmp")).unwrap();
+    assert_eq!(fp(&v2), after);
+}

@@ -424,11 +424,10 @@ impl MemoryStore {
                     }
                 }
                 // The other tables live in their own environments and need
-                // no store lock: under the import's own lock, taken without
-                // waiting, so a hook never waits for another process's
-                // copy of a large telemetry table (that process copies it).
+                // no store lock: under the import's own lock, which a hook
+                // never waits for (the holder copies them).
                 if due.keys().any(|name| name != "chunks") {
-                    let Some(_import) = lance_import::try_lock(lance_path) else {
+                    let Some(_import) = lance_import::lock(lance_path).await else {
                         return Ok(report);
                     };
                     if let Some(tables) = lance_import::due(lance_path, &self.index)

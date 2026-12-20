@@ -3128,11 +3128,13 @@ fn storage_migration_check(status: &crate::storage::StorageMigration) -> Environ
                 "To copy them, set `[embeddings].dimensions` back to their width. To go on \
                  at the new width instead, run `engramdb reindex --embeddings-only` (embeds \
                  memories that have no vectors) and `engramdb reindex --archive-only` \
-                 (rebuilds the conversation index from the transcript copies)"
+                 (rebuilds the conversation index from the transcript copies); this note \
+                 stays while lancedb/ holds them, and the \"Memory vectors\" check says \
+                 whether memories still lack vectors"
                     .to_string(),
             ),
             details,
-            status: Some(CheckStatus::Warn),
+            status: Some(CheckStatus::Info),
         };
     }
     if !never.is_empty() && never.len() == copied.len() {
@@ -3847,7 +3849,9 @@ mod tests {
         let mut wide = table("chunks", false, false, false, 0);
         wide.skipped = Some("its vectors are 384-dimensional".to_string());
         let skipped = migration(vec![wide, table("hook_events", true, false, false, 0)]);
-        assert_eq!(skipped.status, Some(CheckStatus::Warn));
+        // Info: it stays after the remedy (a reindex at the new width), so
+        // it must not warn on a healthy store.
+        assert_eq!(skipped.status, Some(CheckStatus::Info));
         assert!(
             skipped
                 .message

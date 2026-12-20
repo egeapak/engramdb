@@ -25,7 +25,7 @@
 //! **It runs again when a table moves.** An older process that was running
 //! during the upgrade (an MCP server of an open session, a hook) may still
 //! write to `lancedb/` after the copy. The import records, per table, what
-//! it read (the manifest names in the table's version folder; for `chunks`
+//! it read (the newest version in the table's version folder; for `chunks`
 //! also the configured width) and when, in the index environment's meta (a
 //! backup carries it with the vectors), after each table. A later
 //! open reads again only the tables that moved. Every write fills only what
@@ -84,6 +84,9 @@ pub(crate) struct TableStamp {
     /// match), for `doctor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) skipped: Option<String>,
+    /// What a newer binary records here, kept through every rewrite.
+    #[serde(flatten)]
+    pub(crate) extra: serde_json::Map<String, serde_json::Value>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -94,6 +97,9 @@ fn is_zero(n: &u64) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Stamp {
     pub(crate) tables: BTreeMap<String, TableStamp>,
+    /// What a newer binary records here, kept through every rewrite.
+    #[serde(flatten)]
+    pub(crate) extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Stamp {
@@ -145,8 +151,8 @@ impl ImportReport {
 }
 
 /// Each table of the LanceDB folder by name, with what its version folder
-/// holds (every commit adds a manifest there, and a cleanup removes old
-/// ones: the count and the first and last names change with each), or
+/// holds (every commit adds a manifest there: the count and the newest
+/// version, [`versions_fingerprint`]), or
 /// `None` when there is no LanceDB folder. `chunks` also carries the width
 /// `dims` it is imported at, so a corrected width reads it again. The names,
 /// not the folder's modification time: a backup's restore creates every
@@ -170,35 +176,34 @@ pub(crate) fn fingerprints(lance_dir: &Path, dims: usize) -> Option<BTreeMap<Str
     Some(out)
 }
 
-/// `<count>:<first>:<last>` of the manifest names in a table's version
-/// folder, `unreadable` when it cannot be listed.
+/// `<count>:<newest>` of the manifests in a table's version folder, the
+/// newest by version number (Lance's first naming is `<version>.manifest`;
+/// its second, `u64::MAX - version` in 20 digits, so the newest sorts first;
+/// names neither (a detached manifest) are left out), `unreadable` when it
+/// cannot be listed. A commit always adds a newer version, so the newest
+/// moves even when a cleanup removes as many old ones.
 fn versions_fingerprint(versions: &Path) -> String {
     let Ok(entries) = std::fs::read_dir(versions) else {
         return "unreadable".to_owned();
     };
     let mut count = 0usize;
-    let mut first: Option<String> = None;
-    let mut last: Option<String> = None;
+    let mut newest: Option<u64> = None;
     for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+        let name = entry.file_name();
+        let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".manifest")) else {
             continue;
         };
-        if !name.ends_with(".manifest") {
+        if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
+        let Ok(n) = stem.parse::<u64>() else {
+            continue;
+        };
+        let version = if stem.len() == 20 { u64::MAX - n } else { n };
         count += 1;
-        if first.as_ref().is_none_or(|f| name < *f) {
-            first = Some(name.clone());
-        }
-        if last.as_ref().is_none_or(|l| name > *l) {
-            last = Some(name);
-        }
+        newest = Some(newest.map_or(version, |v| v.max(version)));
     }
-    format!(
-        "{count}:{}:{}",
-        first.unwrap_or_default(),
-        last.unwrap_or_default()
-    )
+    format!("{count}:{}", newest.unwrap_or(0))
 }
 
 /// The tables of `due` that `keep` names.
@@ -210,24 +215,50 @@ pub(crate) fn only(
 }
 
 /// The lock of the import of the tables other than the vectors
-/// (`lance_import.lock` beside the store's `lancedb/`), taken without
-/// waiting: `None` when another process holds it (that process copies them)
-/// or it cannot be opened (the next open tries again). The vectors are
+/// (`lance_import.lock` beside the store's `lancedb/`). The vectors are
 /// copied under the store's write lock instead, before the rebuild of the
-/// rows.
-pub(crate) fn try_lock(lance_dir: &Path) -> Option<std::fs::File> {
+/// rows. `None` when it cannot be opened (the next open tries again) or
+/// another process holds it: a hook, `serve`, the daemon and the dashboard
+/// do not wait (the holder copies the tables; until it is done such a
+/// process may not see an older conversation, and a conversation deleted
+/// meanwhile may come back from the copy: declared), and the CLI's ordinary
+/// commands ([`super::env::compaction_allowed`]) wait up to
+/// [`IMPORT_LOCK_WAIT`], so a command never runs on a store whose first
+/// copy is under way.
+pub(crate) async fn lock(lance_dir: &Path) -> Option<std::fs::File> {
     let path = lance_dir.parent()?.join("lance_import.lock");
-    let file = crate::state_file::open_lock_file(&path).ok()?;
-    file.try_lock().ok()?;
-    Some(file)
+    let wait = super::env::compaction_allowed();
+    tokio::task::spawn_blocking(move || {
+        let file = crate::state_file::open_lock_file(&path).ok()?;
+        let until = std::time::Instant::now() + IMPORT_LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(file),
+                Err(_) if wait && std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(_) => return None,
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
-/// The stamp the index holds (an empty one when none parses).
+/// How long a CLI command waits for another process's copy of the tables
+/// other than the vectors.
+const IMPORT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The stamp the index holds. One that does not parse is an error, never
+/// "no stamp": that would read every table again as a first import and
+/// bring back what was deleted here since.
 pub(crate) async fn recorded(index: &LmdbIndex) -> Result<Option<Stamp>> {
-    Ok(index
+    index
         .lance_import_stamp()
         .await?
-        .and_then(|s| serde_json::from_str(&s).ok()))
+        .map(|s| serde_json::from_str(&s).context("the recorded LanceDB import does not parse"))
+        .transpose()
 }
 
 /// The tables to import, with their fingerprints, when any is due: the
@@ -426,6 +457,11 @@ pub(crate) async fn run(
                                 rows: 0,
                                 again: 0,
                                 skipped: Some(why.clone()),
+                                extra: stamp
+                                    .tables
+                                    .get(*t)
+                                    .map(|p| p.extra.clone())
+                                    .unwrap_or_default(),
                             },
                         ));
                     }
@@ -455,6 +491,11 @@ pub(crate) async fn run(
                                 rows,
                                 again,
                                 skipped: None,
+                                extra: stamp
+                                    .tables
+                                    .get(*t)
+                                    .map(|p| p.extra.clone())
+                                    .unwrap_or_default(),
                             },
                         ));
                     }
@@ -483,6 +524,11 @@ pub(crate) async fn run(
                                 rows,
                                 again,
                                 skipped: None,
+                                extra: stamp
+                                    .tables
+                                    .get(*t)
+                                    .map(|p| p.extra.clone())
+                                    .unwrap_or_default(),
                             },
                         ));
                     }
@@ -506,13 +552,16 @@ pub(crate) async fn run(
         // and the other tables are imported under different locks.
         index
             .update_lance_import_stamp(move |current| {
-                let mut recorded: Stamp = current
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or_default();
+                // One that does not parse is left as it is (the write
+                // fails, and the next open tries again).
+                let mut recorded: Stamp = match current {
+                    Some(s) => serde_json::from_str(s).ok()?,
+                    None => Stamp::default(),
+                };
                 for (t, entry) in &entries {
                     recorded.tables.insert(t.clone(), entry.clone());
                 }
-                serde_json::to_string(&recorded).unwrap_or_default()
+                serde_json::to_string(&recorded).ok()
             })
             .await?;
     }
