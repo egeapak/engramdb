@@ -2463,14 +2463,7 @@ mod tests {
     /// Delete the edge rows `owner` declares straight from the derived table,
     /// leaving its file alone: what a failed edge write leaves behind.
     async fn drop_edge_rows_owned_by(store: &MemoryStore, owner: &str) {
-        let lance = crate::storage::paths::lancedb_dir(&store.project_id).unwrap();
-        let conn = lancedb::connect(lance.to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-        crate::storage::edge_index::delete_owned(&conn, &[owner.to_string()])
-            .await
-            .unwrap();
+        crate::storage::test_support::delete_edge_rows_owned_by(store, &[owner.to_string()]).await;
     }
 
     async fn mem(store: &MemoryStore, summary: &str, visibility: Visibility) -> String {
@@ -3402,21 +3395,11 @@ mod tests {
         assert_eq!(g.edges.len(), 1);
 
         // Drop the table: the read-only view reports no edges and recreates nothing.
-        let lance = crate::storage::paths::lancedb_dir(&store.project_id).unwrap();
-        let conn = lancedb::connect(lance.to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-        conn.drop_table(crate::storage::edge_index::EDGES_TABLE, &[])
-            .await
-            .unwrap();
+        crate::storage::test_support::drop_edges_table(&store).await;
         let ro = MemoryStore::open_read_only(tmp.path()).await.unwrap();
         let g = load_graph(&ro, &GraphFilter::default()).await.unwrap();
         assert!(g.edges.is_empty());
-        assert!(crate::storage::edge_index::open(&conn)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(!crate::storage::test_support::edges_table_exists(&store).await);
     }
 
     fn proposed(src: &str, kind: LinkKind, dst: &str) -> LinkParams {

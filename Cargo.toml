@@ -91,14 +91,8 @@ engram-types = { path = "crates/engram-types" }
 engram-storage = { path = "crates/engram-storage" }
 engram-models = { path = "crates/engram-models", default-features = false }
 
-# Vector DB (the core's daemon metrics + LanceDB index). The embedding /
-# reranker / NLI models all live in the `engram-models` crate, so the core
-# no longer depends on `fastembed` directly.
-lancedb.workspace = true
 # The sync client (a device talking to its server, `engramdb::sync::client`).
 reqwest.workspace = true
-arrow-array.workspace = true
-arrow-schema.workspace = true
 
 # Serialization
 serde.workspace = true
@@ -158,6 +152,12 @@ rand = "0.10"
 # Criterion benches live in this core crate (`benches/`); they exercise the
 # re-exported model/ops/scoring APIs.
 criterion.workspace = true
+# Only benches and examples use LanceDB and Arrow directly (`index_leverage`,
+# `fts_quality`); the core crate itself reaches storage only through
+# `engram-storage`.
+lancedb.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
 toml.workspace = true
 # Reads the op log's compressed segments in benches/sync_budgets.rs.
 zstd = "0.14"

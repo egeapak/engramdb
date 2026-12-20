@@ -166,3 +166,34 @@ pub async fn downgrade_dropping_at(
     m.normalizer = Some(engram_types::NORMALIZER_STAMP.to_string());
     crate::index_state::save(state_path, &m).await.unwrap();
 }
+
+async fn edges_connection(store: &crate::MemoryStore) -> lancedb::Connection {
+    let lance = crate::paths::lancedb_dir(&store.project_id).unwrap();
+    lancedb::connect(lance.to_str().unwrap())
+        .execute()
+        .await
+        .unwrap()
+}
+
+/// Delete the `edges` rows the given memories declare, leaving their files
+/// alone: what a failed edge write leaves behind. Project stores only.
+pub async fn delete_edge_rows_owned_by(store: &crate::MemoryStore, owners: &[String]) {
+    let conn = edges_connection(store).await;
+    crate::edge_index::delete_owned(&conn, owners)
+        .await
+        .unwrap();
+}
+
+/// Drop a project store's `edges` table.
+pub async fn drop_edges_table(store: &crate::MemoryStore) {
+    let conn = edges_connection(store).await;
+    conn.drop_table(crate::edge_index::EDGES_TABLE, &[])
+        .await
+        .unwrap();
+}
+
+/// Whether a project store's `edges` table exists.
+pub async fn edges_table_exists(store: &crate::MemoryStore) -> bool {
+    let conn = edges_connection(store).await;
+    crate::edge_index::open(&conn).await.unwrap().is_some()
+}

@@ -29,6 +29,7 @@
 //! `ToolCounters` aren't part of the library API.
 
 pub(crate) mod collector;
+pub mod daemon_metrics;
 // Hook processes are short-lived and record through a JSONL log, not the
 // collector; see the module docs.
 pub mod hook_events;

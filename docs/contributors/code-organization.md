@@ -156,7 +156,7 @@ re-exported from it).
     ├── protocol.rs      # wire protocol enums + PROTOCOL_VERSION
     ├── transport.rs     # framed Unix-socket transport
     ├── remote.rs        # remote_providers: trait impls calling the daemon
-    ├── metrics.rs       # request metrics persisted to LanceDB
+    ├── metrics.rs       # request counters (persisted by engram-storage's telemetry::daemon_metrics)
     ├── doctor.rs        # check_daemon health probe (injected into ops::doctor_environment)
     └── tests.rs         # daemon integration tests
 ```

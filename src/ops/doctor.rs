@@ -3572,14 +3572,8 @@ mod tests {
             })
             .await
             .unwrap();
-        let lance = crate::storage::paths::lancedb_dir(&store.project_id).unwrap();
-        let conn = lancedb::connect(lance.to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-        crate::storage::edge_index::delete_owned(&conn, std::slice::from_ref(&a))
-            .await
-            .unwrap();
+        crate::storage::test_support::delete_edge_rows_owned_by(&store, std::slice::from_ref(&a))
+            .await;
 
         let check = check_memory_edges(&store)
             .await
