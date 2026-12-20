@@ -17,12 +17,16 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod codec;
+pub(crate) mod conversations;
+pub(crate) mod edges;
 pub(crate) mod env;
 pub(crate) mod memories;
 pub(crate) mod rows;
 pub(crate) mod spec;
 pub(crate) mod vectors;
 
+#[cfg(test)]
+mod harvest_parity_tests;
 #[cfg(test)]
 mod parity_tests;
 #[cfg(test)]
