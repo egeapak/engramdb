@@ -328,11 +328,23 @@ pub(crate) fn tag_key(tag: &str, id: &str) -> Vec<u8> {
     key
 }
 
-/// The key prefix of every memory carrying `tag`.
+/// The longest tag kept in its key as written; a longer one is keyed by its
+/// SHA-256, so a key (4 + tag + id bytes) stays inside LMDB's 511-byte
+/// limit. Nothing bounds a tag's length, and LanceDB took any.
+pub(crate) const MAX_KEYED_TAG_BYTES: usize = 128;
+
+/// The key prefix of every memory carrying `tag`: `u32 BE len(tag)`, then
+/// the tag, or its SHA-256 when it is longer than [`MAX_KEYED_TAG_BYTES`].
+/// The length says which, so a digest never equals a written tag.
 pub(crate) fn tag_prefix(tag: &str) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
     let len = u32::try_from(tag.len()).unwrap_or(u32::MAX);
-    let mut key = Vec::with_capacity(4 + tag.len() + 36);
+    let mut key = Vec::with_capacity(4 + MAX_KEYED_TAG_BYTES + 36);
     key.extend_from_slice(&len.to_be_bytes());
-    key.extend_from_slice(tag.as_bytes());
+    if tag.len() > MAX_KEYED_TAG_BYTES {
+        key.extend_from_slice(&Sha256::digest(tag.as_bytes()));
+    } else {
+        key.extend_from_slice(tag.as_bytes());
+    }
     key
 }

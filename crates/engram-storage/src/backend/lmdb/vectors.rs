@@ -104,8 +104,10 @@ impl Chunk<'_> {
 pub(crate) fn view(bytes: &[u8]) -> Result<View<'_>> {
     let (header, blocks) =
         codec::decode_prefix::<Header>(bytes).context("Failed to decode a vectors header")?;
-    let block = BLOCK_HEAD + header.dims as usize;
-    if blocks.len() != block * header.count as usize {
+    let expected = (header.dims as usize)
+        .checked_add(BLOCK_HEAD)
+        .and_then(|block| block.checked_mul(header.count as usize));
+    if expected != Some(blocks.len()) {
         bail!(
             "vectors value holds {} bytes for {} chunks of {} values",
             blocks.len(),
@@ -151,7 +153,14 @@ impl Query {
     /// The squared L2 distance to a stored chunk whose int8 values are `v`.
     pub(crate) fn distance(&self, v: &[i8], scale: f32, norm2: f32) -> f32 {
         let dot = dot_i8::dot(&self.values, v) as f32 * self.scale * scale;
-        (self.norm2 + norm2 - 2.0 * dot).max(0.0)
+        let distance = self.norm2 + norm2 - 2.0 * dot;
+        // `inf − inf` (components near f32's limit) is NaN, which `max`
+        // would turn into a perfect match.
+        if distance.is_nan() {
+            f32::INFINITY
+        } else {
+            distance.max(0.0)
+        }
     }
 }
 
@@ -262,6 +271,11 @@ impl Resident {
 
     /// The `k` nearest chunks as (memory id, distance), nearest first, over
     /// `restrict` when given.
+    /// The width of the vectors held.
+    pub(crate) fn dims(&self) -> usize {
+        self.dims
+    }
+
     pub(crate) fn nearest(
         &self,
         query: &Query,
@@ -314,6 +328,21 @@ mod tests {
         // A width that does not match, and a cut value, are refused.
         assert!(encode(&chunks, 4, None).is_err());
         assert!(view(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn a_nan_distance_is_no_match() {
+        let huge = vec![3.0e38f32; 4];
+        let q = Query::new(&huge);
+        // Both norms and the scaled dot overflow: inf + inf − inf.
+        let stored = encode(std::slice::from_ref(&huge), 4, None).unwrap();
+        let v = view(&stored).unwrap();
+        let c = v.chunks().next().unwrap();
+        let mut values = Vec::new();
+        c.int8_into(&mut values);
+        let d = q.distance(&values, c.scale, c.norm2);
+        assert!(!d.is_nan());
+        assert_eq!(d, f32::INFINITY);
     }
 
     #[test]

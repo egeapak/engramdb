@@ -83,6 +83,46 @@ fn to_heed(err: anyhow::Error) -> heed::Error {
     heed::Error::Decoding(err.into())
 }
 
+/// LMDB's key size limit: heed builds LMDB with the default 511 bytes.
+pub(crate) const MAX_KEY_BYTES: usize = 511;
+
+/// `id` as a key, `None` when LMDB cannot hold it as one (empty or over
+/// the limit): no row can have such a key, so it reads as absent.
+fn id_key(id: &str) -> Option<&[u8]> {
+    (!id.is_empty() && id.len() <= MAX_KEY_BYTES).then_some(id.as_bytes())
+}
+
+/// The value of `id` in `db`; an id that cannot be a key is absent, as
+/// Lance answers an empty or over-long id with no row.
+fn get_id<'t>(db: Db, txn: &'t RoTxn<'_>, id: &str) -> heed::Result<Option<&'t [u8]>> {
+    match id_key(id) {
+        Some(key) => db.get(txn, key),
+        None => Ok(None),
+    }
+}
+
+/// Deletes `id` from `db`; an id that cannot be a key has nothing to delete.
+fn delete_id(db: Db, txn: &mut RwTxn<'_>, id: &str) -> heed::Result<bool> {
+    match id_key(id) {
+        Some(key) => db.delete(txn, key),
+        None => Ok(false),
+    }
+}
+
+/// `id` as a key for a write, refused with the reason when LMDB cannot
+/// hold it (memory ids are UUIDs, so only a malformed id gets here).
+fn put_key(id: &str) -> heed::Result<&[u8]> {
+    id_key(id).ok_or_else(|| {
+        heed::Error::Decoding(
+            format!(
+                "memory id of {} bytes cannot be an LMDB key (1 to {MAX_KEY_BYTES})",
+                id.len()
+            )
+            .into(),
+        )
+    })
+}
+
 fn key_str(key: &[u8]) -> heed::Result<&str> {
     std::str::from_utf8(key).map_err(|e| heed::Error::Decoding(Box::new(e)))
 }
@@ -119,15 +159,21 @@ impl LmdbIndex {
         let width = u32::try_from(dimensions).context("vector width too large")?;
         // The width the vectors database is for is set once, as LanceDB set
         // it when it created the chunks table.
+        // The write re-reads the width in its own transaction, so two
+        // openers of other widths cannot both see none and both set theirs;
+        // the read first keeps an ordinary open from committing (and moving
+        // the generation every cache is keyed on).
         let stored = env.read("lmdb vector width", |txn, t| match t.meta() {
-            Some(meta) => Ok(meta.get(txn, VECTOR_DIMS_KEY)?.map(<[u8]>::to_vec)),
-            None => Ok(None),
+            Some(meta) => Ok(meta.get(txn, VECTOR_DIMS_KEY)?.is_some()),
+            None => Ok(false),
         })?;
-        if stored.is_none() {
+        if !stored {
             env.write("lmdb vector width", |txn, t| {
-                Dbs::need(t)?
-                    .meta
-                    .put(txn, VECTOR_DIMS_KEY, &width.to_be_bytes())
+                let meta = Dbs::need(t)?.meta;
+                if meta.get(txn, VECTOR_DIMS_KEY)?.is_none() {
+                    meta.put(txn, VECTOR_DIMS_KEY, &width.to_be_bytes())?;
+                }
+                Ok(())
             })?;
         }
         Ok(LmdbIndex {
@@ -221,8 +267,8 @@ impl LmdbIndex {
             this.write("lmdb upsert rows", |txn, dbs| {
                 for (id, (filter, rest), tags) in &encoded {
                     drop_tags(txn, dbs, id)?;
-                    dbs.filter.put(txn, id.as_bytes(), filter)?;
-                    dbs.memories.put(txn, id.as_bytes(), rest)?;
+                    dbs.filter.put(txn, put_key(id)?, filter)?;
+                    dbs.memories.put(txn, put_key(id)?, rest)?;
                     for tag in tags {
                         dbs.tags.put(txn, &tag_key(tag, id), &[])?;
                     }
@@ -248,8 +294,8 @@ impl LmdbIndex {
             this.write("lmdb delete rows", |txn, dbs| {
                 for id in &ids {
                     drop_tags(txn, dbs, id)?;
-                    dbs.filter.delete(txn, id.as_bytes())?;
-                    dbs.memories.delete(txn, id.as_bytes())?;
+                    delete_id(dbs.filter, txn, id)?;
+                    delete_id(dbs.memories, txn, id)?;
                 }
                 Ok(())
             })
@@ -326,7 +372,7 @@ impl LmdbIndex {
             this.read(
                 "lmdb id exists",
                 || false,
-                |txn, dbs| Ok(dbs.filter.get(txn, id.as_bytes())?.is_some()),
+                |txn, dbs| Ok(get_id(dbs.filter, txn, &id)?.is_some()),
             )
         })
         .await
@@ -473,8 +519,8 @@ impl LmdbIndex {
         .await
     }
 
-    /// The filtering projection of exactly `ids` (unknown ids are absent), in
-    /// the order given.
+    /// The filtering projection of exactly `ids` (unknown ids are absent),
+    /// once each, in id order.
     pub(crate) async fn list_for_filtering_by_ids(
         &self,
         ids: &[String],
@@ -485,7 +531,7 @@ impl LmdbIndex {
             this.read("lmdb rows by id", Vec::new, |txn, dbs| {
                 let mut out = Vec::new();
                 for id in &ids {
-                    if let Some(value) = dbs.filter.get(txn, id.as_bytes())? {
+                    if let Some(value) = get_id(dbs.filter, txn, id)? {
                         let row = decode_filter(value).map_err(to_heed)?;
                         out.push(row.for_filtering(id, proj).map_err(to_heed)?);
                     }
@@ -571,7 +617,7 @@ impl LmdbIndex {
             this.read("lmdb snapshot rows", Vec::new, |txn, dbs| {
                 let mut out = Vec::new();
                 for id in &ids {
-                    if let Some(value) = dbs.filter.get(txn, id.as_bytes())? {
+                    if let Some(value) = get_id(dbs.filter, txn, id)? {
                         let row = decode_filter(value).map_err(to_heed)?;
                         let rest = rest_of(txn, dbs, id.as_bytes())?;
                         out.push(row.entry(id, &rest).map_err(to_heed)?);
@@ -619,14 +665,13 @@ impl LmdbIndex {
         self.blocking(move |this| {
             this.write("lmdb null stems", |txn, dbs| {
                 for id in &ids {
-                    let Some(value) = dbs.filter.get(txn, id.as_bytes())?.map(<[u8]>::to_vec)
-                    else {
+                    let Some(value) = get_id(dbs.filter, txn, id)?.map(<[u8]>::to_vec) else {
                         continue;
                     };
                     let mut row = decode_filter(&value).map_err(to_heed)?;
                     row.stems = rows::RawBytes(&[]);
                     let bytes = super::codec::encode(&row)?;
-                    dbs.filter.put(txn, id.as_bytes(), &bytes)?;
+                    dbs.filter.put(txn, put_key(id)?, &bytes)?;
                 }
                 Ok(())
             })
@@ -688,7 +733,7 @@ impl LmdbIndex {
         self.blocking(move |this| {
             this.write("lmdb write vectors", |txn, dbs| {
                 this.check_stored_width(txn, dbs)?;
-                dbs.vectors.put(txn, id.as_bytes(), &value)
+                dbs.vectors.put(txn, put_key(&id)?, &value)
             })
         })
         .await
@@ -714,9 +759,9 @@ impl LmdbIndex {
                 this.check_stored_width(txn, dbs)?;
                 for (id, value) in &values {
                     match value {
-                        Some(value) => dbs.vectors.put(txn, id.as_bytes(), value)?,
+                        Some(value) => dbs.vectors.put(txn, put_key(id)?, value)?,
                         None => {
-                            dbs.vectors.delete(txn, id.as_bytes())?;
+                            delete_id(dbs.vectors, txn, id)?;
                         }
                     }
                     set_flag(txn, dbs, id, value.is_some())?;
@@ -818,7 +863,7 @@ impl LmdbIndex {
             this.read("lmdb read vectors", HashMap::new, |txn, dbs| {
                 let mut out = HashMap::new();
                 for id in &ids {
-                    if let Some(value) = dbs.vectors.get(txn, id.as_bytes())? {
+                    if let Some(value) = get_id(dbs.vectors, txn, id)? {
                         let view = vectors::view(value).map_err(to_heed)?;
                         out.insert(id.clone(), view.chunks().map(|c| c.dequantize()).collect());
                     }
@@ -844,7 +889,7 @@ impl LmdbIndex {
         self.blocking(move |this| {
             this.write("lmdb delete vectors", |txn, dbs| {
                 for id in &ids {
-                    dbs.vectors.delete(txn, id.as_bytes())?;
+                    delete_id(dbs.vectors, txn, id)?;
                     set_flag(txn, dbs, id, false)?;
                 }
                 Ok(())
@@ -860,12 +905,8 @@ impl LmdbIndex {
             this.read("lmdb vector presence", HashSet::new, |txn, dbs| {
                 let mut out = HashSet::new();
                 for id in ids {
-                    if dbs
-                        .vectors
-                        .lazily_decode_data()
-                        .get(txn, id.as_bytes())?
-                        .is_some()
-                    {
+                    let Some(key) = id_key(&id) else { continue };
+                    if dbs.vectors.lazily_decode_data().get(txn, key)?.is_some() {
                         out.insert(id);
                     }
                 }
@@ -1038,7 +1079,7 @@ impl LmdbIndex {
             match restrict {
                 Some(set) => {
                     for id in set {
-                        if let Some(value) = dbs.vectors.get(txn, id.as_bytes())? {
+                        if let Some(value) = get_id(dbs.vectors, txn, id)? {
                             visit(id, value, &mut top)?;
                         }
                     }
@@ -1085,9 +1126,15 @@ impl LmdbIndex {
                 cached
             }
         };
+        // The key does not name the width: a handle opened for another
+        // width (before `clear_chunks`) takes the cold path, which refuses
+        // the mismatch, instead of a cached set of the old width.
         let Cached::Int8(all) = cached else {
             return Ok(None);
         };
+        if all.dims() != query.values.len() {
+            return Ok(None);
+        }
         Ok(Some(all.nearest(query, k, restrict)))
     }
 
@@ -1147,7 +1194,7 @@ fn rest_of(txn: &RoTxn<'_>, dbs: Dbs, key: &[u8]) -> heed::Result<rows::RestRow>
 
 /// Deletes the tag keys of the row `id` holds now.
 fn drop_tags(txn: &mut RwTxn<'_>, dbs: Dbs, id: &str) -> heed::Result<()> {
-    let Some(value) = dbs.filter.get(txn, id.as_bytes())? else {
+    let Some(value) = get_id(dbs.filter, txn, id)? else {
         return Ok(());
     };
     let tags = decode_filter(value).map_err(to_heed)?.tags;
@@ -1159,7 +1206,7 @@ fn drop_tags(txn: &mut RwTxn<'_>, dbs: Dbs, id: &str) -> heed::Result<()> {
 
 /// Sets one row's `has_embedding` flag, keeping the rest of the value.
 fn set_flag(txn: &mut RwTxn<'_>, dbs: Dbs, id: &str, value: bool) -> heed::Result<()> {
-    let Some(bytes) = dbs.filter.get(txn, id.as_bytes())?.map(<[u8]>::to_vec) else {
+    let Some(bytes) = get_id(dbs.filter, txn, id)?.map(<[u8]>::to_vec) else {
         return Ok(());
     };
     let mut row = decode_filter(&bytes).map_err(to_heed)?;
@@ -1168,7 +1215,7 @@ fn set_flag(txn: &mut RwTxn<'_>, dbs: Dbs, id: &str, value: bool) -> heed::Resul
     }
     row.has_embedding = value;
     let encoded = super::codec::encode(&row)?;
-    dbs.filter.put(txn, id.as_bytes(), &encoded)
+    dbs.filter.put(txn, put_key(id)?, &encoded)
 }
 
 fn stored_width(txn: &RoTxn<'_>, dbs: Dbs) -> heed::Result<Option<usize>> {

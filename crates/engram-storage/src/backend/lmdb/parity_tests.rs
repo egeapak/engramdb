@@ -694,6 +694,17 @@ async fn the_caches_answer_like_a_cold_read_and_see_every_write() {
         let got = lmdb.vector_search(q.clone(), 30, None).await.unwrap();
         assert!(got.iter().all(|m| m.id != entries[1].id));
     }
+    // A handle opened for another width (before `clear_chunks`) never
+    // searches the cached set of the old width: it gets the cold path's
+    // refusal, not a panic in the kernel.
+    let wider = LmdbIndex::new(lmdb.path().parent().unwrap(), DIMS * 2)
+        .await
+        .unwrap();
+    let err = wider
+        .vector_search(vec![0.1; DIMS * 2], 5, None)
+        .await
+        .unwrap_err();
+    assert!(!format!("{err:#}").contains("task failed"), "{err:#}");
     crate::row_cache::set_enabled(false);
     crate::vector_cache::set_enabled(false);
 }
@@ -730,4 +741,79 @@ async fn the_handle_reports_its_state_and_clear_empties_both_halves() {
     assert_eq!(index.count().await.unwrap(), 0);
     assert!(index.chunks_for_memory("m").await.unwrap().is_empty());
     assert!(!index.has_any_chunks().await.unwrap());
+}
+
+#[tokio::test]
+async fn long_tags_and_unkeyable_ids_behave_like_lance() {
+    let (_tmp, lance, lmdb) = both().await;
+    let mut rng = Rng(23);
+    let long = "t".repeat(600);
+    let edge = "e".repeat(super::rows::MAX_KEYED_TAG_BYTES);
+    let longer = "e".repeat(super::rows::MAX_KEYED_TAG_BYTES + 1);
+    let mut entries: Vec<IndexEntry> = (0..4).map(|i| entry(&mut rng, i)).collect();
+    entries[0].tags = vec![long.clone(), "short".into()];
+    entries[1].tags = vec![edge.clone(), longer.clone()];
+    entries[2].tags = vec![long.clone()];
+    lance.upsert_batch(&entries).await.unwrap();
+    lmdb.upsert_batch(&entries).await.unwrap();
+    for tag in [&long, &edge, &longer, &"short".to_owned()] {
+        let mut want: Vec<String> = entries
+            .iter()
+            .filter(|e| e.tags.contains(tag))
+            .map(|e| e.id.clone())
+            .collect();
+        want.sort();
+        assert_eq!(lmdb.ids_with_tag(tag).await.unwrap(), want, "{}", tag.len());
+    }
+    // Dropping a long tag on rewrite removes its digest key.
+    let mut e = entries[0].clone();
+    e.tags = vec!["short".into()];
+    lmdb.upsert(&e).await.unwrap();
+    assert_eq!(
+        lmdb.ids_with_tag(&long).await.unwrap(),
+        vec![entries[2].id.clone()]
+    );
+    // Round trip keeps the long tag itself.
+    let snap = lmdb
+        .snapshot_entries(std::slice::from_ref(&entries[2].id))
+        .await
+        .unwrap();
+    assert_eq!(snap[0].tags, vec![long.clone()]);
+
+    // Ids LMDB cannot hold as keys read as absent, like Lance.
+    let huge = "x".repeat(600);
+    for id in ["", huge.as_str()] {
+        assert_eq!(
+            lance.id_exists(id).await.unwrap(),
+            lmdb.id_exists(id).await.unwrap()
+        );
+        assert!(lmdb
+            .list_for_filtering_by_ids(&[id.to_owned()], FilterProjection::Full)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(lmdb
+            .snapshot_entries(&[id.to_owned()])
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(lmdb.memory_ids_with_chunks(&[id]).await.unwrap().is_empty());
+        assert!(lmdb.chunks_for_memory(id).await.unwrap().is_empty());
+        lmdb.delete(id).await.unwrap();
+        lmdb.delete_chunks(id).await.unwrap();
+        let restrict = vec![id.to_owned()];
+        assert!(lmdb
+            .vector_search(vec![0.1; DIMS], 5, Some(&restrict))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+    // A write with such an id is refused, naming the limit.
+    let mut bad = entries[3].clone();
+    bad.id = String::new();
+    let err = lmdb.upsert(&bad).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("cannot be an LMDB key"),
+        "{err:#}"
+    );
 }

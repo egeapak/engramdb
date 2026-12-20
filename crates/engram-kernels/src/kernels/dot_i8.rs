@@ -42,12 +42,15 @@ pub fn quantize(x: &[f32], out: &mut Vec<i8>) -> f32 {
         return 0.0;
     }
     let scale = max / MAX_ABS;
-    let inv = MAX_ABS / max;
+    // In f64: for a subnormal `max`, `MAX_ABS / max` is +inf in f32, which
+    // would send every component to ±127 and a zero to NaN.
+    let inv = f64::from(MAX_ABS) / f64::from(max);
+    let limit = f64::from(MAX_ABS);
     out.extend(x.iter().map(|&v| {
         if v.is_finite() {
             // `as` saturates, and rounding can reach 127.5 only through a
             // float error at the largest component.
-            (v * inv).round().clamp(-MAX_ABS, MAX_ABS) as i8
+            (f64::from(v) * inv).round().clamp(-limit, limit) as i8
         } else {
             0
         }
@@ -320,6 +323,11 @@ mod tests {
             2.0 / 127.0
         );
         assert_eq!(q, vec![0, 127, 0]);
+        // A subnormal largest component still maps to ±127, and zero to 0.
+        let tiny = f32::from_bits(1000);
+        let scale = quantize(&[tiny, -tiny / 2.0, 0.0], &mut q);
+        assert!(scale > 0.0);
+        assert_eq!(q, vec![127, -64, 0]);
     }
 
     #[test]
