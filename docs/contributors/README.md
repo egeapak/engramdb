@@ -21,6 +21,7 @@ For developers hacking on EngramDB itself. To use EngramDB, go to [../users/](..
 15. [performance-conventions.md](./performance-conventions.md) — the performance rules for changing a hot path: what to do and not do, the ideas not to retry, how to measure, and a checklist.
 16. [sync-performance.md](./sync-performance.md) — the sync and network server budgets (server plan Phase 5): the harnesses, the results, the changes that reached them, and the limits still open.
 17. [benchmarks.md](./benchmarks.md) — the Criterion benches of the inference kernels and models, the CodSpeed workflow that runs them on every pull request, a baseline, and where inference time goes.
+18. [lmdb-backend-benchmarks.md](./lmdb-backend-benchmarks.md) — the LMDB and LanceDB backends measured side by side: the Criterion storage, retrieval and hook benches, the memory footprint, and the crash tests.
 
 The CI gate (`cargo fmt --all`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo nextest run --workspace --all-features`) is enforced — see [`.claude/CLAUDE.md`](../../.claude/CLAUDE.md) for the canonical version.
 
