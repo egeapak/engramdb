@@ -591,3 +591,71 @@ async fn a_read_only_index_that_is_behind_says_so_and_returns_nothing() {
     // Other failures are not "behind".
     assert!(!StorageError::index("x")(anyhow::anyhow!("disk")).is_index_behind());
 }
+
+fn failing_step(_: &mut heed::RwTxn<'_>, _: &Tables) -> heed::Result<()> {
+    Err(heed::Error::Mdb(heed::MdbError::Incompatible))
+}
+
+static DERIVED_TWO_FAILS: EnvSpec = EnvSpec {
+    layout: 2,
+    migrations: &[Step::Rewrite(failing_step)],
+    ..DERIVED_TWO
+};
+
+static KEPT_FAILS: EnvSpec = EnvSpec {
+    layout: 2,
+    migrations: &[Step::Rewrite(failing_step)],
+    ..KEPT_V1
+};
+
+#[test]
+fn a_failed_rewrite_clears_a_derived_environment_and_refuses_a_kept_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("derived").join("db");
+    {
+        let (env, _) = LmdbEnv::open_writable(&db, &DERIVED_TWO).unwrap();
+        put(&env, "rows", b"a", b"1");
+        put(&env, "vectors", b"a", b"v");
+    }
+    // Refusing would refuse every writable open for good: it is rebuilt.
+    let (env, opened) = LmdbEnv::open_writable(&db, &DERIVED_TWO_FAILS).unwrap();
+    assert_eq!(opened, Opened::Cleared { from: 1 });
+    assert_eq!(count(&env, "rows") + count(&env, "vectors"), 0);
+    assert!(rebuild_pending(&env));
+    assert_eq!(env.layout().unwrap(), Some(2));
+    drop(env);
+
+    let db = tmp.path().join("kept").join("db");
+    {
+        let (env, _) = LmdbEnv::open_writable(&db, &KEPT_V1).unwrap();
+        put(&env, "rows", b"a", b"1");
+    }
+    assert!(LmdbEnv::open_writable(&db, &KEPT_FAILS).is_err());
+    // Nothing was written: the old binary reads on.
+    let (env, opened) = LmdbEnv::open_writable(&db, &KEPT_V1).unwrap();
+    assert_eq!(opened, Opened::Existing);
+    assert_eq!(get(&env, "rows", b"a").as_deref(), Some(&b"1"[..]));
+}
+
+#[test]
+fn a_write_is_refused_once_a_newer_binary_moved_the_layout_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    let (env, _) = LmdbEnv::open_writable(&db, &DERIVED_V1).unwrap();
+    put(&env, "rows", b"a", b"1");
+    // As a newer binary's open does, in another process, while this
+    // handle stays open.
+    set_layout(&env, 2);
+    let err = env
+        .write("test put", |w, t| t.get("rows").unwrap().put(w, b"b", b"2"))
+        .unwrap_err();
+    assert_eq!(
+        layout_error(&err),
+        Some(&LayoutError::Ahead {
+            env: "t",
+            found: 2,
+            supported: 1
+        })
+    );
+    assert_eq!(get(&env, "rows", b"b"), None);
+}

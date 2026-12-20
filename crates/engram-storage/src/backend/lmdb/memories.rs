@@ -263,10 +263,11 @@ impl LmdbIndex {
     /// store must then rebuild from its files (LanceDB's "schema was
     /// behind").
     ///
-    /// A read-only handle reads the environment each time (one read of a
-    /// mapped page): another process may have cleared or rebuilt the index
-    /// since this open, and a read-only handle refuses its reads exactly
-    /// while a rebuild is owed.
+    /// A read-only handle reads the environment each time (one short read
+    /// transaction, run where it is called: no I/O beyond a mapped page):
+    /// another process may have cleared or rebuilt the index since this
+    /// open, and a read-only handle refuses its reads exactly while a
+    /// rebuild is owed.
     pub(crate) fn memories_schema_was_behind(&self) -> bool {
         let opened_behind = self
             .rebuild_needed
@@ -353,13 +354,24 @@ impl LmdbIndex {
         empty: impl FnOnce() -> R,
         f: impl FnOnce(&RoTxn<'_>, Dbs) -> heed::Result<R>,
     ) -> Result<R> {
-        if !self.env.is_writable() && self.rebuild_pending_now()? {
-            return Err(anyhow::Error::new(RebuildOwed));
-        }
-        Ok(self.env.read(op, |txn, t| match Dbs::of(t) {
-            Some(dbs) => f(txn, dbs),
-            None => Ok(empty()),
-        })?)
+        // Checked in the read's own transaction, so a clear committed in
+        // between cannot slip an empty answer past it.
+        let refuse_owed = !self.env.is_writable();
+        self.env
+            .read(op, |txn, t| {
+                if refuse_owed {
+                    if let Some(meta) = t.meta() {
+                        if meta.get(txn, REBUILD_PENDING_KEY)?.is_some() {
+                            return Ok(None);
+                        }
+                    }
+                }
+                match Dbs::of(t) {
+                    Some(dbs) => f(txn, dbs).map(Some),
+                    None => Ok(Some(empty())),
+                }
+            })?
+            .ok_or_else(|| anyhow::Error::new(RebuildOwed))
     }
 
     pub(super) fn write<R>(
