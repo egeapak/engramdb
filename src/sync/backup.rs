@@ -781,9 +781,10 @@ fn skip_in_store(rel: &Path) -> bool {
     match (parts.next(), parts.next(), parts.next()) {
         (Some(a), None, None) => {
             // `db/` is LMDB's: its tables go through the logical export. On
-            // LMDB, `lancedb/` is copied as it is: until the one-time import
-            // (plan phase 3) it is the only copy of an upgraded store's
-            // conversations and telemetry, and nothing here writes it.
+            // LMDB, `lancedb/` is copied as it is: a store not opened since
+            // the upgrade has its data only there (the restored store's open
+            // imports what its export lacks, `lance_import`, which fills only
+            // what is missing), and nothing here writes it.
             (a == "lancedb" && crate::storage::INDEX_BACKEND == "lance")
                 || a == "db"
                 || a == paths::INDEX_STATE_FILE

@@ -415,6 +415,26 @@ impl ConversationIndex {
         Ok(None)
     }
 
+    /// Every row, vectors included: the one-time import into LMDB (plan
+    /// phase 3).
+    #[cfg(feature = "store-lmdb")]
+    pub(crate) async fn all_rows(&self) -> Result<Vec<ConversationRow>> {
+        let table = self.table().await?;
+        let mut stream = table
+            .query()
+            .execute()
+            .await
+            .context("Failed to scan the conversations table")?;
+        let mut out = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.context("Failed to read a conversations batch")?;
+            for i in 0..batch.num_rows() {
+                out.push(read_row(&batch, i)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Drop one session's row.
     pub async fn delete(&self, session_id: &str) -> Result<bool> {
         let existed = self.fetch(session_id).await?.is_some();

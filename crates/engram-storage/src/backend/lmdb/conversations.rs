@@ -358,8 +358,8 @@ impl LmdbConversationIndex {
         Ok(())
     }
 
-    /// Inserts or replaces one session's row.
-    pub(crate) async fn upsert(&self, row: &ConversationRow) -> Result<()> {
+    /// One row's stored value, its vectors checked against the width.
+    fn encode_row(&self, row: &ConversationRow) -> Result<Vec<u8>> {
         self.check_width(&row.digest_vec, "digest_vec")?;
         if let Some(v) = &row.summary_vec {
             self.check_width(v, "summary_vec")?;
@@ -388,6 +388,12 @@ impl LmdbConversationIndex {
             digest_vec: RawBytes(&digest),
             summary_vec: summary.as_deref().map(RawBytes),
         })?;
+        Ok(value)
+    }
+
+    /// Inserts or replaces one session's row.
+    pub(crate) async fn upsert(&self, row: &ConversationRow) -> Result<()> {
+        let value = self.encode_row(row)?;
         let id = row.session_id.clone();
         let width = self.dimensions;
         self.blocking(move |this| {
@@ -404,6 +410,55 @@ impl LmdbConversationIndex {
                     None => return Err(to_heed(dropped())),
                 }
                 dbs.rows.put(txn, put_key(&id)?, &value)
+            })
+        })
+        .await
+    }
+
+    /// Writes each row whose session has none here, in one transaction, and
+    /// records `model` when no model is recorded; returns how many rows were
+    /// written. The import of an upgraded store's LanceDB rows (plan phase
+    /// 3), which never replaces a row this index already holds.
+    pub(crate) async fn fill_missing(
+        &self,
+        rows: &[ConversationRow],
+        model: Option<String>,
+    ) -> Result<usize> {
+        let mut values = Vec::with_capacity(rows.len());
+        for row in rows {
+            if super::memories::id_key(&row.session_id).is_none() {
+                tracing::warn!(
+                    "conversations: a session id of {} bytes cannot be an LMDB key; its row \
+                     is not imported",
+                    row.session_id.len()
+                );
+                continue;
+            }
+            values.push((row.session_id.clone(), self.encode_row(row)?));
+        }
+        let width = self.dimensions;
+        self.blocking(move |this| {
+            this.write("lmdb fill missing conversations", |txn, dbs| {
+                match stored_width(txn, dbs.meta)? {
+                    Some(stored) if stored != width => {
+                        return Err(to_heed(width_mismatch(stored, width)));
+                    }
+                    Some(_) => {}
+                    None => return Err(to_heed(dropped())),
+                }
+                if let Some(model) = &model {
+                    if dbs.meta.get(txn, MODEL_KEY)?.is_none() {
+                        dbs.meta.put(txn, MODEL_KEY, model.as_bytes())?;
+                    }
+                }
+                let mut n = 0;
+                for (id, value) in &values {
+                    if get_id(dbs.rows, txn, id)?.is_none() {
+                        dbs.rows.put(txn, put_key(id)?, value)?;
+                        n += 1;
+                    }
+                }
+                Ok(n)
             })
         })
         .await

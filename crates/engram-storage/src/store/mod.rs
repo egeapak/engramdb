@@ -1375,6 +1375,8 @@ async fn collect_stems(dir: &Path, stems: &mut HashSet<String>) {
 mod apply_tests;
 #[cfg(test)]
 mod handoff_tests;
+#[cfg(all(test, feature = "store-lmdb"))]
+mod lance_import_tests;
 #[cfg(test)]
 mod scan_tests;
 #[cfg(test)]

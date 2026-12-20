@@ -505,6 +505,81 @@ pub(crate) struct LmdbTelemetry {
     env: LmdbEnv,
 }
 
+/// Each event's key, `memory_event_ix` key and value; an event whose id or
+/// memory id cannot be a key is left out (warned).
+/// An event's key, its `memory_event_ix` key and its value.
+type PreparedEvent = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+fn prepare_events(rows: &[EventRow]) -> Result<Vec<PreparedEvent>> {
+    let mut prepared = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(key) = checked_event_key(MEMORY_EVENTS, row.ts, &row.id) else {
+            continue;
+        };
+        let ix = ix_key(&row.memory_id, &key);
+        // A memory id that cannot key its rollup row would lose its
+        // counts at the next prune, so its events are refused here.
+        if super::memories::id_key(&row.memory_id).is_none() || ix.len() > MAX_KEY_BYTES {
+            tracing::warn!(
+                "memory_events: event {} names a memory id of {} bytes, which cannot be \
+                 an LMDB key; the event is not stored",
+                row.id,
+                row.memory_id.len()
+            );
+            continue;
+        }
+        let value = codec::encode(&StoredEvent {
+            memory_id: row.memory_id.clone(),
+            store_id: row.store_id.clone(),
+            kind: row.kind.clone(),
+            surface: row.surface.clone(),
+            session_id: row.session_id.clone(),
+            rank: row.rank,
+            score: row.score.filter(|v| v.is_finite()),
+            query_mode: row.query_mode.clone(),
+            related_id: row.related_id.clone(),
+        })?;
+        prepared.push((key, ix, value));
+    }
+    Ok(prepared)
+}
+
+/// A key for a row that has no id of its own (`stats_events`,
+/// `daemon_metrics`) from its time and value, so importing the same row
+/// again finds it.
+fn content_key(ts_micros: i64, value: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(value);
+    event_key(ts_micros, &digest[..16])
+}
+
+/// An upgraded store's LanceDB telemetry, read for the import into LMDB
+/// (plan phase 3).
+#[derive(Default)]
+pub(crate) struct LegacyTelemetry {
+    pub(crate) events: Vec<EventRow>,
+    pub(crate) rollup: HashMap<String, RollupRow>,
+    pub(crate) hooks: Vec<HookEvent>,
+    pub(crate) stats: Vec<StatRow>,
+    pub(crate) metrics: Option<PersistedMetrics>,
+}
+
+/// How many rows of each table an import wrote.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LegacyCounts {
+    pub(crate) events: usize,
+    pub(crate) rollup: usize,
+    pub(crate) hooks: usize,
+    pub(crate) stats: usize,
+    pub(crate) metrics: usize,
+}
+
+impl LegacyCounts {
+    pub(crate) fn total(&self) -> usize {
+        self.events + self.rollup + self.hooks + self.stats + self.metrics
+    }
+}
+
 impl LmdbTelemetry {
     /// Opens (creating if absent) the environment under `db_dir`, the
     /// store's `db/` folder.
@@ -602,36 +677,7 @@ impl LmdbTelemetry {
         if rows.is_empty() {
             return Ok(());
         }
-        let mut prepared = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(key) = checked_event_key(MEMORY_EVENTS, row.ts, &row.id) else {
-                continue;
-            };
-            let ix = ix_key(&row.memory_id, &key);
-            // A memory id that cannot key its rollup row would lose its
-            // counts at the next prune, so its events are refused here.
-            if super::memories::id_key(&row.memory_id).is_none() || ix.len() > MAX_KEY_BYTES {
-                tracing::warn!(
-                    "memory_events: event {} names a memory id of {} bytes, which cannot be \
-                     an LMDB key; the event is not stored",
-                    row.id,
-                    row.memory_id.len()
-                );
-                continue;
-            }
-            let value = codec::encode(&StoredEvent {
-                memory_id: row.memory_id.clone(),
-                store_id: row.store_id.clone(),
-                kind: row.kind.clone(),
-                surface: row.surface.clone(),
-                session_id: row.session_id.clone(),
-                rank: row.rank,
-                score: row.score.filter(|v| v.is_finite()),
-                query_mode: row.query_mode.clone(),
-                related_id: row.related_id.clone(),
-            })?;
-            prepared.push((key, ix, value));
-        }
+        let prepared = prepare_events(rows)?;
         let mut ids: Vec<String> = rows.iter().map(|e| e.memory_id.clone()).collect();
         ids.sort();
         ids.dedup();
@@ -815,6 +861,134 @@ impl LmdbTelemetry {
                     |_, _, _| {},
                 )?;
                 Ok(out)
+            })
+        })
+        .await
+    }
+
+    /// Writes every row of `legacy` this environment does not hold, in one
+    /// transaction, and refreshes the rollup rows of the memories it gave
+    /// events or rollup rows to. A rollup row is copied only where none is
+    /// here, as it was (its base and watermark: the events a LanceDB prune
+    /// folded into it are gone), and the newest daemon snapshot only into an
+    /// empty table. A rollup row LanceDB could not read is left out (warned:
+    /// its raw events still count). The import of an upgraded store's
+    /// telemetry (plan phase 3); running it again writes nothing twice.
+    pub(crate) async fn fill_missing(
+        &self,
+        store_id: &str,
+        legacy: LegacyTelemetry,
+    ) -> Result<LegacyCounts> {
+        let events = prepare_events(&legacy.events)?;
+        let mut rollup = Vec::new();
+        for (id, row) in legacy.rollup {
+            if row.base_unreadable {
+                tracing::warn!(
+                    "memory_usage: memory {id}'s LanceDB rollup row has an unreadable base; \
+                     it is not imported (its raw events still count)"
+                );
+                continue;
+            }
+            rollup.push((id, row));
+        }
+        rollup.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut hooks = Vec::with_capacity(legacy.hooks.len());
+        for e in &legacy.hooks {
+            let Some(key) = checked_event_key(HOOK_EVENTS, e.ts, &e.id) else {
+                continue;
+            };
+            let value = codec::encode(&StoredHook {
+                hook: e.hook.clone(),
+                duration_ms: e.duration_ms,
+                ok: e.ok,
+                path: e.path.as_str().to_owned(),
+                session_id: e.session_id.clone(),
+                device: e.device.clone(),
+            })?;
+            hooks.push((key, value));
+        }
+        let mut stats = Vec::with_capacity(legacy.stats.len());
+        for e in &legacy.stats {
+            let value = codec::encode(&StoredStat {
+                event_type: e.event_type.as_str().to_owned(),
+                tool: e.tool.clone(),
+                stage: e.stage.clone(),
+                duration_ms: e.duration_ms,
+                success: e.success,
+                hit: e.hit,
+                retrieval_quality: e.retrieval_quality.clone(),
+                session_id: e.session_id.clone(),
+                memory_ids: e.memory_ids.clone(),
+            })?;
+            stats.push((content_key(micros(e.ts), &value), value));
+        }
+        let metrics = legacy
+            .metrics
+            .map(|m| -> Result<_> {
+                let snap = m.snapshot;
+                let value = codec::encode(&StoredMetrics {
+                    pid: String::new(),
+                    uptime_secs: m.uptime_secs,
+                    embed: snap.embed,
+                    classify: snap.classify,
+                    rerank: snap.rerank,
+                    meta: snap.meta,
+                    status: snap.status,
+                    title: snap.title,
+                    total: snap.total(),
+                })?;
+                Ok((content_key(m.ts_micros, &value), value))
+            })
+            .transpose()?;
+        let store_id = store_id.to_owned();
+        self.blocking(move |this| {
+            this.write("lmdb import lancedb telemetry", |txn, dbs| {
+                let mut counts = LegacyCounts::default();
+                let mut touched: Vec<String> = Vec::new();
+                for (id, row) in &rollup {
+                    if super::memories::id_key(id).is_none()
+                        || get_id(dbs.memory_usage, txn, id)?.is_some()
+                    {
+                        continue;
+                    }
+                    write_rollup(txn, dbs, std::slice::from_ref(&(id.clone(), row.clone())))?;
+                    touched.push(id.clone());
+                    counts.rollup += 1;
+                }
+                for (key, ix, value) in &events {
+                    if dbs.memory_events.get(txn, key)?.is_some() {
+                        continue;
+                    }
+                    dbs.memory_events.put(txn, key, value)?;
+                    dbs.memory_event_ix.put(txn, ix, &[])?;
+                    let e: StoredEvent = codec::decode(value)?;
+                    touched.push(e.memory_id);
+                    counts.events += 1;
+                }
+                for (key, value) in &hooks {
+                    if dbs.hook_events.get(txn, key)?.is_none() {
+                        dbs.hook_events.put(txn, key, value)?;
+                        counts.hooks += 1;
+                    }
+                }
+                for (key, value) in &stats {
+                    if dbs.stats_events.get(txn, key)?.is_none() {
+                        dbs.stats_events.put(txn, key, value)?;
+                        counts.stats += 1;
+                    }
+                }
+                if let Some((key, value)) = &metrics {
+                    if dbs.daemon_metrics.is_empty(txn)? {
+                        dbs.daemon_metrics.put(txn, key, value)?;
+                        counts.metrics += 1;
+                    }
+                }
+                if !touched.is_empty() {
+                    touched.sort();
+                    touched.dedup();
+                    refresh_in(txn, dbs, &store_id, Some(&touched))?;
+                }
+                Ok(counts)
             })
         })
         .await
