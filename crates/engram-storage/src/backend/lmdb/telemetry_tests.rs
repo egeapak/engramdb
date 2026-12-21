@@ -2,6 +2,8 @@
 //! commit nothing, frozen rollup rows and long memory ids. (Until 0.12 the
 //! same events were also held to the LanceDB tables' answers.)
 
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
 use chrono::{DateTime, Duration, Utc};
 
 use super::fixtures::Rng;
@@ -9,7 +11,9 @@ use super::telemetry::LmdbTelemetry;
 use crate::telemetry::collector::{EventRow as StatRow, EventType};
 use crate::telemetry::daemon_metrics::MetricsSnapshot;
 use crate::telemetry::hook_events::{HookEvent, HookPath};
-use crate::telemetry::memory_events::{EventRow, UsageKind};
+use crate::telemetry::memory_events::{
+    DailySeries, EventRow, UsageAccumulator, UsageCounts, UsageKind,
+};
 
 async fn lmdb() -> (tempfile::TempDir, LmdbTelemetry) {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -51,6 +55,258 @@ fn usage_event(rng: &mut Rng, store: &str, i: u64, now: DateTime<Utc>) -> EventR
         query_mode: (rng.below(3) == 0).then(|| "rank".to_owned()),
         related_id: None,
     }
+}
+
+/// The usage the tables must report, computed from the events alone: each
+/// prune folds what it cut into a base per memory (sessions counted per
+/// prune and summed, the declared over-count), and a raw event counts only
+/// at or after its memory's watermark.
+#[derive(Default)]
+struct UsageModel {
+    /// Every event ingested, by id (a re-ingest changes nothing).
+    events: BTreeMap<String, EventRow>,
+    /// Ids still in the raw table.
+    raw: BTreeSet<String>,
+    bases: HashMap<String, UsageCounts>,
+}
+
+impl UsageModel {
+    fn ingest(&mut self, rows: &[EventRow]) {
+        for e in rows {
+            if self.events.contains_key(&e.id) {
+                continue;
+            }
+            self.events.insert(e.id.clone(), e.clone());
+            self.raw.insert(e.id.clone());
+        }
+    }
+
+    /// Folds the raw events before `cutoff` that count (at or after the
+    /// memory's watermark before this prune) and drops every raw event
+    /// before it.
+    fn prune(&mut self, cutoff: DateTime<Utc>, watermarks: &BTreeMap<String, DateTime<Utc>>) {
+        let mut accs: HashMap<String, UsageAccumulator> = HashMap::new();
+        let cut: Vec<String> = self
+            .raw
+            .iter()
+            .filter(|id| self.events[*id].ts < cutoff)
+            .cloned()
+            .collect();
+        for id in cut {
+            self.raw.remove(&id);
+            let e = &self.events[&id];
+            if watermarks.get(&e.memory_id).is_some_and(|w| e.ts < *w) {
+                continue;
+            }
+            if let Some(kind) = UsageKind::parse(&e.kind) {
+                accs.entry(e.memory_id.clone()).or_default().add(
+                    kind,
+                    e.ts,
+                    e.session_id.as_deref(),
+                );
+            }
+        }
+        for (memory, acc) in accs {
+            self.bases.entry(memory).or_default().merge(&acc.finish());
+        }
+    }
+
+    /// Base plus the raw events at or after the watermark, per memory.
+    fn totals(
+        &self,
+        watermarks: &BTreeMap<String, DateTime<Utc>>,
+    ) -> BTreeMap<String, UsageCounts> {
+        let mut accs: HashMap<String, UsageAccumulator> = HashMap::new();
+        for id in &self.raw {
+            let e = &self.events[id];
+            if watermarks.get(&e.memory_id).is_some_and(|w| e.ts < *w) {
+                continue;
+            }
+            if let Some(kind) = UsageKind::parse(&e.kind) {
+                accs.entry(e.memory_id.clone()).or_default().add(
+                    kind,
+                    e.ts,
+                    e.session_id.as_deref(),
+                );
+            }
+        }
+        let memories: BTreeSet<&String> = self.bases.keys().chain(accs.keys()).collect();
+        memories
+            .into_iter()
+            .map(|m| {
+                let mut c = self.bases.get(m).cloned().unwrap_or_default();
+                if let Some(acc) = accs.get(m) {
+                    c.merge(&acc.finish());
+                }
+                (m.clone(), c)
+            })
+            .filter(|(_, c)| !c.is_empty())
+            .collect()
+    }
+
+    /// The raw events' daily series (every event still in the table).
+    fn series(&self, memory: Option<&str>, now: DateTime<Utc>) -> DailySeries {
+        let mut series = DailySeries::empty(30, now.date_naive());
+        for id in &self.raw {
+            let e = &self.events[id];
+            if memory.is_some_and(|m| m != e.memory_id) {
+                continue;
+            }
+            if let Some(kind) = UsageKind::parse(&e.kind) {
+                series.add(kind, e.ts);
+            }
+        }
+        series
+    }
+
+    fn returned_sessions(&self, since: Option<DateTime<Utc>>) -> HashMap<String, HashSet<String>> {
+        let mut out: HashMap<String, HashSet<String>> = HashMap::new();
+        for id in &self.raw {
+            let e = &self.events[id];
+            if since.is_some_and(|s| e.ts < s) || e.kind != UsageKind::Returned.as_str() {
+                continue;
+            }
+            if let Some(s) = &e.session_id {
+                out.entry(e.memory_id.clone())
+                    .or_default()
+                    .insert(s.clone());
+            }
+        }
+        out
+    }
+}
+
+async fn watermarks(t: &LmdbTelemetry) -> BTreeMap<String, DateTime<Utc>> {
+    t.load_rollup_entries()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|(id, e)| e.watermark.map(|w| (id, w)))
+        .collect()
+}
+
+/// The table's answers against the model: the current usage (rollup plus
+/// raw events) of every memory and of one, the rollup rows, the daily
+/// series and the returned sessions.
+async fn same_as_model(model: &UsageModel, store: &str, t: &LmdbTelemetry, now: DateTime<Utc>) {
+    let wm = watermarks(t).await;
+    let want = model.totals(&wm);
+    assert_eq!(want.len(), 7, "every memory has usage");
+    let got: BTreeMap<String, UsageCounts> = t
+        .load_table_usage(None)
+        .await
+        .unwrap()
+        .finish(store)
+        .into_iter()
+        .map(|(id, u)| (id, u.counts))
+        .filter(|(_, c)| !c.is_empty())
+        .collect();
+    assert_eq!(got, want, "current usage");
+    let one = t.load_table_usage(Some("m3")).await.unwrap().finish(store);
+    assert_eq!(
+        one.get("m3").map(|u| u.counts.clone()).unwrap_or_default(),
+        want.get("m3").cloned().unwrap_or_default(),
+        "one memory's usage"
+    );
+    let rollup: BTreeMap<String, UsageCounts> = t
+        .load_rollup_entries()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(id, e)| (id, e.usage.counts))
+        .filter(|(_, c)| !c.is_empty())
+        .collect();
+    assert_eq!(rollup, want, "the rollup rows are current");
+    for memory in [None, Some("m2")] {
+        let mut got = DailySeries::empty(30, now.date_naive());
+        t.load_series(memory, &mut got).await.unwrap();
+        assert_eq!(got, model.series(memory, now), "series of {memory:?}");
+    }
+    for since in [None, Some(now - Duration::days(10))] {
+        assert_eq!(
+            t.returned_sessions(since).await.unwrap(),
+            model.returned_sessions(since),
+            "returned sessions since {since:?}"
+        );
+    }
+}
+
+/// The whole life of the usage tables, held to a model computed from the
+/// events: batches with a re-ingest, two prunes, late events below the
+/// watermarks, unknown kinds, a cutoff in the future and a refresh of
+/// every row.
+#[tokio::test]
+async fn usage_follows_its_model_through_ingests_prunes_and_late_events() {
+    let store = "s";
+    let (_tmp, t) = lmdb().await;
+    let now = Utc::now();
+    let mut rng = Rng(21);
+    let mut model = UsageModel::default();
+    let rows: Vec<EventRow> = (0..400)
+        .map(|i| usage_event(&mut rng, store, i, now))
+        .collect();
+    assert!(rows.iter().any(|e| UsageKind::parse(&e.kind).is_none()));
+
+    // Batches, one of them a re-ingest of rows already in.
+    for (batch, dedupe) in [
+        (&rows[..150], false),
+        (&rows[100..250], true),
+        (&rows[250..], false),
+    ] {
+        t.ingest_rows(store, batch, dedupe).await.unwrap();
+        model.ingest(batch);
+    }
+    same_as_model(&model, store, &t, now).await;
+
+    // A prune folds the old events into the bases; a second at a later cut
+    // moves the watermarks on.
+    for days in [40, 20] {
+        let cutoff = crate::telemetry::memory_events::trunc_us(now - Duration::days(days));
+        let before = watermarks(&t).await;
+        t.prune_at(store, cutoff).await.unwrap();
+        model.prune(cutoff, &before);
+        let after = watermarks(&t).await;
+        assert!(!after.is_empty(), "pruned");
+        for (memory, w) in &after {
+            assert!(*w <= cutoff, "{memory}'s watermark passed the cutoff");
+            assert!(
+                before.get(memory).is_none_or(|b| b <= w),
+                "{memory}'s watermark moved back"
+            );
+        }
+        same_as_model(&model, store, &t, now).await;
+    }
+
+    // Events older than a watermark (a late drain) are not counted; newer
+    // ones are.
+    let wm = watermarks(&t).await;
+    let late: Vec<EventRow> = (400..460)
+        .map(|i| {
+            let mut e = usage_event(&mut rng, store, i, now);
+            if i.is_multiple_of(2) {
+                e.ts = back(now, i, 1) - Duration::days(50);
+            }
+            e
+        })
+        .collect();
+    assert!(
+        late.iter()
+            .any(|e| wm.get(&e.memory_id).is_some_and(|w| e.ts < *w)),
+        "fixture: no late event falls below a watermark"
+    );
+    t.ingest_rows(store, &late, true).await.unwrap();
+    model.ingest(&late);
+    t.refresh(store, None).await.unwrap();
+    same_as_model(&model, store, &t, now).await;
+
+    // A cutoff in the future folds every event: the counts stay, the raw
+    // table is empty.
+    let future = crate::telemetry::memory_events::trunc_us(now + Duration::days(1));
+    let before = watermarks(&t).await;
+    t.prune_at(store, future).await.unwrap();
+    model.prune(future, &before);
+    assert!(model.raw.is_empty());
+    same_as_model(&model, store, &t, now).await;
 }
 
 #[tokio::test]
