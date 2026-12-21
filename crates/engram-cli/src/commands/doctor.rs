@@ -641,10 +641,22 @@ async fn apply_fixes(
 
     let interactive = !yes && std::io::stdout().is_terminal() && !formatter.is_json();
     if !interactive && !yes {
-        formatter.print_warning(&format!(
-            "{} fixable issue(s) found. Re-run with `--fix --yes` to apply them:",
-            actions.len()
-        ));
+        let with_yes = actions.iter().filter(|a| a.applies_with_yes()).count();
+        let asked = actions.len() - with_yes;
+        formatter.print_warning(&match (with_yes, asked) {
+            (_, 0) => format!(
+                "{with_yes} fixable issue(s) found. Re-run with `--fix --yes` to apply them:"
+            ),
+            (0, _) => format!(
+                "{asked} fixable issue(s) found. Re-run `doctor --fix` in a terminal to be \
+                 asked about them:"
+            ),
+            _ => format!(
+                "{} fixable issue(s) found. Re-run with `--fix --yes` to apply {with_yes} of \
+                 them; the rest are asked only in a terminal (`doctor --fix`):",
+                actions.len()
+            ),
+        });
         for action in &actions {
             if action.applies_with_yes() {
                 note(formatter, &format!("  - {}", action.prompt()));

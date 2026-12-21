@@ -635,23 +635,26 @@ impl EngramDbServer {
     /// a meta read, the rows, a directory read), and an engine is built
     /// only for a store that needs one. Best-effort: failures are logged.
     async fn reembed_legacy_stores(&self) {
-        use engramdb::ops::maintenance::{legacy_reembed_due, reembed_after_skipped_import};
+        use engramdb::ops::maintenance::legacy_reembed_due;
+        use engramdb::storage::paths;
         // The session's project, then the global store; a store that does
         // not exist is not created here.
-        for project in [None, Some("global")] {
-            let dir = match project {
-                None => self.effective_dir.clone(),
-                Some(_) => match engramdb::storage::paths::global_store_dir() {
+        for global in [false, true] {
+            let dir = if global {
+                match paths::global_store_dir() {
                     Ok(dir) => dir,
                     Err(_) => continue,
-                },
+                }
+            } else {
+                self.effective_dir.clone()
             };
-            if !engramdb::storage::paths::project_dir(&dir).exists() {
+            if !paths::project_dir(&dir).exists() {
                 continue;
             }
-            let opened = match project {
-                None => MemoryStore::open(&dir).await,
-                Some(_) => MemoryStore::open_global().await,
+            let opened = if global {
+                MemoryStore::open_global().await
+            } else {
+                MemoryStore::open(&dir).await
             };
             let Ok(store) = opened else {
                 continue;
@@ -659,14 +662,11 @@ impl EngramDbServer {
             if legacy_reembed_due(&store).await.is_none() {
                 continue;
             }
-            match self.assemble_engine_for(project).await {
-                Ok(engine) => {
-                    reembed_after_skipped_import(engine.store(), Some(&engine)).await;
-                }
-                Err(e) => tracing::warn!("EngramDB: re-embed skipped ({e})"),
-            }
+            let pid = self.project_id_for_dir(&dir, global.then_some("global"));
+            self.reembed_store(store, &dir, pid).await;
         }
-        // The subscribed groups.
+        // The subscribed groups (one whose store does not exist is skipped,
+        // not created).
         let Ok(registry) = self.registry.load().await else {
             return;
         };
@@ -674,19 +674,39 @@ impl EngramDbServer {
         let groups: Vec<String> =
             engramdb::storage::registry::subscriptions_of(&registry, &project_id).to_vec();
         for gid in groups {
+            let Ok(dir) = paths::group_store_dir(&gid) else {
+                continue;
+            };
+            if !paths::project_dir(&dir).exists() {
+                continue;
+            }
             let Ok(store) = MemoryStore::open_group(&gid).await else {
                 continue;
             };
             if legacy_reembed_due(&store).await.is_none() {
                 continue;
             }
-            match self.build_group_engine(&gid).await {
-                Ok(engine) => {
-                    reembed_after_skipped_import(engine.store(), Some(&engine)).await;
-                }
-                Err(e) => tracing::warn!("EngramDB: re-embed of group {gid} skipped ({e})"),
-            }
+            self.reembed_store(store, &dir, gid).await;
         }
+    }
+
+    /// Runs [`engramdb::ops::maintenance::reembed_after_skipped_import`] on
+    /// an open store, with an engine that has only the embedding model
+    /// ([`ops::embed_model_config`] of the store's own config): the re-embed
+    /// needs nothing else, so no NLI, T5 or reranker is loaded for it.
+    async fn reembed_store(&self, store: MemoryStore, dir: &std::path::Path, pid: String) {
+        let config_path = dir.join(".engramdb").join("config.toml");
+        let config = load_config_or_default(&config_path).await;
+        let providers = Self::resolve_providers(
+            &self.provider_cache,
+            self.model_daemon(),
+            self.embedding_backend,
+            &ops::embed_model_config(&config),
+        )
+        .await;
+        let engine = self.finish_engine(store, config, providers, pid);
+        engramdb::ops::maintenance::reembed_after_skipped_import(engine.store(), Some(&engine))
+            .await;
     }
 
     /// Await the background compaction a `query` started, if any.

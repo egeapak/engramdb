@@ -440,9 +440,12 @@ pub async fn run_http(
             // Shared by every connection, so the one-time registration
             // notice reaches the first session that can see it, once.
             warmup.registration_notice.clone(),
+            // The startup re-embed the warmup's `run_startup` started:
+            // drained at shutdown like the stdio session's.
+            warmup.legacy_reembed_task(),
         )
     };
-    let (embedding_warning, always_load, registration_notice) = embedding_warning;
+    let (embedding_warning, always_load, registration_notice, reembed) = embedding_warning;
 
     let mut config = http_server_config()
         .with_allowed_hosts(options.allowed_hosts)
@@ -541,9 +544,13 @@ pub async fn run_http(
         }
     }
 
-    // In-flight ingests (`create`/`update` embed in the background), bounded
-    // like the stdio shutdown's drain step.
-    let left = engramdb::retrieval::drain_ingests(SHUTDOWN_DRAIN_WAIT).await;
+    // In-flight ingests (`create`/`update` embed in the background) and the
+    // startup re-embed, bounded like the stdio shutdown's drain step (a
+    // re-embed still running then is aborted; its finished batches stay).
+    let (left, ()) = tokio::join!(
+        engramdb::retrieval::drain_ingests(SHUTDOWN_DRAIN_WAIT),
+        reembed.wait(SHUTDOWN_DRAIN_WAIT)
+    );
     if left > 0 {
         tracing::warn!(
             "EngramDB: {left} memory embedding(s) still running at shutdown; those memories \

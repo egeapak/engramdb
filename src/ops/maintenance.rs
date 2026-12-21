@@ -149,6 +149,36 @@ pub async fn legacy_reembed_due(store: &MemoryStore) -> Option<usize> {
     vectors_unread.then_some(missing)
 }
 
+/// The lock file beside a store's index that one legacy re-embed holds.
+const REEMBED_LOCK_FILE: &str = "legacy_reembed.lock";
+
+/// Takes the store's re-embed lock without waiting: `None` when another
+/// process holds it, or when it cannot be opened (warned; the run is then
+/// skipped, never run unguarded).
+fn try_reembed_lock(store: &MemoryStore) -> Option<std::fs::File> {
+    let dir = crate::storage::paths::store_data_dir(&store.project_id).ok()?;
+    let path = dir.join(REEMBED_LOCK_FILE);
+    // The store's data dir is the owner's, 0700 (`paths::ensure_private_dir`).
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::warn!(
+                "engramdb: could not open {} ({e}); the re-embed of {} waits for the next start",
+                path.display(),
+                store.project_dir.display()
+            );
+            return None;
+        }
+    };
+    file.try_lock().ok()?;
+    Some(file)
+}
+
 /// Embeds again the live memories that have no vectors, in a store whose
 /// vectors only its `lancedb/` folder held ([`legacy_reembed_due`]). Needs
 /// an engine with an embedding model, so it runs where one is at hand: MCP
@@ -161,7 +191,10 @@ pub async fn legacy_reembed_due(store: &MemoryStore) -> Option<usize> {
 /// written after the reindex returns (done or failed), so a run cut short
 /// (the session ended, the process was killed) runs again next time, and
 /// the memories it already embedded are skipped (their embed digests
-/// match). After that, some memories may still have no vectors (a file
+/// match: the reindex writes vectors in batches of
+/// [`super::reindex::EMBED_BATCH`] memories, so a cut costs at most one
+/// batch). One run per store at a time: a non-blocking lock file beside the
+/// index (`legacy_reembed.lock`) makes another process's start skip it. After that, some memories may still have no vectors (a file
 /// that does not parse, a model that fails), and trying again on every
 /// start would read every file each time: `doctor`'s "Memory vectors"
 /// check names the command instead.
@@ -170,6 +203,14 @@ pub async fn reembed_after_skipped_import(
     engine: Option<&crate::retrieval::engine::RetrievalEngine>,
 ) -> Option<usize> {
     let engine = engine.filter(|e| e.embeddings_available())?;
+    legacy_reembed_due(store).await?;
+    // One run per store at a time, machine-wide: every MCP session checks
+    // the global store and its groups at start, and N sessions opened
+    // after an upgrade would each embed the same store. Another process's
+    // run holds the lock; this one does nothing and the next start checks
+    // again. Held until the end of this function.
+    let _lock = try_reembed_lock(store)?;
+    // Checked again under the lock: the run that held it may have finished.
     let missing = legacy_reembed_due(store).await?;
     let options = super::reindex::ReindexOptions {
         embeddings_only: true,
@@ -863,8 +904,8 @@ mod tests {
         // rebuild, which the open itself does.
         let store = MemoryStore::open(dir.path()).await.unwrap();
         assert_eq!(store.count().await.unwrap(), 3, "rebuilt at open");
-        // The rebuild warned what was lost, and recorded that it did.
-        assert!(store.legacy_warned().await);
+        // No LanceDB folder: nothing was lost, so nothing was warned.
+        assert!(!store.legacy_warned().await);
 
         // A store with rows is left alone.
         assert_eq!(rebuild_empty_index(&store).await, None);
@@ -903,6 +944,8 @@ mod tests {
             }
             other => panic!("expected NotImported, got {other:?}"),
         }
+        // The rebuild warned what was lost, and recorded that it did.
+        assert!(store.legacy_warned().await);
         let rows = store.list_for_filtering().await.unwrap();
         assert!(rows.iter().all(|r| !r.has_embedding), "no vectors yet");
 

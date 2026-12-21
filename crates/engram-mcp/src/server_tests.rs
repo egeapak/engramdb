@@ -8888,3 +8888,68 @@ async fn get_prompt_handoff_carries_the_focus() {
     client.cancel().await.ok();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
 }
+
+/// The startup re-embed checks the global store and the subscribed groups,
+/// but creates neither when it does not exist.
+#[tokio::test]
+async fn the_startup_reembed_creates_no_store() {
+    let (_dir, server) = setup().await;
+    let global = engramdb::storage::paths::project_dir(
+        &engramdb::storage::paths::global_store_dir().unwrap(),
+    );
+    let group = engramdb::storage::paths::project_dir(
+        &engramdb::storage::paths::group_store_dir("missinggroup0001").unwrap(),
+    );
+    let global_before = global.exists();
+    let (dir, server) = (_dir, server);
+    let pid = server.pid_for_input(None);
+    server.registry.update(dir.path(), &pid).await.unwrap();
+    server
+        .registry
+        .subscribe(&pid, "missinggroup0001")
+        .await
+        .expect("the test project is registered");
+    server.reembed_legacy_stores().await;
+    if !global_before {
+        assert!(!global.exists(), "the check created the global store");
+    }
+    assert!(!group.exists(), "the check created a group store");
+}
+
+/// A background task still running when the session ends (the startup
+/// re-embed of a large store) is aborted at the drain bound, and the
+/// shutdown sequence still returns.
+#[tokio::test]
+async fn shutdown_aborts_a_background_task_at_the_drain_bound() {
+    struct Dropped(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let guard = Dropped(Arc::clone(&dropped));
+    let task = CompactionTask::default();
+    *task.handle.lock().unwrap() = Some(tokio::spawn(async move {
+        let _guard = guard;
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+    }));
+    let stats = engramdb::telemetry::StatsCollector::new(Default::default());
+    let started = std::time::Instant::now();
+    finish_session(
+        tokio::spawn(async {}),
+        &[&CompactionTask::default(), &task],
+        stats,
+        None,
+    )
+    .await;
+    assert!(
+        started.elapsed() < super::transport::SHUTDOWN_DRAIN_WAIT * 2,
+        "shutdown took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        dropped.load(std::sync::atomic::Ordering::SeqCst),
+        "the task was not aborted"
+    );
+}

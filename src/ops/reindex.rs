@@ -30,6 +30,10 @@ pub struct ReindexResult {
     pub unparseable: Vec<crate::storage::UnparseableMemoryFile>,
 }
 
+/// How many memories one embedding pass embeds before it writes their
+/// vectors (see the embedding step of [`reindex`]).
+pub const EMBED_BATCH: usize = 128;
+
 /// What a [`reindex`] call should do.
 ///
 /// A struct rather than two positional `bool`s: `embeddings_only` and `force`
@@ -591,9 +595,17 @@ pub async fn reindex(
             // quadratic over a store, and reindex by definition runs over the
             // whole store. The batched load above (finding #5) was being
             // undone one frame down.
-            let (ok, failures) = engine.embed_memories(&to_embed).await;
-            embedded += ok;
-            errors.extend(failures.into_iter().map(|(id, e)| format!("{}: {}", id, e)));
+            //
+            // In batches of `EMBED_BATCH`, each written before the next is
+            // embedded: a run cut short (an MCP session's background
+            // re-embed aborted at shutdown, a killed process) keeps the
+            // vectors and digests of every finished batch, and the next run
+            // skips those memories.
+            for batch in to_embed.chunks(EMBED_BATCH) {
+                let (ok, failures) = engine.embed_memories(batch).await;
+                embedded += ok;
+                errors.extend(failures.into_iter().map(|(id, e)| format!("{}: {}", id, e)));
+            }
 
             // Stamp the store with the embedding model identity once every
             // memory re-embedded cleanly. On partial failure we leave the
