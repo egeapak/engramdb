@@ -56,6 +56,11 @@ const LANCE_IMPORT_KEY: &[u8] = b"lance_import";
 /// pass. Lives in the index meta like the import record.
 const LEGACY_REEMBED_KEY: &[u8] = b"legacy_reembed";
 
+/// Set once the first writable open of a store that skipped 0.11 warned
+/// what it lost, so a later rebuild (a schema bump, a cleared derived
+/// environment) does not warn again. `doctor` keeps reporting it.
+const LEGACY_WARNED_KEY: &[u8] = b"legacy_warned";
+
 /// The most chunks one search keeps before folding them into memories: the
 /// same bound as the LanceDB search's over-fetch.
 const MAX_CHUNK_FETCH: usize = 65_536;
@@ -228,9 +233,9 @@ impl LmdbIndex {
         // state or a LanceDB folder is there) holds none of its rows: it is
         // owed a rebuild from the files like a cleared one. The mark rides
         // the transaction that creates the index, so an open killed right
-        // after it still leaves the rebuild owed. (The vectors and the other
-        // LanceDB tables come through `lance_import`, which the store's
-        // writable open runs before the rebuild: plan phase 3.)
+        // after it still leaves the rebuild owed. (0.12 reads nothing from a
+        // LanceDB folder: a store that skipped 0.11 gets its vectors back
+        // from the re-embed, `ops::maintenance::reembed_after_skipped_import`.)
         let options = super::env::EnvOptions {
             owes_rebuild_if_created: store_was_indexed(db_dir),
             ..super::env::EnvOptions::default()
@@ -348,24 +353,45 @@ impl LmdbIndex {
 
     /// Whether [`LEGACY_REEMBED_KEY`] is set.
     pub(crate) async fn legacy_reembed_tried(&self) -> Result<bool> {
-        self.blocking(|this| {
+        self.meta_flag("lmdb legacy re-embed marker", LEGACY_REEMBED_KEY)
+            .await
+    }
+
+    /// Sets [`LEGACY_REEMBED_KEY`].
+    pub(crate) async fn mark_legacy_reembed_tried(&self) -> Result<()> {
+        self.set_meta_flag("legacy re-embed marker", LEGACY_REEMBED_KEY)
+            .await
+    }
+
+    /// Whether [`LEGACY_WARNED_KEY`] is set.
+    pub(crate) async fn legacy_warned(&self) -> Result<bool> {
+        self.meta_flag("lmdb legacy warning marker", LEGACY_WARNED_KEY)
+            .await
+    }
+
+    /// Sets [`LEGACY_WARNED_KEY`].
+    pub(crate) async fn mark_legacy_warned(&self) -> Result<()> {
+        self.set_meta_flag("legacy warning marker", LEGACY_WARNED_KEY)
+            .await
+    }
+
+    /// Whether the meta key `key` is set (an index that does not read is
+    /// an error, for the caller to decide).
+    async fn meta_flag(&self, what: &'static str, key: &'static [u8]) -> Result<bool> {
+        self.blocking(move |this| {
             this.read(
-                "lmdb legacy re-embed marker",
+                what,
                 || false,
-                |txn, dbs| Ok(dbs.meta.get(txn, LEGACY_REEMBED_KEY)?.is_some()),
+                |txn, dbs| Ok(dbs.meta.get(txn, key)?.is_some()),
             )
         })
         .await
     }
 
-    /// Sets [`LEGACY_REEMBED_KEY`].
-    pub(crate) async fn mark_legacy_reembed_tried(&self) -> Result<()> {
-        self.blocking(|this| {
-            this.write("legacy re-embed marker", |txn, dbs| {
-                dbs.meta.put(txn, LEGACY_REEMBED_KEY, b"1")
-            })
-        })
-        .await
+    /// Sets the meta key `key`.
+    async fn set_meta_flag(&self, what: &'static str, key: &'static [u8]) -> Result<()> {
+        self.blocking(move |this| this.write(what, |txn, dbs| dbs.meta.put(txn, key, b"1")))
+            .await
     }
 
     /// Records `stamp` as the import record (test fixtures: a store 0.11

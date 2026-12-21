@@ -1,9 +1,9 @@
 # Release notes — 0.12.0
 
 Changes since 0.11.0. 0.12 removes LanceDB, Arrow and DataFusion. The
-index is LMDB only, as it has been since 0.11. The release binary is about
-42 MB (x86_64 Linux; 0.10.0: 119 MB), and building from source no longer
-needs `protoc`. This page gives the upgrade steps, the breaking changes and
+index is LMDB only, as it has been by default since 0.11. The release
+binary is 42.5 MB (x86_64 Linux; 0.10.0's was 118.9 MB), and building from
+source no longer needs `protoc`. This page gives the upgrade steps, the breaking changes and
 what you can notice.
 
 ## Upgrade checklist
@@ -13,7 +13,9 @@ what you can notice.
    counts and statistics) into the LMDB index the first time it opens the
    store. 0.12 does not read `lancedb/` at all. If you upgrade from 0.10 or
    older, first install 0.11 and run any command in each project once
-   (`engramdb doctor` is enough), then install 0.12.
+   (`engramdb doctor` is enough), and `engramdb doctor --global` once for
+   the global store, then install 0.12. A group store is copied when 0.11
+   opens it: run a query in a project that subscribes to the group.
 2. **Stop every older `engramdb` process, then upgrade.** That is the MCP
    servers of open Claude Code sessions (restart the sessions), the daemon
    (`engramdb daemon stop`) and the dashboard.
@@ -47,9 +49,13 @@ When 0.12 opens a store whose data is only in `lancedb/`:
 - The first open prints one warning that names what was not copied: the
   memory vectors, the conversation index with its curated summaries, and
   usage counts and hook and tool statistics.
-- **Vectors:** an MCP session embeds the store's memories again once, in
-  its maintenance pass, by itself. On the command line, run
-  `engramdb reindex --embeddings-only`. Until then, semantic search finds
+- **Vectors:** an MCP session embeds the memories again when it starts, in
+  the background, for its project, the global store and the groups the
+  project subscribes to. It does this once per store; a session that ends
+  first leaves the rest to the next one. To do it now, run
+  `engramdb reindex --embeddings-only` in the project, or
+  `engramdb reindex --global --embeddings-only` for the global store (no
+  command reindexes a group store). Until then, semantic search finds
   nothing in that store and keyword search works as before.
 - **Conversations:** run `engramdb reindex --archive-only` to index the
   stored transcript copies again. Curated summaries are lost.
@@ -63,14 +69,20 @@ data 0.11 did not copy.
 way. Group stores are rebuilt the same way, but `doctor` does not report
 their old folders.
 
+The old folder stays until you delete it. Once you accept the loss, delete
+it by hand; `doctor` then stops warning. If you delete the store's `db/`
+folder, the record that 0.11 copied `lancedb/` goes with it, and `doctor`
+then reports the folder as not copied and never deletes it.
+
 ## Other changes you may notice
 
-- **Smaller binary.** The x86_64 Linux release binary is 42.5 MB (0.10:
-  118.9 MB). The dependency graph has 886
-  packages instead of 1,076.
-- **Faster commands.** Measured on the same files with 0.10.0 and 0.12
+- **Smaller binary.** The x86_64 Linux release binary is 42.5 MB (0.10.0:
+  118.9 MB; 0.11 still linked LanceDB for its import). The workspace's
+  lockfile has 886 packages instead of 0.11's 1,076.
+- **Faster than 0.10.** Measured on the same files with 0.10.0 and 0.12
   (release builds, no embedding model; p50 of 30 runs, 40 for the
-  5,000-memory queries; `add` is one run):
+  5,000-memory queries; `add` is one run). Most of the query speedup came
+  with the LMDB index in 0.11; 0.11 was not measured here:
 
   | | 100 memories | 1,000 | 5,000 |
   |---|---|---|---|

@@ -3,7 +3,10 @@
 This page holds the Phase 2 measurements of the LMDB backend (`store-lmdb`)
 against LanceDB, the backend the default build still used then. Both builds
 came from one commit; only the `engram-storage/store-lmdb` feature differed.
-The last section compares the 0.12 release with 0.10.0.
+The last section compares the 0.12 release with 0.10.0. The
+`store-lmdb` feature and the LanceDB backend are gone since 0.12, so the
+commands below no longer build; they record how the Phase 2 numbers were
+taken.
 
 ## How the numbers were taken
 
@@ -79,11 +82,12 @@ stays below the LanceDB figure. The bench's bound (64 MiB) holds.
   killed every other round. Every committed batch is whole, no row lacks
   its vectors flag or has vectors it does not own, and the next open frees
   the dead readers' slots.
-- `check-cross` runs those tests on macOS and Windows, and runs its
-  platform filter on both backends.
-- The `Test (LanceDB backend)` job runs clippy and the whole suite on the
-  default features (LanceDB); the other test jobs run on LMDB, because
-  `--all-features` turns `store-lmdb` on.
+- `check-cross` runs those tests on macOS and Windows. In Phase 2 it ran
+  its platform filter on both backends.
+- In Phase 2 a `Test (LanceDB backend)` job ran clippy and the whole suite
+  on the default features (LanceDB), and the other test jobs ran on LMDB,
+  because `--all-features` turned `store-lmdb` on. Since 0.12 every job runs
+  on LMDB, the only index.
 
 ## Release-build gates (phase 4.3, 0.12 against 0.10.0)
 

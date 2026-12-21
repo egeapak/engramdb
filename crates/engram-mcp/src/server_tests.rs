@@ -8727,7 +8727,7 @@ async fn a_session_shorter_than_startup_lets_startup_finish() {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
     });
     let stats = engramdb::telemetry::StatsCollector::new(Default::default());
-    finish_session(startup, &CompactionTask::default(), stats, None).await;
+    finish_session(startup, &[&CompactionTask::default()], stats, None).await;
     assert!(
         done.load(std::sync::atomic::Ordering::SeqCst),
         "shutdown must let deferred startup finish within its bound"
@@ -8747,7 +8747,7 @@ async fn shutdown_waits_for_a_pending_ingest() {
         let svc = server.serve(server_io).await?;
         svc.waiting().await?;
         let stats = engramdb::telemetry::StatsCollector::new(Default::default());
-        finish_session(tokio::spawn(async {}), &compaction, stats, None).await;
+        finish_session(tokio::spawn(async {}), &[&compaction], stats, None).await;
         Ok(())
     });
     let client = rmcp::serve_client((), client_io).await.expect("handshake");

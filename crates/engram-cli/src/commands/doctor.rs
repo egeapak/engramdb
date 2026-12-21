@@ -574,8 +574,11 @@ fn collect_fix_actions(result: &EnvironmentDoctorResult) -> Vec<FixAction> {
             "Handoff links" if warn && check.suggestion.is_some() => {
                 push(FixAction::RepairHandoffMarkers)
             }
-            // Only the copied folder carries a suggestion.
-            engramdb::ops::doctor::LEGACY_LANCE_CHECK if check.suggestion.is_some() => {
+            // Only the copied folder is an Info with a suggestion (the
+            // Warns suggest deleting by hand, never a fix).
+            engramdb::ops::doctor::LEGACY_LANCE_CHECK
+                if check.status == Some(CheckStatus::Info) && check.suggestion.is_some() =>
+            {
                 push(FixAction::DeleteLegacyLance)
             }
             _ => {}
@@ -643,7 +646,14 @@ async fn apply_fixes(
             actions.len()
         ));
         for action in &actions {
-            note(formatter, &format!("  - {}", action.prompt()));
+            if action.applies_with_yes() {
+                note(formatter, &format!("  - {}", action.prompt()));
+            } else {
+                note(
+                    formatter,
+                    &format!("  - {} (asked only in a terminal)", action.prompt()),
+                );
+            }
         }
         return Ok(FixOutcome {
             applied: 0,

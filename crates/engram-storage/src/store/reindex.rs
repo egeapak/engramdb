@@ -157,11 +157,17 @@ impl MemoryStore {
             .schema_rebuilt()
             .await
             .map_err(StorageError::index("index rebuild record"))?;
-        // A store that skipped 0.11 is rebuilt here from its files, once:
-        // say what it lost (plan D6). `doctor` keeps saying it.
-        let legacy = self.legacy_lance_unsized().await;
-        if let Some(message) = crate::legacy_lance::lost_data_message(&legacy) {
-            tracing::warn!("{message}");
+        // A store that skipped 0.11 is rebuilt here from its files: say
+        // what it lost (plan D6), at the first such rebuild only (a marker
+        // in the index meta). `doctor` keeps saying it.
+        if !self.legacy_warned().await {
+            let legacy = self.legacy_lance_unsized().await;
+            if let Some(message) = self.legacy_lost_data_message(&legacy).await {
+                tracing::warn!("{message}");
+                if let Err(e) = self.mark_legacy_warned().await {
+                    tracing::warn!("engramdb: could not record the warning above: {e}");
+                }
+            }
         }
         Ok(())
     }

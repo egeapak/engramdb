@@ -737,6 +737,54 @@ impl MemoryStore {
             .map_err(StorageError::index("mark legacy re-embed"))
     }
 
+    /// Whether the first writable open's warning about what a store that
+    /// skipped 0.11 lost was given (an index that does not read counts as
+    /// given, so nothing warns on a guess).
+    pub async fn legacy_warned(&self) -> bool {
+        self.index.legacy_warned().await.unwrap_or(true)
+    }
+
+    /// Records that the warning was given.
+    pub async fn mark_legacy_warned(&self) -> Result<()> {
+        self.index
+            .mark_legacy_warned()
+            .await
+            .map_err(StorageError::index("mark legacy warning"))
+    }
+
+    /// What embeds this store's memory vectors again, for a message: the
+    /// command for a project or the global store; for a group (no command
+    /// reindexes one) an MCP session of a project that subscribes to it.
+    pub fn reembed_hint(&self) -> &'static str {
+        if self.is_global() {
+            "`engramdb reindex --global --embeddings-only`, or an MCP session when it starts"
+        } else if self.is_group() {
+            "an MCP session in a project that subscribes to this group, when it starts"
+        } else {
+            "`engramdb reindex --embeddings-only` in the project, or an MCP session when it \
+             starts"
+        }
+    }
+
+    /// [`crate::legacy_lance::lost_data_message`] for this store and its
+    /// `state`: the vectors are named lost only while a live memory has
+    /// none (a failed read counts as some missing).
+    pub async fn legacy_lost_data_message(
+        &self,
+        state: &crate::legacy_lance::LegacyLance,
+    ) -> Option<String> {
+        if !state.has_unread_data() {
+            return None;
+        }
+        let missing = match self.list_for_filtering().await {
+            Ok(rows) => rows
+                .iter()
+                .any(|r| r.invalidated_at.is_none() && !r.has_embedding),
+            Err(_) => true,
+        };
+        crate::legacy_lance::lost_data_message(state, missing.then(|| self.reembed_hint()))
+    }
+
     /// Records `stamp` as 0.11's import record (test fixtures).
     #[cfg(any(test, feature = "test-support"))]
     pub async fn set_lance_import_stamp_for_test(&self, stamp: &str) -> Result<()> {

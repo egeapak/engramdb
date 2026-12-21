@@ -586,12 +586,13 @@ pub fn index_dir_for(lancedb_dir: &Path) -> PathBuf {
 ///   is the entire reason [`crate::transcript_archive`] takes a copy at
 ///   `SessionEnd`; by the time a sweep runs, the archive is routinely the last
 ///   surviving copy of the conversation behind a memory's provenance.
-/// - `lancedb/conversations.lance`. Everything else under `lancedb/` rebuilds
-///   from the `.md` files, but this table's `summary_vec` holds curated
-///   per-session summaries that a human or an agent wrote. Nothing else
-///   stores them — the ledger deliberately carries no summary — which is why
-///   `reindex --archive-only` reads them off the table and puts them back
-///   rather than regenerating them. Two ordinary configurations reach a state
+/// - `db/conversations` (and `lancedb/conversations.lance`, which 0.12 no
+///   longer reads but 0.11 can still copy). Everything else in the index
+///   rebuilds from the `.md` files, but this table's `summary_vec` holds
+///   curated per-session summaries that a human or an agent wrote. Nothing
+///   else stores them — the ledger deliberately carries no summary — which
+///   is why `reindex --archive-only` reads them off the table and puts them
+///   back rather than regenerating them. Two ordinary configurations reach a state
 ///   with summaries and no transcripts to imply them: `[harvest] archive =
 ///   false`, and any project old enough for archive eviction to have run.
 ///   Presence of the table is enough to retain; counting rows would mean
@@ -608,14 +609,15 @@ pub fn index_dir_for(lancedb_dir: &Path) -> PathBuf {
 /// rebuildable from the project tree has to be added here too**, or the next
 /// sweep silently eats it.
 ///
-/// **Declared loss.** The telemetry tables under `lancedb/` (`memory_events`,
+/// **Declared loss.** The telemetry tables (`db/telemetry`: `memory_events`,
 /// the `memory_usage` rollup, `hook_events`) are *not* protected, by decision:
 /// retaining them would keep the data directory of every abandoned project
 /// that ever recorded a hook. So an initialized project that drops out of the
 /// registry loses its usage counts and hook stats to the sweep, for good. The
-/// memories index itself is rebuilt from the `.md` files: the maintenance
-/// pass and the MCP startup reindex a store whose index came back empty
-/// (`ops::maintenance::rebuild_empty_index`), and its vectors are named by
+/// memories index itself is rebuilt from the `.md` files: the next writable
+/// open owes a rebuild to an index created beside a store that was indexed
+/// before (and `ops::maintenance::rebuild_empty_index` catches one that came
+/// back empty otherwise), and its vectors are named by
 /// doctor's "Memory vectors" check until `reindex --embeddings-only` runs.
 pub async fn holds_irreplaceable_data(dir: &Path) -> bool {
     holds_files_with_extension(&dir.join("personal").join("memories"), "md").await

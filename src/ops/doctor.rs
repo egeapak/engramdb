@@ -664,6 +664,9 @@ pub async fn doctor_environment(
             if let Some(check) = check_legacy_lance(s).await {
                 project_checks.push(check);
             }
+            if let Some(check) = check_interrupted_lance_delete(s).await {
+                project_checks.push(check);
+            }
             if let Some(check) = check_memory_edges(s).await {
                 project_checks.push(check);
             }
@@ -2987,7 +2990,7 @@ pub const LEGACY_LANCE_CHECK: &str = "Old LanceDB data";
 /// D6): copied by 0.11 (a note; `doctor --fix` deletes it), or holding data
 /// this binary lost (a warning naming it). Nothing when there is none.
 async fn check_legacy_lance(store: &MemoryStore) -> Option<EnvironmentCheck> {
-    use crate::storage::legacy_lance::{lost_data_message, LegacyLance};
+    use crate::storage::legacy_lance::LegacyLance;
     let state = store.legacy_lance().await;
     match &state {
         LegacyLance::Absent => None,
@@ -3015,17 +3018,67 @@ async fn check_legacy_lance(store: &MemoryStore) -> Option<EnvironmentCheck> {
                 status: Some(CheckStatus::Info),
             })
         }
-        LegacyLance::NotImported { bytes, .. } | LegacyLance::Partly { bytes, .. } => {
+        LegacyLance::NotImported { path, bytes, .. } | LegacyLance::Partly { path, bytes, .. } => {
             Some(EnvironmentCheck {
                 name: LEGACY_LANCE_CHECK.to_string(),
                 passed: true,
-                message: lost_data_message(&state).unwrap_or_default(),
-                suggestion: None,
+                message: store
+                    .legacy_lost_data_message(&state)
+                    .await
+                    .unwrap_or_default(),
+                suggestion: Some(format!(
+                    "`doctor --fix` never deletes it. Once you accept the loss, delete {} by \
+                     hand; this warning then stops",
+                    path.display()
+                )),
                 details: vec![format!("{} kept", format_bytes(*bytes))],
                 status: Some(CheckStatus::Warn),
             })
         }
     }
+}
+
+/// Reports what an interrupted `doctor --fix` delete of a `lancedb/` folder
+/// left: it renames the folder to `lancedb.deleting-<pid>` before it
+/// classifies it again and deletes it, so a crash (or a failed delete)
+/// leaves the folder at a name nothing else reads. Blocking reads off the
+/// runtime; a failed read reports nothing.
+async fn check_interrupted_lance_delete(store: &MemoryStore) -> Option<EnvironmentCheck> {
+    let data_dir = crate::storage::paths::store_data_dir(&store.project_id).ok()?;
+    let left = tokio::task::spawn_blocking(move || {
+        let mut left: Vec<std::path::PathBuf> = std::fs::read_dir(&data_dir)
+            .ok()?
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("lancedb.deleting-"))
+            })
+            .map(|e| e.path())
+            .collect();
+        left.sort();
+        Some(left)
+    })
+    .await
+    .ok()??;
+    if left.is_empty() {
+        return None;
+    }
+    Some(EnvironmentCheck {
+        name: LEGACY_LANCE_CHECK.to_string(),
+        passed: true,
+        message: format!(
+            "{} folder(s) left by an interrupted delete of the old LanceDB folder",
+            left.len()
+        ),
+        suggestion: Some(
+            "When `lancedb/` is gone and engramdb 0.11 should still copy it, rename one back \
+             to `lancedb`; otherwise delete it"
+                .to_string(),
+        ),
+        details: left.iter().map(|p| p.display().to_string()).collect(),
+        status: Some(CheckStatus::Warn),
+    })
 }
 
 /// Reports index files with a quarter or more of their bytes free. Shown
@@ -3649,10 +3702,29 @@ mod tests {
         std::fs::create_dir_all(&versions).unwrap();
         std::fs::write(versions.join("1.manifest"), b"x").unwrap();
 
+        // No memory lacks vectors yet: they are not named lost.
         let check = check_legacy_lance(&store).await.unwrap();
         assert_eq!(check.name, LEGACY_LANCE_CHECK);
         assert_eq!(check.status, Some(CheckStatus::Warn));
-        assert!(check.suggestion.is_none(), "nothing to fix: {check:?}");
+        assert!(
+            !check.message.contains("memory vectors"),
+            "{}",
+            check.message
+        );
+        let suggestion = check.suggestion.as_deref().unwrap_or_default();
+        assert!(suggestion.contains("never deletes"), "{check:?}");
+
+        // A memory with no vectors: the message names the command.
+        store
+            .create(&Memory::new(
+                MemoryType::Decision,
+                "Unembedded",
+                "Content",
+                Provenance::human(),
+            ))
+            .await
+            .unwrap();
+        let check = check_legacy_lance(&store).await.unwrap();
         assert!(
             check.message.contains("reindex --embeddings-only"),
             "{}",
@@ -3679,6 +3751,23 @@ mod tests {
         assert!(freed > 0);
         assert!(!lance.exists());
         assert!(check_legacy_lance(&store).await.is_none());
+    }
+
+    /// A folder an interrupted delete left at `lancedb.deleting-<pid>` is
+    /// reported; nothing else reads it.
+    #[tokio::test]
+    async fn an_interrupted_lancedb_delete_is_reported() {
+        let tmp = TempDir::new().unwrap();
+        let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        assert!(check_interrupted_lance_delete(&store).await.is_none());
+        let data_dir = crate::storage::paths::store_data_dir(&store.project_id).unwrap();
+        let left = data_dir.join("lancedb.deleting-4242");
+        std::fs::create_dir_all(left.join("chunks.lance")).unwrap();
+        let check = check_interrupted_lance_delete(&store).await.unwrap();
+        assert_eq!(check.status, Some(CheckStatus::Warn));
+        assert_eq!(check.details, vec![left.display().to_string()]);
     }
 
     /// An edge row missing from the derived table (what a failed edge write
