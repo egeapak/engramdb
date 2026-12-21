@@ -5567,3 +5567,106 @@ async fn reindex_refuses_when_an_unparseable_files_edges_cannot_be_read() {
         "nothing was cleared"
     );
 }
+
+/// Two opens racing on a store whose index really owes a rebuild (not
+/// just a stale stamp): both succeed, and the rows and vectors are what
+/// they were. `concurrent_opens_migrate_once` covers the rebuild count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_concurrent_opens_of_a_stale_store_both_succeed_and_agree() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    {
+        let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+        for i in 0..4 {
+            let id = format!("race-{i}");
+            store
+                .create(&create_test_memory(&id, Visibility::Shared))
+                .await
+                .unwrap();
+            if i % 2 == 0 {
+                store
+                    .upsert_chunks(&id, vec![vec![0.3f32; 384]])
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    crate::test_support::downgrade_dropping(tmp.path(), &["source_sessions"], "0.6.0").await;
+
+    let (a, b) = tokio::join!(MemoryStore::open(tmp.path()), MemoryStore::open(tmp.path()));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    for store in [&a, &b] {
+        assert_eq!(store.count().await.unwrap(), 4);
+        for i in 0..4 {
+            assert_eq!(
+                has_embedding_flag(store, &format!("race-{i}")).await,
+                i % 2 == 0,
+                "vectors of race-{i} changed across the racing migration"
+            );
+        }
+    }
+    assert_eq!(
+        schema_version_of(&index_state_of(tmp.path())).await,
+        manifest::CURRENT_SCHEMA_VERSION
+    );
+    assert!(!a.schema_state().await.needs_migration);
+}
+
+/// The global store migrates on `open_global` like a project store: an
+/// index that owes a rebuild is rebuilt and stamped, vectors kept.
+#[tokio::test]
+async fn a_stale_global_store_migrates_on_open() {
+    let GlobalStoreHandle { store, _lock } = setup_global_store().await;
+    store
+        .create(&create_test_memory("global-stale", Visibility::Shared))
+        .await
+        .unwrap();
+    store
+        .upsert_chunks("global-stale", vec![vec![0.4f32; 384]])
+        .await
+        .unwrap();
+    drop(store);
+    let lance = paths::global_lancedb_dir().unwrap();
+    let state_path = paths::index_state_path(paths::GLOBAL_PROJECT_ID).unwrap();
+    crate::test_support::downgrade_dropping_at(&lance, &state_path, &["source_sessions"], "0.6.0")
+        .await;
+
+    let store = MemoryStore::open_global().await.unwrap();
+    assert_eq!(
+        schema_version_of(&state_path).await,
+        manifest::CURRENT_SCHEMA_VERSION
+    );
+    assert!(!store.schema_state().await.needs_migration);
+    assert_eq!(store.get("global-stale").await.unwrap().id, "global-stale");
+    assert!(has_embedding_flag(&store, "global-stale").await);
+}
+
+/// The same for a group store, through `open_group`.
+#[tokio::test]
+async fn a_stale_group_store_migrates_on_open() {
+    let group_id = paths::compute_group_id("test-group-stale-migrate");
+    {
+        let store = MemoryStore::init_group(&group_id).await.unwrap();
+        store
+            .create(&create_test_memory("group-stale", Visibility::Shared))
+            .await
+            .unwrap();
+        store
+            .upsert_chunks("group-stale", vec![vec![0.5f32; 384]])
+            .await
+            .unwrap();
+    }
+    let lance = paths::group_lancedb_dir(&group_id).unwrap();
+    let state_path = paths::index_state_path(&group_id).unwrap();
+    crate::test_support::downgrade_dropping_at(&lance, &state_path, &["source_sessions"], "0.6.0")
+        .await;
+
+    let store = MemoryStore::open_group(&group_id).await.unwrap();
+    assert_eq!(
+        schema_version_of(&state_path).await,
+        manifest::CURRENT_SCHEMA_VERSION
+    );
+    assert!(!store.schema_state().await.needs_migration);
+    assert_eq!(store.get("group-stale").await.unwrap().id, "group-stale");
+    assert!(has_embedding_flag(&store, "group-stale").await);
+}

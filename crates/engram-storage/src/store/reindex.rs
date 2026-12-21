@@ -104,6 +104,15 @@ impl MemoryStore {
             .await
             .map_err(StorageError::index("memories-table schema read"))?;
         if !needs_rebuild(Some(&stored), normalizer_stale, columns_missing) {
+            // Another open rebuilt it while this one waited for the lock:
+            // forget what this handle read at its open, or its
+            // `schema_state` says "behind" for as long as it lives.
+            if !columns_missing {
+                self.index
+                    .schema_rebuilt()
+                    .await
+                    .map_err(StorageError::index("index rebuild record"))?;
+            }
             return Ok(());
         }
         #[cfg(test)]
