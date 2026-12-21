@@ -35,6 +35,11 @@ Upgrade steps and the full detail:
 - The release binary is 42.5 MB (x86_64 Linux; 0.10.0's was 118.9 MB).
   Commands and hooks are 1.3 to 3 times faster than in 0.10.0 at 100 and
   1,000 memories, most of it from the LMDB index 0.11 brought (#271).
+- `[maintenance] compaction_fragment_threshold` and
+  `compaction_min_interval_secs` are still read but do nothing: the check
+  they configured is gone. It looked for LanceDB fragments, and still opened
+  the store for writing on every command, an MCP `query` and every
+  daemon-served hook.
 
 ## [0.11.0] - 2026-12-21
 

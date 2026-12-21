@@ -407,6 +407,16 @@ impl LmdbIndex {
         .await
     }
 
+    /// Forget that this handle opened an index that owed a rebuild, without
+    /// touching the persisted record: another open did the rebuild while
+    /// this one waited, and the caller just read the record as clear. Only
+    /// [`Self::schema_rebuilt`] (after the stamp or a full reindex) deletes
+    /// the record.
+    pub(crate) fn forget_opened_behind(&self) {
+        self.rebuild_needed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// The store rebuilt this index from its files and stamped its state:
     /// the rebuild is no longer owed.
     pub(crate) async fn schema_rebuilt(&self) -> Result<()> {
@@ -461,6 +471,12 @@ impl LmdbIndex {
     #[cfg(test)]
     /// The environment folder.
     pub(crate) fn path(&self) -> &Path {
+        self.env.path()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    /// The environment folder (canonical).
+    pub(crate) fn env_path(&self) -> &Path {
         self.env.path()
     }
 

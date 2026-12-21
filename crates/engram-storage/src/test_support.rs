@@ -133,10 +133,36 @@ pub async fn delete_edge_rows_owned_by(store: &crate::MemoryStore, owners: &[Str
         .unwrap();
 }
 
+/// [`delete_edge_rows_owned_by`] that returns the error.
+pub async fn try_delete_edge_rows_owned_by(
+    store: &crate::MemoryStore,
+    owners: &[String],
+) -> anyhow::Result<()> {
+    store.index_for_test().edges_delete_owned(owners).await
+}
+
 /// Drop a project store's `edges` table (on LMDB, empty its edge
 /// databases: the environment's tables always exist).
 pub async fn drop_edges_table(store: &crate::MemoryStore) {
     store.index_for_test().edges_rebuild(&[]).await.unwrap();
+}
+
+/// Make every later edge write of a project store fail in this process
+/// (creates, updates and deletes), while a full reindex still rebuilds the
+/// table: what a failed edge write after the file write leaves.
+pub fn fail_edge_writes(store: &crate::MemoryStore) {
+    crate::backend::lmdb::edges::fail_edge_writes_for_test(store.index_for_test().env_path());
+}
+
+/// Damage a project store's `edges` table: the rows of `owner` no longer
+/// decode, so every read of them fails until a full reindex rebuilds the
+/// table.
+pub async fn damage_edge_rows_of(store: &crate::MemoryStore, owner: &str) {
+    store
+        .index_for_test()
+        .edges_put_undecodable_for_test(owner)
+        .await
+        .unwrap();
 }
 
 /// Whether a project store's `edges` table exists (on LMDB: holds a row,

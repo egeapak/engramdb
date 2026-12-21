@@ -157,7 +157,58 @@ fn owners_touching(txn: &RoTxn<'_>, dbs: Dbs, end: &str) -> heed::Result<Vec<Str
     Ok(out)
 }
 
+/// Index environments whose edge writes fail (test fixtures: an edge write
+/// that fails after the memory file is on disk).
+#[cfg(any(test, feature = "test-support"))]
+static FAILING_EDGE_WRITES: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Makes every later [`LmdbIndex::edges_replace_owned`] (so every edge
+/// write of a create, an update or a delete) on the index environment at
+/// `dir` fail, in this process. A full rebuild still writes.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn fail_edge_writes_for_test(dir: &std::path::Path) {
+    let key = dir
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("fail_edge_writes_for_test: {}: {e}", dir.display()));
+    FAILING_EDGE_WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(key);
+}
+
 impl LmdbIndex {
+    #[cfg(any(test, feature = "test-support"))]
+    fn check_edge_writes(&self) -> Result<()> {
+        let failing = FAILING_EDGE_WRITES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let here = self.env_path().canonicalize().ok();
+        if here.is_some_and(|here| failing.contains(&here)) {
+            anyhow::bail!("edge writes fail here (test fixture)");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn check_edge_writes(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Stores a value that does not decode as `owner`'s rows (a test
+    /// fixture: a damaged edges table, whose reads fail until a rebuild).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn edges_put_undecodable_for_test(&self, owner: &str) -> Result<()> {
+        let owner = owner.to_owned();
+        self.blocking(move |this| {
+            this.write("lmdb damage edges", |txn, dbs| {
+                dbs.edges.put(txn, put_key(&owner)?, b"\xff not edges")?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
     /// Replaces every row owned by `owner_ids` with `rows` (whose owners must
     /// all be in `owner_ids`), in one transaction. Commits nothing when none
     /// of the owners has a row and `rows` is empty.
@@ -169,6 +220,7 @@ impl LmdbIndex {
         if owner_ids.is_empty() {
             return Ok(());
         }
+        self.check_edge_writes()?;
         let owners: BTreeSet<String> = owner_ids.iter().cloned().collect();
         let mut grouped: BTreeMap<String, Vec<StoredEdge>> = owners
             .iter()

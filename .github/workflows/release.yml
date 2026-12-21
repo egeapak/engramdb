@@ -157,7 +157,6 @@ jobs:
           key: models-v1-${{ hashFiles('crates/engram-models/src/embeddings/burn.rs', 'crates/engram-models/src/nli/local.rs', 'crates/engram-models/src/title/t5.rs', 'crates/engram-models/src/rerank.rs', 'crates/engram-models/src/integrity.rs') }}
           restore-keys: |
             models-v1-
-            onnx-models-v1-
 
       - name: Stage the models
         # One process loads (and, on a cache miss, downloads) every model the

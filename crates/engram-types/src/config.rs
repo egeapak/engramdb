@@ -2582,6 +2582,10 @@ pub struct MaintenanceConfig {
     /// make compaction due *before* `interval_secs` elapses. `0` disables the
     /// pressure trigger, leaving compaction purely time-based.
     ///
+    /// No effect since 0.11: the trigger it configured counted LanceDB
+    /// fragments and was removed in 0.12; the key still parses so older
+    /// config files load. What it was for, on LanceDB:
+    ///
     /// Query latency tracks fragment count, not row count: every mutating
     /// commit appends a fragment and every scan pays per fragment. At a fixed
     /// 400 rows, 100 uncompacted writes take the index projection from 5.9 ms
@@ -2592,8 +2596,8 @@ pub struct MaintenanceConfig {
     #[serde(default = "default_compaction_fragment_threshold")]
     pub compaction_fragment_threshold: usize,
 
-    /// Floor on how often the pressure trigger may fire, so a write-heavy
-    /// session cannot spin compaction on every command.
+    /// No effect since 0.11 (see `compaction_fragment_threshold`). It was
+    /// the floor on how often the pressure trigger could fire.
     #[serde(default = "default_compaction_min_interval_secs")]
     pub compaction_min_interval_secs: u64,
 }

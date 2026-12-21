@@ -448,8 +448,9 @@ jobs:
       - name: Only engram-storage depends on the storage engine (heed, LMDB)
         # Reads the declared dependencies of every workspace member from
         # `cargo metadata`, so a crate that is not in the graph cannot make
-        # the check pass by failing. Normal dependencies only
-        # (`kind == null`).
+        # the check pass by failing. Every kind counts: a dev or build
+        # dependency on heed would let a test or build script reach the
+        # engine.
         run: |
           set -euo pipefail
           cargo metadata --locked --format-version 1 --all-features > "$RUNNER_TEMP/metadata.json"
@@ -457,7 +458,7 @@ jobs:
             . as $m | $m.packages[]
             | select(.id as $id | $m.workspace_members | index($id))
             | select(.name != "engram-storage")
-            | .name as $p | .dependencies[] | select(.kind == null)
+            | .name as $p | .dependencies[]
             | select(.name | test("^(heed(-.+)?|lmdb(-.+)?)$"))
             | "\($p) -> \(.name)"' "$RUNNER_TEMP/metadata.json")
           members=$(jq '.workspace_members | length' "$RUNNER_TEMP/metadata.json")
@@ -592,7 +593,7 @@ jobs:
           cargo nextest run --workspace --all-features --locked
           -E 'test(daemon::transport) + test(paths::tests) + test(write_lock::tests)
           + test(volume::) + test(state_file::) + test(registry::) + test(harvest_state::)
-          + test(replace_file::) + test(backend::lmdb::)
+          + test(replace_file::) + test(backend::lmdb::) + test(legacy_lance::)
           + test(layout::tests::) + test(daemon::client::) + test(sync::backup::)
           + (test(daemon::tests::)
              - test(=daemon::tests::daemon_loads_the_bundle_named_by_the_request_not_by_dir)
@@ -758,7 +759,6 @@ jobs:
           key: models-v1-${{ hashFiles('crates/engram-models/src/embeddings/burn.rs', 'crates/engram-models/src/nli/local.rs', 'crates/engram-models/src/title/t5.rs', 'crates/engram-models/src/rerank.rs', 'crates/engram-models/src/integrity.rs') }}
           restore-keys: |
             models-v1-
-            onnx-models-v1-
 
       - name: Download the test archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -803,6 +803,10 @@ jobs:
   # `reindex --embeddings-only` bringing semantic search back; 0.10.0 still
   # reads its untouched `lancedb/` afterwards. The test is `upgrade::` in
   # engram-cli's tier 2, ignored without `ENGRAMDB_UPGRADE_FROM`.
+  # Not covered yet: the upgrade from 0.11 (an imported store, its
+  # `lance_import` stamp and a deletable `lancedb/`). It needs a published
+  # 0.11.0 binary, so it is added once v0.11.0 is tagged; the unit tests in
+  # `legacy_lance` and `ops::maintenance` cover the same states meanwhile.
   upgrade:
     name: Upgrade from 0.10.0
     runs-on: ubuntu-latest
@@ -835,7 +839,6 @@ jobs:
           key: models-v1-${{ hashFiles('crates/engram-models/src/embeddings/burn.rs', 'crates/engram-models/src/nli/local.rs', 'crates/engram-models/src/title/t5.rs', 'crates/engram-models/src/rerank.rs', 'crates/engram-models/src/integrity.rs') }}
           restore-keys: |
             models-v1-
-            onnx-models-v1-
 
       - name: Download the released binary
         env:
@@ -1147,7 +1150,6 @@ jobs:
           key: models-v1-${{ hashFiles('crates/engram-models/src/embeddings/burn.rs', 'crates/engram-models/src/nli/local.rs', 'crates/engram-models/src/title/t5.rs', 'crates/engram-models/src/rerank.rs', 'crates/engram-models/src/integrity.rs') }}
           restore-keys: |
             models-v1-
-            onnx-models-v1-
 
       - name: Stage the models
         # See the `test` job. The cache this job saves on master is the one

@@ -131,10 +131,12 @@ not hot) was therefore wrong for text queries;
 R7 has the numbers and the fix.
 
 
-## R5 · The fragment-pressure compaction trigger (implemented)
+## R5 · The fragment-pressure compaction trigger (implemented, removed in 0.12)
 
 R2 said the fix was to compact on fragment count rather than only on a timer.
-That is now `ops::maintenance::auto_compact`, wired into both front-ends.
+That was `ops::maintenance::auto_compact`, wired into both front-ends. It
+measured LanceDB fragments; the LMDB index (0.11) has none, and 0.12 removed
+the trigger. The rest of this section describes the LanceDB index.
 
 **How it works.** The full maintenance pass stays on its 6-hour throttle,
 because it does expensive work (a registry sweep and a store health scan).

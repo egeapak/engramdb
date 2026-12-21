@@ -131,10 +131,11 @@ slower (query-latency-profile R2).
 - When a hook records an event, append a JSON line through `state_file` and
   let `drain_to_table` move it into the table later. Do not write to
   LanceDB once per hook.
-- Compaction runs from the read path (`ops::maintenance::auto_compact`).
-  Its common case costs one `stat`. Do not move it to the `create` path:
-  that was tried and it added latency to the write and reordered the
-  background ingest.
+- There is no compaction trigger on the read or write path. The LanceDB
+  fragment trigger (`auto_compact`) was removed in 0.12: LMDB has no
+  fragments, and the check still opened the store on every command, MCP
+  `query` and daemon-served hook. LMDB compaction runs from the maintenance
+  pass (`optimize` marks a file, the next ordinary CLI open rewrites it).
 
 ### 6. Keep the default staleness check cheap
 
