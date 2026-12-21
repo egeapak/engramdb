@@ -396,6 +396,9 @@ pub struct MigratedTable {
     pub rows: u64,
     /// Rows later reads copied (an older process kept writing).
     pub again: u64,
+    /// Why it was left unread on purpose (a vector width that does not
+    /// match); `None` when it was not.
+    pub skipped: Option<String>,
 }
 
 /// The disk space of one of a store's index files

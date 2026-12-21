@@ -96,6 +96,12 @@ pub(crate) fn allow_compaction() {
     COMPACTION_ALLOWED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether [`allow_compaction`] was called: the process is one of the CLI's
+/// ordinary commands, which may wait at an open.
+pub(crate) fn compaction_allowed() -> bool {
+    COMPACTION_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// How long an open waits for another process's compaction to finish.
 const OPEN_LOCK_WAIT: Duration = Duration::from_secs(60);
 

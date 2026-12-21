@@ -180,6 +180,11 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
         .upsert(&conversation("sess-1", dims))
         .await
         .unwrap();
+    // Indexed before the upgrade, summarized after it (below).
+    let mut plain = conversation("sess-3", dims);
+    plain.summary = None;
+    plain.summary_vec = None;
+    conversations.upsert(&plain).await.unwrap();
     conversations.record_model("model-x").await.unwrap();
     let events: Vec<EventRow> = (0..12)
         .map(|i| usage(i, &store_id, if i % 3 == 0 { "mem-a" } else { "mem-b" }))
@@ -300,7 +305,15 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
     );
     drop(restored);
 
-    // An open with nothing changed imports nothing.
+    // An open with nothing changed imports nothing, also when every version
+    // folder has a new modification time (a restore copies every file
+    // again): only a new version is a change.
+    for table in ["chunks", "conversations", "memory_events", "hook_events"] {
+        let versions = lance_dir.join(format!("{table}.lance")).join("_versions");
+        let touch = versions.join("restored.tmp");
+        std::fs::write(&touch, b"").unwrap();
+        std::fs::remove_file(&touch).unwrap();
+    }
     assert!(lance_import::due(&lance_dir, &store.index)
         .await
         .unwrap()
@@ -334,8 +347,7 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
     drop((store, conv, tel));
 
     // An older process still running writes to LanceDB after the copy:
-    // vectors, a new conversation, more events (and the same ones again),
-    // a hook call.
+    // vectors, a new conversation, a summary, more events, a hook call.
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let old = lance::memories::LanceIndex::new(&lance_dir, dims)
         .await
@@ -386,6 +398,15 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
     let mut newer = conversation("sess-2", dims);
     newer.indexed_at = Utc::now();
     conversations.upsert(&newer).await.unwrap();
+    // A summary the older process writes after the copy, for a session
+    // indexed before it, and for the one deleted here.
+    let mut summarized = conversation("sess-3", dims);
+    summarized.summary = Some("written later".into());
+    summarized.summary_updated_at = Some(Utc::now());
+    conversations.upsert(&summarized).await.unwrap();
+    let mut deleted = conversation("sess-1", dims);
+    deleted.summary_updated_at = Some(Utc::now());
+    conversations.upsert(&deleted).await.unwrap();
     drop((old, conversations));
 
     let store = MemoryStore::open(tmp.path()).await.unwrap();
@@ -429,6 +450,14 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
         "a row deleted here does not come back"
     );
     assert!(conv.fetch("sess-2").await.unwrap().is_some());
+    let sess3 = conv.fetch("sess-3").await.unwrap().unwrap();
+    assert_eq!(
+        sess3.summary.as_deref(),
+        Some("written later"),
+        "a summary written after the copy comes"
+    );
+    assert!(sess3.summary_vec.is_some());
+    assert_eq!(sess3.first_prompt.as_deref(), Some("hello"));
     let (lance_rollup, lmdb_rollup) = rollups(&store_id, &db).await;
     assert_eq!(lance_rollup, lmdb_rollup, "new events counted once");
     let tel = LmdbTelemetry::open_at(&db).await.unwrap();
@@ -438,7 +467,7 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
     assert_eq!(tel.load_recent_stats(100).await.unwrap().len(), 5);
     // `doctor` counts what the second copy added apart from the first.
     let second = migrated(&store).await;
-    for (table, again) in [("chunks", 2), ("conversations", 1), ("hook_events", 1)] {
+    for (table, again) in [("chunks", 2), ("conversations", 2), ("hook_events", 1)] {
         let t = &second[table];
         assert_eq!(t.rows, first[table].rows, "{t:?}");
         assert_eq!(t.again, again, "{t:?}");
@@ -630,4 +659,141 @@ async fn vectors_of_another_width_are_recorded_as_not_read() {
     let stamp: Stamp =
         serde_json::from_str(&store.index.lance_import_stamp().await.unwrap().unwrap()).unwrap();
     assert_eq!(stamp.tables["chunks"].at, "");
+}
+
+/// A shared store's usage log drained into LMDB before the store's first
+/// import (another project's maintenance drains it without opening it) does
+/// not cost the counts an older binary's prune folded into its rollup.
+#[tokio::test]
+async fn a_drain_before_the_import_keeps_the_folded_usage_counts() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    store.create(&memory("mem-a")).await.unwrap();
+    let store_id = store.project_id.clone();
+    let lance_dir = paths::lancedb_dir(&store_id).unwrap();
+    drop(store);
+    // Events of an older binary, the oldest folded into its rollup.
+    let mut events: Vec<EventRow> = (0..6).map(|i| usage(i, &store_id, "mem-a")).collect();
+    for (n, e) in events.iter_mut().enumerate() {
+        e.ts = Utc::now() - chrono::Duration::days(10 - n as i64);
+    }
+    lance::telemetry::memory_events::ingest_rows(&store_id, &events, true)
+        .await
+        .unwrap();
+    lance::telemetry::memory_events::prune_at(&store_id, Utc::now() - chrono::Duration::days(7))
+        .await
+        .unwrap();
+    let before = lance::telemetry::memory_events::load_rollup_entries(&store_id)
+        .await
+        .unwrap()["mem-a"]
+        .clone();
+    assert!(before.watermark.is_some(), "the older binary folded events");
+    forget_lmdb(&lance_dir).await;
+
+    // A drain into LMDB, before any writable open of the store.
+    let db = crate::backend::lmdb::db_dir_beside(&lance_dir);
+    let mut late = usage(40, &store_id, "mem-a");
+    late.kind = "fetched".into();
+    LmdbTelemetry::open_at(&db)
+        .await
+        .unwrap()
+        .ingest_rows(&store_id, &[late], true)
+        .await
+        .unwrap();
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    let after = LmdbTelemetry::open_at(&db)
+        .await
+        .unwrap()
+        .load_rollup_entries()
+        .await
+        .unwrap()["mem-a"]
+        .clone();
+    assert_eq!(after.watermark, before.watermark);
+    assert_eq!(after.usage.counts.returned, before.usage.counts.returned);
+    assert_eq!(
+        after.usage.counts.fetched,
+        before.usage.counts.fetched + 1,
+        "the folded counts and the drained event both count"
+    );
+    drop(store);
+}
+
+/// A conversation index here of another width than the LanceDB table is
+/// recorded as not read, with the reason, and not tried again by every open.
+#[tokio::test]
+async fn conversations_of_another_width_are_recorded_as_not_read() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    let store_id = store.project_id.clone();
+    let dims = store.index.dimensions();
+    let lance_dir = paths::lancedb_dir(&store_id).unwrap();
+    drop(store);
+    let table = lance::conversations::ConversationIndex::open_at(&lance_dir, dims)
+        .await
+        .unwrap();
+    table.upsert(&conversation("sess-a", dims)).await.unwrap();
+    drop(table);
+    forget_lmdb(&lance_dir).await;
+    // An index here set up at another width (a `reindex --archive-only`
+    // after a change of `[embeddings]`).
+    let db = crate::backend::lmdb::db_dir_beside(&lance_dir);
+    let here = LmdbConversationIndex::open_at(&db, dims + 8).await.unwrap();
+    drop(here);
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    let conv = &migrated(&store).await["conversations"];
+    assert!(!conv.failed && conv.read_at.is_none(), "{conv:?}");
+    assert!(
+        conv.skipped
+            .as_deref()
+            .is_some_and(|why| why.contains("dimensional")),
+        "{conv:?}"
+    );
+    assert!(
+        lance_import::due(&lance_dir, &store.index)
+            .await
+            .unwrap()
+            .is_none(),
+        "not tried again until the table moves"
+    );
+}
+
+/// A table's fingerprint moves with every commit, whatever Lance's
+/// manifest naming, also when a cleanup removes as many old versions as the
+/// commit adds; it does not move with the folder's modification time.
+#[test]
+fn the_fingerprint_follows_the_newest_version() {
+    let tmp = TempDir::new().unwrap();
+    let fp = |dir: &Path| lance_import::fingerprints(dir, 384).unwrap()["t"].clone();
+    // Lance's first naming: `<version>.manifest`, where "9" sorts after "12".
+    let v1 = tmp.path().join("v1");
+    let versions = v1.join("t.lance/_versions");
+    std::fs::create_dir_all(&versions).unwrap();
+    for v in 5..=12 {
+        std::fs::write(versions.join(format!("{v}.manifest")), b"").unwrap();
+    }
+    let before = fp(&v1);
+    std::fs::write(versions.join("13.manifest"), b"").unwrap();
+    std::fs::remove_file(versions.join("5.manifest")).unwrap();
+    assert_ne!(fp(&v1), before, "a commit and a cleanup of one version");
+    // Its second: `u64::MAX - version` in 20 digits.
+    let v2 = tmp.path().join("v2");
+    let versions = v2.join("t.lance/_versions");
+    std::fs::create_dir_all(&versions).unwrap();
+    let name = |v: u64| format!("{:020}.manifest", u64::MAX - v);
+    for v in 1..=3 {
+        std::fs::write(versions.join(name(v)), b"").unwrap();
+    }
+    let before = fp(&v2);
+    std::fs::write(versions.join(name(4)), b"").unwrap();
+    std::fs::remove_file(versions.join(name(1))).unwrap();
+    assert_ne!(fp(&v2), before);
+    // A file that is no manifest, and a new folder time, change nothing.
+    let after = fp(&v2);
+    std::fs::write(versions.join("restored.tmp"), b"").unwrap();
+    std::fs::remove_file(versions.join("restored.tmp")).unwrap();
+    assert_eq!(fp(&v2), after);
 }

@@ -10,9 +10,9 @@ breaking changes and what you can notice.
 1. **Stop every older `engramdb` process, then upgrade.** That is the MCP
    servers of open Claude Code sessions (restart the sessions), the daemon
    (`engramdb daemon stop`) and the dashboard. An older process that keeps
-   running still writes to the old LanceDB index. 0.11 copies what it adds
-   on its next open (see [Mixed versions](#mixed-versions)), but the copy
-   stops at the first restart.
+   running still writes to the old LanceDB index. 0.11 copies most of what
+   it adds on its next open (see [Mixed versions](#mixed-versions)), but not
+   everything: stop it to be sure.
 2. **Run any command in each project once,** for example `engramdb doctor`.
    The first command that opens a store for writing copies its data. The
    network server copies every store it hosts at start-up, before `/readyz`
@@ -26,12 +26,16 @@ breaking changes and what you can notice.
 
 ## Breaking
 
-- **A store on a network file system does not open.** LMDB's locks do not
-  work across machines, so an open refuses a data directory on NFS, SMB,
-  CIFS or another network file system (Linux and macOS; Windows has no such
-  check). Move the data directory to a local disk, or point
-  `ENGRAMDB_DATA_DIR` at one. 0.10 only warned about this on the network
-  server.
+- **A store on a network or FUSE file system does not open.** LMDB maps
+  its file into memory and its locks do not work across machines, so an
+  open refuses a data directory on NFS, SMB, CIFS, 9P, Ceph, AFS, Lustre,
+  GPFS or any FUSE file system (Linux and macOS; Windows has no such
+  check). FUSE includes local ones such as sshfs, rclone and gocryptfs, and
+  Docker Desktop's file sharing; 9P includes a Windows drive seen from WSL2
+  (`/mnt/c`). Move the data directory to a local disk, or point
+  `ENGRAMDB_DATA_DIR` at one (in WSL2, a folder in the Linux file system).
+  The memory files in a checkout can stay where they are. 0.10 only warned
+  about this on the network server.
 - **A 0.11 backup does not restore on 0.10.** `sync backup` now writes each
   store's tables as JSON Lines compressed with zstd
   (`tables/<store>/<table>.jsonl.zst`), not as Arrow files, and the backup's
@@ -75,8 +79,10 @@ failed is tried again on the next open. Neither stops the command.
   date.
 - **Going back to 0.10** works: `lancedb/` is as 0.10 left it. 0.10 does not
   see what 0.11 wrote to its own index: vectors of memories created with
-  0.11, newly indexed conversations and new telemetry. Run
-  `engramdb reindex --embeddings-only` on 0.10 to embed the newer memories.
+  0.11, newly indexed conversations and new telemetry, and its memory rows
+  miss what 0.11 created, changed or deleted. Run `engramdb reindex` on
+  0.10: it rebuilds the rows from the memory files and embeds the memories
+  that have no vectors.
 - **Sync** between 0.10 and 0.11 devices and servers works as before. The
   op log and the protocol did not change.
 
@@ -96,9 +102,11 @@ failed is tried again on the next open. Neither stops the command.
   of 35 to 66 MiB. Listing, filtering and hook paths are 13 to 120 times
   faster, and a query on 1,000 memories is about 4 times faster. Numbers:
   [docs/contributors/lmdb-backend-benchmarks.md](./contributors/lmdb-backend-benchmarks.md).
-- **A read-only view of an older layout answers 409.** The dashboard opens
-  stores read-only; a store whose index this version has not migrated yet
-  answers `409 schema_behind` until a command opens it for writing.
+- **The dashboard shows a store only after a command opened it.** The
+  dashboard opens stores read-only. A store that 0.11 never opened has no
+  new index yet and answers `409 unavailable`; one whose index is still
+  owed its rebuild answers `409 schema_behind`. Both clear after any
+  command opens the store for writing.
 - **`projects prune` keeps both harvest indexes.** A data directory with a
   `lancedb/conversations.lance` or a `db/conversations` folder holds data
   that exists nowhere else and is kept.

@@ -372,11 +372,27 @@ impl LmdbIndex {
         .await
     }
 
-    /// Records the stamp of a finished LanceDB import.
-    pub(crate) async fn set_lance_import_stamp(&self, stamp: String) -> Result<()> {
+    /// Rewrites the stamp of the LanceDB import from the one recorded, in
+    /// one write transaction: `update` gets the recorded stamp and returns
+    /// the new one, or `None` to leave it (an error). Two imports of
+    /// different tables (the vectors under the store's write lock, the rest
+    /// under the import lock) never drop each other's entries.
+    pub(crate) async fn update_lance_import_stamp(
+        &self,
+        update: impl Fn(Option<&str>) -> Option<String> + Send + 'static,
+    ) -> Result<()> {
         self.blocking(move |this| {
             this.write("lmdb lance import stamp", |txn, dbs| {
-                dbs.meta.put(txn, LANCE_IMPORT_KEY, stamp.as_bytes())
+                let current = dbs
+                    .meta
+                    .get(txn, LANCE_IMPORT_KEY)?
+                    .map(|b| String::from_utf8_lossy(b).into_owned());
+                let next = update(current.as_deref()).ok_or_else(|| {
+                    to_heed(anyhow::anyhow!(
+                        "the recorded LanceDB import does not parse; it is left as it is"
+                    ))
+                })?;
+                dbs.meta.put(txn, LANCE_IMPORT_KEY, next.as_bytes())
             })
         })
         .await

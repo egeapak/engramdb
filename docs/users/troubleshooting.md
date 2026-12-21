@@ -174,7 +174,7 @@ Run `engramdb reindex`. It rebuilds the index rows from the memory files and emb
 0.11 keeps the index in LMDB (`db/`) and copies what 0.10 kept in LanceDB (`lancedb/`) the first time a command opens the store for writing. `Not migrated` means no command has done that yet: run any command, for example `engramdb reindex`. A table that `could not be read` is read again when it changes; without it the store still works (`engramdb reindex --embeddings-only` embeds memories that have no vectors). `changed or are new since the copy` means an older engramdb is still writing to `lancedb/`: stop it (restart the Claude Code sessions opened before the upgrade, `engramdb daemon stop`). Keep `lancedb/` while you may go back to 0.10.
 
 **"is on a network file system" after the upgrade to 0.11.**
-The index's locks do not work across machines, so 0.11 does not open a store whose data directory is on NFS, SMB or another network file system. Move the data directory to a local disk, or set `ENGRAMDB_DATA_DIR` to one.
+The index maps its file into memory and its locks do not work across machines, so 0.11 does not open a store whose data directory is on NFS, SMB, CIFS, 9P, Ceph, AFS, Lustre, GPFS or any FUSE file system (Linux and macOS). FUSE includes local ones such as sshfs, rclone and gocryptfs, and Docker Desktop's file sharing. 9P includes a Windows drive seen from WSL2 (`/mnt/c`). Move the data directory to a local disk, or set `ENGRAMDB_DATA_DIR` to one (in WSL2, a folder in the Linux file system).
 
 ## Getting help
 

@@ -376,8 +376,10 @@ impl MemoryStore {
 
     /// Imports what an older binary left in the store's `lancedb/` folder
     /// into its LMDB environments (plan phase 3), when that folder exists
-    /// and was never imported or changed since; under the write lock (`held`
-    /// when the caller holds it), before the rebuild of the rows. Never
+    /// and was never imported or changed since: the vectors under the write
+    /// lock (`held` when the caller holds it), before the rebuild of the
+    /// rows; the other tables under the import's own lock, skipped when
+    /// another process holds it. Never
     /// fails the open: a failure is warned and the import is tried again by
     /// a later open ([`crate::backend::lmdb::lance_import`]).
     async fn import_lance_if_due(
@@ -389,28 +391,68 @@ impl MemoryStore {
         {
             use crate::backend::lmdb::lance_import;
             let run = async {
-                if lance_import::due(lance_path, &self.index).await?.is_none() {
+                let Some(due) = lance_import::due(lance_path, &self.index).await? else {
                     return Ok(None);
+                };
+                let mut report: Option<lance_import::ImportReport> = None;
+                // The vectors first, under the store's write lock: the
+                // rebuild of the rows that follows must find them.
+                if due.contains_key("chunks") {
+                    let _own = match held {
+                        Some(_) => None,
+                        None => Some(write_lock::acquire_write_lock(&self.project_id).await?),
+                    };
+                    // Looked at again under the lock: another process may
+                    // have imported meanwhile.
+                    if let Some(tables) = lance_import::due(lance_path, &self.index)
+                        .await?
+                        .map(|t| lance_import::only(t, |name| name == "chunks"))
+                        .filter(|t| !t.is_empty())
+                    {
+                        // A re-import keeps only memories whose file is
+                        // here (see `lance_import::run`).
+                        let file_ids = Some(self.list_file_ids().await?.into_iter().collect());
+                        let r = lance_import::run(
+                            lance_path,
+                            &self.index,
+                            &self.project_id,
+                            tables,
+                            file_ids,
+                        )
+                        .await?;
+                        report = Some(r);
+                    }
                 }
-                let _own = match held {
-                    Some(_) => None,
-                    None => Some(write_lock::acquire_write_lock(&self.project_id).await?),
-                };
-                // Looked at again under the lock: another process may have
-                // imported meanwhile.
-                let Some(tables) = lance_import::due(lance_path, &self.index).await? else {
-                    return Ok(None);
-                };
-                // A re-import of the vectors keeps only memories whose file
-                // is here (see `lance_import::run`).
-                let file_ids = if tables.contains_key("chunks") {
-                    Some(self.list_file_ids().await?.into_iter().collect())
-                } else {
-                    None
-                };
-                lance_import::run(lance_path, &self.index, &self.project_id, tables, file_ids)
-                    .await
-                    .map(Some)
+                // The other tables live in their own environments and need
+                // no store lock: under the import's own lock, which a hook
+                // never waits for (the holder copies them).
+                if due.keys().any(|name| name != "chunks") {
+                    let Some(_import) = lance_import::lock(lance_path).await else {
+                        return Ok(report);
+                    };
+                    if let Some(tables) = lance_import::due(lance_path, &self.index)
+                        .await?
+                        .map(|t| lance_import::only(t, |name| name != "chunks"))
+                        .filter(|t| !t.is_empty())
+                    {
+                        let r = lance_import::run(
+                            lance_path,
+                            &self.index,
+                            &self.project_id,
+                            tables,
+                            None,
+                        )
+                        .await?;
+                        report = Some(match report {
+                            Some(mut first) => {
+                                first.merge(r);
+                                first
+                            }
+                            None => r,
+                        });
+                    }
+                }
+                Ok(report)
             };
             let result: anyhow::Result<Option<lance_import::ImportReport>> = run.await;
             match result {

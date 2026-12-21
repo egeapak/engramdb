@@ -75,6 +75,20 @@ impl Machine {
         extract_id(&out.stdout)
     }
 
+    /// `reindex` re-embeds no memory: every one's vectors are current.
+    fn assert_embeds_nothing(&self, binary: &Path) {
+        let out = self.run(binary, &["reindex"]);
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !all.contains("Embedded"),
+            "reindex embedded memories again: {all}"
+        );
+    }
+
     fn doctor(&self, binary: &Path) -> String {
         // An advisory finding does not fail `doctor`; `run` checks the exit.
         let out = self.run(binary, &["--format", "json", "doctor"]);
@@ -132,9 +146,25 @@ fn a_store_from_the_last_release_keeps_its_vectors_and_usage() {
     // A read the old binary records, then its maintenance moves the events
     // into the LanceDB telemetry tables.
     m.run(&old, &["get", &ids[0]]);
-    m.run(&old, &["gc"]);
+    // (A dry run, the default, moves nothing; fresh memories score above
+    // the threshold, so nothing is deleted.)
+    m.run(&old, &["gc", "--confirm"]);
 
     let lancedb = walk_for(m.data.path(), "lancedb");
+    // The old binary's maintenance moved the read into its LanceDB table,
+    // so the count below can only come from the import (not from this
+    // build draining the log itself).
+    assert!(
+        lancedb.join("memory_events.lance").is_dir(),
+        "the old binary wrote no usage table"
+    );
+    assert!(
+        !m.project
+            .path()
+            .join(".engramdb/state/memory_events.jsonl")
+            .exists(),
+        "the old binary left its usage log undrained"
+    );
     // The first command of the new binary opens the store for writing and
     // copies the LanceDB data.
     let report = m.doctor(&new);
@@ -156,7 +186,11 @@ fn a_store_from_the_last_release_keeps_its_vectors_and_usage() {
         lancedb.display()
     );
 
-    // Semantic search runs on the copied vectors.
+    // The copied vectors are current: a reindex embeds nothing.
+    m.assert_embeds_nothing(&new);
+
+    // Semantic search runs on the copied vectors: the hit has a semantic
+    // score (a keyword match alone has none).
     let found = m.run(
         &new,
         &[
@@ -165,11 +199,11 @@ fn a_store_from_the_last_release_keeps_its_vectors_and_usage() {
             "query",
             "--mode",
             "filter",
+            "--show-scores",
             "which language is the service in",
         ],
     );
-    let found = String::from_utf8_lossy(&found.stdout);
-    assert!(found.contains(&ids[0]), "query missed the memory: {found}");
+    assert_semantic_hit(&found.stdout, &ids[0]);
 
     // The read the old binary recorded is still counted.
     let usage = m.run(&new, &["--format", "plain", "stats", "--memory", &ids[0]]);
@@ -191,7 +225,7 @@ fn a_store_from_the_last_release_keeps_its_vectors_and_usage() {
         "the late memory's vectors were not copied: {report}"
     );
     // The copy made them current: indexing the file embeds nothing.
-    m.run(&new, &["reindex"]);
+    m.assert_embeds_nothing(&new);
     let found = m.run(
         &new,
         &[
@@ -200,19 +234,76 @@ fn a_store_from_the_last_release_keeps_its_vectors_and_usage() {
             "query",
             "--mode",
             "filter",
+            "--show-scores",
             "how do we indent code",
         ],
     );
-    let found = String::from_utf8_lossy(&found.stdout);
-    assert!(
-        found.contains(&late),
-        "query missed the late memory: {found}"
-    );
+    assert_semantic_hit(&found.stdout, &late);
 
     // Going back still works: the old binary reads its own LanceDB tables,
-    // which the new binary never writes.
+    // which the new binary never writes, and its index is still whole.
     let back = m.run(&old, &["--format", "json", "get", &ids[1]]);
     assert!(String::from_utf8_lossy(&back.stdout).contains(&ids[1]));
+    m.doctor(&old);
+    let found = m.run(
+        &old,
+        &[
+            "--format",
+            "json",
+            "query",
+            "--mode",
+            "filter",
+            "--show-scores",
+            "which language is the service in",
+        ],
+    );
+    assert_semantic_hit(&found.stdout, &ids[0]);
+}
+
+/// The query's JSON output holds `id` with a semantic score: the vectors
+/// were searched, not only the words.
+fn assert_semantic_hit(stdout: &[u8], id: &str) {
+    let text = String::from_utf8_lossy(stdout);
+    let json: serde_json::Value =
+        serde_json::from_slice(stdout).unwrap_or_else(|e| panic!("not JSON ({e}): {text}"));
+    fn find<'a>(v: &'a serde_json::Value, id: &str) -> Option<&'a serde_json::Value> {
+        match v {
+            serde_json::Value::Object(o) => {
+                if o.get("id").and_then(|i| i.as_str()) == Some(id) {
+                    return Some(v);
+                }
+                o.values().find_map(|c| find(c, id))
+            }
+            serde_json::Value::Array(a) => a.iter().find_map(|c| find(c, id)),
+            _ => None,
+        }
+    }
+    fn semantic(v: &serde_json::Value) -> Option<f64> {
+        match v {
+            serde_json::Value::Object(o) => o
+                .get("semantic")
+                .and_then(|s| s.as_f64())
+                .or_else(|| o.values().find_map(semantic)),
+            serde_json::Value::Array(a) => a.iter().find_map(semantic),
+            _ => None,
+        }
+    }
+    // The hit is the object that names the id, or the one around it that
+    // holds its score.
+    let hit = match &json {
+        serde_json::Value::Object(o) => o
+            .values()
+            .filter_map(|v| v.as_array())
+            .flatten()
+            .find(|r| find(r, id).is_some()),
+        serde_json::Value::Array(a) => a.iter().find(|r| find(r, id).is_some()),
+        _ => None,
+    }
+    .unwrap_or_else(|| panic!("query missed {id}: {text}"));
+    assert!(
+        semantic(hit).is_some(),
+        "{id} was found without a semantic score (no vectors searched): {text}"
+    );
 }
 
 /// The one directory named `name` under `root` that holds a `chunks.lance`
