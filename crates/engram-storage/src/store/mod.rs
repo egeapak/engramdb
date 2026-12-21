@@ -658,6 +658,96 @@ impl MemoryStore {
         crate::index_state::read(&path, &self.project_dir).await
     }
 
+    /// What this store's `lancedb/` folder is to this binary
+    /// ([`crate::legacy_lance`]): absent, copied by 0.11, or holding data
+    /// this binary no longer reads. Reads only; an index that cannot be
+    /// read counts as no import record, so the folder is never called
+    /// copied on a guess. Walks the folder to measure it; see
+    /// [`Self::legacy_lance_unsized`].
+    pub async fn legacy_lance(&self) -> crate::legacy_lance::LegacyLance {
+        self.classify_legacy_lance(true).await
+    }
+
+    /// [`Self::legacy_lance`] without measuring the folder (`bytes` is 0): a
+    /// directory read per table, no walk.
+    pub async fn legacy_lance_unsized(&self) -> crate::legacy_lance::LegacyLance {
+        self.classify_legacy_lance(false).await
+    }
+
+    async fn classify_legacy_lance(&self, measure: bool) -> crate::legacy_lance::LegacyLance {
+        let Some((lance_dir, stamp)) = self.legacy_lance_inputs().await else {
+            return crate::legacy_lance::LegacyLance::Absent;
+        };
+        tokio::task::spawn_blocking(move || {
+            if measure {
+                crate::legacy_lance::classify(&lance_dir, stamp.as_deref())
+            } else {
+                crate::legacy_lance::classify_unsized(&lance_dir, stamp.as_deref())
+            }
+        })
+        .await
+        .unwrap_or(crate::legacy_lance::LegacyLance::Absent)
+    }
+
+    /// The store's `lancedb/` path, when it exists, and 0.11's import
+    /// record (`None` when there is none or the index does not read).
+    async fn legacy_lance_inputs(&self) -> Option<(PathBuf, Option<String>)> {
+        let lance_dir = paths::store_data_dir(&self.project_id)
+            .ok()?
+            .join("lancedb");
+        if !tokio::fs::try_exists(&lance_dir).await.unwrap_or(false) {
+            return None;
+        }
+        let stamp = self.index.lance_import_stamp().await.ok().flatten();
+        Some((lance_dir, stamp))
+    }
+
+    /// Deletes this store's `lancedb/` folder when it lost nothing
+    /// ([`crate::legacy_lance::delete_imported`]: classified, moved aside and
+    /// classified again against the import record). Returns the bytes
+    /// deleted; refuses a folder holding data 0.11 did not copy.
+    pub async fn delete_legacy_lance(&self) -> std::io::Result<u64> {
+        let Some((lance_dir, stamp)) = self.legacy_lance_inputs().await else {
+            return Ok(0);
+        };
+        tokio::task::spawn_blocking(move || {
+            let state = crate::legacy_lance::classify(&lance_dir, stamp.as_deref());
+            if !state.can_delete() {
+                return Err(std::io::Error::other(format!(
+                    "{} holds data engramdb 0.11 did not copy, or is not a directory; it is kept",
+                    lance_dir.display()
+                )));
+            }
+            crate::legacy_lance::delete_imported(&state, stamp.as_deref())
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    /// Whether the maintenance pass already tried, once, to embed again the
+    /// memories whose vectors only the `lancedb/` folder held (an index
+    /// that does not read counts as tried, so nothing runs on a guess).
+    pub async fn legacy_reembed_tried(&self) -> bool {
+        self.index.legacy_reembed_tried().await.unwrap_or(true)
+    }
+
+    /// Records that the one automatic re-embed ran.
+    pub async fn mark_legacy_reembed_tried(&self) -> Result<()> {
+        self.index
+            .mark_legacy_reembed_tried()
+            .await
+            .map_err(StorageError::index("mark legacy re-embed"))
+    }
+
+    /// Records `stamp` as 0.11's import record (test fixtures).
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn set_lance_import_stamp_for_test(&self, stamp: &str) -> Result<()> {
+        self.index
+            .set_lance_import_stamp_for_test(stamp)
+            .await
+            .map_err(StorageError::index("test lance import stamp"))
+    }
+
     /// The index state to modify and save. Callers hold the write lock.
     async fn index_state_for_update(&self) -> Result<(PathBuf, crate::index_state::IndexState)> {
         let path = self.index_state_path()?;

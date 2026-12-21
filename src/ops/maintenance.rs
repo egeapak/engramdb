@@ -64,6 +64,9 @@ pub struct MaintenanceReport {
     /// Rows the pass restored by reindexing a store whose index had lost every
     /// row while its memory files were still there.
     pub rebuilt_rows: Option<usize>,
+    /// Memories the pass embedded again in a store that skipped 0.11, whose
+    /// vectors only its `lancedb/` folder held (plan D6).
+    pub reembedded: Option<usize>,
 }
 
 /// How many memory files a store holds when its index has no rows at all, or
@@ -110,6 +113,95 @@ pub async fn rebuild_empty_index(store: &MemoryStore) -> Option<usize> {
         Err(e) => {
             tracing::warn!(
                 "engramdb: the index of {} has no rows for {files} memory file(s) and the rebuild failed ({e}) — run `engramdb reindex`",
+                store.project_dir.display()
+            );
+            None
+        }
+    }
+}
+
+/// Embeds again the live memories that have no vectors, in a store whose
+/// vectors only its `lancedb/` folder held (it skipped 0.11, which copied
+/// them; 0.12 no longer reads that folder). Needs an engine with an
+/// embedding model, so it runs where the maintenance pass has one (MCP
+/// stdio startup, the network server's timer); elsewhere `doctor` names
+/// `engramdb reindex --embeddings-only`. `None` when there was nothing to
+/// do.
+///
+/// It runs **once** per store (a marker in the index meta, set before the
+/// reindex): some memories never get vectors from it (a file that does not
+/// parse, a model that fails), and trying again on every pass would read
+/// every file each time. After that, `doctor`'s "Memory vectors" check
+/// names the command. The cheap checks (marker, rows) come before the one
+/// that reads the folder.
+pub async fn reembed_after_skipped_import(
+    store: &MemoryStore,
+    engine: Option<&crate::retrieval::engine::RetrievalEngine>,
+) -> Option<usize> {
+    let engine = engine.filter(|e| e.embeddings_available())?;
+    if store.legacy_reembed_tried().await {
+        return None;
+    }
+    let rows = store.list_for_filtering().await.ok()?;
+    let missing = rows
+        .iter()
+        .filter(|r| r.invalidated_at.is_none() && !r.has_embedding)
+        .count();
+    if missing == 0 {
+        return None;
+    }
+    let vectors_unread = match store.legacy_lance_unsized().await {
+        crate::storage::legacy_lance::LegacyLance::NotImported { tables, .. }
+        | crate::storage::legacy_lance::LegacyLance::Partly { tables, .. } => {
+            tables.iter().any(|t| t == "chunks")
+        }
+        _ => false,
+    };
+    if !vectors_unread {
+        return None;
+    }
+    if let Err(e) = store.mark_legacy_reembed_tried().await {
+        tracing::warn!(
+            "engramdb: could not record the re-embed of {}: {e}",
+            store.project_dir.display()
+        );
+        return None;
+    }
+    let options = super::reindex::ReindexOptions {
+        embeddings_only: true,
+        ..Default::default()
+    };
+    let plural = |n: usize| if n == 1 { "y" } else { "ies" };
+    match super::reindex::reindex(store, Some(engine), options).await {
+        Ok(result) => {
+            if result.embedded > 0 {
+                tracing::warn!(
+                    "engramdb: embedded {} memor{} of {} again: their vectors were only in the \
+                     LanceDB folder, which this engramdb no longer reads",
+                    result.embedded,
+                    plural(result.embedded),
+                    store.project_dir.display()
+                );
+            }
+            let left = result.errors.len() + result.unparseable.len();
+            if left > 0 {
+                tracing::warn!(
+                    "engramdb: {left} memor{} of {} still ha{} no vectors ({} failed to embed, \
+                     {} do not parse) — fix them and run `engramdb reindex --embeddings-only`",
+                    plural(left),
+                    store.project_dir.display(),
+                    if left == 1 { "s" } else { "ve" },
+                    result.errors.len(),
+                    result.unparseable.len()
+                );
+            }
+            Some(result.embedded)
+        }
+        Err(e) => {
+            tracing::warn!(
+                "engramdb: {missing} memor{} of {} have no vectors and embedding them again \
+                 failed ({e}) — run `engramdb reindex --embeddings-only`",
+                plural(missing),
                 store.project_dir.display()
             );
             None
@@ -445,6 +537,7 @@ pub async fn maintain_store(
     let dir = store.project_dir.as_path();
     // Before the health check, so it reports the repaired store.
     report.rebuilt_rows = rebuild_empty_index(store).await;
+    report.reembedded = reembed_after_skipped_import(store, engine).await;
     match doctor(store).await {
         Ok(result) => {
             if !result.healthy {
@@ -760,6 +853,84 @@ mod tests {
 
         // A store with rows is left alone.
         assert_eq!(rebuild_empty_index(&store).await, None);
+    }
+
+    /// A store 0.11 never opened: its rows come back from the files at the
+    /// open, and the maintenance pass embeds the memories again, since their
+    /// vectors were only in the `lancedb/` folder this binary no longer reads.
+    #[tokio::test]
+    async fn a_store_that_skipped_0_11_is_rebuilt_and_embedded_again() {
+        let dir = TempDir::new().unwrap();
+        let registry = InMemoryRegistry::new();
+        let store = MemoryStore::init(dir.path(), &registry).await.unwrap();
+        for n in 0..3 {
+            let mem = Memory::new(
+                MemoryType::Decision,
+                format!("T{n}"),
+                format!("C{n}"),
+                Provenance::human(),
+            );
+            store.create(&mem).await.unwrap();
+        }
+        let lance = crate::storage::paths::lancedb_dir(&store.project_id).unwrap();
+        let index = crate::storage::paths::index_dir_for(&lance);
+        drop(store);
+        std::fs::remove_dir_all(&index).unwrap();
+        let versions = lance.join("chunks.lance").join("_versions");
+        std::fs::create_dir_all(&versions).unwrap();
+        std::fs::write(versions.join("1.manifest"), b"x").unwrap();
+
+        let store = MemoryStore::open(dir.path()).await.unwrap();
+        assert_eq!(store.count().await.unwrap(), 3, "rebuilt at open");
+        match store.legacy_lance().await {
+            crate::storage::legacy_lance::LegacyLance::NotImported { tables, .. } => {
+                assert_eq!(tables, vec!["chunks".to_string()]);
+            }
+            other => panic!("expected NotImported, got {other:?}"),
+        }
+        let rows = store.list_for_filtering().await.unwrap();
+        assert!(rows.iter().all(|r| !r.has_embedding), "no vectors yet");
+
+        // No engine: nothing to embed with.
+        assert_eq!(reembed_after_skipped_import(&store, None).await, None);
+        // A stub of the configured width (the shared one is 8 wide).
+        struct Stub384;
+        #[async_trait::async_trait]
+        impl crate::embeddings::EmbeddingProvider for Stub384 {
+            async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+                Ok(vec![0.05; 384])
+            }
+            async fn embed_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+                Ok(texts.iter().map(|_| vec![0.05; 384]).collect())
+            }
+            fn dimensions(&self) -> usize {
+                384
+            }
+            fn model_id(&self) -> String {
+                "stub-384".into()
+            }
+            fn max_tokens(&self) -> usize {
+                512
+            }
+        }
+        let engine = crate::retrieval::engine::RetrievalEngine::new(
+            MemoryStore::open(dir.path()).await.unwrap(),
+            crate::types::EngramConfig::default(),
+        )
+        .with_embedding_provider(std::sync::Arc::new(Stub384));
+        assert_eq!(
+            reembed_after_skipped_import(&store, Some(&engine)).await,
+            Some(3)
+        );
+        let rows = store.list_for_filtering().await.unwrap();
+        assert!(rows.iter().all(|r| r.has_embedding), "embedded again");
+        // It runs once: the marker stops a second pass, whatever is left.
+        assert_eq!(
+            reembed_after_skipped_import(&store, Some(&engine)).await,
+            None
+        );
+        // The folder is never touched.
+        assert!(versions.join("1.manifest").exists());
     }
 
     /// The widest reach the prune sweep has, and the reason its retention rule

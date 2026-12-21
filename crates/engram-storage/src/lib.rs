@@ -23,6 +23,7 @@ pub mod harvest_state;
 pub mod hook_seen;
 pub mod index;
 pub mod index_state;
+pub mod legacy_lance;
 pub mod manifest;
 pub mod memory_file;
 pub mod oplog;
