@@ -68,6 +68,9 @@ struct UsageModel {
     /// Ids still in the raw table.
     raw: BTreeSet<String>,
     bases: HashMap<String, UsageCounts>,
+    /// Each memory's watermark, worked out here from the rule, never read
+    /// back from the tables.
+    watermarks: BTreeMap<String, DateTime<Utc>>,
 }
 
 impl UsageModel {
@@ -83,8 +86,10 @@ impl UsageModel {
 
     /// Folds the raw events before `cutoff` that count (at or after the
     /// memory's watermark before this prune) and drops every raw event
-    /// before it.
-    fn prune(&mut self, cutoff: DateTime<Utc>, watermarks: &BTreeMap<String, DateTime<Utc>>) {
+    /// before it. Every memory with such an event gets the watermark
+    /// `min(cutoff, newest of those events + 1 µs)`, or keeps a later one
+    /// it had.
+    fn prune(&mut self, cutoff: DateTime<Utc>) {
         let mut accs: HashMap<String, UsageAccumulator> = HashMap::new();
         let cut: Vec<String> = self
             .raw
@@ -92,6 +97,13 @@ impl UsageModel {
             .filter(|id| self.events[*id].ts < cutoff)
             .cloned()
             .collect();
+        let newest = cut.iter().map(|id| self.events[id].ts).max();
+        let mark = newest.map_or(cutoff, |n| cutoff.min(n + Duration::microseconds(1)));
+        let affected: BTreeSet<String> = cut
+            .iter()
+            .map(|id| self.events[id].memory_id.clone())
+            .collect();
+        let watermarks = self.watermarks.clone();
         for id in cut {
             self.raw.remove(&id);
             let e = &self.events[&id];
@@ -109,17 +121,18 @@ impl UsageModel {
         for (memory, acc) in accs {
             self.bases.entry(memory).or_default().merge(&acc.finish());
         }
+        for memory in affected {
+            let w = self.watermarks.entry(memory).or_insert(mark);
+            *w = (*w).max(mark);
+        }
     }
 
     /// Base plus the raw events at or after the watermark, per memory.
-    fn totals(
-        &self,
-        watermarks: &BTreeMap<String, DateTime<Utc>>,
-    ) -> BTreeMap<String, UsageCounts> {
+    fn totals(&self) -> BTreeMap<String, UsageCounts> {
         let mut accs: HashMap<String, UsageAccumulator> = HashMap::new();
         for id in &self.raw {
             let e = &self.events[id];
-            if watermarks.get(&e.memory_id).is_some_and(|w| e.ts < *w) {
+            if self.watermarks.get(&e.memory_id).is_some_and(|w| e.ts < *w) {
                 continue;
             }
             if let Some(kind) = UsageKind::parse(&e.kind) {
@@ -189,8 +202,8 @@ async fn watermarks(t: &LmdbTelemetry) -> BTreeMap<String, DateTime<Utc>> {
 /// raw events) of every memory and of one, the rollup rows, the daily
 /// series and the returned sessions.
 async fn same_as_model(model: &UsageModel, store: &str, t: &LmdbTelemetry, now: DateTime<Utc>) {
-    let wm = watermarks(t).await;
-    let want = model.totals(&wm);
+    assert_eq!(watermarks(t).await, model.watermarks, "watermarks");
+    let want = model.totals();
     assert_eq!(want.len(), 7, "every memory has usage");
     let got: BTreeMap<String, UsageCounts> = t
         .load_table_usage(None)
@@ -264,7 +277,7 @@ async fn usage_follows_its_model_through_ingests_prunes_and_late_events() {
         let cutoff = crate::telemetry::memory_events::trunc_us(now - Duration::days(days));
         let before = watermarks(&t).await;
         t.prune_at(store, cutoff).await.unwrap();
-        model.prune(cutoff, &before);
+        model.prune(cutoff);
         let after = watermarks(&t).await;
         assert!(!after.is_empty(), "pruned");
         for (memory, w) in &after {
@@ -302,11 +315,38 @@ async fn usage_follows_its_model_through_ingests_prunes_and_late_events() {
     // A cutoff in the future folds every event: the counts stay, the raw
     // table is empty.
     let future = crate::telemetry::memory_events::trunc_us(now + Duration::days(1));
-    let before = watermarks(&t).await;
     t.prune_at(store, future).await.unwrap();
-    model.prune(future, &before);
+    model.prune(future);
     assert!(model.raw.is_empty());
     same_as_model(&model, store, &t, now).await;
+
+    // The watermarks stop at the newest folded event, not at the future
+    // cutoff: an event of every memory a moment later still counts.
+    let newest = model.events.values().map(|e| e.ts).max().unwrap();
+    let after: Vec<EventRow> = (460..467)
+        .map(|i| {
+            let mut e = usage_event(&mut rng, store, i, now);
+            e.memory_id = format!("m{}", i - 460);
+            e.kind = UsageKind::Fetched.as_str().to_string();
+            e.ts = newest + Duration::milliseconds(1);
+            e
+        })
+        .collect();
+    let fetched_before = model.totals();
+    t.ingest_rows(store, &after, true).await.unwrap();
+    model.ingest(&after);
+    t.refresh(store, None).await.unwrap();
+    same_as_model(&model, store, &t, now).await;
+    let counted = model.totals();
+    for e in &after {
+        let was = fetched_before.get(&e.memory_id).map_or(0, |c| c.fetched);
+        assert_eq!(
+            counted[&e.memory_id].fetched,
+            was + 1,
+            "{} lost an event after a future cutoff",
+            e.memory_id
+        );
+    }
 }
 
 #[tokio::test]

@@ -106,12 +106,11 @@ impl MemoryStore {
         if !needs_rebuild(Some(&stored), normalizer_stale, columns_missing) {
             // Another open rebuilt it while this one waited for the lock:
             // forget what this handle read at its open, or its
-            // `schema_state` says "behind" for as long as it lives.
+            // `schema_state` says "behind" for as long as it lives. The
+            // record itself was just read as clear (`columns_missing`
+            // includes it), so only the handle's flag changes.
             if !columns_missing {
-                self.index
-                    .schema_rebuilt()
-                    .await
-                    .map_err(StorageError::index("index rebuild record"))?;
+                self.index.forget_opened_behind();
             }
             return Ok(());
         }

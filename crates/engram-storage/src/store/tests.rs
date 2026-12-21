@@ -5609,7 +5609,11 @@ async fn two_concurrent_opens_of_a_stale_store_both_succeed_and_agree() {
         schema_version_of(&index_state_of(tmp.path())).await,
         manifest::CURRENT_SCHEMA_VERSION
     );
-    assert!(!a.schema_state().await.needs_migration);
+    // Both handles: the one that lost the lock race found the work done
+    // and must forget what it read at its open.
+    for store in [&a, &b] {
+        assert!(!store.schema_state().await.needs_migration);
+    }
 }
 
 /// The global store migrates on `open_global` like a project store: an

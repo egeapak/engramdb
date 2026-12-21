@@ -27,9 +27,8 @@
 //! After answering, the daemon also runs throttled background maintenance for
 //! the project ([`maintain`]): it drains the project's hook JSONL (lines
 //! written by hooks that ran in-process) into `hook_events` and its usage
-//! JSONL (and that of the shared stores it reads) into `memory_events`, and
-//! runs the existing cheap fragment-count compaction check, so hooks keep
-//! reading a compact table. The usage rollup reconcile and the usage-table
+//! JSONL (and that of the shared stores it reads) into `memory_events`. The
+//! usage rollup reconcile and the usage-table
 //! compaction are heavier (a full scan under the rollup lock, an index
 //! optimize) and every project reaches the global store, so they run at
 //! most once per [`HOOK_PRUNE_INTERVAL`] per **store**, not per pass.
@@ -78,13 +77,6 @@ pub const HOOK_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 /// and hook events written to the data dir of the session that spawned the
 /// daemon.
 ///
-/// The two maintenance variables are here because the daemon runs its
-/// after-hook maintenance under its own environment: without them a session's
-/// `ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1` was ignored whenever the daemon had
-/// been started without it. Cost: such a session pays the in-process hook
-/// latency (about 28.9 vs 18.9 ms p50 for `pre-tool-use`) while the daemon's
-/// values differ.
-///
 /// `ENGRAMDB_SYNC_ENABLED` and `ENGRAMDB_REMOTE_URL` decide whether a hook's
 /// writes (SessionEnd's demotion) produce sync operations. A spawned daemon
 /// never inherits them (`client::DAEMON_ENV_DROP_PREFIXES`), so a session
@@ -96,8 +88,6 @@ pub const HOOK_ENV_KEYS: &[&str] = &[
     "ENGRAMDB_MODEL_CACHE_DIR",
     "ENGRAMDB_OFFLINE",
     "ENGRAMDB_EMBEDDING_BACKEND",
-    "ENGRAMDB_DISABLE_AUTO_MAINTENANCE",
-    "ENGRAMDB_AUTO_MAINTENANCE_INTERVAL_SECS",
     "ENGRAMDB_SYNC_ENABLED",
     "ENGRAMDB_REMOTE_URL",
     "CLAUDE_CONFIG_DIR",
@@ -663,15 +653,12 @@ mod tests {
         // Variables outside the list are ignored.
         client.insert("EDITOR".to_string(), "vi".to_string());
         assert_eq!(env_mismatch(&client, &daemon), None);
-        // The maintenance opt-out is part of the hook environment: a daemon
-        // started without it must not run maintenance for a session with it.
+        // The maintenance opt-out is not: the daemon's after-hook drains
+        // ignore it, so a session that sets it keeps the daemon's speed.
         client.insert(
             "ENGRAMDB_DISABLE_AUTO_MAINTENANCE".to_string(),
             "1".to_string(),
         );
-        assert_eq!(
-            env_mismatch(&client, &daemon),
-            Some("ENGRAMDB_DISABLE_AUTO_MAINTENANCE")
-        );
+        assert_eq!(env_mismatch(&client, &daemon), None);
     }
 }
