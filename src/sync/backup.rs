@@ -403,8 +403,10 @@ pub fn read_manifest(from: &Path) -> Result<Manifest> {
     if backend == "lance" {
         bail!(
             "{} is a LanceDB backup (engramdb 0.10 or older); this engramdb no longer reads \
-             LanceDB tables. Restore it with engramdb 0.11, which imports them, then take a \
-             new backup there and restore that one here",
+             LanceDB tables. Restore it with engramdb 0.11, open every store there once with \
+             a writable command (0.11 imports its tables on that open) until `engramdb \
+             doctor` reports no store waiting on its storage migration, then take a new \
+             backup there and restore that one here",
             path.display()
         );
     }

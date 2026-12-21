@@ -317,6 +317,17 @@ jobs:
       - name: No bare print macro in engram-cli, no stdout write in the library crates
         run: python3 .github/scripts/check_print_macros.py
 
+  storage-api:
+    name: Storage API names no storage-engine type
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The scanner detects what it is meant to detect
+        run: python3 .github/scripts/check_storage_api.py --self-test
+      - name: engram-storage's public API names no heed, LMDB, LanceDB or Arrow type
+        run: python3 .github/scripts/check_storage_api.py
+
   # The dashboard frontend is vanilla ES modules with no bundler and no build
   # step, so no tool looked at the JavaScript before a browser did. Cheap
   # checks, no dependencies installed:
@@ -434,8 +445,41 @@ jobs:
           fi
           echo "OK: no lance, arrow or datafusion package in the graph"
 
+      - name: Only engram-storage depends on the storage engine (heed, LMDB)
+        # Reads the declared dependencies of every workspace member from
+        # `cargo metadata`, so a crate that is not in the graph cannot make
+        # the check pass by failing. Normal dependencies only
+        # (`kind == null`).
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --format-version 1 --all-features > "$RUNNER_TEMP/metadata.json"
+          bad=$(jq -r '
+            . as $m | $m.packages[]
+            | select(.id as $id | $m.workspace_members | index($id))
+            | select(.name != "engram-storage")
+            | .name as $p | .dependencies[] | select(.kind == null)
+            | select(.name | test("^(heed(-.+)?|lmdb(-.+)?)$"))
+            | "\($p) -> \(.name)"' "$RUNNER_TEMP/metadata.json")
+          members=$(jq '.workspace_members | length' "$RUNNER_TEMP/metadata.json")
+          if [ "$members" -lt 10 ]; then
+            echo "::error::cargo metadata lists only $members workspace members; the check would see too little"
+            exit 1
+          fi
+          if [ -n "$bad" ]; then
+            echo "::error::a crate other than engram-storage depends on the storage engine:"
+            echo "$bad"
+            exit 1
+          fi
+          echo "OK: of $members workspace members, only engram-storage depends on the storage engine"
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      # Every other build above is `--all-features` (which also turns on
+      # `test-support`) or `--no-default-features`: this is the binary as it
+      # ships, no tests, so code only test support uses shows up as dead.
+      - name: Clippy (the engramdb binary as it ships)
+        run: cargo clippy -p engram-cli --locked -- -D warnings
 
       # The `ollama` and `burn` features are on by default and gate
       # `#[cfg(feature = ...)]` branches (e.g. in src/ops/mod.rs). The
@@ -1150,6 +1194,7 @@ jobs:
     name: CI result
     if: always()
     needs:
+      - storage-api
       - manifest-version
       - fuzz-lockfile-parity
       - fuzz-check

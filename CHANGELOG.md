@@ -13,7 +13,9 @@ pull requests.
   data into the LMDB index. A store that 0.11 never opened is rebuilt from
   its memory files.
 - A backup written by 0.10 or older (LanceDB tables) is refused, with a
-  message. Restore it with 0.11, then take a new backup there.
+  message. Restore it with 0.11, open every store there once with a writable
+  command until `engramdb doctor` reports no storage migration left, then take a
+  new backup there.
 
 ### Changed
 

@@ -1,14 +1,17 @@
-//! The LMDB edges and harvest index on their own: edge writes that change
-//! nothing, owners too long for a key, the `since` window as a prefilter,
-//! and a width change. (Until 0.12 the same rows were also held to the
-//! LanceDB tables' answers.)
+//! The LMDB edges and harvest index: their answers against the rows written
+//! (and an exact `f32` search over them), edge writes that change nothing,
+//! owners too long for a key, the `since` window as a prefilter, and a width
+//! change. (Until 0.12 the LanceDB tables were the reference.)
 
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
 use engram_types::{LinkKind, LinkOrigin, LinkStatus};
 
 use super::conversations::LmdbConversationIndex;
-use super::fixtures::{at, conversation, Rng, DIMS};
+use super::fixtures::{at, conversation, vectors, Rng, DIMS};
 use super::memories::LmdbIndex;
-use crate::index::conversations::ConversationHit;
+use crate::index::conversations::{ConversationHit, ConversationRow};
 use crate::index::edges::{EdgeField, EdgeRow};
 
 // ---- edges ------------------------------------------------------------------
@@ -90,10 +93,297 @@ async fn edge_writes_with_nothing_to_change_commit_nothing() {
         .is_empty());
 }
 
+fn edge_rows(rng: &mut Rng, n: usize) -> Vec<EdgeRow> {
+    let mut rows = Vec::new();
+    for owner in 0..n {
+        for _ in 0..rng.below(4) {
+            rows.push(edge(rng, owner, n));
+        }
+    }
+    // A mirror row: owned by one memory, its source another.
+    let mut mirror = edge(rng, 1, n);
+    mirror.src_id = "m002".into();
+    mirror.dst_id = "m001".into();
+    rows.push(mirror);
+    rows
+}
+
+fn sorted(rows: impl IntoIterator<Item = EdgeRow>) -> Vec<String> {
+    let mut out: Vec<String> = rows.into_iter().map(|r| format!("{r:?}")).collect();
+    out.sort();
+    out
+}
+
+/// Every edge read agrees with the rows the model holds: all of them, and
+/// those touching one id or a set of ids from either end.
+async fn assert_edges_agree(model: &[EdgeRow], lmdb: &LmdbIndex, n: usize) {
+    assert_eq!(
+        sorted(model.iter().cloned()),
+        sorted(lmdb.edges_load_all().await.unwrap())
+    );
+    let probes: Vec<String> = (0..n)
+        .map(|i| format!("m{i:03}"))
+        .chain(["x".repeat(300), "ünï-gone".into(), "absent".into()])
+        .collect();
+    let touching = |ids: &[String]| {
+        sorted(
+            model
+                .iter()
+                .filter(|r| ids.contains(&r.src_id) || ids.contains(&r.dst_id))
+                .cloned(),
+        )
+    };
+    for id in &probes {
+        assert_eq!(
+            touching(std::slice::from_ref(id)),
+            sorted(lmdb.edges_load_touching(id).await.unwrap()),
+            "touching {id}"
+        );
+    }
+    for set in [&probes[..3], &probes[5..9], &probes[..]] {
+        assert_eq!(
+            touching(set),
+            sorted(lmdb.edges_load_touching_any(set).await.unwrap())
+        );
+    }
+    assert!(lmdb.edges_load_touching_any(&[]).await.unwrap().is_empty());
+}
+
+/// The edge reads held against a plain list of the rows written. (Until
+/// 0.12 the LanceDB `edges` table was the reference.)
+#[tokio::test]
+async fn the_edges_answer_like_the_rows_written() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let lmdb = LmdbIndex::new(&tmp.path().join("db"), DIMS).await.unwrap();
+    let n = 40;
+    let mut rng = Rng(31);
+    let mut model = edge_rows(&mut rng, n);
+    lmdb.edges_rebuild(&model).await.unwrap();
+    assert_edges_agree(&model, &lmdb, n).await;
+
+    // Rewrite some owners: new rows, no rows, and a row for an owner the
+    // call does not name (dropped).
+    let owners: Vec<String> = (0..n).step_by(3).map(|i| format!("m{i:03}")).collect();
+    let mut new_rows: Vec<EdgeRow> = owners
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| k.is_multiple_of(2))
+        .map(|(_, o)| {
+            let i: usize = o[1..].parse().unwrap();
+            edge(&mut rng, i, n)
+        })
+        .collect();
+    new_rows.push(edge(&mut rng, 1, n));
+    lmdb.edges_replace_owned(&owners, &new_rows).await.unwrap();
+    model.retain(|r| !owners.contains(&r.owner_id));
+    model.extend(
+        new_rows
+            .iter()
+            .filter(|r| owners.contains(&r.owner_id))
+            .cloned(),
+    );
+    assert_edges_agree(&model, &lmdb, n).await;
+
+    let gone: Vec<String> = (0..n).step_by(5).map(|i| format!("m{i:03}")).collect();
+    lmdb.edges_delete_owned(&gone).await.unwrap();
+    model.retain(|r| !gone.contains(&r.owner_id));
+    assert_edges_agree(&model, &lmdb, n).await;
+
+    // A rebuild with nothing empties the table.
+    lmdb.edges_rebuild(&[]).await.unwrap();
+    assert!(lmdb.edges_load_all().await.unwrap().is_empty());
+    assert_edges_agree(&[], &lmdb, n).await;
+}
+
 // ---- conversations ----------------------------------------------------------
 
 fn hit_ids(hits: &[ConversationHit]) -> Vec<String> {
     hits.iter().map(|h| h.session_id.clone()).collect()
+}
+
+fn text(r: &ConversationRow) -> String {
+    let mut r = r.clone();
+    r.digest_vec.clear();
+    r.summary_vec = r.summary_vec.map(|_| Vec::new());
+    format!("{r:?}")
+}
+
+fn close(a: &[f32], b: &[f32]) {
+    let max = a.iter().fold(0f32, |m, x| m.max(x.abs()));
+    assert_eq!(a.len(), b.len());
+    for (x, y) in a.iter().zip(b) {
+        assert!((x - y).abs() <= max / 254.0 + 1e-6, "{x} vs {y}");
+    }
+}
+
+/// The exact search over the rows written: each session's better column by
+/// squared L2 distance in `f32`, scored `1 / (1 + d)`, the `since` window
+/// first, best first.
+fn exact_search(
+    rows: &BTreeMap<String, ConversationRow>,
+    q: &[f32],
+    limit: usize,
+    since: Option<DateTime<Utc>>,
+) -> Vec<(String, f64)> {
+    let score = |v: &[f32]| {
+        let d: f32 = v.iter().zip(q).map(|(a, b)| (a - b) * (a - b)).sum();
+        1.0 / (1.0 + f64::from(d))
+    };
+    let mut out: Vec<(String, f64)> = rows
+        .values()
+        .filter(|r| since.is_none_or(|c| r.ended_at.is_some_and(|e| e >= c)))
+        .map(|r| {
+            let best = r
+                .summary_vec
+                .as_deref()
+                .map_or(0.0, score)
+                .max(score(&r.digest_vec));
+            (r.session_id.clone(), best)
+        })
+        .collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out.truncate(limit);
+    out
+}
+
+/// The harvest index held against the rows written and an exact `f32`
+/// search over them. (Until 0.12 the LanceDB `conversations` table was the
+/// reference.)
+#[tokio::test]
+async fn the_harvest_index_answers_like_the_rows_written() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db = tmp.path().join("db");
+    assert!(LmdbConversationIndex::open_existing_at(&db)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(!db.exists(), "a missing index is not created by a probe");
+    let lmdb = LmdbConversationIndex::open_at(&db, DIMS).await.unwrap();
+    assert!(LmdbConversationIndex::exists_at(&db));
+    assert_eq!(lmdb.dimensions(), DIMS);
+
+    let mut rng = Rng(41);
+    let centers: Vec<Vec<f32>> = (0..5)
+        .map(|_| (0..DIMS).map(|_| rng.unit() as f32 - 0.5).collect())
+        .collect();
+    let n = 120;
+    let digests = vectors(&mut rng, &centers, n);
+    let summaries = vectors(&mut rng, &centers, n);
+    let rows: Vec<ConversationRow> = (0..n)
+        .map(|i| {
+            let summary = (!i.is_multiple_of(2)).then(|| summaries[i].clone());
+            conversation(&mut rng, i, digests[i].clone(), summary)
+        })
+        .collect();
+    let mut model: BTreeMap<String, ConversationRow> = BTreeMap::new();
+    for row in &rows {
+        lmdb.upsert(row).await.unwrap();
+        model.insert(row.session_id.clone(), row.clone());
+    }
+    // A re-index replaces, never duplicates.
+    lmdb.upsert(&rows[3]).await.unwrap();
+    assert_eq!(lmdb.count().await.unwrap(), model.len());
+
+    for row in rows.iter().step_by(7).chain(std::iter::once(&rows[3])) {
+        let m = lmdb.fetch(&row.session_id).await.unwrap().unwrap();
+        assert_eq!(text(row), text(&m));
+        close(&row.digest_vec, &m.digest_vec);
+        match (&row.summary_vec, &m.summary_vec) {
+            (Some(a), Some(b)) => close(a, b),
+            (None, None) => {}
+            other => panic!("summary vectors differ: {other:?}"),
+        }
+        assert_eq!(
+            lmdb.digest_sha(&row.session_id).await.unwrap(),
+            Some(row.digest_sha256.clone())
+        );
+    }
+    assert!(lmdb.fetch("missing").await.unwrap().is_none());
+    assert!(lmdb.fetch("").await.unwrap().is_none());
+    assert!(lmdb.digest_sha("missing").await.unwrap().is_none());
+
+    // Writing a fetched row back changes no vector (quantizing twice is a
+    // no-op), so a summary edit leaves the digest vector alone.
+    let fetched = lmdb.fetch("s-010").await.unwrap().unwrap();
+    lmdb.upsert(&fetched).await.unwrap();
+    assert_eq!(
+        lmdb.fetch("s-010").await.unwrap().unwrap().digest_vec,
+        fetched.digest_vec
+    );
+
+    let mut want: Vec<(String, String)> = model
+        .values()
+        .filter_map(|r| Some((r.session_id.clone(), r.summary.clone()?)))
+        .collect();
+    want.sort();
+    let mut got = lmdb.curated_summaries().await.unwrap();
+    got.sort();
+    assert_eq!(got, want);
+
+    assert_eq!(lmdb.stored_model().await.unwrap(), None);
+    lmdb.record_model("onnx/all-MiniLM-L12-v2-u8")
+        .await
+        .unwrap();
+    assert_eq!(
+        lmdb.stored_model().await.unwrap().as_deref(),
+        Some("onnx/all-MiniLM-L12-v2-u8")
+    );
+
+    // Searches, unrestricted and with `since` windows.
+    let queries = vectors(&mut rng, &centers, 30);
+    let (mut found, mut total, mut worst) = (0usize, 0usize, 0f64);
+    for since in [None, Some(at(60, 0)), Some(at(115, 0)), Some(at(900, 0))] {
+        for q in &queries {
+            let want = exact_search(&model, q, 10, since);
+            let got = lmdb.search(q, 10, since).await.unwrap();
+            assert_eq!(want.len(), got.len());
+            assert!(got.windows(2).all(|w| w[0].score >= w[1].score));
+            for h in &got {
+                let row = &model[&h.session_id];
+                if let Some(cutoff) = since {
+                    assert!(h.ended_at.is_some_and(|e| e >= cutoff));
+                }
+                assert_eq!(
+                    (
+                        &h.project_id,
+                        &h.cwd,
+                        &h.git_branch,
+                        h.started_at,
+                        h.ended_at,
+                        &h.first_prompt,
+                        &h.summary,
+                        h.indexed_complete,
+                    ),
+                    (
+                        &row.project_id,
+                        &row.cwd,
+                        &row.git_branch,
+                        row.started_at,
+                        row.ended_at,
+                        &row.first_prompt,
+                        &row.summary,
+                        row.indexed_complete,
+                    )
+                );
+                if let Some((_, score)) = want.iter().find(|(id, _)| *id == h.session_id) {
+                    found += 1;
+                    worst = worst.max((score - h.score).abs());
+                }
+            }
+            total += want.len();
+        }
+    }
+    let recall = found as f64 / total as f64;
+    assert!(recall >= 0.99, "recall@10 {recall}");
+    assert!(worst < 0.01, "score differs by {worst}");
+    assert!(lmdb.search(&queries[0], 0, None).await.unwrap().is_empty());
+    assert!(lmdb.search(&[0.0; DIMS + 1], 5, None).await.is_err());
+
+    // Deletes.
+    assert!(lmdb.delete("s-001").await.unwrap());
+    assert!(!lmdb.delete("s-001").await.unwrap());
+    assert!(!lmdb.delete("").await.unwrap());
+    assert_eq!(lmdb.count().await.unwrap(), model.len() - 1);
 }
 
 /// The window is applied before the limit: a match inside it is found even

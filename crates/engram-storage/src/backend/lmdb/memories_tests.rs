@@ -1,10 +1,11 @@
-//! The LMDB memories index on its own: tag keys, snapshots, stems, vector
+//! The LMDB memories index: its answers against an exact model of its writes
+//! (int8 search recall against `f32`), tag keys, snapshots, stems, vector
 //! widths, the caches, and ids or tags too long for a key. (Until 0.12 the
-//! same rows were also held to the LanceDB index's answers.)
+//! LanceDB index was the reference.)
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 use engram_types::{
     Decay, DecayStrategy, Epistemic, Generality, Memory, MemoryType, Provenance, ProvenanceSource,
     Status, Visibility,
@@ -12,7 +13,8 @@ use engram_types::{
 
 use super::fixtures::{at, vectors, Rng, DIMS};
 use super::memories::LmdbIndex;
-use crate::index::{FilterProjection, IndexEntry, IndexForFiltering};
+use crate::index::{ChunkWrite, FilterProjection, IndexEntry, IndexForFiltering};
+use engram_types::IndexFilter;
 
 async fn fresh() -> (tempfile::TempDir, LmdbIndex) {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -474,4 +476,361 @@ async fn a_row_that_does_not_decode_is_overwritten() {
     lmdb.delete(&entries[1].id).await.unwrap();
     assert!(!lmdb.id_exists(&entries[1].id).await.unwrap());
     assert!(lmdb.ids_with_tag("old-tag").await.unwrap().is_empty());
+}
+
+/// The index's answers held against a plain in-memory model of the same
+/// writes: rows by id, vectors in `f32`, and each row's `has_embedding` flag.
+/// Until 0.12 the LanceDB index was this reference; the model keeps the same
+/// calls and the int8 search's quality bounds without it.
+#[derive(Default)]
+struct Model {
+    rows: BTreeMap<String, IndexEntry>,
+    vectors: BTreeMap<String, (Vec<Vec<f32>>, Option<String>)>,
+}
+
+impl Model {
+    fn upsert(&mut self, e: &IndexEntry) {
+        self.rows.insert(e.id.clone(), e.clone());
+    }
+
+    fn flag(&mut self, id: &str, value: bool) {
+        if let Some(row) = self.rows.get_mut(id) {
+            row.has_embedding = value;
+        }
+    }
+
+    fn upsert_chunks(&mut self, (id, chunks, digest): &ChunkWrite) {
+        if chunks.is_empty() {
+            self.vectors.remove(id);
+        } else {
+            self.vectors
+                .insert(id.clone(), (chunks.clone(), digest.clone()));
+        }
+        self.flag(id, !chunks.is_empty());
+    }
+
+    fn delete_chunks(&mut self, id: &str) {
+        self.vectors.remove(id);
+        self.flag(id, false);
+    }
+
+    fn clear_chunks_keeping(&mut self, keep: &[String]) {
+        self.vectors.retain(|id, _| keep.contains(id));
+        let ids: Vec<String> = self.rows.keys().cloned().collect();
+        for id in ids.iter().filter(|id| !keep.contains(id)) {
+            self.flag(id, false);
+        }
+    }
+
+    /// The exact search: each memory's best chunk by squared L2 distance in
+    /// `f32`, scored `1 / (1 + d)`, best first.
+    fn search(&self, q: &[f32], limit: usize, restrict: Option<&[String]>) -> Vec<(String, f64)> {
+        let mut out: Vec<(String, f64)> = self
+            .vectors
+            .iter()
+            .filter(|(id, _)| restrict.is_none_or(|r| r.contains(id)))
+            .map(|(id, (chunks, _))| {
+                let best = chunks
+                    .iter()
+                    .map(|v| {
+                        let d: f32 = v.iter().zip(q).map(|(a, b)| (a - b) * (a - b)).sum();
+                        1.0 / (1.0 + f64::from(d))
+                    })
+                    .fold(0f64, f64::max);
+                (id.clone(), best)
+            })
+            .collect();
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out.truncate(limit);
+        out
+    }
+}
+
+/// Every read that does not depend on a distance agrees with the model.
+async fn assert_agrees(model: &Model, lmdb: &LmdbIndex, now: DateTime<Utc>) {
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    let ids: Vec<String> = model.rows.keys().cloned().collect();
+    assert_eq!(lmdb.count().await.unwrap(), ids.len());
+    assert_eq!(sorted(lmdb.list_ids().await.unwrap()), ids);
+
+    let mut by_type: HashMap<MemoryType, usize> = HashMap::new();
+    for row in model.rows.values() {
+        *by_type.entry(row.type_).or_default() += 1;
+    }
+    assert_eq!(lmdb.count_by_type().await.unwrap(), by_type);
+    let scopes: HashSet<String> = model
+        .rows
+        .values()
+        .flat_map(|r| r.logical.iter().cloned())
+        .collect();
+    assert_eq!(
+        lmdb.count_and_logical_scopes().await.unwrap(),
+        (ids.len(), scopes)
+    );
+
+    // `_` and `%` are plain characters in a prefix, never patterns.
+    for prefix in [
+        "0190aaaa",
+        "0190aaaa-0007-7ccc-8ddd-a_",
+        "0190aaaa-0001-7ccc-8ddd-a%",
+        "0190aaaa-0001-7ccc-8ddd-a_",
+        "0190000",
+        "",
+        "zz",
+    ] {
+        let want: Vec<String> = ids
+            .iter()
+            .filter(|id| id.starts_with(prefix))
+            .cloned()
+            .collect();
+        assert_eq!(
+            sorted(lmdb.find_ids_by_prefix(prefix).await.unwrap()),
+            want,
+            "prefix {prefix:?}"
+        );
+    }
+    for id in ids.iter().take(5).map(String::as_str).chain(["missing"]) {
+        assert_eq!(
+            lmdb.id_exists(id).await.unwrap(),
+            model.rows.contains_key(id),
+            "{id}"
+        );
+    }
+
+    // Each filter keeps exactly the rows `IndexFilter::matches` keeps, and
+    // every row carries the flag the model holds.
+    let filters = [
+        IndexFilter::default(),
+        IndexFilter {
+            types: vec![MemoryType::Decision, MemoryType::Hazard],
+            ..Default::default()
+        },
+        IndexFilter {
+            epistemic: vec![Epistemic::Fact],
+            min_criticality: Some(0.9),
+            ..Default::default()
+        },
+        IndexFilter {
+            min_criticality: Some(0.0),
+            live_expiry_at: Some(now),
+            live_validity_at: Some(now),
+            ..Default::default()
+        },
+    ];
+    for filter in &filters {
+        let want: Vec<(String, bool)> = model
+            .rows
+            .values()
+            .filter(|r| {
+                filter.matches(
+                    r.type_,
+                    r.epistemic,
+                    r.criticality,
+                    r.expires_at,
+                    r.invalidated_at,
+                )
+            })
+            .map(|r| (r.id.clone(), r.has_embedding))
+            .collect();
+        for proj in [FilterProjection::Full, FilterProjection::NoStems] {
+            let mut got: Vec<(String, bool)> = lmdb
+                .list_for_filtering_matching(filter, proj)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.id, r.has_embedding))
+                .collect();
+            got.sort();
+            assert_eq!(got, want, "{filter:?} {proj:?}");
+        }
+    }
+    let some: Vec<String> = ids
+        .iter()
+        .step_by(3)
+        .cloned()
+        .chain(["missing".to_owned()])
+        .collect();
+    let got: Vec<String> = lmdb
+        .list_for_filtering_by_ids(&some, FilterProjection::NoStems)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(got, ids.iter().step_by(3).cloned().collect::<Vec<_>>());
+
+    // The vectors: which memories have them, their digests, their values.
+    let with: Vec<String> = model.vectors.keys().cloned().collect();
+    assert_eq!(sorted(lmdb.list_chunk_memory_ids().await.unwrap()), with);
+    let digests: HashMap<String, Option<String>> = model
+        .vectors
+        .iter()
+        .map(|(id, (_, d))| (id.clone(), d.clone()))
+        .collect();
+    assert_eq!(lmdb.list_embed_digests().await.unwrap(), digests);
+    assert_eq!(lmdb.has_any_chunks().await.unwrap(), !with.is_empty());
+    let probe: Vec<&str> = ids
+        .iter()
+        .chain(&with)
+        .map(String::as_str)
+        .chain(["missing"])
+        .collect();
+    assert_eq!(
+        lmdb.memory_ids_with_chunks(&probe).await.unwrap(),
+        with.iter().cloned().collect::<HashSet<_>>()
+    );
+    // The vectors read back are the int8 values the f32 ones became.
+    let back = lmdb.chunks_for_memories(&probe).await.unwrap();
+    assert_eq!(
+        back.keys().cloned().collect::<BTreeSet<_>>(),
+        with.iter().cloned().collect::<BTreeSet<_>>()
+    );
+    for (id, (chunks, _)) in &model.vectors {
+        assert_eq!(chunks.len(), back[id].len(), "{id}");
+        for (x, y) in chunks.iter().zip(&back[id]) {
+            let max = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+            for (p, q) in x.iter().zip(y) {
+                assert!((p - q).abs() <= max / 254.0 + 1e-6, "{id}: {p} vs {q}");
+            }
+        }
+    }
+}
+
+/// recall@10 of the int8 search against the model's exact `f32` search, and
+/// the worst score error of a memory both found.
+async fn search_quality(
+    model: &Model,
+    lmdb: &LmdbIndex,
+    queries: &[Vec<f32>],
+    restrict: Option<&[String]>,
+) -> (f64, f64) {
+    let (mut hits, mut total, mut worst) = (0usize, 0usize, 0f64);
+    for q in queries {
+        let want = model.search(q, 10, restrict);
+        let got = lmdb.vector_search(q.clone(), 10, restrict).await.unwrap();
+        assert_eq!(want.len(), got.len());
+        for m in &got {
+            if let Some((_, score)) = want.iter().find(|(id, _)| *id == m.id) {
+                hits += 1;
+                worst = worst.max((score - m.score).abs());
+            }
+        }
+        total += want.len();
+        assert!(
+            got.windows(2).all(|w| w[0].score >= w[1].score),
+            "results are best first"
+        );
+    }
+    (hits as f64 / total.max(1) as f64, worst)
+}
+
+#[tokio::test]
+async fn the_index_answers_like_an_exact_model_of_its_writes() {
+    let (_tmp, lmdb) = fresh().await;
+    let mut model = Model::default();
+    let mut rng = Rng(7);
+    let now = at(400, 0);
+
+    // Rows: one batch, single upserts, then updates of some.
+    let mut entries: Vec<IndexEntry> = (0..120).map(|i| entry(&mut rng, i)).collect();
+    lmdb.upsert_batch(&entries[..100]).await.unwrap();
+    entries[..100].iter().for_each(|e| model.upsert(e));
+    for e in &entries[100..] {
+        lmdb.upsert(e).await.unwrap();
+        model.upsert(e);
+    }
+    assert_agrees(&model, &lmdb, now).await;
+    for i in (0..120).step_by(5) {
+        let mut e = entry(&mut rng, 1000 + i);
+        e.id = entries[i].id.clone();
+        entries[i] = e;
+    }
+    let updated: Vec<IndexEntry> = entries.iter().step_by(5).cloned().collect();
+    lmdb.upsert_batch(&updated).await.unwrap();
+    updated.iter().for_each(|e| model.upsert(e));
+    assert_agrees(&model, &lmdb, now).await;
+
+    // Vectors, with and without digests; the flags follow.
+    let centers: Vec<Vec<f32>> = (0..6)
+        .map(|_| (0..DIMS).map(|_| rng.unit() as f32 - 0.5).collect())
+        .collect();
+    let mut writes: Vec<ChunkWrite> = Vec::new();
+    for (i, e) in entries.iter().enumerate().filter(|(i, _)| i % 4 != 3) {
+        let n = 1 + rng.below(3) as usize;
+        let digest = (i % 2 == 0).then(|| format!("embed-{i}"));
+        writes.push((e.id.clone(), vectors(&mut rng, &centers, n), digest));
+    }
+    lmdb.upsert_chunks_batch(&writes[..40]).await.unwrap();
+    writes[..40].iter().for_each(|w| model.upsert_chunks(w));
+    for w @ (id, chunks, digest) in &writes[40..] {
+        lmdb.upsert_chunks(id, chunks.clone(), digest.as_deref())
+            .await
+            .unwrap();
+        model.upsert_chunks(w);
+    }
+    assert_agrees(&model, &lmdb, now).await;
+
+    let queries = vectors(&mut rng, &centers, 40);
+    let (recall, worst) = search_quality(&model, &lmdb, &queries, None).await;
+    assert!(recall >= 0.99, "recall@10 {recall}");
+    assert!(worst < 0.01, "score differs by {worst}");
+    let some: Vec<String> = writes.iter().step_by(2).map(|w| w.0.clone()).collect();
+    let (recall, worst) = search_quality(&model, &lmdb, &queries, Some(&some)).await;
+    assert!(recall >= 0.99, "restricted recall@10 {recall}");
+    assert!(worst < 0.01, "restricted score differs by {worst}");
+    for (limit, restrict) in [(0, None), (5, Some(&[][..]))] {
+        assert!(lmdb
+            .vector_search(queries[0].clone(), limit, restrict)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+    assert!(lmdb
+        .vector_search(vec![0.0; DIMS + 1], 5, None)
+        .await
+        .is_err());
+
+    // Deletes: rows (their vectors stay), vectors one at a time and in a
+    // batch, an empty write, a flag cleared alone.
+    let gone: Vec<String> = entries.iter().step_by(7).map(|e| e.id.clone()).collect();
+    lmdb.delete_batch(&gone).await.unwrap();
+    gone.iter().for_each(|id| {
+        model.rows.remove(id);
+    });
+    lmdb.delete(&entries[1].id).await.unwrap();
+    model.rows.remove(&entries[1].id);
+    lmdb.delete_chunks(&writes[2].0).await.unwrap();
+    model.delete_chunks(&writes[2].0);
+    let batch: Vec<String> = writes[3..9].iter().map(|w| w.0.clone()).collect();
+    lmdb.delete_chunks_batch(&batch).await.unwrap();
+    batch.iter().for_each(|id| model.delete_chunks(id));
+    lmdb.upsert_chunks(&writes[10].0, Vec::new(), None)
+        .await
+        .unwrap();
+    model.upsert_chunks(&(writes[10].0.clone(), Vec::new(), None));
+    lmdb.set_has_embedding(&writes[11].0, false).await.unwrap();
+    model.flag(&writes[11].0, false);
+    assert_agrees(&model, &lmdb, now).await;
+    let (recall, _) = search_quality(&model, &lmdb, &queries, None).await;
+    assert!(recall >= 0.99, "recall@10 after deletes {recall}");
+
+    // A clear that keeps some vectors, then a full one.
+    let keep: Vec<String> = writes[20..30].iter().map(|w| w.0.clone()).collect();
+    lmdb.clear_chunks_keeping(&keep).await.unwrap();
+    model.clear_chunks_keeping(&keep);
+    assert_agrees(&model, &lmdb, now).await;
+    lmdb.clear_chunks().await.unwrap();
+    model.clear_chunks_keeping(&[]);
+    assert_agrees(&model, &lmdb, now).await;
+    assert_eq!(lmdb.chunks_table_dimensions().await.unwrap(), Some(DIMS));
+
+    // A rows-only clear leaves the vectors.
+    lmdb.upsert_chunks_batch(&writes[..5]).await.unwrap();
+    writes[..5].iter().for_each(|w| model.upsert_chunks(w));
+    lmdb.clear_memories().await.unwrap();
+    model.rows.clear();
+    assert_agrees(&model, &lmdb, now).await;
 }

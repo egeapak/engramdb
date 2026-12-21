@@ -233,11 +233,9 @@ impl MemoryStore {
             .map_err(StorageError::index("list_for_filtering"))
     }
 
-    /// Like [`Self::list_for_filtering`], but pushes an optional LanceDB
-    /// `WHERE`-clause predicate into the index scan so selective scalar
-    /// filters (type, criticality, expiry) narrow the row set before any
-    /// disk I/O. See `LmdbIndex::list_for_filtering_where` for the
-    /// predicate-safety contract (trusted, escaped inputs only).
+    /// Like [`Self::list_for_filtering`] with an optional SQL predicate, kept
+    /// for the benches. The LMDB index has no SQL: `Some(..)` is refused,
+    /// never ignored; stores filter through `list_for_filtering_matching`.
     pub async fn list_for_filtering_where(
         &self,
         predicate: Option<String>,
@@ -365,12 +363,9 @@ impl MemoryStore {
             .map_err(StorageError::index("source-session scan"))
     }
 
-    /// How many uncompacted fragments this store's tables carry.
-    ///
-    /// Cheap enough for a command hot path (fragment metadata only). Used to
-    /// decide whether compaction is due *before* the time-based maintenance
-    /// window expires — a write-heavy session degrades scans several-fold
-    /// within a single window, see `docs/contributors/query-latency-profile.md`.
+    /// How many uncompacted fragments this store's tables carry. Always none
+    /// on LMDB, which has no fragments; kept for the callers that decide
+    /// whether compaction is due.
     pub async fn fragmentation(&self) -> Result<crate::index::Fragmentation> {
         self.index
             .fragmentation()
@@ -378,13 +373,9 @@ impl MemoryStore {
             .map_err(StorageError::index("stats"))
     }
 
-    /// Compact fragments and prune old LanceDB dataset versions for the
-    /// memories and chunks tables. See `LmdbIndex::optimize`.
-    ///
-    /// Every create/update/delete commits a new immutable Lance version, so
-    /// this is the disk-space reclamation path. Safe to run concurrently
-    /// with readers (version pruning keeps the lancedb-default 7 days of
-    /// versions). Callers should treat failures as non-fatal.
+    /// Free dead processes' reader slots and mark an environment whose file
+    /// is mostly free space for compaction on its next writable open. See
+    /// `LmdbIndex::optimize`. Callers should treat failures as non-fatal.
     pub async fn optimize(&self) -> Result<crate::index::IndexOptimizeStats> {
         self.index
             .optimize()
