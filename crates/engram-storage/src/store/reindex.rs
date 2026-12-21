@@ -117,11 +117,9 @@ impl MemoryStore {
             engram_types::NORMALIZER_STAMP
         );
         // The chunks table has no `.md` files to rebuild from — recreating it
-        // would destroy the vectors the rebuild exists to preserve — so any new
-        // column there is added in place, as all-nulls (= "provenance
-        // unknown" = re-embed when asked). Done HERE rather than at store open
-        // because it is a write: it belongs under the write lock, not in
-        // an open that every read command runs.
+        // would destroy the vectors the rebuild exists to preserve. On LMDB
+        // its layout already holds every field and a layout change ships a
+        // migration step, so this call is a no-op kept for the index API.
         self.index
             .add_missing_chunk_columns()
             .await

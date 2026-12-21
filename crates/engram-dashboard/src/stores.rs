@@ -400,8 +400,8 @@ impl ReadStore {
 
 /// Open stores by location, least recently used evicted first.
 ///
-/// Freshness does not depend on the cache: every index call reopens its
-/// table, an LMDB handle whose folder was replaced is dropped on its next
+/// Freshness does not depend on the cache: every read sees the latest
+/// committed snapshot, an LMDB handle whose folder was replaced is dropped on its next
 /// use, files are read per request, and the schema state is re-read from
 /// the manifest each time. A failed open is never cached, so a store that is
 /// indexed (or comes back) after a failure is picked up on the next request.

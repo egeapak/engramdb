@@ -1,6 +1,6 @@
 //! A process-wide cache of each store's parsed filtering rows
-//! ([`IndexForFiltering`]), keyed by the memories table (its URI and its
-//! directory's inode, which a re-created store changes) and its version.
+//! ([`IndexForFiltering`]), keyed by the index environment (its path and its
+//! directory's inode, which a re-created store changes) and its generation.
 //!
 //! Off by default. The network server turns it on (`[server]
 //! index_row_cache`): it answers queries over every store on the machine, and

@@ -93,7 +93,8 @@ phase 4.3 on the same machine, with the fat-LTO release binary of 0.12
 read the same memory files.
 
 **Binary size** (x86_64 Linux): 42.5 MB, against 118.9 MB for 0.10.0. The
-plan's gate is 55 MB.
+plan's gate is 55 MB. `Cargo.lock` went from 1,076 to 886 packages
+(PR #271).
 
 **CLI and hooks** (`tools/cli-latency-bench/bench.py`): each binary indexes
 the same files, then each command runs 30 times. The time is wall-clock p50

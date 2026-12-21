@@ -26,6 +26,9 @@ while args:
         n, b = a.split("=", 1)
         bins.append((n, os.path.abspath(b)))
 
+if not bins:
+    raise SystemExit(__doc__)
+
 random.seed(7)
 WORDS = ("async await buffer cache channel config daemon deadlock deploy docker "
          "embedding error file flaky handler hook index json lock logging memory "

@@ -116,7 +116,7 @@ impl MemoryStore {
     /// Takes the per-project write lock **once**, re-reads every memory in a
     /// single batched directory scan, drops the entries `still_current`
     /// refuses (called with the re-read memory and the entry's digest) or that
-    /// vanished, and writes what is left in one merge_insert. Returns the ids
+    /// vanished, and writes what is left in one write. Returns the ids
     /// actually written.
     pub async fn upsert_chunks_batch_if<F>(
         &self,

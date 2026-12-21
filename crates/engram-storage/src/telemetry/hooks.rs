@@ -287,7 +287,7 @@ pub struct DrainReport {
 ///    `hook_stats.draining.<pid>.<n>.jsonl`. New hooks then write a fresh live
 ///    file. Files left by a drain that crashed are picked up too.
 /// 2. Wait [`DRAIN_GRACE`], then read every claimed file.
-/// 3. Insert with `merge_insert` on `id`.
+/// 3. Insert keyed on `id`.
 /// 4. Delete the claimed files — only after the insert succeeded. A crash or
 ///    an insert error leaves them for the next drain; the ids make the
 ///    re-insert harmless.

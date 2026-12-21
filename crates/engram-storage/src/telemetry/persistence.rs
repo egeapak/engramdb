@@ -112,10 +112,8 @@ pub async fn prune_older_than(project_id: &str, retention_days: u64) -> Result<(
     stats_events::prune_older_than(project_id, retention_days).await
 }
 
-/// Compact the project's event table. Idempotent and safe to call
-/// concurrently with appends. Callers (the flush task, `gc`) treat failures
-/// as non-fatal: compaction is an optimization, not a correctness
-/// requirement.
+/// Optimize the project's event table. A no-op on LMDB, kept so the flush
+/// task and `gc` keep one call shape. Callers treat failures as non-fatal.
 pub async fn optimize_table(project_id: &str) -> Result<()> {
     if is_in_memory_only(project_id) {
         return Ok(());
@@ -253,8 +251,7 @@ pub fn spawn_flush_task(
                                 }
                             }
                         }
-                        // Optimize the telemetry environment (frees dead
-                        // readers' slots, marks free space for compaction).
+                        // A no-op on LMDB (see `optimize_table`).
                         for pid in &prune_pids {
                             if let Err(e) = optimize_table(pid).await {
                                 tracing::debug!("stats optimize for {pid}: {e}");

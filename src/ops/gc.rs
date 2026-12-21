@@ -319,17 +319,17 @@ fn handoff_cutoff(config: &EngramConfig, now: DateTime<Utc>) -> Option<DateTime<
         .flatten()
 }
 
-/// Post-deletion maintenance: compact + version-prune the index and
-/// prune/compact this project's telemetry event log.
+/// Post-deletion maintenance: optimize the index and prune this project's
+/// telemetry event log.
 ///
 /// Every step is non-fatal — GC's deletions have already succeeded, and
 /// maintenance is space reclamation, not correctness. Failures are logged at
 /// warn level and reported as `None`.
 async fn run_maintenance(store: &MemoryStore, config: &EngramConfig) -> Option<GcMaintenance> {
     // Telemetry event log for this project: prune old rows (when a retention
-    // window is configured; the default is 90 days), then compact fragments
-    // and prune old table versions. Both are cheap no-ops when the
-    // `stats_events` table doesn't exist.
+    // window is configured; the default is 90 days), then optimize (a no-op
+    // on LMDB). Both are cheap no-ops when the `stats_events` table doesn't
+    // exist.
     if let Some(days) = config.stats.retention_days {
         if let Err(e) =
             crate::telemetry::persistence::prune_older_than(&store.project_id, days).await
@@ -551,9 +551,8 @@ mod tests {
         }
         let result = gc_memories(&store, &cfg, false, Some(0.99)).await.unwrap();
         assert_eq!(result.count, 5, "all burst memories collected");
-        // Freshly-written versions are younger than the 7-day prune
-        // retention, so bytes_removed is environment-dependent — assert only
-        // the non-fatal Ok contract (stats were returned at all).
+        // Space comes back on a later open, so assert only the non-fatal
+        // Ok contract (stats were returned at all).
         result
             .maintenance
             .expect("maintenance must succeed after a write burst");

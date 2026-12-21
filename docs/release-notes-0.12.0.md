@@ -2,7 +2,7 @@
 
 Changes since 0.11.0. 0.12 removes LanceDB, Arrow and DataFusion. The
 index is LMDB only, as it has been since 0.11. The release binary is about
-42 MB instead of 119 MB (x86_64 Linux), and building from source no longer
+42 MB (x86_64 Linux; 0.10.0: 119 MB), and building from source no longer
 needs `protoc`. This page gives the upgrade steps, the breaking changes and
 what you can notice.
 
@@ -21,7 +21,7 @@ what you can notice.
    says what the old folder holds:
    - **Info:** 0.11 copied everything the index needs. Run
      `engramdb doctor --fix` in a terminal to delete the folder. The fix
-     asks first, the default answer is no, and `--fix --yes` skips it.
+     asks first, the default answer is no, and `--fix --yes` never deletes it.
    - **Warn:** the store skipped 0.11, or an older engramdb wrote to the
      folder after the copy. The message names what is lost. See
      [A store that skipped 0.11](#a-store-that-skipped-011).
@@ -59,9 +59,9 @@ To keep all of it, install 0.11, run any command in that store once, and
 upgrade again. `doctor` never deletes a `lancedb/` folder that still holds
 data 0.11 did not copy.
 
-Only a project store's `lancedb/` is checked. The global store and group
-stores are rebuilt the same way, but `doctor` does not report their old
-folders.
+`engramdb doctor --global` reports the global store's old folder the same
+way. Group stores are rebuilt the same way, but `doctor` does not report
+their old folders.
 
 ## Other changes you may notice
 
@@ -69,7 +69,8 @@ folders.
   118.9 MB). The dependency graph has 886
   packages instead of 1,076.
 - **Faster commands.** Measured on the same files with 0.10.0 and 0.12
-  (release builds, p50 of 30 runs, no embedding model):
+  (release builds, no embedding model; p50 of 30 runs, 40 for the
+  5,000-memory queries; `add` is one run):
 
   | | 100 memories | 1,000 | 5,000 |
   |---|---|---|---|
