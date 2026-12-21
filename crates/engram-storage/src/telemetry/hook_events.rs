@@ -33,9 +33,6 @@ use serde::{Deserialize, Serialize};
 
 use super::persistence::is_in_memory_only;
 use super::RingHistogram;
-#[cfg(not(feature = "store-lmdb"))]
-use crate::backend::lance::telemetry::hook_events as lance;
-#[cfg(feature = "store-lmdb")]
 use crate::backend::lmdb::telemetry_api::hook_events as lance;
 
 /// Table name, in the project's `lancedb/` directory.

@@ -1,46 +1,21 @@
-//! LanceDB-backed event log for runtime telemetry.
+//! The event log for runtime telemetry.
 //!
-//! Each project has a `stats_events` table stored alongside the project's
-//! existing LanceDB tables (memories, chunks). Rows are appended on every
-//! tool call, stage timing, and query outcome — the in-memory
-//! [`StatsCollector`] writes to LanceDB asynchronously through an mpsc
-//! channel so the hot path stays I/O-free.
+//! Each project has a `stats_events` table in its telemetry environment
+//! (`db/telemetry/`). Rows are appended on every tool call, stage timing,
+//! and query outcome — the in-memory [`StatsCollector`] writes them
+//! asynchronously through an mpsc channel so the hot path stays I/O-free.
 //!
-//! The table's code (schema, batches, queries) is in
-//! `crate::backend::lance::telemetry::stats_events`; this module holds the
-//! flush task, hydration and the functions callers use.
-//!
-//! ## Why LanceDB and not a JSON snapshot
-//!
-//! - LanceDB is already a project dependency and its per-project directory
-//!   layout (`<global_data_dir>/projects/{id}/lancedb/`) is the natural
-//!   home for any per-project columnar data.
-//! - Append-batched Arrow writes match the workload (small rows,
-//!   high-frequency). No JSON re-serialization on every flush.
-//! - Queryable: future debug commands can `SELECT … FROM stats_events
-//!   WHERE …` directly.
-//!
-//! ## On-disk schema
-//!
-//! Single table `stats_events` per project, columns:
-//!
-//! | column            | type                          | notes                                    |
-//! |-------------------|-------------------------------|------------------------------------------|
-//! | `ts`              | Timestamp(Microsecond, UTC)   | indexed (BTree)                          |
-//! | `event_type`      | Utf8                          | `tool_call` / `stage` / `query_outcome`  |
-//! | `tool`            | Utf8                          | tool name (`tool_call` only)             |
-//! | `stage`           | Utf8                          | stage name (`stage` only)                |
-//! | `duration_ms`     | Float64                       | nullable; absent for `query_outcome`     |
-//! | `success`         | Boolean                       | nullable; `tool_call` only               |
-//! | `hit`             | Boolean                       | nullable; `query_outcome` only           |
-//! | `retrieval_quality` | Utf8                        | nullable; `query_outcome` only           |
-//! | `session_id`      | Utf8                          | per-process UUID or `Mcp-Session-Id`     |
+//! The table's code is in `crate::backend::lmdb::telemetry`; this module
+//! holds the flush task, hydration and the functions callers use. Each row
+//! holds the time, the event type (`tool_call` / `stage` /
+//! `query_outcome`), and the tool, stage, duration, success, hit, retrieval
+//! quality and session id where the type has them.
 //!
 //! ## Hydration
 //!
-//! On server startup we walk every project's LanceDB dir under
-//! `<global_data_dir>/projects/*/lancedb`, open the `stats_events` table
-//! if it exists, and read up to `STARTUP_REPLAY_CAP` (default 50,000)
+//! On server startup we walk every project's data dir under
+//! `<global_data_dir>/projects/*`, open the `stats_events` table if it
+//! exists, and read up to `STARTUP_REPLAY_CAP` (default 50,000)
 //! most-recent rows. Each row is replayed into the in-memory
 //! [`StatsCollector`], rebuilding both lifetime counters and the
 //! percentile ring buffers.
@@ -52,9 +27,6 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 
-#[cfg(not(feature = "store-lmdb"))]
-use crate::backend::lance::telemetry::stats_events;
-#[cfg(feature = "store-lmdb")]
 use crate::backend::lmdb::telemetry_api::stats_events;
 use crate::paths::{global_data_dir, global_lancedb_dir, lancedb_dir, GLOBAL_PROJECT_ID};
 use crate::telemetry::collector::{EventRow, StatsCollector};
@@ -68,7 +40,8 @@ pub(crate) const STARTUP_REPLAY_CAP: usize = 50_000;
 /// the channel is unbounded so excess events stay queued for the next tick.
 const FLUSH_BATCH_MAX: usize = 1_024;
 
-/// Resolve the LanceDB connection root for a project ID.
+/// Resolve a project ID's `lancedb/` folder path, beside which its index
+/// folder (`db/`) is.
 ///
 /// A group store's tables live in its own `groups/<id>/lancedb/`, like its
 /// memories: usage events for a group memory land in the group's log (the

@@ -135,8 +135,8 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install
 
-      - name: Install protobuf compiler and lld linker
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler lld
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y lld
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -195,19 +195,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Cache Homebrew packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          # Downloads only. A cached `Cellar/protobuf` made `brew install`
-          # report "already installed" without linking `protoc`, so every
-          # build after the first that saved the cache failed in lance's
-          # build script. The key changed so that cache is never restored.
-          path: ~/Library/Caches/Homebrew
-          key: brew-downloads-macos-15
-
-      - name: Install protobuf compiler
-        run: brew install protobuf
-
       - name: Install Rust toolchain
         run: rustup toolchain install
 
@@ -253,19 +240,6 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Cache Homebrew packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          # Downloads only. A cached `Cellar/protobuf` made `brew install`
-          # report "already installed" without linking `protoc`, so every
-          # build after the first that saved the cache failed in lance's
-          # build script. The key changed so that cache is never restored.
-          path: ~/Library/Caches/Homebrew
-          key: brew-downloads-macos-15
-
-      - name: Install protobuf compiler
-        run: brew install protobuf
 
       - name: Install Rust toolchain
         run: rustup toolchain install
@@ -315,8 +289,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install protobuf compiler and lld linker
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler lld
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y lld
 
       - name: Install Rust toolchain
         run: rustup toolchain install
@@ -359,8 +333,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install protobuf compiler and lld linker
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler lld
+      - name: Install lld linker
+        run: sudo apt-get update && sudo apt-get install -y lld
 
       - name: Install Rust toolchain
         run: rustup toolchain install
@@ -563,9 +537,6 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install protobuf compiler
-        run: choco install protoc -y
 
       - name: Install Rust toolchain
         run: rustup toolchain install

@@ -1,7 +1,7 @@
-//! The LMDB storage backend (feature `store-lmdb`, off by default), through
-//! heed. It replaces LanceDB in the plan "replace LanceDB with an embedded
-//! store": Phase 2 builds it beside LanceDB and proves the two give the same
-//! results; Phase 3 makes it the default.
+//! The LMDB storage backend, through heed. It replaced LanceDB (plan
+//! "replace LanceDB with an embedded store": built beside it in 0.11's
+//! phase 2, the default with an import in phase 3, the only index since
+//! 0.12).
 //!
 //! A store's data directory gets a `db/` folder (owner-only) with three
 //! environments ([`spec`]): `db/index/` (derived from the `.md` files: a
@@ -11,14 +11,13 @@
 //! transaction helpers; [`codec`] the value encoding and the key helpers.
 //!
 //! Like every module under `backend/`, nothing here may appear in the crate's
-//! public API (`.github/scripts/check_storage_api.py`).
+//! public API.
 
 pub(crate) mod codec;
 pub(crate) mod conversations;
 pub(crate) mod edges;
 pub(crate) mod env;
 pub(crate) mod export;
-pub(crate) mod lance_import;
 pub(crate) mod memories;
 pub(crate) mod rows;
 pub(crate) mod spec;
@@ -30,13 +29,15 @@ pub(crate) mod vectors;
 #[cfg(test)]
 mod export_tests;
 #[cfg(test)]
-mod harvest_parity_tests;
+mod fixtures;
 #[cfg(test)]
-mod parity_tests;
+mod harvest_tests;
+#[cfg(test)]
+mod memories_tests;
 #[cfg(test)]
 mod process_tests;
 #[cfg(test)]
-mod telemetry_parity_tests;
+mod telemetry_tests;
 #[cfg(test)]
 mod tests;
 

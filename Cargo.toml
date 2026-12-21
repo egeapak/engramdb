@@ -13,8 +13,6 @@ default-members = [".", "crates/*"]
 # workspace and member features are additive.
 [workspace.dependencies]
 anyhow = "1"
-arrow-array = "59"
-arrow-schema = "59"
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -26,25 +24,23 @@ ctor = "1"
 dirs = "7"
 futures-util = { version = "0.3", default-features = false }
 hf-hub = { version = "0.5", default-features = false, features = ["rustls-tls", "ureq"] }
-lancedb = { version = "0.42", default-features = false }
 libc = "0.2"
 rayon = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rustix = "1"
 serde = { version = "1", features = ["derive"] }
 # `preserve_order`: JSON objects keep insertion order. CLI and MCP output,
-# the snapshots and the dashboard's pinned layouts depend on it. lancedb turns
-# it on too; it is set here so the order does not depend on lancedb (guard:
+# the snapshots and the dashboard's pinned layouts depend on it (guard:
 # `serde_json_maps_keep_insertion_order` in `engram-types`).
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "net", "process", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "net", "process", "signal", "time"] }
 toml = "1"
 tracing = "0.1"
-uuid = { version = "1", features = ["v7", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
 # Single source of truth for the workspace version. Every crate sets
 # `version.workspace = true`, so a release bump is a one-line change here.
@@ -64,7 +60,7 @@ name = "engramdb"
 path = "src/lib.rs"
 
 [features]
-default = ["ollama", "burn", "custom-models", "store-lmdb"]
+default = ["ollama", "burn", "custom-models"]
 ollama = ["engram-models/ollama"]
 # The local models (embeddings, NLI, reranker, T5 titles) on the
 # `engram-burn` engine: Rust kernels, nothing to install. With it off,
@@ -78,11 +74,6 @@ custom-models = ["burn", "engram-models/engw"]
 # Re-exports `engram-storage`'s `test_support` (global-store serialization lock)
 # so downstream crates (engram-mcp, engram-cli) can use it in their test builds.
 test-support = ["engram-storage/test-support"]
-# The LMDB index backend that replaces LanceDB (`engram-storage`'s
-# `store-lmdb`). On by default since 0.11: an upgraded store's LanceDB data is
-# imported on its first writable open. Off, the index is LanceDB (kept until
-# the plan's phase 4; CI's "Test (LanceDB backend)" job builds it).
-store-lmdb = ["engram-storage/store-lmdb"]
 
 [dependencies]
 # Portable SIMD for `ops::compress::dot_unit`, replacing four hand-written
@@ -157,12 +148,6 @@ rand = "0.10"
 # Criterion benches live in this core crate (`benches/`); they exercise the
 # re-exported model/ops/scoring APIs.
 criterion.workspace = true
-# Only benches and examples use LanceDB and Arrow directly (`index_leverage`,
-# `fts_quality`); the core crate itself reaches storage only through
-# `engram-storage`.
-lancedb.workspace = true
-arrow-array.workspace = true
-arrow-schema.workspace = true
 toml.workspace = true
 # Reads the op log's compressed segments in benches/sync_budgets.rs.
 zstd = "0.14"
@@ -174,12 +159,6 @@ harness = false
 
 [[bench]]
 name = "daemon_lifecycle"
-harness = false
-
-# Measures the LanceDB leverage options (scalar indexes, tag pushdown via the
-# FM index) plus the in-Rust keyword scorer they would replace. Kept separate from `benchmarks` so it can be run alone.
-[[bench]]
-name = "index_leverage"
 harness = false
 
 # A/B harness for the parallelization + SIMD work: every CPU-bound bulk path
@@ -238,13 +217,13 @@ name = "sync_budgets"
 harness = false
 
 # Dev/test disk diet: full debug info across the ~400-crate dependency tree
-# (lance, datafusion, arrow, …) made a single `--all-features` debug
+# made a single `--all-features` debug
 # build ~25 GB — enough to exhaust CI sandboxes and small dev machines.
 # Workspace crates keep line tables so panic backtraces still resolve to
 # file:line; dependencies build with no debug info at all (their internals
 # are rarely stepped through, and dropping symbols also speeds up linking).
 # Debug a dependency by temporarily overriding, e.g.
-# `[profile.dev.package.lance] debug = true`.
+# `[profile.dev.package.heed] debug = true`.
 [profile.dev]
 debug = "line-tables-only"
 
@@ -314,173 +293,7 @@ inherits = "release"
 lto = "thin"
 codegen-units = 16
 
-# The LanceDB stack is built for size, not speed. These crates (sqlparser,
-# DataFusion, Arrow and LanceDB) were most of what `opt-level = 3` added: on
-# Linux x86-64 the stripped binary is 123.2 MiB with every crate at `3` and
-# 78.6 MiB with this block (gzipped download 46.8 -> 31.0 MiB). EngramDB uses
-# the stack only as an embedded index, and its hot paths (TOML/YAML parsing,
-# stemming, our own crates) stay at `3`.
-#
-# Measured with lancedb 0.37 (lance 10), 1,200 memories with vectors, queries embedded by
-# one shared daemon, interleaved runs:
-#
-#                         all `3`             this block
-#   reindex --index-only  168 ms / 189 ms     162 ms / 189 ms   (min / median)
-#   query --mode filter   204 ms / 223 ms     204 ms / 227 ms
-#   query --mode rank     198 ms / 225 ms     194 ms / 226 ms   (n = 120)
-#
-# `lance-linalg` (vector distance) and `lance-index` stay at `3`: with them at
-# `"z"` too the binary is 74.6 MiB, but vector queries were 2-3% slower at
-# every percentile. Excluding them closed that gap for 4 MiB.
-#
-# Per-package `opt-level` DOES survive fat LTO for these crates. The earlier
-# finding that it does not came from a two-crate reproduction and from
-# overriding EngramDB's own small crates; it does not hold for large
-# dependencies. Measure any change to this list: the list is the full set of
-# matching names in `Cargo.lock`, so a new `lance-*` / `datafusion-*` /
-# `arrow-*` crate from an upgrade is built at `3` until it is added here.
-# Checked against `Cargo.lock` again at lancedb 0.41 (lance 14), which added
-# `lance-jsonb`, and at lancedb 0.42 (lance 15), which added
-# `lance-datafusion-exec` and `lance-table-runtime` and removed
-# `lance-arrow-scalar` / `lance-arrow-stats`. `lance-linalg`, `lance-index`
-# and `sqlparser_derive` (a proc macro) are the matching names deliberately
-# left out.
-[profile.release.package.arrow]
-opt-level = "z"
-[profile.release.package.arrow-arith]
-opt-level = "z"
-[profile.release.package.arrow-array]
-opt-level = "z"
-[profile.release.package.arrow-buffer]
-opt-level = "z"
-[profile.release.package.arrow-cast]
-opt-level = "z"
-[profile.release.package.arrow-csv]
-opt-level = "z"
-[profile.release.package.arrow-data]
-opt-level = "z"
-[profile.release.package.arrow-ipc]
-opt-level = "z"
-[profile.release.package.arrow-json]
-opt-level = "z"
-[profile.release.package.arrow-ord]
-opt-level = "z"
-[profile.release.package.arrow-row]
-opt-level = "z"
-[profile.release.package.arrow-schema]
-opt-level = "z"
-[profile.release.package.arrow-select]
-opt-level = "z"
-[profile.release.package.arrow-string]
-opt-level = "z"
-[profile.release.package.datafusion]
-opt-level = "z"
-[profile.release.package.datafusion-catalog]
-opt-level = "z"
-[profile.release.package.datafusion-catalog-listing]
-opt-level = "z"
-[profile.release.package.datafusion-common]
-opt-level = "z"
-[profile.release.package.datafusion-common-runtime]
-opt-level = "z"
-[profile.release.package.datafusion-datasource]
-opt-level = "z"
-[profile.release.package.datafusion-datasource-arrow]
-opt-level = "z"
-[profile.release.package.datafusion-datasource-csv]
-opt-level = "z"
-[profile.release.package.datafusion-datasource-json]
-opt-level = "z"
-[profile.release.package.datafusion-doc]
-opt-level = "z"
-[profile.release.package.datafusion-execution]
-opt-level = "z"
-[profile.release.package.datafusion-expr]
-opt-level = "z"
-[profile.release.package.datafusion-expr-common]
-opt-level = "z"
-[profile.release.package.datafusion-functions]
-opt-level = "z"
-[profile.release.package.datafusion-functions-aggregate]
-opt-level = "z"
-[profile.release.package.datafusion-functions-aggregate-common]
-opt-level = "z"
-[profile.release.package.datafusion-functions-nested]
-opt-level = "z"
-[profile.release.package.datafusion-functions-table]
-opt-level = "z"
-[profile.release.package.datafusion-functions-window]
-opt-level = "z"
-[profile.release.package.datafusion-functions-window-common]
-opt-level = "z"
-[profile.release.package.datafusion-macros]
-opt-level = "z"
-[profile.release.package.datafusion-optimizer]
-opt-level = "z"
-[profile.release.package.datafusion-physical-expr]
-opt-level = "z"
-[profile.release.package.datafusion-physical-expr-adapter]
-opt-level = "z"
-[profile.release.package.datafusion-physical-expr-common]
-opt-level = "z"
-[profile.release.package.datafusion-physical-optimizer]
-opt-level = "z"
-[profile.release.package.datafusion-physical-plan]
-opt-level = "z"
-[profile.release.package.datafusion-pruning]
-opt-level = "z"
-[profile.release.package.datafusion-session]
-opt-level = "z"
-[profile.release.package.datafusion-sql]
-opt-level = "z"
-[profile.release.package.lance]
-opt-level = "z"
-[profile.release.package.lance-arrow]
-opt-level = "z"
-[profile.release.package.lance-bitpacking]
-opt-level = "z"
-[profile.release.package.lance-core]
-opt-level = "z"
-[profile.release.package.lance-datafusion]
-opt-level = "z"
-[profile.release.package.lance-datafusion-exec]
-opt-level = "z"
-[profile.release.package.lance-datagen]
-opt-level = "z"
-[profile.release.package.lance-derive]
-opt-level = "z"
-[profile.release.package.lance-encoding]
-opt-level = "z"
-[profile.release.package.lance-file]
-opt-level = "z"
-[profile.release.package.lance-index-core]
-opt-level = "z"
-[profile.release.package.lance-io]
-opt-level = "z"
-[profile.release.package.lance-jsonb]
-opt-level = "z"
-[profile.release.package.lance-namespace]
-opt-level = "z"
-[profile.release.package.lance-namespace-impls]
-opt-level = "z"
-[profile.release.package.lance-namespace-reqwest-client]
-opt-level = "z"
-[profile.release.package.lance-select]
-opt-level = "z"
-[profile.release.package.lance-table]
-opt-level = "z"
-[profile.release.package.lance-table-runtime]
-opt-level = "z"
-[profile.release.package.lance-tokenizer]
-opt-level = "z"
-[profile.release.package.lancedb]
-opt-level = "z"
-[profile.release.package.sqlparser]
-opt-level = "z"
-
-# `opt-level` MUST match `[profile.release]`. (The per-package `"z"` block above
-# is not mirrored: benchmarks here measure EngramDB's code, not the LanceDB
-# stack. Measure query speed on a real release build.) It used to be 2 while release
+# `opt-level` MUST match `[profile.release]`. It used to be 2 while release
 # shipped "z", which does not merely make benchmarks optimistic — for
 # codegen-sensitive code the two levels *rank candidates differently*. A dot
 # product hand-unrolled into independent accumulators measured 4.4x faster than

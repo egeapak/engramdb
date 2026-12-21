@@ -4,7 +4,7 @@
 //! Computes P@1, R@5, MRR@10, and nDCG@10 overall and per query archetype
 //! (`title_echo`, `keyword`, `tag_only`, `natural`, `paraphrase`,
 //! `buried_fact`, `distractor_trap`) using max-pooled field/chunk vectors
-//! (matching `LanceIndex::vector_search`).
+//! (matching `LmdbIndex::vector_search`).
 
 use std::collections::HashMap;
 use std::fs;

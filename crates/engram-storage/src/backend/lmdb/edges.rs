@@ -1,16 +1,15 @@
-//! The derived edges on LMDB: what `backend::lance::edges` does for the
-//! `edges` table, over the `edges` and `edge_ends` databases of `db/index/`.
+//! The derived edges on LMDB: the `edges` table, over the `edges` and `edge_ends` databases of `db/index/`.
 //! The rows, and what they mean, are in [`crate::index::edges`].
 //!
 //! Every row belongs to the memory whose file declares it (`owner_id`), and
 //! every write replaces an owner's rows as a whole, so `edges` keeps one value
 //! per owner: the owner's rows, in the order given. A rewrite is one `put` in
-//! one transaction, which is the atomicity Lance's `merge_insert` gave.
+//! one transaction.
 //! `edge_ends` finds the rows touching a memory from either end: one empty
 //! value per (end, owner), keyed `u32 BE len(end) ‖ end ‖ owner` with the same
 //! digest rule as tags for a long end ([`rows::tag_prefix`]).
 //!
-//! As in Lance, a write that has nothing to change commits nothing, so the
+//! A write that has nothing to change commits nothing, so the
 //! generation the caches are keyed on does not move.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};

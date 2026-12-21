@@ -72,13 +72,11 @@ impl StorageError {
     pub fn is_index_behind(&self) -> bool {
         let mut next: Option<&(dyn std::error::Error + 'static)> = Some(self);
         while let Some(err) = next {
-            #[cfg(feature = "store-lmdb")]
             if let Some(crate::backend::lmdb::env::LayoutError::Behind { .. }) =
                 err.downcast_ref::<crate::backend::lmdb::env::LayoutError>()
             {
                 return true;
             }
-            #[cfg(feature = "store-lmdb")]
             if err.is::<crate::backend::lmdb::memories::RebuildOwed>() {
                 return true;
             }

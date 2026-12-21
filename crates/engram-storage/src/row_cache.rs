@@ -10,7 +10,7 @@
 //! exit, so they leave it off.
 //!
 //! Freshness: every read still opens the table and reads its version
-//! (`LanceIndex::list_for_filtering_cached`); a different
+//! (`LmdbIndex::list_for_filtering_cached`); a different
 //! version rebuilds the entry. Rows are scanned *after* the version is read,
 //! so an entry never holds rows older than its key. A newer write lands under
 //! a newer version, which the next read sees.

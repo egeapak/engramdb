@@ -68,7 +68,7 @@ impl MemoryStore {
     }
 
     /// The edges touching any of `ids` (full ids), deduplicated, in one
-    /// query (`backend::lance::edges::load_touching_any`). Read-only.
+    /// query. Read-only.
     pub async fn edges_touching_any(
         &self,
         ids: &[String],

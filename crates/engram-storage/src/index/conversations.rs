@@ -34,10 +34,6 @@
 
 use chrono::{DateTime, Utc};
 
-// The handle; its storage is the active backend's.
-#[cfg(not(feature = "store-lmdb"))]
-pub use crate::backend::lance::conversations::ConversationIndex;
-#[cfg(feature = "store-lmdb")]
 pub use crate::backend::lmdb::conversations::ConversationIndex;
 
 /// One indexed conversation, as written.

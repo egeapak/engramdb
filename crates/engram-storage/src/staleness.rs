@@ -19,7 +19,7 @@
 //! # Why the default is `Size` and not `Content`
 //!
 //! Exact hashing is not a free upgrade over the count check it replaces.
-//! `LanceIndex::count` is `Table::count_rows`, which reads per-fragment metadata
+//! `LmdbIndex::count` is `Table::count_rows`, which reads per-fragment metadata
 //! and touches no data file; hashing reads every memory file on every retrieval.
 //! `Size` closes the practical blind spot — a hand edit, a `git checkout`, a
 //! restore all change the file's length — for one `statx` per file, and leaves

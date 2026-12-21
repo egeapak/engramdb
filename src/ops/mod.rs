@@ -919,7 +919,7 @@ pub(crate) fn build_embedding_pool(
         // (e.g. the local model unavailable → Ollama) and graceful
         // degradation is the contract — operations must keep working.
         // Corruption is impossible regardless: the LanceDB index is sized
-        // from the config value, `LanceIndex::upsert_chunks` rejects
+        // from the config value, `LmdbIndex::upsert_chunks` rejects
         // wrong-width vectors at write time, `vector_search` rejects them
         // at read time, and the embedding-fingerprint check reports the
         // drift via `doctor`/open-time warnings.

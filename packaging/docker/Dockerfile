@@ -30,7 +30,7 @@ ARG BINARY_SOURCE=build
 # ---- compile from source -------------------------------------------------
 FROM rust:1-trixie AS bin-build
 RUN apt-get update \
- && apt-get install -y --no-install-recommends protobuf-compiler lld \
+ && apt-get install -y --no-install-recommends lld \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .

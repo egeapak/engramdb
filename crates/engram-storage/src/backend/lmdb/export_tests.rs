@@ -7,9 +7,8 @@ use chrono::{DateTime, Duration, Utc};
 
 use super::conversations::LmdbConversationIndex;
 use super::export::TableExport;
-use super::harvest_parity_tests::conversation;
+use super::fixtures::{conversation, vectors, Rng, DIMS};
 use super::memories::LmdbIndex;
-use super::parity_tests::{vectors, Rng, DIMS};
 use super::telemetry::LmdbTelemetry;
 use crate::telemetry::collector::{EventRow as StatRow, EventType};
 use crate::telemetry::daemon_metrics::MetricsSnapshot;

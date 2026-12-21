@@ -37,7 +37,7 @@ use std::path::Path;
 /// of the `.md` bytes each row was derived from, so an in-place edit — a hand
 /// edit, a `git checkout`, a restore — becomes visible to `doctor` instead of
 /// hiding behind a count that did not change. `0.9.0` added the `edges` table
-/// (`storage::index::edges`, stored by `backend::lance::edges`) — additive
+/// (`storage::index::edges`, stored by `backend::lmdb::edges` since 0.11) — additive
 /// like `0.6.0`, but its migration does real work: the rebuild derives the table from every file's `links` and
 /// mirrors the `supersedes` / `superseded_by` fields stores already carry, so
 /// inbound edges are queryable the moment the store opens. A store whose manifest records an

@@ -1,6 +1,6 @@
 //! Storage layer for EngramDB.
 //!
-//! This crate handles all file-system + LanceDB operations for memories
+//! This crate handles all file-system + index (LMDB) operations for memories
 //! (frontmatter markdown parsing/writing, index/manifest management, config
 //! loading, project identity, path resolution) plus the runtime `telemetry`
 //! stack persisted alongside the index.
@@ -10,15 +10,9 @@
 
 pub(crate) mod backend;
 
-/// The index backend this build stores in: `"lmdb"` with the `store-lmdb`
-/// feature, else `"lance"`. For tests whose expected output depends on it
-/// (the LMDB vectors are int8, so semantic scores differ in the second
-/// decimal).
-pub const INDEX_BACKEND: &str = if cfg!(feature = "store-lmdb") {
-    "lmdb"
-} else {
-    "lance"
-};
+/// The index backend this build stores in. Always `"lmdb"` since 0.12,
+/// which removed LanceDB.
+pub const INDEX_BACKEND: &str = "lmdb";
 pub mod backup_tables;
 pub mod bash_retry;
 pub mod config;
@@ -28,7 +22,6 @@ pub mod handoff_state;
 pub mod harvest_state;
 pub mod hook_seen;
 pub mod index;
-pub mod index_filter;
 pub mod index_state;
 pub mod manifest;
 pub mod memory_file;
@@ -39,7 +32,6 @@ pub mod registry;
 pub mod registry_sync;
 pub mod replace_file;
 pub mod row_cache;
-pub mod sql;
 pub mod staleness;
 mod state_file;
 pub mod store;
@@ -68,12 +60,11 @@ pub fn release_idle_caches() -> usize {
         + store::sync::release_idle_folds(row_cache::IDLE)
 }
 
-/// Drops every index handle this process keeps for later use (on LMDB,
-/// the writable telemetry handles kept per store). Nothing is lost: each is
+/// Drops every index handle this process keeps for later use (the
+/// writable telemetry handles kept per store). Nothing is lost: each is
 /// opened again on its next use. For a caller about to delete a data
 /// directory on Windows, which refuses to delete a file that is mapped.
 pub fn release_index_handles() {
-    #[cfg(feature = "store-lmdb")]
     backend::lmdb::telemetry_api::release_all();
 }
 
@@ -81,9 +72,8 @@ pub fn release_index_handles() {
 /// (see `backend::lmdb::env`'s `compact_alone`). Off by default: a copy
 /// runs under the process's environment registry, so a hook, the daemon or
 /// the server, which serve many stores at once, never pay for it; the CLI
-/// turns it on for its ordinary commands. A no-op on LanceDB.
+/// turns it on for its ordinary commands.
 pub fn allow_index_compaction() {
-    #[cfg(feature = "store-lmdb")]
     backend::lmdb::env::allow_compaction();
 }
 
@@ -93,7 +83,7 @@ pub use index::conversations::{ConversationHit, ConversationIndex, ConversationR
 pub use index::edges::{EdgeField, EdgeRow};
 pub use index::{
     FilterProjection, Fragmentation, IndexFilterable, IndexForFiltering, IndexOptimizeStats,
-    IndexSpace, IndexSummary, MigratedTable, StorageMigration, VectorMatch, WatchedEntry,
+    IndexSpace, IndexSummary, VectorMatch, WatchedEntry,
 };
 pub use manifest::{embedding_status, EmbeddingFingerprint, EmbeddingModelStatus, Manifest};
 pub use project_id::detect_worktree_main;

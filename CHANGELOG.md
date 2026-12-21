@@ -4,6 +4,21 @@ This file lists the notable changes of each release. Each release also has a
 page with the upgrade steps and the full detail. Numbers in parentheses are
 pull requests.
 
+## [Unreleased]
+
+### Breaking
+
+- LanceDB, Arrow and DataFusion are removed. 0.12 no longer reads a store's
+  `lancedb/` folder: open each store once with 0.11 first, which copies its
+  data into the LMDB index. A store that 0.11 never opened is rebuilt from
+  its memory files.
+- A backup written by 0.10 or older (LanceDB tables) is refused, with a
+  message. Restore it with 0.11, then take a new backup there.
+
+### Changed
+
+- Building from source no longer needs `protoc`.
+
 ## [0.11.0] - 2026-12-21
 
 Upgrade steps and the full detail of the index change:

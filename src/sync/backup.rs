@@ -4,15 +4,14 @@
 //!
 //! - `manifest.json`: the format, when and by which version it was made, the
 //!   stores, their dumped tables and the checkouts (see [`Manifest`]).
-//! - `data/`: the data directory, without the index (`lancedb/`, or LMDB's
-//!   `db/`) and without the servers' feeds. It holds every personal memory, op log and
+//! - `data/`: the data directory, without the index (`db/`) and without the servers' feeds. It holds every personal memory, op log and
 //!   snapshot, harvest ledger of a hosted project, transcript copy, uploaded
 //!   blob and custom model manifest.
 //! - `tables/<store id>/<table>.<ext>`: each store's tables that cannot be
 //!   rebuilt from its files (usage events and their rollup, hook calls, tool
 //!   statistics, daemon metrics, the conversation index with its curated
-//!   summaries). On LanceDB `<ext>` is `arrow` (Arrow IPC); on LMDB it is
-//!   `jsonl.zst`, a logical export that also holds the memory vectors. See
+//!   summaries), as `jsonl.zst`: a logical export that also holds the
+//!   memory vectors (0.10's LanceDB build wrote Arrow IPC). See
 //!   `engram_storage::backup_tables`.
 //! - `config/`: the global config directory (`config.toml`, `registry.json`).
 //! - `checkouts/<n>/`: the `.engramdb/` directory of each registered checkout
@@ -49,12 +48,9 @@
 //!   `registry.json` is copied once, as data.
 //!
 //! A backup restores only on an engramdb of the index backend that wrote it
-//! (the manifest's `index_backend`), with one exception: the LMDB build
-//! restores a LanceDB backup (an older release's). It loads that backup's
-//! Arrow tables into each store's `lancedb/` folder, as the older release
-//! would have, and the restore's reindex opens each store, which imports
-//! them into LMDB (`engram_storage`'s `lance_import`). A LanceDB backup holds
-//! no vectors, so that reindex embeds every memory.
+//! (the manifest's `index_backend`). A LanceDB backup (0.10 or older) is
+//! refused with a message: 0.11 restores it and imports its tables, and a
+//! backup taken there restores here.
 //!
 //! The backup holds the device id (`sync/device_id`). Restore it onto the
 //! machine it came from or a replacement, never onto a second device that
@@ -77,24 +73,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// The newest backup format: 2 (0.11), written by the LMDB build, whose
-/// tables are JSON Lines. A 0.10 binary reads only format 1, so it refuses
-/// such a backup rather than restore it without its tables. The LanceDB
-/// build still writes format 1 (Arrow tables, which 0.10 reads).
+/// The newest backup format: 2 (0.11), whose tables are JSON Lines. A 0.10
+/// binary reads only format 1, so it refuses such a backup rather than
+/// restore it without its tables.
 pub const FORMAT: u32 = 2;
 
 /// The format this build writes.
 pub fn writes_format() -> u32 {
-    if crate::storage::INDEX_BACKEND == "lmdb" {
-        FORMAT
-    } else {
-        1
-    }
+    FORMAT
 }
 
 /// The backup formats this binary reads. Format 1 is a LanceDB backup of
-/// 0.10 or earlier (no `index_backend`), or one from a pre-release LMDB
-/// build (`index_backend` says so).
+/// 0.10 or earlier (no `index_backend`; refused with a message), or one from
+/// a pre-release LMDB build (`index_backend` says so).
 pub const READS_FORMATS: std::ops::RangeInclusive<u32> = 1..=FORMAT;
 
 /// The top-level data directory entries that belong to stores and are
@@ -409,12 +400,15 @@ pub fn read_manifest(from: &Path) -> Result<Manifest> {
         );
     }
     let backend = m.index_backend.as_deref().unwrap_or("lance");
-    // An LMDB build reads a LanceDB backup too: its Arrow tables go into
-    // each store's `lancedb/` folder, which the store's first writable open
-    // imports. A LanceDB build cannot read an LMDB backup.
-    let readable = backend == crate::storage::INDEX_BACKEND
-        || (backend == "lance" && crate::storage::INDEX_BACKEND == "lmdb");
-    if !readable {
+    if backend == "lance" {
+        bail!(
+            "{} is a LanceDB backup (engramdb 0.10 or older); this engramdb no longer reads \
+             LanceDB tables. Restore it with engramdb 0.11, which imports them, then take a \
+             new backup there and restore that one here",
+            path.display()
+        );
+    }
+    if backend != crate::storage::INDEX_BACKEND {
         bail!(
             "{} was written by an engramdb with the {backend} index backend; this one uses \
              {}, which cannot read that backup's tables. Restore it with an engramdb of the \
@@ -424,13 +418,6 @@ pub fn read_manifest(from: &Path) -> Result<Manifest> {
         );
     }
     Ok(m)
-}
-
-/// Whether a backup's tables are a LanceDB (Arrow IPC) dump, which this
-/// build loads into the stores' `lancedb/` folders when it is the LMDB build
-/// (the stores' opens import them).
-fn arrow_tables(m: &Manifest) -> bool {
-    m.index_backend.as_deref().unwrap_or("lance") == "lance"
 }
 
 /// What to do after a refused or failed restore.
@@ -519,14 +506,11 @@ pub async fn restore_with(
     // after the files were copied.
     for s in &manifest.stores {
         let dump = from.join("tables").join(&s.id);
-        let checked = if arrow_tables(&manifest) {
-            backup_tables::lance::check_tables(&s.id, &dump, &s.tables).await
-        } else {
-            backup_tables::check_tables(&s.id, &dump, &s.tables).await
-        };
-        checked.with_context(|| {
-            format!("checking the tables of store {}; nothing was written", s.id)
-        })?;
+        backup_tables::check_tables(&s.id, &dump, &s.tables)
+            .await
+            .with_context(|| {
+                format!("checking the tables of store {}; nothing was written", s.id)
+            })?;
     }
 
     let mut report = RestoreReport::default();
@@ -535,9 +519,7 @@ pub async fn restore_with(
         let mut s = CopyStats::default();
         if from2.join("data").is_dir() {
             create_private_dir(&data2)?;
-            // Every store's `lancedb/` comes last, after its tables (see
-            // below).
-            copy_tree(&from2.join("data"), &data2, &in_lancedb, &mut s)?;
+            copy_tree(&from2.join("data"), &data2, &|_| false, &mut s)?;
         }
         if from2.join("config").is_dir() {
             // A config.toml written for this machine wins over the backup's.
@@ -594,35 +576,11 @@ pub async fn restore_with(
 
     for s in &manifest.stores {
         let dump = from.join("tables").join(&s.id);
-        let loaded = if arrow_tables(&manifest) {
-            backup_tables::lance::load_tables(&s.id, &dump, &s.tables).await
-        } else {
-            backup_tables::load_tables(&s.id, &dump, &s.tables).await
-        };
-        report.tables += loaded
+        report.tables += backup_tables::load_tables(&s.id, &dump, &s.tables)
+            .await
             .with_context(|| format!("restoring the tables of store {} ({RESTORE_AGAIN})", s.id))?
             .len();
     }
-
-    // A store's `lancedb/` is copied after its tables are loaded: a process
-    // that opens the store in between (a hook of an open session) would
-    // otherwise import it as never imported (the stamp comes with the
-    // tables), and the load would then refuse a table that holds rows.
-    let (from2, data2) = (from.to_path_buf(), data.clone());
-    let s = tokio::task::spawn_blocking(move || -> Result<CopyStats> {
-        let mut s = CopyStats::default();
-        let src = from2.join("data");
-        if src.is_dir() {
-            let only_lancedb = |rel: &Path| !in_lancedb(rel) && src.join(rel).is_file();
-            copy_tree(&src, &data2, &only_lancedb, &mut s)?;
-        }
-        Ok(s)
-    })
-    .await?
-    .with_context(|| format!("copying the backup ({RESTORE_AGAIN})"))?;
-    report.files += s.files;
-    report.bytes += s.bytes;
-    report.warnings.extend(s.skipped);
 
     // The restored checkouts' working trees are not the ones their logs last
     // scanned (a fresh clone at the same path keeps its own committed
@@ -666,18 +624,10 @@ pub async fn restore_with(
             }
         };
         let Some(target) = super::stores::target_for(&key, registry).await? else {
-            report.warnings.push(if arrow_tables(&manifest) {
-                format!(
-                    "store {}: no checkout or hosted copy on this machine, not reindexed; its \
-                     tables wait in its lancedb/ folder until the store is first opened",
-                    s.id
-                )
-            } else {
-                format!(
-                    "store {}: no checkout or hosted copy on this machine, not reindexed",
-                    s.id
-                )
-            });
+            report.warnings.push(format!(
+                "store {}: no checkout or hosted copy on this machine, not reindexed",
+                s.id
+            ));
             continue;
         };
         let store = match MemoryStore::open_target(&target, OpenMode::ReadWrite).await {
@@ -693,11 +643,10 @@ pub async fn restore_with(
             Some(cache) => Some(super::stores::engine_for(store.clone(), cache).await),
             None => None,
         };
-        // When the dump put the memory vectors back, the reindex keeps every
+        // The dump put the memory vectors back, so the reindex keeps every
         // one whose embed digest still matches instead of embedding again.
-        // A LanceDB dump holds no vectors (`chunks` is derived there).
         let options = ReindexOptions {
-            force: !backup_tables::RESTORES_VECTORS || arrow_tables(&manifest),
+            force: !backup_tables::RESTORES_VECTORS,
             ..ReindexOptions::default()
         };
         match crate::ops::reindex(&store, engine.as_ref(), options).await {
@@ -711,51 +660,8 @@ pub async fn restore_with(
                 .warnings
                 .push(format!("store {}: reindex failed: {e}", s.id)),
         }
-        // The open imported the LanceDB tables loaded above; a table it
-        // could not import is named here, not left to `doctor` (nothing
-        // writes `lancedb/` after a restore, so it would not be read again).
-        if arrow_tables(&manifest) {
-            report.warnings.extend(
-                not_imported(&store)
-                    .await
-                    .into_iter()
-                    .map(|w| format!("store {}: {w}", s.id)),
-            );
-        }
     }
     Ok(report)
-}
-
-/// The LanceDB tables of `store` that its open did not import: read
-/// failures, and tables not read (a vector width that does not match).
-/// `memories` and `edges` are rebuilt from the files and never imported.
-async fn not_imported(store: &MemoryStore) -> Vec<String> {
-    let status = match store.storage_migration().await {
-        Ok(Some(status)) => status,
-        Ok(None) => return Vec::new(),
-        Err(e) => {
-            return vec![format!(
-                "could not check the import of its LanceDB tables: {e}"
-            )]
-        }
-    };
-    status
-        .tables
-        .iter()
-        .filter(|t| !matches!(t.name.as_str(), "memories" | "edges"))
-        .filter(|t| t.failed || t.read_at.is_none())
-        .map(|t| {
-            format!(
-                "LanceDB table {} was {} (it stays in lancedb/; `engramdb doctor` reports it)",
-                t.name,
-                if t.failed {
-                    "restored but could not be imported"
-                } else {
-                    "restored but not imported"
-                }
-            )
-        })
-        .collect()
 }
 
 /// The sync key of a store id.
@@ -886,8 +792,8 @@ fn store_ids(data: &Path) -> Result<BTreeSet<String>> {
     Ok(ids)
 }
 
-/// Inside a store's directory: the index directory (`lancedb/` on LanceDB,
-/// `db/` on LMDB; their tables are dumped apart), the index state that describes it (`index_state.toml`: the
+/// Inside a store's directory: the index directory (`db/`; its tables are
+/// dumped apart), the index state that describes it (`index_state.toml`: the
 /// restore rebuilds the derived tables, and the open that creates them
 /// writes a new one; a copied one would claim vectors the restored machine
 /// does not have), a server's numbered feed, and lock files (empty; the
@@ -900,14 +806,10 @@ fn skip_in_store(rel: &Path) -> bool {
     let mut parts = rel.components().map(|c| c.as_os_str());
     match (parts.next(), parts.next(), parts.next()) {
         (Some(a), None, None) => {
-            // `db/` is LMDB's: its tables go through the logical export. On
-            // LMDB, `lancedb/` is copied as it is: a store not opened since
-            // the upgrade has its data only there (the restored store's open
-            // imports what its export lacks, `lance_import`, which fills only
-            // what is missing), and nothing here writes it.
-            (a == "lancedb" && crate::storage::INDEX_BACKEND == "lance")
-                || a == "db"
-                || a == paths::INDEX_STATE_FILE
+            // `db/` is the index: its tables go through the logical export.
+            // A `lancedb/` an older release left is copied as it is: this
+            // release does not read it, and nothing here writes it.
+            a == "db" || a == paths::INDEX_STATE_FILE
         }
         (Some(a), Some(b), None) => a == "oplog" && b == "feed",
         _ => false,
@@ -1056,12 +958,6 @@ fn walk(
         }
     }
     Ok(())
-}
-
-/// Whether a path of the backup's `data/` is in a store's `lancedb/`
-/// folder (or is that folder).
-fn in_lancedb(rel: &Path) -> bool {
-    rel.components().any(|c| c.as_os_str() == "lancedb")
 }
 
 /// Copy one file, refusing to replace one, keeping its permission bits.

@@ -1,5 +1,4 @@
-//! The memories index on LMDB: what `backend::lance::memories::LanceIndex`
-//! does for the `memories` and `chunks` tables, over the `filter`,
+//! The memories index on LMDB: the `memories` and `chunks` tables, over the `filter`,
 //! `memories`, `tags` and `vectors` databases of `db/index/`.
 //!
 //! The row layout is in [`super::rows`], the vector layout and the search
@@ -8,7 +7,7 @@
 //! tags, or a memory's vectors and its `has_embedding` flag, are never seen
 //! apart (LanceDB took two commits for the latter).
 //!
-//! Differences from the LanceDB index, all deliberate:
+//! Differences from the LanceDB index of 0.10 and earlier, all deliberate:
 //!
 //! * vectors are int8 (plan D12): a distance is close to, not equal to, the
 //!   `f32` one, and `chunks_for_memories` returns the vectors the int8 values
@@ -17,7 +16,7 @@
 //!   was the hash map's);
 //! * listings come in id order (LanceDB's in fragment order);
 //! * there is no vector or scalar index to build, and no fragment to compact
-//!   (maintenance comes with PR 2.5).
+//!   (`optimize` frees reader slots and marks a file for compaction).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -47,8 +46,9 @@ const EDGE_ENDS: &str = "edge_ends";
 /// The `meta` key holding the vector width the `vectors` database was set up
 /// for (u32, big-endian).
 const VECTOR_DIMS_KEY: &[u8] = b"vector_dims";
-/// What the last import of the store's LanceDB tables read (plan phase 3):
-/// `lance_import::Stamp` as JSON.
+/// What the last import of the store's LanceDB tables read (0.11's import,
+/// plan phase 3), as JSON. Nothing writes it since 0.12; a backup carries
+/// it, so a restore keeps the record that `lancedb/` was copied.
 const LANCE_IMPORT_KEY: &[u8] = b"lance_import";
 
 /// The most chunks one search keeps before folding them into memories: the
@@ -344,60 +344,6 @@ impl LmdbIndex {
         .await
     }
 
-    /// The vector width this index was opened for.
-    pub(crate) fn dimensions(&self) -> usize {
-        self.dimensions
-    }
-
-    /// Whether this open owes a rebuild of the rows from the files.
-    pub(crate) fn rebuild_owed(&self) -> bool {
-        self.rebuild_needed
-            .load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// The recorded stamp of the last LanceDB import, if any.
-    pub(crate) async fn lance_import_stamp(&self) -> Result<Option<String>> {
-        self.blocking(|this| {
-            this.read(
-                "lmdb lance import stamp",
-                || None,
-                |txn, dbs| {
-                    Ok(dbs
-                        .meta
-                        .get(txn, LANCE_IMPORT_KEY)?
-                        .map(|b| String::from_utf8_lossy(b).into_owned()))
-                },
-            )
-        })
-        .await
-    }
-
-    /// Rewrites the stamp of the LanceDB import from the one recorded, in
-    /// one write transaction: `update` gets the recorded stamp and returns
-    /// the new one, or `None` to leave it (an error). Two imports of
-    /// different tables (the vectors under the store's write lock, the rest
-    /// under the import lock) never drop each other's entries.
-    pub(crate) async fn update_lance_import_stamp(
-        &self,
-        update: impl Fn(Option<&str>) -> Option<String> + Send + 'static,
-    ) -> Result<()> {
-        self.blocking(move |this| {
-            this.write("lmdb lance import stamp", |txn, dbs| {
-                let current = dbs
-                    .meta
-                    .get(txn, LANCE_IMPORT_KEY)?
-                    .map(|b| String::from_utf8_lossy(b).into_owned());
-                let next = update(current.as_deref()).ok_or_else(|| {
-                    to_heed(anyhow::anyhow!(
-                        "the recorded LanceDB import does not parse; it is left as it is"
-                    ))
-                })?;
-                dbs.meta.put(txn, LANCE_IMPORT_KEY, next.as_bytes())
-            })
-        })
-        .await
-    }
-
     /// Whether this handle may write (not an `open_existing` one).
     pub(crate) fn is_writable(&self) -> bool {
         self.env.is_writable()
@@ -431,11 +377,6 @@ impl LmdbIndex {
     #[cfg(test)]
     /// The environment folder.
     pub(crate) fn path(&self) -> &Path {
-        self.env.path()
-    }
-
-    /// The environment folder (`<store>/db/index`).
-    pub(crate) fn env_path(&self) -> &Path {
         self.env.path()
     }
 
@@ -1059,52 +1000,6 @@ impl LmdbIndex {
         .await
     }
 
-    /// Writes the vectors of each memory in `entries` that has none here, and
-    /// sets its row's flag; with `require_row`, only for a memory that has a
-    /// row (a re-import must not bring back a deleted memory's vectors). One
-    /// transaction; returns how many memories got vectors. The import of an
-    /// upgraded store's LanceDB vectors (plan phase 3), which never replaces
-    /// vectors this index already holds: those are as new or newer.
-    pub(crate) async fn fill_missing_vectors(
-        &self,
-        entries: Vec<ChunkWrite>,
-        require_row: bool,
-    ) -> Result<usize> {
-        let mut values: Vec<(String, Vec<u8>)> = Vec::with_capacity(entries.len());
-        for (id, chunks, digest) in &entries {
-            if chunks.is_empty() || !indexable(id, "vectors") {
-                continue;
-            }
-            self.check_widths(id, chunks)?;
-            values.push((
-                id.clone(),
-                vectors::encode(chunks, self.dimensions, digest.as_deref())?,
-            ));
-        }
-        if values.is_empty() {
-            return Ok(0);
-        }
-        self.blocking(move |this| {
-            this.write("lmdb fill missing vectors", |txn, dbs| {
-                this.check_stored_width(txn, dbs)?;
-                let mut n = 0;
-                for (id, value) in &values {
-                    if get_id(dbs.vectors, txn, id)?.is_some() {
-                        continue;
-                    }
-                    if require_row && get_id(dbs.filter, txn, id)?.is_none() {
-                        continue;
-                    }
-                    dbs.vectors.put(txn, put_key(id)?, value)?;
-                    set_flag(txn, dbs, id, true)?;
-                    n += 1;
-                }
-                Ok(n)
-            })
-        })
-        .await
-    }
-
     /// Refuses a vector write into a database set up for another width (the
     /// remedy is `clear_chunks`, which a re-embed runs first).
     fn check_stored_width(&self, txn: &RoTxn<'_>, dbs: Dbs) -> heed::Result<()> {
@@ -1443,7 +1338,7 @@ impl LmdbIndex {
         k: usize,
         restrict: Option<&BTreeSet<String>>,
     ) -> Result<Option<Vec<(String, f32)>>> {
-        use crate::vector_cache::{Cached, Lookup};
+        use crate::vector_cache::Lookup;
         if !crate::vector_cache::enabled() {
             return Ok(None);
         }
@@ -1456,7 +1351,7 @@ impl LmdbIndex {
             Lookup::Skip => return Ok(None),
             Lookup::Build(claim) => {
                 let (generation, vectors) = self.load_resident()?;
-                let cached = Cached::Int8(Arc::new(vectors));
+                let cached = Arc::new(vectors);
                 claim.finish(generation, cached.clone());
                 cached
             }
@@ -1464,9 +1359,7 @@ impl LmdbIndex {
         // The key does not name the width: a handle opened for another
         // width (before `clear_chunks`) takes the cold path, which refuses
         // the mismatch, instead of a cached set of the old width.
-        let Cached::Int8(all) = cached else {
-            return Ok(None);
-        };
+        let all = cached;
         if all.dims() != query.values.len() {
             return Ok(None);
         }

@@ -112,9 +112,6 @@ use serde::{Deserialize, Serialize};
 
 use super::hook_events::retention_cutoff;
 use super::persistence::{is_in_memory_only, lancedb_root};
-#[cfg(not(feature = "store-lmdb"))]
-use crate::backend::lance::telemetry::memory_events as lance;
-#[cfg(feature = "store-lmdb")]
 use crate::backend::lmdb::telemetry_api::memory_events as lance;
 use crate::write_lock::{acquire_lock_file, WriteLockGuard};
 
@@ -607,37 +604,6 @@ pub(crate) async fn rollup_lock(store_id: &str) -> Result<WriteLockGuard> {
 /// `memory_usage` as one consistent pair (`crate::backup_tables`).
 pub(crate) async fn rollup_lock_for_backup(store_id: &str) -> Result<WriteLockGuard> {
     rollup_lock(store_id).await
-}
-
-#[cfg(test)]
-pub(crate) mod test_pause {
-    //! A pause point inside a refresh, after it read the rollup rows and
-    //! before it writes them: the one window the rollup lock exists to close.
-    use std::collections::HashMap;
-    use std::sync::{Arc, LazyLock, Mutex};
-    use tokio::sync::Notify;
-
-    type Pair = (Arc<Notify>, Arc<Notify>);
-    static ARMED: LazyLock<Mutex<HashMap<String, Pair>>> = LazyLock::new(Default::default);
-
-    /// Arm the pause for `store_id`: returns (reached, resume).
-    #[cfg_attr(feature = "store-lmdb", allow(dead_code))]
-    pub(crate) fn arm(store_id: &str) -> Pair {
-        let pair = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        ARMED
-            .lock()
-            .unwrap()
-            .insert(store_id.to_string(), pair.clone());
-        pair
-    }
-
-    pub(crate) async fn point(store_id: &str) {
-        let pair = ARMED.lock().unwrap().remove(store_id);
-        if let Some((reached, resume)) = pair {
-            reached.notify_one();
-            resume.notified().await;
-        }
-    }
 }
 
 /// A rollup row as stored.

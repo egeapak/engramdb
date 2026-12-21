@@ -541,18 +541,9 @@ mod tests {
         .await
         .unwrap();
         let after = store.memories_version_for_test().await.unwrap();
-        // LMDB's version is the environment's generation, which the vectors
+        // The version is the environment's generation, which the vectors
         // write moves too (one transaction for them, one for the row).
-        let commits = if crate::storage::INDEX_BACKEND == "lmdb" {
-            2
-        } else {
-            1
-        };
-        assert_eq!(
-            after - before,
-            commits,
-            "one memories-table commit per create"
-        );
+        assert_eq!(after - before, 2, "two index commits per create");
 
         assert!(!store.export_chunks(&created.id).await.unwrap().is_empty());
         let digests = store.embed_digests().await.unwrap();
