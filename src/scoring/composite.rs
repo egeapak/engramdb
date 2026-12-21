@@ -11,7 +11,7 @@ use super::trust::trust_weight_from_config;
 
 /// The exact set of fields [`composite_score`] reads off a memory.
 ///
-/// Introduced so the no-query Rank path can score straight from the LanceDB
+/// Introduced so the no-query Rank path can score straight from the
 /// index projection (`storage::IndexForFiltering`) without reading and parsing
 /// the memory's `.md` file — every field here is carried in the memories-table
 /// schema (`decay` and the scope/timestamp/provenance/status columns), so an
@@ -464,7 +464,7 @@ pub fn composite_score(
 }
 
 /// Like [`composite_score`] but scores a [`ScoreTarget`] (e.g. built from the
-/// LanceDB index projection) instead of a full `Memory`. Produces an identical
+/// index projection) instead of a full `Memory`. Produces an identical
 /// breakdown for the same field values — the no-query Rank path uses this to
 /// avoid loading every candidate's `.md` file.
 pub fn composite_score_target(

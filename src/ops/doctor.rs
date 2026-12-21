@@ -61,9 +61,9 @@ pub const MAX_PARSE_PROBES: usize = 64;
 
 /// Run a health check on the memory store.
 ///
-/// Compares the LanceDB index against actual memory files on disk to detect:
-/// - Stale index entries: IDs in LanceDB with no backing `.md` file
-/// - Orphaned files: `.md` files not tracked in the LanceDB index
+/// Compares the index against actual memory files on disk to detect:
+/// - Stale index entries: IDs in the index with no backing `.md` file
+/// - Orphaned files: `.md` files not tracked in the index
 /// - Drifted entries: files whose bytes no longer match the row's digest
 pub async fn doctor(store: &MemoryStore) -> Result<DoctorResult> {
     let ids = store.list_ids().await?;
@@ -546,7 +546,7 @@ pub async fn doctor_environment(
         });
 
         // Second clone of the same git remote: both checkouts hash to the
-        // same project ID, so they share one LanceDB index, write lock, and
+        // same project ID, so they share one index, write lock, and
         // personal-memories dir while keeping separate .engramdb/memories/.
         if let Some(other) = &registry_info.conflicting_checkout {
             project_checks.push(EnvironmentCheck {
@@ -945,7 +945,7 @@ struct RegistryInfo {
     hierarchy_cycle: usize,
     /// A different, still-existing checkout is registered as the owner of
     /// this project ID (second clone of the same git remote). The two
-    /// checkouts share one LanceDB index, write lock, and personal-memories
+    /// checkouts share one index, write lock, and personal-memories
     /// dir while keeping separate `.engramdb/memories/` trees.
     conflicting_checkout: Option<PathBuf>,
     /// This path IS registered, but under a project ID it no longer hashes to
@@ -3348,8 +3348,8 @@ async fn check_project_disk_usage(dir: &Path, project_id: &str) -> EnvironmentCh
     };
 
     let shared = dir_stats(&shared_dir, Some("md"));
-    // The active backend's index (`db/` beside `lancedb/` on LMDB) and a
-    // LanceDB folder a build of the other backend left.
+    // The index (`db/` beside `lancedb/`) and a LanceDB folder an older
+    // release left.
     let index_dir = crate::storage::paths::index_dir_for(&lancedb_dir);
     let mut lance_size = dir_size(&index_dir);
     if index_dir != lancedb_dir {

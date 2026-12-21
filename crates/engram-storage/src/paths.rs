@@ -9,7 +9,8 @@
 //!   - macOS: `~/Library/Application Support/engramdb/`
 //!   - Linux: `$XDG_DATA_HOME/engramdb/` (default `~/.local/share/engramdb/`)
 //! - Personal project paths (`<global_data_dir>/projects/{id}/personal/`)
-//! - LanceDB vector storage paths (`<global_data_dir>/projects/{id}/lancedb/`)
+//! - Index paths (`<global_data_dir>/projects/{id}/db/`, beside the
+//!   historical `lancedb/` anchor)
 //! - Transcript archives (`<global_data_dir>/projects/{id}/transcripts/`)
 //! - Registry path
 //!
@@ -117,7 +118,7 @@ pub fn global_config_path() -> Result<PathBuf> {
 /// - macOS: `~/Library/Application Support/engramdb/`
 /// - Linux: `$XDG_DATA_HOME/engramdb/` (default `~/.local/share/engramdb/`)
 ///
-/// Used for per-project personal memories and LanceDB indices.
+/// Used for per-project personal memories and index environments.
 pub fn global_data_dir() -> Result<PathBuf> {
     if let Ok(path) = std::env::var("ENGRAMDB_DATA_DIR") {
         return Ok(PathBuf::from(path));
@@ -367,7 +368,9 @@ pub fn transcript_archive_dir(project_id: &str) -> Result<PathBuf> {
         .join("transcripts"))
 }
 
-/// Returns the global LanceDB directory for a given project ID.
+/// Returns a project store's `lancedb/` path. The name is historical (the
+/// index of 0.10 and earlier); the index now sits beside it in `db/`
+/// ([`index_dir_for`]), and this path is the anchor both are found from.
 pub fn lancedb_dir(project_id: &str) -> Result<PathBuf> {
     Ok(global_data_dir()?
         .join("projects")
@@ -391,7 +394,7 @@ pub fn global_store_dir() -> Result<PathBuf> {
     Ok(global_data_dir()?.join("global"))
 }
 
-/// Returns the LanceDB directory for the global memory store.
+/// Returns the global store's `lancedb/` path (see [`lancedb_dir`]).
 pub fn global_lancedb_dir() -> Result<PathBuf> {
     Ok(global_data_dir()?.join("global").join("lancedb"))
 }
@@ -407,7 +410,7 @@ pub fn group_store_dir(group_id: &str) -> Result<PathBuf> {
     Ok(global_data_dir()?.join("groups").join(group_id))
 }
 
-/// Returns the LanceDB directory for a named group memory store.
+/// Returns a group store's `lancedb/` path (see [`lancedb_dir`]).
 pub fn group_lancedb_dir(group_id: &str) -> Result<PathBuf> {
     Ok(global_data_dir()?
         .join("groups")
@@ -592,7 +595,7 @@ pub fn index_dir_for(lancedb_dir: &Path) -> PathBuf {
 ///   with summaries and no transcripts to imply them: `[harvest] archive =
 ///   false`, and any project old enough for archive eviction to have run.
 ///   Presence of the table is enough to retain; counting rows would mean
-///   opening LanceDB on a path a sweep is about to delete, and over-retaining
+///   opening an index on a path a sweep is about to delete, and over-retaining
 ///   is the safe direction here.
 ///
 /// This is the single predicate behind every "may I remove this data
@@ -757,7 +760,7 @@ mod tests {
         assert!(!dir.exists());
     }
 
-    // The harvest index keeps the directory, and so does the LanceDB table
+    // The harvest index keeps the directory, and so does the index table
     // an older release left (0.11 can still import its summaries).
     #[tokio::test]
     async fn either_backends_conversation_index_keeps_a_data_directory() {

@@ -594,7 +594,7 @@ fn embed_batching_benchmarks(_c: &mut Criterion) {}
 
 /// `consolidation_pass` calls `embed_text` on every observation, deriving
 /// vectors for memories that were **already embedded on the write path** and
-/// whose vectors are sitting in the LanceDB chunk table.
+/// whose vectors are sitting in the index's chunk table.
 ///
 /// This measures the alternative: `MemoryStore::export_chunks` per memory.
 /// Synthetic vectors are written directly with `upsert_chunks`, so the bench

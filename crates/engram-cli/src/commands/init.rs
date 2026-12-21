@@ -269,7 +269,7 @@ mod tests {
         assert!(project_dir.join(".engramdb/manifest.toml").exists());
         assert!(project_dir.join(".engramdb/config.toml").exists());
 
-        // LanceDB should NOT be in the project directory
+        // The index should NOT be in the project directory
         assert!(!project_dir.join(".engramdb/lancedb").exists());
 
         // The index should be in the global data directory

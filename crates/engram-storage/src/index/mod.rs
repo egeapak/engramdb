@@ -19,9 +19,9 @@ use engram_types::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Full metadata entry stored in LanceDB (all 28 columns).
+/// Full metadata entry stored in the index (all 28 columns).
 ///
-/// Used only for writing to LanceDB. For reads, prefer the narrower
+/// Used only for writing to the index. For reads, prefer the narrower
 /// [`IndexSummary`], [`IndexFilterable`] or [`IndexDigest`] projections.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexEntry {

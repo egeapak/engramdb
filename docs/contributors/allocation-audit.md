@@ -78,7 +78,7 @@ Scenarios:
 To re-run it:
 
 ```bash
-# ORT/protoc as in .claude/CLAUDE.md, then:
+# models staged as in .claude/CLAUDE.md, then:
 cargo build --profile bench -p engram-cli --example alloc_profile
 B=target/release/examples/alloc_profile
 $B /tmp/allocm build                       # the persistent stores, once

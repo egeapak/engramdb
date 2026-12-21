@@ -318,7 +318,7 @@ async fn adopt(
     }
 
     // A rediscovered project usually has no index on this machine at all
-    // (registry.json and the LanceDB dir are both machine-local), so this is a
+    // (registry.json and the index are both machine-local), so this is a
     // full rebuild from the `.md` files, plus embeddings when a provider
     // resolves. Without a provider `reindex` still rebuilds the metadata table
     // and reports a warning rather than failing.
@@ -799,7 +799,7 @@ mod tests {
 
     /// The whole point of the command: an adopted project's memories are in the
     /// index afterwards, not just its path in `registry.json`. `list_summary`
-    /// reads the LanceDB table, so a passing assert means the rebuild ran.
+    /// reads the index table, so a passing assert means the rebuild ran.
     #[tokio::test]
     async fn accepting_rebuilds_the_index_from_the_on_disk_memories() {
         let tmp = TempDir::new().unwrap();

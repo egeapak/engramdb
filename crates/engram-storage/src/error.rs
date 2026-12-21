@@ -7,7 +7,7 @@
 //! - InvalidFormat - malformed memory file
 //! - Validation - invalid input (the caller's fault)
 //! - AmbiguousId - an id prefix that matches more than one memory
-//! - Index - a LanceDB (index) operation failed (never the caller's fault)
+//! - Index - an index operation failed (never the caller's fault)
 //! - NotInitialized - EngramDB not initialized in directory
 //!
 //! The Result type alias simplifies error handling throughout the storage layer.
@@ -47,7 +47,7 @@ pub enum StorageError {
     #[error("Ambiguous ID prefix '{prefix}': matches {matches} memories")]
     AmbiguousId { prefix: String, matches: usize },
 
-    /// A LanceDB operation failed. `op` names it; the cause is kept as the
+    /// An index operation failed. `op` names it; the cause is kept as the
     /// source (and printed, with its chain, in the message).
     #[error("index error: {op} failed: {source:#}")]
     Index {
@@ -67,8 +67,6 @@ impl StorageError {
     /// Whether this error is an index that is behind this binary: its
     /// on-disk layout is older, or it owes a rebuild from the memory files.
     /// A read-only open cannot use it and any writable open upgrades it.
-    /// (LanceDB reports a store behind through its missing columns instead,
-    /// so this is false there.)
     pub fn is_index_behind(&self) -> bool {
         let mut next: Option<&(dyn std::error::Error + 'static)> = Some(self);
         while let Some(err) = next {

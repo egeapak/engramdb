@@ -178,7 +178,7 @@ pub async fn hydrate_collector(collector: &Arc<StatsCollector>) -> Result<()> {
 /// `None`).
 ///
 /// Concurrency model:
-/// - The recv loop never `await`s a LanceDB write directly. When a
+/// - The recv loop never `await`s an index write directly. When a
 ///   per-project buffer hits `FLUSH_BATCH_MAX`, the loop spawns a sub-task
 ///   to do the append and goes back to draining the channel. This keeps
 ///   the unbounded mpsc from accumulating events while a single slow
@@ -243,7 +243,7 @@ pub fn spawn_flush_task(
                         in_flight.push(spawn_append(&pid, events, collector.clone()));
                     }
                     // Run pruning + optimize every ~10 ticks so we don't
-                    // hammer LanceDB with maintenance work.
+                    // hammer the index with maintenance work.
                     prune_counter += 1;
                     if prune_counter.is_multiple_of(10) {
                         if let Some(days) = retention_days {
@@ -253,8 +253,8 @@ pub fn spawn_flush_task(
                                 }
                             }
                         }
-                        // Compact tiny Lance fragments to keep `open_table`
-                        // fast over the long haul.
+                        // Optimize the telemetry environment (frees dead
+                        // readers' slots, marks free space for compaction).
                         for pid in &prune_pids {
                             if let Err(e) = optimize_table(pid).await {
                                 tracing::debug!("stats optimize for {pid}: {e}");
@@ -297,7 +297,7 @@ mod tests {
 
     /// Tests use synthetic project IDs without going through `MemoryStore::init`,
     /// so we have to pre-create the project directory ourselves — the backend's
-    /// `connect_for` refuses to create LanceDB scaffolding under a parent that doesn't exist.
+    /// `connect_for` refuses to create index scaffolding under a parent that doesn't exist.
     async fn ensure_project_dir(pid: &str) {
         let parent = lancedb_root(pid).unwrap().parent().unwrap().to_path_buf();
         tokio::fs::create_dir_all(&parent).await.unwrap();
@@ -479,7 +479,7 @@ mod tests {
     /// End-to-end: events emitted via the collector flow through the
     /// channel, the flush task drains and persists them, and a fresh
     /// collector hydrating from disk sees the same counters. Exercises
-    /// the full StatsCollector → mpsc → spawn_flush_task → LanceDB →
+    /// the full StatsCollector → mpsc → spawn_flush_task → index →
     /// hydrate_collector pipeline.
     #[tokio::test]
     async fn flush_task_persists_events_end_to_end() {

@@ -131,7 +131,7 @@ fn is_not_found(e: &anyhow::Error) -> bool {
 }
 
 /// True for an ambiguous id prefix, which is the caller's to fix. A typed
-/// check: storage reports it as `StorageError::AmbiguousId`, and a LanceDB
+/// check: storage reports it as `StorageError::AmbiguousId`, and an index
 /// failure as `StorageError::Index`, which must never read as the caller's
 /// fault.
 fn is_ambiguous_prefix(e: &anyhow::Error) -> bool {
@@ -177,7 +177,7 @@ pub(crate) struct CompactionTask {
 
 impl CompactionTask {
     /// Await the running compaction for at most `limit`, then abort it. A
-    /// compaction cancelled this way is a dropped Lance transaction: commits
+    /// compaction cancelled this way is a dropped transaction: commits
     /// are atomic, and the next pass redoes it.
     async fn wait(&self, limit: std::time::Duration) {
         let handle = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1169,8 +1169,8 @@ impl EngramDbServer {
         self.check_cross_project_write(input.project.as_deref())
             .await?;
         // The engine already owns an open store — reuse it rather than
-        // paying a second `MemoryStore::open` (config load + LanceDB
-        // connection) per request on the agent hot path.
+        // paying a second `MemoryStore::open` (config load + index
+        // open) per request on the agent hot path.
         let engine = self.build_engine_for(input.project.as_deref()).await?;
         let store = engine.store();
         // The configured strategy is the deployment default; an explicit

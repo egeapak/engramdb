@@ -813,11 +813,9 @@ pub struct RebuildIndex {
 /// rebuild cannot recreate, and dropping the table would otherwise take them
 /// with it.
 ///
-/// Lance cannot widen a `FixedSizeList` in place, so a store whose
+/// The table's vector width is fixed when it is created, so a store whose
 /// `[embeddings].dimensions` changed has a table every write and every search
-/// fails against, and no repair short of deleting `conversations.lance` by
-/// hand — `reindex --archive-only` itself went through the same failing
-/// `upsert`. This mirrors what `ops::reindex` already does for the chunks
+/// refuses. This mirrors what `ops::reindex` already does for the chunks
 /// table.
 pub async fn open_index_for_rebuild(
     scope: &SessionScope,
@@ -1235,10 +1233,10 @@ pub struct SkippedProject {
 /// How many other projects' conversation indexes are opened and searched at
 /// once.
 ///
-/// Each one is an independent LanceDB connect plus two vector searches, so the
+/// Each one is an independent index open plus two vector searches, so the
 /// walk is I/O-bound and the per-project cost does not shrink with a better
 /// query. The cap keeps a machine with hundreds of registered projects from
-/// opening hundreds of LanceDB connections at once. Matches the bound
+/// opening hundreds of index handles at once. Matches the bound
 /// [`crate::ops::projects::aggregate_stats`] uses for the same shape.
 const SEARCH_CONCURRENCY: usize = 8;
 
@@ -1397,7 +1395,7 @@ mod tests {
                 .map(|k| if lowered.contains(k) { 1.0 } else { 0.0 })
                 .collect();
             // A non-zero floor keeps the vector from being all-zero for text
-            // with no keyword at all, which LanceDB scores as an exact tie
+            // with no keyword at all, which the index scores as an exact tie
             // with every other empty vector.
             if v.iter().all(|x| *x == 0.0) {
                 v[0] = 0.01;
@@ -2800,10 +2798,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_stale_vector_width_is_repaired_by_the_rebuild_path() {
-        // Lance opens a table AS-IS, so after a `[embeddings].dimensions`
-        // change every upsert and every search fails against it — including
-        // the ones inside `reindex --archive-only`, the documented rebuild.
-        // There was no repair short of deleting `conversations.lance` by hand.
+        // The table's width is fixed at creation, so after a
+        // `[embeddings].dimensions` change every upsert and every search
+        // fails against it, including the ones inside `reindex --archive-only`,
+        // the documented rebuild.
         let tmp = TempDir::new().unwrap();
         let mut scope = scope_at(tmp.path());
         scope.root_project_id = "rebuild-width-proj".into();

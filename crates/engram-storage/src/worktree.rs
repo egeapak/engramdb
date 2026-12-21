@@ -470,7 +470,7 @@ where
     }
 
     // Drop the worktree's stale global data dir (its now-migrated personal
-    // memories and obsolete LanceDB index) — unless personal memories are still
+    // memories and obsolete index) — unless personal memories are still
     // in it, which means `migrate_dir` could not read them and they exist
     // nowhere else.
     //

@@ -61,11 +61,10 @@ pub struct GcPlan {
 
 /// Disk-maintenance figures from the post-deletion optimize pass.
 ///
-/// LanceDB is append-only: every create/update/delete (including the GC
-/// deletions themselves) commits a new immutable dataset version, so GC
-/// doubles as the maintenance entry point that compacts fragments and prunes
-/// old versions. Version pruning uses the lancedb default retention (7 days),
-/// which is safe for concurrent MVCC readers.
+/// GC doubles as a maintenance entry point: after its deletions it runs the
+/// index's `optimize`. On LMDB that frees dead processes' reader slots and
+/// marks a file with much free space for compaction on the next writable
+/// open; there are no old versions to prune, so `bytes_removed` is 0.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GcMaintenance {
     /// Bytes freed by pruning old index versions (memories + chunks tables).
@@ -320,7 +319,7 @@ fn handoff_cutoff(config: &EngramConfig, now: DateTime<Utc>) -> Option<DateTime<
         .flatten()
 }
 
-/// Post-deletion maintenance: compact + version-prune the LanceDB index and
+/// Post-deletion maintenance: compact + version-prune the index and
 /// prune/compact this project's telemetry event log.
 ///
 /// Every step is non-fatal — GC's deletions have already succeeded, and
@@ -380,8 +379,8 @@ async fn run_maintenance(store: &MemoryStore, config: &EngramConfig) -> Option<G
 /// (IDs in the index with no backing data) so callers can trigger a reindex.
 ///
 /// On a real run (not `dry_run`) GC also performs store maintenance after
-/// the deletion phase: LanceDB fragment compaction + old-version pruning for
-/// the memories/chunks tables, and retention pruning + compaction for the
+/// the deletion phase: the index's `optimize` (see [`GcMaintenance`]), and
+/// retention pruning for the
 /// project's telemetry event log. Maintenance is best-effort and never fails
 /// the GC; see [`GcResult::maintenance`]. A dry run mutates nothing — no
 /// deletions and no maintenance.
@@ -521,7 +520,7 @@ mod tests {
     /// The maintenance pass must be safe on an effectively-empty store (no
     /// candidates, no telemetry table) and after a burst of writes — the
     /// optimize call path itself is what's exercised here; actual space
-    /// reclamation depends on Lance version-retention timing, so only the
+    /// reclamation happens on a later open, so only the
     /// non-fatal Ok contract is asserted.
     #[tokio::test]
     async fn gc_maintenance_runs_on_empty_and_busy_stores() {
@@ -537,8 +536,7 @@ mod tests {
             "maintenance must succeed on an empty store"
         );
 
-        // A burst of versioned writes (each create/update/delete commits a
-        // new Lance version), then gc again.
+        // A burst of writes (creates, updates, deletes), then gc again.
         for i in 0..5 {
             let mem = low_criticality_memory(&format!("burst {i}"));
             let id = mem.id.clone();

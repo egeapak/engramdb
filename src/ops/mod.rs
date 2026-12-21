@@ -918,7 +918,7 @@ pub(crate) fn build_embedding_pool(
         // legitimately fall back to a provider with different dimensions
         // (e.g. the local model unavailable → Ollama) and graceful
         // degradation is the contract — operations must keep working.
-        // Corruption is impossible regardless: the LanceDB index is sized
+        // Corruption is impossible regardless: the index is sized
         // from the config value, `LmdbIndex::upsert_chunks` rejects
         // wrong-width vectors at write time, `vector_search` rejects them
         // at read time, and the embedding-fingerprint check reports the
@@ -1085,7 +1085,7 @@ pub fn assemble_engine(
 /// This is the shared helper that CLI and MCP callers use so they don't duplicate
 /// the provider wiring.  Returns an engine that always works for storage operations;
 /// embeddings and reranking are attached on a best-effort basis.  Vector storage is
-/// handled by the MemoryStore's integrated LanceDB.
+/// handled by the MemoryStore's integrated index.
 ///
 /// This rebuilds the model providers on every call. Long-lived callers that
 /// invoke this per request (the MCP server) should instead cache

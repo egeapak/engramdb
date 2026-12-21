@@ -8,7 +8,7 @@ impl MemoryStore {
     ///
     /// Two independent clones of the same git remote hash to the same
     /// project ID (deliberately — the ID is stable across moves/re-clones)
-    /// and therefore share one LanceDB index, write lock, and personal
+    /// and therefore share one index, write lock, and personal
     /// memories dir, while each keeps its own `.engramdb/memories/` files.
     /// The global registry records which checkout registered the ID first;
     /// when that path is a different, still-existing directory, destructive

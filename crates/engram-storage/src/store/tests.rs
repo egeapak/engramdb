@@ -1672,10 +1672,10 @@ async fn test_init_creates_structure() {
     assert!(project_dir.join(".engramdb").exists());
     assert!(project_dir.join(".engramdb/memories").exists());
 
-    // LanceDB should NOT be in the project directory
+    // The index should NOT be in the project directory
     assert!(!project_dir.join(".engramdb/lancedb").exists());
 
-    // LanceDB should be in the global data directory
+    // The index should be in the global data directory
     assert!(crate::backend::index_dir(&paths::lancedb_dir(&store.project_id).unwrap()).exists());
 
     // Check files
@@ -2507,7 +2507,7 @@ async fn test_delete_if_missing_id_is_skip_not_error() {
     assert!(!deleted, "missing id must be Ok(false), not an error");
 }
 
-/// Stale index entry (row in LanceDB, data file gone) is also a skip.
+/// Stale index entry (row in the index, data file gone) is also a skip.
 #[tokio::test]
 async fn test_delete_if_stale_index_entry_is_skip() {
     let temp_dir = TempDir::new().unwrap();
@@ -2572,7 +2572,7 @@ async fn test_reindex_rebuilds_from_files() {
 
     assert_eq!(store.count().await.unwrap(), 2);
 
-    // Clear LanceDB to simulate corruption
+    // Clear the index to simulate corruption
     store.index.clear().await.unwrap();
     assert_eq!(store.count().await.unwrap(), 0);
 
@@ -2789,7 +2789,7 @@ async fn test_check_staleness_detects_mismatch() {
     let memory = create_test_memory("staleness-mismatch-1", Visibility::Shared);
     store.create(&memory).await.unwrap();
 
-    // Delete LanceDB entry but leave the .md file
+    // Delete the index entry but leave the .md file
     store.index.clear().await.unwrap();
 
     let result = store
@@ -3009,7 +3009,7 @@ async fn test_second_clone_init_does_not_steal_registration_until_owner_gone() {
 }
 
 /// CRITICAL data-loss guard: a reindex run from the second clone shares
-/// the LanceDB index with the first clone but only sees its own memory
+/// the index with the first clone but only sees its own memory
 /// files — it must NOT clear the other clone's index rows or prune its
 /// vectors as "orphans".
 #[tokio::test]
@@ -3023,7 +3023,7 @@ async fn test_reindex_from_second_clone_preserves_other_checkouts_data() {
     let store_b = MemoryStore::init(&b, &registry).await.unwrap();
 
     // Clone A's memory file lives only in A's tree; its index row and
-    // vector live in the shared LanceDB table.
+    // vector live in the shared index table.
     let mem_a = create_test_memory("clone-a-mem", Visibility::Shared);
     store_a.create(&mem_a).await.unwrap();
     store_a
@@ -3115,7 +3115,7 @@ impl std::ops::Deref for GlobalStoreHandle {
 ///
 /// Acquires the shared global-test lock and wipes the on-disk global
 /// layout before each test, so concurrent `cargo test` runs don't race
-/// on LanceDB table creation or leak state across tests.
+/// on index table creation or leak state across tests.
 async fn setup_global_store() -> GlobalStoreHandle {
     let lock = crate::test_support::acquire_global_test_lock().await;
     let store = MemoryStore::init_global().await.unwrap();
@@ -3282,7 +3282,7 @@ async fn test_group_is_not_group_for_regular_store() {
 //
 // Scenario: a memory with ID X is created as Shared. Later the *same* ID
 // is created again as Personal (e.g. worktree consolidation re-runs, or a
-// personal/shared re-create). The LanceDB row is keyed on ID so it simply
+// personal/shared re-create). The index row is keyed on ID so it simply
 // flips to Personal — but the old Shared `.md` file was never removed,
 // leaving TWO files for one ID across two directories and diverging disk
 // from the index.
@@ -4115,7 +4115,7 @@ fn tree_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, (u64, std::
 }
 
 /// Everything a read-only open could touch: the project tree, the global
-/// data dir (LanceDB, personal memories, locks) and the config dir
+/// data dir (index, personal memories, locks) and the config dir
 /// (registry).
 fn machine_snapshot(
     project: &Path,

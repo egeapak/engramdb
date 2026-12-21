@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Upper bound on the vector-search over-fetch window (unique memories
-/// requested from LanceDB per semantic query).
+/// requested from the index per semantic query).
 ///
 /// The window is `max_results * 3`, but `max_results` is user-supplied and
 /// unvalidated; without a cap a huge value would turn one query into a full
@@ -254,7 +254,7 @@ impl RetrievalEngine {
     ///
     /// Embeddings are not enabled by default. Use [`with_embedding_provider`](Self::with_embedding_provider)
     /// to add semantic search capabilities. Vector storage is handled by the
-    /// MemoryStore's integrated LanceDB.
+    /// MemoryStore's integrated index.
     pub fn new(store: MemoryStore, config: EngramConfig) -> Self {
         Self {
             store,
@@ -327,7 +327,7 @@ impl RetrievalEngine {
     /// Add an embedding provider to the retrieval engine.
     ///
     /// Enables semantic search capabilities. Vector storage is handled by
-    /// the MemoryStore's integrated LanceDB. Returns self for method chaining.
+    /// the MemoryStore's integrated index. Returns self for method chaining.
     pub fn with_embedding_provider(mut self, provider: Arc<dyn EmbeddingProvider>) -> Self {
         self.embedding_provider = Some(provider);
         self
@@ -375,7 +375,7 @@ impl RetrievalEngine {
     /// Check if embeddings are available.
     ///
     /// Returns true if an embedding provider is configured. Vector storage
-    /// is always available via the MemoryStore's LanceDB.
+    /// is always available in the MemoryStore's index.
     pub fn embeddings_available(&self) -> bool {
         self.embedding_provider.is_some()
     }
@@ -490,7 +490,7 @@ impl RetrievalEngine {
     /// Chunk, embed, and upsert a memory's vectors into the store.
     ///
     /// Splits the memory's text into chunks that fit the provider's token limit,
-    /// batch-embeds them, and stores the resulting vectors in the LanceDB chunks
+    /// batch-embeds them, and stores the resulting vectors in the index's chunks
     /// table. Does nothing if no embedding provider is configured.
     ///
     /// # Arguments
@@ -600,7 +600,7 @@ impl RetrievalEngine {
     ///
     /// Per-memory `embed_memory` costs a small `embed_batch` (one memory's
     /// chunks — far below the width where batching pays), a write lock, a full
-    /// directory scan and two LanceDB commits, *each*. Over a whole store that
+    /// directory scan and two index commits, *each*. Over a whole store that
     /// is quadratic. This flattens every memory's chunk texts into one
     /// inference stream and one `upsert_chunks_batch`.
     ///
@@ -891,7 +891,7 @@ impl RetrievalEngine {
             // Batched (one inference call and one chunk write per
             // `APPLIED_EMBED_BATCH` memories), because an initial sync
             // brings thousands at once: one memory at a time cost a write
-            // lock, a directory scan and two LanceDB commits each, 3 docs/s
+            // lock, a directory scan and two index commits each, 3 docs/s
             // on 1,000 memories. The vectors are the same (each text is
             // embedded on its own quantization ranges).
             let stamp_first_embed = matches!(store.embedding_fingerprint().await, Ok(None))
@@ -1369,7 +1369,7 @@ impl RetrievalEngine {
         }
 
         // Step 0.5: Resolve the expiry gate up front so it can feed both the
-        // LanceDB pushdown predicate (Step 1) and the Rust pre-filter (Step
+        // index pushdown predicate (Step 1) and the Rust pre-filter (Step
         // 2.5b). Captured `now` for the predicate is taken before the scan; the
         // Rust re-filter later recomputes its own `now`, which is >= this one,
         // so the predicate is never stricter than the authoritative Rust gate.
@@ -1385,7 +1385,7 @@ impl RetrievalEngine {
         // Step 1: Load lightweight index entries (6 columns).
         //
         // Push the clean scalar filters — memory type, minimum criticality, and
-        // (when not including expired) expiry — down into the LanceDB scan so
+        // (when not including expired) expiry — down into the index scan so
         // selective filters cut the row set before it streams into Rust. Tags,
         // physical globs, and logical hierarchy stay in Rust and are applied by
         // `apply_index_filters` / the pre-filters below, which remain the
@@ -1580,7 +1580,7 @@ impl RetrievalEngine {
             Some(ref q) => {
                 // Narrowing happens in two places and both must count: the
                 // Rust-side filters (visible as `filtered < total`) and the
-                // LanceDB predicate pushdown (which narrows the scan before
+                // index predicate pushdown (which narrows the scan before
                 // `total_entry_count` is measured, so `filtered == total`
                 // even though the store holds more rows).
                 let narrowed = pushdown_applied || filtered_entries.len() < total_entry_count;

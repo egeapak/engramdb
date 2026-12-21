@@ -55,7 +55,7 @@ fn runtime() -> tokio::runtime::Runtime {
 /// Point every global-data-dir lookup — and Claude Code's transcript tree —
 /// at throwaway directories.
 ///
-/// The conversation index, the LanceDB directories and the write locks all
+/// The conversation index, the index directories and the write locks all
 /// resolve through `paths::global_data_dir()`, which reads `ENGRAMDB_DATA_DIR`;
 /// the transcript listing resolves through `CLAUDE_CONFIG_DIR`. Benches get no
 /// `#[ctor]` test-isolation arm, so without this a bench run would seed

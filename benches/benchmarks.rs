@@ -748,7 +748,7 @@ fn scale_benchmarks(c: &mut Criterion) {
 
     // --- query_filtered: Rank mode with a selective scalar filter ---
     //
-    // Exercises the LanceDB scalar-filter pushdown (type + min_criticality):
+    // Exercises the index-level filter (type + min_criticality):
     // instead of streaming all 1k index rows into Rust and filtering there,
     // the predicate narrows the scan to the ~1/8 matching subset before any
     // Rust work or file reads. Rank mode (not Filter) because a scalar-only

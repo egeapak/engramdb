@@ -319,7 +319,7 @@ impl From<crate::daemon::metrics::MetricsSnapshot> for RequestCounts {
 }
 
 /// Daemon status + cumulative request metrics. [`RequestCounts`] is cumulative
-/// across daemon restarts (persisted to the global LanceDB store).
+/// across daemon restarts (persisted to the global store's index).
 ///
 /// The field layout deliberately matches what the CLI prints, so
 /// `engram_cli::output` can `#[serde(flatten)]` this straight into its own

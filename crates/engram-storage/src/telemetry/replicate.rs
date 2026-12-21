@@ -18,7 +18,7 @@
 //!   Nothing is inserted when the receiving store's `[stats] enabled` is
 //!   off, or `[sync] usage` / `hook_stats` is off on the receiver.
 //! - **Declared losses.** Rows a receiver skips (stats or the kind off) or
-//!   fails to insert (a LanceDB error) are not inserted later: the pull has
+//!   fails to insert (a index error) are not inserted later: the pull has
 //!   moved past their ops, and nothing reads the telemetry family back into
 //!   the tables. A row whose id would not validate as an op field is not
 //!   sent (counted in a warning). A crash between the daemon's insert and

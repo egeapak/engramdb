@@ -3,7 +3,7 @@
 //! All recording paths update an in-memory aggregate AND emit a
 //! single-row [`EventRow`] onto an unbounded `mpsc` channel. The
 //! [`crate::telemetry::persistence`] flush task drains the channel and
-//! appends rows to each project's `stats_events` LanceDB table.
+//! appends rows to each project's `stats_events` index table.
 //!
 //! Session IDs are passed through every recording call so we can:
 //! - count unique sessions per project,
@@ -795,7 +795,7 @@ pub struct TimingStats {
 pub struct RuntimeSnapshot {
     pub since: DateTime<Utc>,
     pub project_id: String,
-    /// Number of `stats_events` LanceDB writes that have failed since the
+    /// Number of `stats_events` index writes that have failed since the
     /// collector started. Non-zero values are operator signal — telemetry
     /// is silently dropping rows. Surfaced unconditionally so dashboards
     /// can alert on it.

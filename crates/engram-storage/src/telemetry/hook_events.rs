@@ -1,4 +1,4 @@
-//! Long-term hook call log: the per-project `hook_events` LanceDB table.
+//! Long-term hook call log: the per-project `hook_events` index table.
 //!
 //! Hook calls reach this table two ways:
 //! - **Daemon path.** When a running daemon executes a hook, it buffers the

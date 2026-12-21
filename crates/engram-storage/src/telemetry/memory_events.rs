@@ -1,4 +1,4 @@
-//! Per-memory usage: the `memory_events` LanceDB table and its derived
+//! Per-memory usage: the `memory_events` index table and its derived
 //! `memory_usage` rollup.
 //!
 //! Every time a memory is **returned** by a query, **injected** into an

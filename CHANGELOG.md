@@ -6,6 +6,9 @@ pull requests.
 
 ## [Unreleased]
 
+Upgrade steps and the full detail:
+[docs/release-notes-0.12.0.md](./docs/release-notes-0.12.0.md).
+
 ### Breaking
 
 - LanceDB, Arrow and DataFusion are removed. 0.12 no longer reads a store's
@@ -17,9 +20,19 @@ pull requests.
   command until `engramdb doctor` reports no storage migration left, then take a
   new backup there.
 
+### Added
+
+- `doctor` reports an old `lancedb/` folder ("Old LanceDB data"): Info when
+  0.11 copied everything, with `doctor --fix` to delete it; Warn naming what
+  is lost when the store skipped 0.11 (#272).
+- An MCP session embeds a store that skipped 0.11 again once, by itself
+  (#272).
+
 ### Changed
 
 - Building from source no longer needs `protoc`.
+- The release binary is 42.5 MB instead of 118.9 MB (x86_64 Linux), and
+  commands and hooks are faster (#271).
 
 ## [0.11.0] - 2026-12-21
 

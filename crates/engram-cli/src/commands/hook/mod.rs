@@ -3418,7 +3418,7 @@ mod daemon_executor_tests {
     }
 
     /// A store the daemon has cached still sees a memory written afterwards by
-    /// another process (every LanceDB call reopens its table).
+    /// another process (every index call reopens its table).
     #[tokio::test]
     async fn daemon_executor_sees_writes_made_after_caching() {
         let (tmp, store) = setup_store_with_memories().await;

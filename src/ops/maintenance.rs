@@ -9,7 +9,7 @@
 //!    registry entries whose project is gone, deletes orphan global data dirs,
 //!    and repairs broken parent links.
 //! 2. **Quick health check** — [`crate::ops::doctor::doctor`] compares the main
-//!    project's LanceDB index against the memory files on disk and warns if they
+//!    project's index against the memory files on disk and warns if they
 //!    have drifted (the user is told to run `engramdb reindex`).
 //!
 //! The pass is **throttled** via a timestamp marker under the global data dir so
@@ -51,7 +51,7 @@ pub struct MaintenanceReport {
     pub prune: Option<PruneResult>,
     /// Result of the main store's health check, if it ran and succeeded.
     pub doctor: Option<DoctorResult>,
-    /// Result of LanceDB compaction/version pruning, if it ran and succeeded.
+    /// Result of the index's `optimize`, if it ran and succeeded.
     pub optimize: Option<crate::storage::IndexOptimizeStats>,
     /// §11.3 promotion pass result, if it ran and succeeded.
     pub promotion: Option<crate::ops::task::PromotionReport>,
@@ -350,7 +350,7 @@ pub async fn auto_compact(
         return None;
     }
     // Throttle first, on a plain file stat, so the overwhelmingly common case
-    // costs one stat and nothing else — no store open, no LanceDB call.
+    // costs one stat and nothing else — no store open, no index call.
     let project_id = crate::storage::project_id::compute_project_id(dir);
     if !compaction_throttle_expired(
         &project_id,
@@ -382,7 +382,7 @@ pub async fn auto_compact(
 
     // Stamp as soon as the check completes, not only when it compacts, and
     // before the work rather than after. Stamping only on the compacting path
-    // would leave a below-threshold store paying a store open and a LanceDB
+    // would leave a below-threshold store paying a store open and an index
     // stats call on *every* invocation — the throttle has to cover the probe,
     // which is the expensive half of the common case. Stamping up-front also
     // stops a slow or failing compaction from becoming a hot retry loop across
@@ -566,11 +566,11 @@ pub async fn maintain_store(
     // Usage events, the same backup role for the same users.
     super::usage::maintain_memory_events(store).await;
 
-    // 3) Compact fragments and prune old dataset versions. Every mutation
-    // commits a new immutable LanceDB version, so a create/update-heavy
-    // workload that never runs `gc`/`reindex` (the only other optimize()
-    // callers) grows disk monotonically. This pass is already throttled and
-    // best-effort, which is exactly the contract optimize() wants.
+    // 3) Optimize the index: free dead readers' slots and mark a file with
+    // much free space for compaction, for a workload that never runs
+    // `gc`/`reindex` (the only other optimize() callers). This pass is
+    // already throttled and best-effort, which is the contract optimize()
+    // wants.
     match store.optimize().await {
         Ok(stats) => {
             if stats.old_versions_removed > 0 || stats.fragments_removed > 0 {
@@ -1241,7 +1241,7 @@ mod tests {
 
     /// The throttle must cover the *probe*, not just the compaction. Stamping
     /// only when compaction fires would leave a quiet store opening itself and
-    /// asking LanceDB for statistics on every single command.
+    /// asking the index for statistics on every single command.
     #[tokio::test]
     async fn auto_compact_throttles_the_probe_not_just_the_work() {
         let dir = TempDir::new().unwrap();

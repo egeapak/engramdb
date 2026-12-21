@@ -14,7 +14,7 @@ For project `xyz` (a hypothetical 16-char ID):
 
 <global_data_dir>/projects/xyz/
   db/                       # the index (LMDB): rows, vectors, conversations, telemetry
-  lancedb/                  # the index of 0.10 and earlier; copied into db/ once, never written
+  lancedb/                  # the index of 0.10 and earlier; 0.11 copied it into db/, 0.12 never reads it
   index_state.toml          # this machine's index: schema stamp, embedding fingerprint, counts
   personal/memories/        # personal-visibility memories (not in project tree)
 ```

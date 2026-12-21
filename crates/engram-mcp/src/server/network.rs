@@ -140,9 +140,8 @@ pub struct NetworkState {
     /// Held by the one rebuild of `id_map` in flight.
     id_map_build: tokio::sync::Mutex<()>,
     /// Read-only store handles of the all-stores query, kept for
-    /// [`READ_STORE_TTL`] so back-to-back queries reuse their LanceDB
-    /// connections. Every LanceDB call still reopens its table (latest
-    /// version) and memory files are read from disk, so a cached handle
+    /// [`READ_STORE_TTL`] so back-to-back queries reuse their open
+    /// environments. Every index call reads a fresh snapshot and memory files are read from disk, so a cached handle
     /// sees every write.
     read_stores: std::sync::Mutex<HashMap<StoreKey, (MemoryStore, Instant)>>,
 }
@@ -829,7 +828,7 @@ pub(super) struct AllStoresQuery {
 }
 
 /// Engines built at once for an all-stores query. Bounds open files and
-/// LanceDB connections on a server with many stores.
+/// index handles on a server with many stores.
 const FAN_IN_OPEN_CONCURRENCY: usize = 16;
 
 impl EngramDbServer {

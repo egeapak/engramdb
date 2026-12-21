@@ -204,7 +204,7 @@ async fn write_overhead(rows: &mut Vec<Row>, n: usize) {
             &format!("{op} sync on p50 / p95"),
             format!("{:.2} / {:.2} ms", ms(b50), ms(b95)),
         );
-        // A write without sync varies by several ms here (LanceDB commits),
+        // A write without sync varies by several ms here (index commits),
         // so the difference of the two is shown, not judged: the budget is
         // judged on the sync step alone, below.
         info(

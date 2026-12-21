@@ -3,7 +3,7 @@
 //! When a daemon is running, `engramdb hook <event>` sends the event to it
 //! instead of doing the work in its own short-lived process. The daemon keeps
 //! each project's store warm, so a hook skips the store open and the cold
-//! LanceDB reads, and `user-prompt-submit` uses the daemon's loaded embedding
+//! index reads, and `user-prompt-submit` uses the daemon's loaded embedding
 //! model directly.
 //!
 //! **The handlers live in the CLI crate**, which depends on this one, so the
@@ -30,8 +30,8 @@
 //! JSONL (and that of the shared stores it reads) into `memory_events`, and
 //! runs the existing cheap fragment-count compaction check, so hooks keep
 //! reading a compact table. The usage rollup reconcile and the usage-table
-//! compaction are heavier (a full scan under the rollup lock, a Lance
-//! compaction) and every project reaches the global store, so they run at
+//! compaction are heavier (a full scan under the rollup lock, an index
+//! optimize) and every project reaches the global store, so they run at
 //! most once per [`HOOK_PRUNE_INTERVAL`] per **store**, not per pass.
 
 use std::collections::HashMap;

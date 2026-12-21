@@ -10,14 +10,14 @@ It runs a full environment check: platform paths, embedding backend, model files
 
 ## Build / install
 
-**`cargo install` fails with `protoc not found`.**
-Install the Protocol Buffers compiler. macOS: `brew install protobuf`. Debian/Ubuntu: `sudo apt-get install -y protobuf-compiler`.
+**`cargo install` of 0.11 or older fails with `protoc not found`.**
+0.11 and older compile LanceDB, which needs the Protocol Buffers compiler. macOS: `brew install protobuf`. Debian/Ubuntu: `sudo apt-get install -y protobuf-compiler`. 0.12 and later need no `protoc`.
 
 **Embeddings stopped working after the upgrade to 0.10.**
 0.10 runs every model on EngramDB's own engine and removed the embedding providers that engine does not run: `all-minilm-l12-int8`, `all-minilm-l6-int8`, `all-minilm-l12-fp32`, `mxbai-embed-large-q`, `bge-large-en-q` and `gte-large-en-q`. A config that names one of them now disables embeddings, and `engramdb doctor` reports the unknown provider. Set `[embeddings].provider` to `all-minilm` (the default) or `all-minilm-l6`, or to an Ollama provider, then run `engramdb reindex --embeddings-only`. ONNX Runtime is no longer used; you can uninstall it if nothing else needs it.
 
 **Long compile times on first build.**
-LanceDB (still compiled in 0.11, to copy an older index) pulls in heavy native code. Subsequent builds are cached. Use `cargo build --release` for the production binary; debug builds are slower at runtime but compile faster.
+The first build compiles every dependency, with link-time optimization in the release profile. Subsequent builds are cached. Use `cargo build --release` for the production binary; debug builds are slower at runtime but compile faster.
 
 ## CLI
 
@@ -168,7 +168,12 @@ Per-process model load. Use the daemon (the global `[daemon].enabled = true`, th
 0.10 keeps the embedding fingerprint on each machine instead of in the committed `manifest.toml`, and copies it from the manifest the first time it opens a store. If a teammate on 0.10 committed the new manifest before you upgraded (you pulled it while still on 0.9), there is nothing left to copy: the store holds vectors, but nothing records which model made them. EngramDB does not guess. The store stays untracked (a new memory's embed does not stamp it), and the open warning and `doctor` ask you to run `engramdb reindex --embeddings-only`, which embeds every memory with the current model and records it. Until then search works, but older vectors may come from another model.
 
 **Lost / corrupted index.**
-Run `engramdb reindex`. It rebuilds the index rows from the memory files and embeds every memory again, because the vectors were stored in the same place. `--index-only` rebuilds the rows without embedding: use it only when the vectors are intact. Since 0.11 the index is the `db/` folder in the store's data directory; deleting `db/` while the store's `lancedb/` folder from 0.10 is still there copies the old vectors again on the next command, without what was added since the upgrade.
+Run `engramdb reindex`. It rebuilds the index rows from the memory files and embeds every memory again, because the vectors were stored in the same place. `--index-only` rebuilds the rows without embedding: use it only when the vectors are intact. Since 0.11 the index is the `db/` folder in the store's data directory. 0.12 never reads a `lancedb/` folder an older version left, so a deleted `db/` is rebuilt from the memory files only: run `engramdb reindex --embeddings-only` afterwards (the maintenance pass of an MCP session does it once by itself).
+
+**"Old LanceDB data" in `doctor` after the upgrade to 0.12.**
+0.12 no longer reads LanceDB. 0.11 copied each store's `lancedb/` folder into the LMDB index the first time a command opened it for writing.
+- An **Info** line means the folder lost nothing: 0.11 copied what it holds, or it holds nothing the index needs. `engramdb doctor --fix`, run in a terminal, offers to delete it (the default answer is no). `--fix --yes` never deletes it. Keep it while you may go back to 0.10.
+- A **Warn** line means the store skipped 0.11, or something changed after its copy (an older engramdb kept writing). The memories were rebuilt from their files, and the message names what was lost: the memory vectors (`engramdb reindex --embeddings-only` embeds them again; an MCP session's maintenance pass does it once by itself), the conversation index and its curated summaries (`engramdb reindex --archive-only` indexes the conversations again, without the summaries), and usage counts and hook and tool statistics. To keep all of it, install 0.11, run any command in that store once, then upgrade again. The folder is never deleted while it holds data 0.11 did not copy.
 
 **"Storage migration" in `doctor` after the upgrade to 0.11.**
 0.11 keeps the index in LMDB (`db/`) and copies what 0.10 kept in LanceDB (`lancedb/`) the first time a command opens the store for writing. `Not migrated` means no command has done that yet: run any command, for example `engramdb reindex`. A table that `could not be read` is read again when it changes; without it the store still works (`engramdb reindex --embeddings-only` embeds memories that have no vectors). `changed or are new since the copy` means an older engramdb is still writing to `lancedb/`: stop it (restart the Claude Code sessions opened before the upgrade, `engramdb daemon stop`). Keep `lancedb/` while you may go back to 0.10.

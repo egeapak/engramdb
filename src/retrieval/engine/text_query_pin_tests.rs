@@ -56,8 +56,8 @@ fn fnv(bytes: &[u8]) -> u64 {
 ///
 /// Every component is a multiple of 1/8, so every product and partial sum
 /// in an L2 distance is a multiple of 1/64 far below 2^24 of them: exact in
-/// `f32`. LanceDB picks its distance kernel by CPU (AVX-512, AVX2, …), and
-/// those kernels add in different orders; with inexact components the
+/// `f32`. Distance kernels picked by CPU (AVX-512, AVX2, …) add in
+/// different orders; with inexact components the
 /// `semantic` score moved in its last bits between the machine that wrote
 /// the golden and a CI runner.
 struct HashEmbedding;

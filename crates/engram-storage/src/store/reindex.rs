@@ -3,7 +3,7 @@
 use super::*;
 
 impl MemoryStore {
-    /// Rebuild the LanceDB metadata index from memory files on disk.
+    /// Rebuild the metadata index from memory files on disk.
     ///
     /// Clears and rebuilds only the memories (metadata) table. Existing
     /// embedding vectors in the chunks table are preserved — chunks are
@@ -120,10 +120,8 @@ impl MemoryStore {
         // would destroy the vectors the rebuild exists to preserve — so any new
         // column there is added in place, as all-nulls (= "provenance
         // unknown" = re-embed when asked). Done HERE rather than at store open
-        // because it commits a Lance `Merge`, which conflicts with any
-        // concurrent write: unlocked at open, a parallel MCP session writing
-        // chunks would fail the loser's `MemoryStore::open` and break an
-        // ordinary read command.
+        // because it is a write: it belongs under the write lock, not in
+        // an open that every read command runs.
         self.index
             .add_missing_chunk_columns()
             .await

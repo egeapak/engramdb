@@ -58,7 +58,7 @@ struct EmbedResponse {
 /// provider's declared dimensionality.
 ///
 /// A misconfigured Ollama model (wrong `dimensions` in config vs the actual
-/// model) would otherwise feed wrong-width vectors downstream toward LanceDB;
+/// model) would otherwise feed wrong-width vectors downstream toward the index;
 /// catching it here with a clear error beats a confusing index-write failure
 /// later (finding #25).
 fn validate_embedding_response(

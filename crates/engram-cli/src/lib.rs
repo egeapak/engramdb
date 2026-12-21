@@ -401,9 +401,8 @@ async fn run_auto_maintenance(
     }
 
     // Compaction rides a much shorter cadence than the full pass above,
-    // because query latency tracks LanceDB fragment count and a write-heavy
-    // session degrades every scan several-fold long before the 6-hour window
-    // expires. The common case is one file stat: the throttle is checked
+    // because a write-heavy session can leave the index file with much free
+    // space long before the 6-hour window expires. The common case is one file stat: the throttle is checked
     // before the store is opened. Unlike the full pass it also runs from a
     // linked worktree: `dir` is already the main project there, which is the
     // store a worktree session writes to and fragments.

@@ -2,10 +2,8 @@
 //! index, written down without naming a storage engine.
 //!
 //! Retrieval builds one (`engramdb::retrieval::filters::index_filter`) and
-//! hands it to the store. The storage crate renders it for its backend (a
-//! LanceDB `WHERE` clause today); a backend that reads rows itself calls
-//! [`IndexFilter::matches`]. Both must agree row for row; the storage crate
-//! tests that they do.
+//! hands it to the store. The LMDB backend reads rows itself and calls
+//! [`IndexFilter::matches`] on each.
 //!
 //! The filter only narrows. The caller still runs its own Rust filters
 //! afterwards, so a backend that ignores the filter returns the same final
@@ -53,9 +51,9 @@ impl IndexFilter {
     /// Whether a row with these column values passes the filter.
     ///
     /// This is the reference meaning of the filter. A row whose
-    /// `criticality` is `NaN` passes any bound: Arrow orders floats by IEEE
-    /// total order, where `NaN` is above every number, and the engine's own
-    /// Rust gate (`NaN < bound` is false) keeps it too.
+    /// `criticality` is `NaN` passes any bound, as it did when the index
+    /// ordered floats by IEEE total order (`NaN` above every number); the
+    /// engine's own Rust gate (`NaN < bound` is false) keeps it too.
     pub fn matches(
         &self,
         type_: MemoryType,

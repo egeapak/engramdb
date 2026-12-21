@@ -20,7 +20,7 @@
 //!
 //! A join table was the alternative and is the wrong shape here. The schema
 //! migration rebuilds the memories table **from the `.md` files**, so a
-//! relation held only in LanceDB is destroyed by the very mechanism that adds
+//! relation held only in the index is destroyed by the very mechanism that adds
 //! columns — and `reindex` would silently drop every pin, which is to say every
 //! transcript copy would become evictable at the next open. The memory files
 //! are also the portable half: they are committed and travel with a clone,
@@ -95,12 +95,12 @@ impl EvidenceLinks {
 pub async fn evidence_links(scope: &SessionScope) -> Result<EvidenceLinks> {
     use futures_util::StreamExt;
 
-    // Each path is an independent store open (config load, LanceDB connect,
+    // Each path is an independent store open (config load, index open,
     // possible schema migration) followed by one two-column scan, so the walk
     // is I/O-bound and the per-path cost does not shrink with a better query.
     // This runs unattended on the SessionEnd path, where the latency is a
     // human waiting for a session to finish tearing down. Bounded so a machine
-    // with many linked sub-projects does not open every LanceDB connection at
+    // with many linked sub-projects does not open every index handle at
     // once; the same cap `aggregate_stats` uses for the same shape.
     const CONCURRENCY: usize = 8;
 

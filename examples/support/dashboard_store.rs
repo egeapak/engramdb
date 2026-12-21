@@ -7,7 +7,7 @@
 //!
 //! A store is written the way a clone of a repository arrives: the `.md`
 //! files first, then one `reindex` — no embedding model, no per-memory
-//! LanceDB write (10,000 creates would leave 10,000 table versions). The
+//! index write (10,000 creates would leave 10,000 table versions). The
 //! shape follows the layout harness's generator
 //! (`crates/engram-dashboard/bench/data.mjs`): about ten top scopes with
 //! sub-scopes and skewed (Zipf-like) sizes, about 0.7 relations per memory,

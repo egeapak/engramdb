@@ -2641,7 +2641,7 @@ pub struct StatsConfig {
     #[serde(default = "default_histogram_capacity")]
     pub histogram_capacity: usize,
 
-    /// Retention window for the on-disk LanceDB event log, in days.
+    /// Retention window for the on-disk event log, in days.
     /// Defaults to 90 so the per-project `stats_events` table cannot grow
     /// without bound; the persistence flush task (and `gc`) prune events
     /// older than this. `None` (only reachable programmatically — TOML has
@@ -2655,7 +2655,7 @@ pub struct StatsConfig {
 
     /// Flush task interval in seconds. The persistence task drains
     /// buffered events and appends them to the per-project `stats_events`
-    /// LanceDB table this often, plus on shutdown.
+    /// index table this often, plus on shutdown.
     #[serde(default = "default_flush_interval_secs")]
     pub flush_interval_secs: u64,
 
