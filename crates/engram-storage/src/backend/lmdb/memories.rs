@@ -465,6 +465,12 @@ impl LmdbIndex {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    /// The environment folder (canonical).
+    pub(crate) fn env_path(&self) -> &Path {
+        self.env.path()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     /// The generation counter: changes with every committed write.
     pub(crate) async fn generation(&self) -> Result<u64> {
         self.blocking(|this| Ok(this.env.generation()?)).await

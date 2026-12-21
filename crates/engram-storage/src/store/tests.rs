@@ -5399,3 +5399,171 @@ async fn an_ambiguous_personal_prefix_is_not_swallowed_by_a_shared_match() {
     ));
     assert_eq!(store.get("amb2-s").await.unwrap().id, "amb2-shared");
 }
+
+/// A store with two memories and one edge between them (`w-a` supports
+/// `w-b`), then its edge writes made to fail.
+async fn store_whose_edge_writes_fail(tmp: &TempDir) -> MemoryStore {
+    use engram_types::{Link, LinkKind, LinkOrigin};
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    store
+        .create(&create_test_memory("w-a", Visibility::Shared))
+        .await
+        .unwrap();
+    store
+        .create(&create_test_memory("w-b", Visibility::Shared))
+        .await
+        .unwrap();
+    store
+        .update_with("w-a", |m| {
+            m.links
+                .push(Link::new("w-b", LinkKind::Supports, LinkOrigin::Human));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.list_edges().await.unwrap().len(), 1, "fixture edge");
+    crate::test_support::fail_edge_writes(&store);
+    assert!(
+        crate::test_support::try_delete_edge_rows_owned_by(&store, &["w-a".into()])
+            .await
+            .is_err(),
+        "fixture: an edge write still succeeds"
+    );
+    store
+}
+
+fn md_files(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(paths::memories_dir(dir))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect()
+}
+
+/// The `.md` is on disk before the edges are synced, so a failed edge
+/// write must not fail the create: failing it made a retried create write
+/// the memory twice.
+#[tokio::test]
+async fn create_succeeds_once_when_the_edges_table_cannot_be_written() {
+    use engram_types::{Link, LinkKind, LinkOrigin};
+    let tmp = TempDir::new().unwrap();
+    let store = store_whose_edge_writes_fail(&tmp).await;
+    let before = md_files(tmp.path()).len();
+
+    let mut m = create_test_memory("w-c", Visibility::Shared);
+    m.links
+        .push(Link::new("w-a", LinkKind::Supports, LinkOrigin::Human));
+    store.create(&m).await.expect("the create must succeed");
+
+    let after = md_files(tmp.path());
+    assert_eq!(after.len(), before + 1, "exactly one new file: {after:?}");
+    assert!(after.iter().all(|f| !f.contains(".tmp")), "{after:?}");
+    assert!(store.list_ids().await.unwrap().contains(&"w-c".to_string()));
+}
+
+#[tokio::test]
+async fn update_succeeds_when_the_edges_table_cannot_be_written() {
+    use engram_types::{Link, LinkKind, LinkOrigin};
+    let tmp = TempDir::new().unwrap();
+    let store = store_whose_edge_writes_fail(&tmp).await;
+
+    store
+        .update_with("w-b", |m| {
+            m.links
+                .push(Link::new("w-a", LinkKind::RelatedTo, LinkOrigin::Agent));
+            Ok(())
+        })
+        .await
+        .expect("the update must succeed");
+    let got = store.get("w-b").await.unwrap();
+    assert_eq!(got.links.len(), 1, "the link is in the file");
+}
+
+#[tokio::test]
+async fn delete_succeeds_when_edge_rows_cannot_be_removed() {
+    let tmp = TempDir::new().unwrap();
+    let store = store_whose_edge_writes_fail(&tmp).await;
+
+    store
+        .delete("w-a")
+        .await
+        .expect("the delete must succeed although w-a owns an edge row");
+    assert!(!store.list_ids().await.unwrap().contains(&"w-a".to_string()));
+    assert!(
+        md_files(tmp.path()).iter().all(|f| !f.contains("w-a")),
+        "the file is gone"
+    );
+}
+
+/// `reindex` is the documented repair for edge-table drift, so it must
+/// rebuild a table whose rows will not read.
+#[tokio::test]
+async fn reindex_rebuilds_an_edges_table_that_will_not_read() {
+    use engram_types::{Link, LinkKind, LinkOrigin};
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    for id in ["w-a", "w-b"] {
+        store
+            .create(&create_test_memory(id, Visibility::Shared))
+            .await
+            .unwrap();
+    }
+    store
+        .update_with("w-a", |m| {
+            m.links
+                .push(Link::new("w-b", LinkKind::Supports, LinkOrigin::Human));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    crate::test_support::damage_edge_rows_of(&store, "w-a").await;
+    assert!(
+        store.list_edges().await.is_err(),
+        "fixture: the damaged rows still read"
+    );
+
+    store.reindex().await.expect("reindex repairs the table");
+    assert_eq!(store.list_edges().await.unwrap().len(), 1);
+}
+
+/// When the edges of an unparseable file cannot be read, a full reindex
+/// refuses before clearing anything: its whole-table edge rebuild would
+/// otherwise delete the rows that file owns.
+#[tokio::test]
+async fn reindex_refuses_when_an_unparseable_files_edges_cannot_be_read() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    let other = Memory::new(MemoryType::Decision, "other", "c", Provenance::human());
+    store.create(&other).await.unwrap();
+    let mut m = Memory::new(MemoryType::Decision, "conflicted", "c", Provenance::human());
+    m.supersedes = vec!["old-1".into()];
+    m.links = vec![engram_types::Link::new(
+        other.id.clone(),
+        engram_types::LinkKind::Supports,
+        engram_types::LinkOrigin::Human,
+    )];
+    store.create(&m).await.unwrap();
+    let path = paths::memories_dir(tmp.path()).join(memory_file::memory_filename(&m));
+    let clean = async_fs::read_to_string(&path).await.unwrap();
+    let conflicted = clean.replace(
+        "supersedes:\n- old-1\n",
+        "<<<<<<< HEAD\nsupersedes:\n- old-1\n=======\nsupersedes: []\n>>>>>>> topic\n",
+    );
+    assert_ne!(clean, conflicted, "fixture did not inject the conflict");
+    async_fs::write(&path, &conflicted).await.unwrap();
+
+    crate::test_support::damage_edge_rows_of(&store, &m.id).await;
+
+    let err = store.reindex_counted().await.unwrap_err();
+    assert!(
+        err.to_string().contains("unparseable"),
+        "the refusal names its cause: {err}"
+    );
+    assert!(
+        store.list_ids().await.unwrap().contains(&m.id),
+        "nothing was cleared"
+    );
+}
