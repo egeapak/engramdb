@@ -661,6 +661,9 @@ pub async fn doctor_environment(
             if let Some(check) = check_index_space(s).await {
                 project_checks.push(check);
             }
+            if let Some(check) = check_legacy_lance(s).await {
+                project_checks.push(check);
+            }
             if let Some(check) = check_memory_edges(s).await {
                 project_checks.push(check);
             }
@@ -2976,6 +2979,43 @@ fn check_store_data_dir(store: &MemoryStore) -> Option<EnvironmentCheck> {
     })
 }
 
+/// The name of [`check_legacy_lance`]'s check; `doctor --fix` offers to
+/// delete the folder when it carries a suggestion.
+pub const LEGACY_LANCE_CHECK: &str = "Old LanceDB data";
+
+/// Reports a store's `lancedb/` folder, which 0.12 no longer reads (plan
+/// D6): copied by 0.11 (a note; `doctor --fix` deletes it), or holding data
+/// this binary lost (a warning naming it). Nothing when there is none.
+async fn check_legacy_lance(store: &MemoryStore) -> Option<EnvironmentCheck> {
+    use crate::storage::legacy_lance::{lost_data_message, LegacyLance};
+    let state = store.legacy_lance().await;
+    match &state {
+        LegacyLance::Absent => None,
+        LegacyLance::Imported { path, bytes } => Some(EnvironmentCheck {
+            name: LEGACY_LANCE_CHECK.to_string(),
+            passed: true,
+            message: format!(
+                "{} ({}) was copied into the index by engramdb 0.11 and is no longer read",
+                path.display(),
+                format_bytes(*bytes)
+            ),
+            suggestion: Some("Run `engramdb doctor --fix` to delete it".to_string()),
+            details: vec![],
+            status: Some(CheckStatus::Info),
+        }),
+        LegacyLance::NotImported { bytes, .. } | LegacyLance::Partly { bytes, .. } => {
+            Some(EnvironmentCheck {
+                name: LEGACY_LANCE_CHECK.to_string(),
+                passed: true,
+                message: lost_data_message(&state).unwrap_or_default(),
+                suggestion: None,
+                details: vec![format!("{} kept", format_bytes(*bytes))],
+                status: Some(CheckStatus::Warn),
+            })
+        }
+    }
+}
+
 /// Reports index files with a quarter or more of their bytes free. Shown
 /// only then: free pages are reused by later writes, so this is a note on
 /// disk use, never a fault. A failed read shows nothing (the store checks
@@ -3580,6 +3620,60 @@ mod tests {
     use crate::storage::{InMemoryRegistry, MemoryStore};
     use crate::types::{Memory, MemoryType, Provenance};
     use tempfile::TempDir;
+
+    /// A `lancedb/` folder 0.11 never copied is a Warn naming what is lost
+    /// and offers no fix; one it copied completely is an Info whose fix
+    /// deletes it, and one that moved after the copy is lost data again.
+    #[tokio::test]
+    async fn the_old_lancedb_folder_is_reported_by_what_0_11_copied() {
+        let tmp = TempDir::new().unwrap();
+        let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        assert!(check_legacy_lance(&store).await.is_none(), "no folder");
+
+        let lance = crate::storage::paths::lancedb_dir(&store.project_id).unwrap();
+        let versions = lance.join("chunks.lance").join("_versions");
+        std::fs::create_dir_all(&versions).unwrap();
+        std::fs::write(versions.join("1.manifest"), b"x").unwrap();
+
+        let check = check_legacy_lance(&store).await.unwrap();
+        assert_eq!(check.name, LEGACY_LANCE_CHECK);
+        assert_eq!(check.status, Some(CheckStatus::Warn));
+        assert!(check.suggestion.is_none(), "nothing to fix: {check:?}");
+        assert!(
+            check.message.contains("reindex --embeddings-only"),
+            "{}",
+            check.message
+        );
+
+        store
+            .set_lance_import_stamp_for_test(
+                r#"{"tables":{"chunks":{"fp":"1:1@384","at":"2026-12-20T00:00:00Z","rows":3}}}"#,
+            )
+            .await
+            .unwrap();
+        let check = check_legacy_lance(&store).await.unwrap();
+        assert_eq!(check.status, Some(CheckStatus::Info), "{check:?}");
+        assert!(check.suggestion.is_some());
+
+        // An older process wrote to the table after the copy.
+        std::fs::write(versions.join("2.manifest"), b"x").unwrap();
+        let check = check_legacy_lance(&store).await.unwrap();
+        assert_eq!(check.status, Some(CheckStatus::Warn), "{check:?}");
+        std::fs::remove_file(versions.join("2.manifest")).unwrap();
+
+        let state = store.legacy_lance().await;
+        let freed = tokio::task::spawn_blocking(move || {
+            crate::storage::legacy_lance::delete_imported(&state)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(freed > 0);
+        assert!(!lance.exists());
+        assert!(check_legacy_lance(&store).await.is_none());
+    }
 
     /// An edge row missing from the derived table (what a failed edge write
     /// leaves) is a Warn naming the drift, and `reindex` clears it.

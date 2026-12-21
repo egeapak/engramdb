@@ -323,6 +323,37 @@ impl LmdbIndex {
             })?)
     }
 
+    /// The record of 0.11's import of the store's LanceDB tables
+    /// ([`crate::legacy_lance`]), as JSON; `None` when it never ran here.
+    pub(crate) async fn lance_import_stamp(&self) -> Result<Option<String>> {
+        self.blocking(|this| {
+            this.read(
+                "lmdb lance import stamp",
+                || None,
+                |txn, dbs| {
+                    Ok(dbs
+                        .meta
+                        .get(txn, LANCE_IMPORT_KEY)?
+                        .map(|b| String::from_utf8_lossy(b).into_owned()))
+                },
+            )
+        })
+        .await
+    }
+
+    /// Records `stamp` as the import record (test fixtures: a store 0.11
+    /// imported).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn set_lance_import_stamp_for_test(&self, stamp: &str) -> Result<()> {
+        let stamp = stamp.to_owned();
+        self.blocking(move |this| {
+            this.write("test lance import stamp", |txn, dbs| {
+                dbs.meta.put(txn, LANCE_IMPORT_KEY, stamp.as_bytes())
+            })
+        })
+        .await
+    }
+
     /// The store rebuilt this index from its files and stamped its state:
     /// the rebuild is no longer owed.
     pub(crate) async fn schema_rebuilt(&self) -> Result<()> {

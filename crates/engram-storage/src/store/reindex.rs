@@ -161,6 +161,12 @@ impl MemoryStore {
             .schema_rebuilt()
             .await
             .map_err(StorageError::index("index rebuild record"))?;
+        // A store that skipped 0.11 is rebuilt here from its files, once:
+        // say what it lost (plan D6). `doctor` keeps saying it.
+        let legacy = self.legacy_lance().await;
+        if let Some(message) = crate::legacy_lance::lost_data_message(&legacy) {
+            tracing::warn!("{message}");
+        }
         Ok(())
     }
 

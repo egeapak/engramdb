@@ -391,6 +391,8 @@ enum FixAction {
     RepairProjectId,
     /// Rewrite handoff successor markers from the successors' predecessors.
     RepairHandoffMarkers,
+    /// Delete a store's `lancedb/` folder that engramdb 0.11 copied.
+    DeleteLegacyLance,
 }
 
 impl FixAction {
@@ -414,7 +416,16 @@ impl FixAction {
             FixAction::RepairHandoffMarkers => {
                 "Rewrite the handoff successor markers that disagree with their successors?"
             }
+            FixAction::DeleteLegacyLance => {
+                "Delete the old LanceDB folder, which engramdb 0.11 copied into the index?"
+            }
         }
+    }
+
+    /// The answer a prompt offers first: no for the one fix that deletes
+    /// data a user might still want (an older engramdb reads it).
+    fn default_answer(&self) -> bool {
+        !matches!(self, FixAction::DeleteLegacyLance)
     }
 
     /// Apply the fix by delegating to the existing command/op.
@@ -500,6 +511,19 @@ impl FixAction {
                 ));
                 Ok(())
             }
+            FixAction::DeleteLegacyLance => {
+                let store = super::open_store(dir, global).await?;
+                // Classified again here: a check result is a report, and the
+                // folder may have moved since (an older process wrote to it).
+                let state = store.legacy_lance().await;
+                let freed = tokio::task::spawn_blocking(move || {
+                    engramdb::storage::legacy_lance::delete_imported(&state)
+                })
+                .await??;
+                formatter
+                    .print_success(&format!("Deleted the old LanceDB folder ({freed} bytes)."));
+                Ok(())
+            }
             FixAction::PruneProjects => {
                 let registry = engramdb::storage::FileRegistry::global()?;
                 // `force: true` — the doctor already reported the findings and
@@ -546,6 +570,10 @@ fn collect_fix_actions(result: &EnvironmentDoctorResult) -> Vec<FixAction> {
             // A check that could not run carries no suggestion: no fix.
             "Handoff links" if warn && check.suggestion.is_some() => {
                 push(FixAction::RepairHandoffMarkers)
+            }
+            // Only the copied folder carries a suggestion.
+            engramdb::ops::doctor::LEGACY_LANCE_CHECK if check.suggestion.is_some() => {
+                push(FixAction::DeleteLegacyLance)
             }
             _ => {}
         }
@@ -638,7 +666,7 @@ async fn apply_fixes(
         let apply = if yes {
             true
         } else {
-            prompter.confirm(action.prompt(), true)?
+            prompter.confirm(action.prompt(), action.default_answer())?
         };
         if apply {
             // Stop at the first failure, but keep the error rather than

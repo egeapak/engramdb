@@ -571,3 +571,117 @@ fn doctor_fix_yes_json_stays_one_document_when_a_fix_delegates() {
         "exactly one JSON document must reach stdout; got more: {stdout}"
     );
 }
+
+/// The store's id, from `projects info`.
+fn project_id(dir: &std::path::Path) -> String {
+    let output = helpers::cmd()
+        .args(["--dir", dir.to_str().unwrap(), "--json", "projects", "info"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let val: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    val["project_id"].as_str().unwrap().to_owned()
+}
+
+/// A store 0.11 never opened (plan D6): an index only in `lancedb/`. The
+/// first open rebuilds the memories from their files and warns once, on
+/// stderr, naming what was lost; `doctor` keeps reporting it as a Warn with
+/// no fix, and `doctor --fix` leaves the folder alone.
+#[test]
+fn a_store_that_skipped_0_11_warns_once_and_doctor_names_the_loss() {
+    let dir = TempDir::new().unwrap();
+    helpers::init_store(dir.path());
+    helpers::add_memory(dir.path(), "decision", "First", "Use LMDB.");
+    helpers::add_memory(dir.path(), "decision", "Second", "Drop LanceDB.");
+    let data = helpers::data_dir()
+        .join("projects")
+        .join(project_id(dir.path()));
+    // What 0.10 left: no LMDB index, a LanceDB table with data.
+    std::fs::remove_dir_all(data.join("db")).unwrap();
+    let versions = data.join("lancedb").join("chunks.lance").join("_versions");
+    std::fs::create_dir_all(&versions).unwrap();
+    std::fs::write(versions.join("1.manifest"), b"x").unwrap();
+
+    let output = helpers::cmd()
+        .args(["--dir", dir.path().to_str().unwrap(), "--json", "list"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("holds data engramdb 0.11 did not copy (tables: chunks)")
+            && stderr.contains("reindex --embeddings-only"),
+        "the first open names the loss: {stderr}"
+    );
+    let listed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let memories = listed
+        .get("memories")
+        .and_then(|m| m.as_array())
+        .or_else(|| listed.as_array())
+        .unwrap_or_else(|| panic!("list output: {listed}"));
+    assert_eq!(memories.len(), 2, "rebuilt from the files");
+
+    // Once: the next open owes no rebuild and says nothing.
+    let output = helpers::cmd()
+        .args(["--dir", dir.path().to_str().unwrap(), "--json", "list"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("did not copy"), "warned again: {stderr}");
+
+    let output = helpers::cmd()
+        .args(["--dir", dir.path().to_str().unwrap(), "--json", "doctor"])
+        .output()
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = value["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["checks"].as_array().unwrap().iter())
+        .find(|c| c["name"] == "Old LanceDB data")
+        .unwrap_or_else(|| panic!("no Old LanceDB data check: {value}"));
+    assert_eq!(check["status"], "warn", "{check}");
+    assert!(
+        check["message"].as_str().unwrap().contains("did not copy"),
+        "{check}"
+    );
+
+    helpers::cmd()
+        .args([
+            "--dir",
+            dir.path().to_str().unwrap(),
+            "doctor",
+            "--fix",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        versions.join("1.manifest").exists(),
+        "doctor --fix never deletes data 0.11 did not copy"
+    );
+}
+
+/// A 0.10 backup (format 1, LanceDB tables) is refused before anything is
+/// written, with the way through 0.11 (plan D7).
+#[test]
+fn a_lancedb_backup_is_refused_naming_0_11() {
+    let backup = TempDir::new().unwrap();
+    std::fs::write(
+        backup.path().join("manifest.json"),
+        r#"{"format":1,"created_at":"2026-12-01T00:00:00Z","version":"0.10.0","stores":[],"checkouts":[]}"#,
+    )
+    .unwrap();
+    let output = helpers::cmd()
+        .args(["sync", "restore", "--from", backup.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "a LanceDB backup must be refused");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("is a LanceDB backup (engramdb 0.10 or older)")
+            && stderr.contains("Restore it with engramdb 0.11"),
+        "{stderr}"
+    );
+}

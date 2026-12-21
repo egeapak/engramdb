@@ -658,6 +658,36 @@ impl MemoryStore {
         crate::index_state::read(&path, &self.project_dir).await
     }
 
+    /// What this store's `lancedb/` folder is to this binary
+    /// ([`crate::legacy_lance`]): absent, copied by 0.11, or holding data
+    /// this binary no longer reads. Reads only; an index that cannot be
+    /// read counts as no import record, so the folder is never called
+    /// copied on a guess.
+    pub async fn legacy_lance(&self) -> crate::legacy_lance::LegacyLance {
+        let Ok(dir) = paths::store_data_dir(&self.project_id) else {
+            return crate::legacy_lance::LegacyLance::Absent;
+        };
+        let lance_dir = dir.join("lancedb");
+        if !tokio::fs::try_exists(&lance_dir).await.unwrap_or(false) {
+            return crate::legacy_lance::LegacyLance::Absent;
+        }
+        let stamp = self.index.lance_import_stamp().await.ok().flatten();
+        tokio::task::spawn_blocking(move || {
+            crate::legacy_lance::classify(&lance_dir, stamp.as_deref())
+        })
+        .await
+        .unwrap_or(crate::legacy_lance::LegacyLance::Absent)
+    }
+
+    /// Records `stamp` as 0.11's import record (test fixtures).
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn set_lance_import_stamp_for_test(&self, stamp: &str) -> Result<()> {
+        self.index
+            .set_lance_import_stamp_for_test(stamp)
+            .await
+            .map_err(StorageError::index("test lance import stamp"))
+    }
+
     /// The index state to modify and save. Callers hold the write lock.
     async fn index_state_for_update(&self) -> Result<(PathBuf, crate::index_state::IndexState)> {
         let path = self.index_state_path()?;
