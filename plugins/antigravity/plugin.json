@@ -1,6 +1,6 @@
 {
   "name": "engram",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Project-scoped persistent memory store for Google Antigravity (CLI `agy` and App/IDE). Provides MCP tools, lifecycle hooks, rules, and Agent Skills for reflection, transcript harvesting, and local LoRA fine-tuning.",
   "author": {
     "name": "Ege Apak",
