@@ -3,7 +3,7 @@ name = "engram-storage"
 version.workspace = true
 edition = "2021"
 license = "MIT"
-description = "Storage + telemetry layer (MemoryStore, LanceDB index) for EngramDB"
+description = "Storage + telemetry layer (MemoryStore, LMDB index) for EngramDB"
 repository = "https://github.com/egeapak/engramdb"
 
 [lib]
@@ -15,22 +15,9 @@ path = "src/lib.rs"
 # crates' test builds. `#[cfg(test)]` items are not visible across crates, so
 # consumers enable this in their `dev-dependencies` instead.
 test-support = []
-# The LMDB storage backend (`backend/lmdb/`), being built to replace LanceDB.
-# Off by default; with it on, every store uses LMDB (Phase 2 of the plan to
-# replace LanceDB with an embedded store).
-store-lmdb = ["dep:heed", "dep:postcard", "dep:engram-kernels", "dep:base64"]
 
 [dependencies]
 engram-types = { path = "../engram-types" }
-
-lancedb.workspace = true
-arrow-array.workspace = true
-arrow-buffer = "59"
-arrow-ipc = "59"
-arrow-schema.workspace = true
-# The distance kernel Lance's flat search uses (`row_cache`'s vector side calls
-# the same function, so its results are bit-identical). Same version as lancedb's.
-lance-linalg = "=15.0.0"
 
 serde.workspace = true
 serde_json.workspace = true
@@ -43,13 +30,13 @@ toml.workspace = true
 # LMDB through heed; lmdb-master-sys builds LMDB's C source with `cc` (no
 # system library, so a static build works). No default features: heed's own
 # serde codecs are not used, values go through `backend::lmdb::codec`.
-heed = { version = "0.23.1", default-features = false, optional = true }
+heed = { version = "0.23.1", default-features = false }
 # The value encoding of the LMDB backend (a version byte, then postcard).
-postcard = { version = "1.2", default-features = false, features = ["alloc"], optional = true }
-# Vectors and binary keys in the backup's logical export (LMDB only).
-base64 = { version = "0.22", optional = true }
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+# Vectors and binary keys in the backup's logical export.
+base64 = "0.22"
 # The int8 dot product of the LMDB backend's vector search (`kernels::dot_i8`).
-engram-kernels = { path = "../engram-kernels", optional = true }
+engram-kernels = { path = "../engram-kernels" }
 
 uuid.workspace = true
 chrono.workspace = true
@@ -61,12 +48,12 @@ dirs.workspace = true
 # per-file transforms, and both were measurably the dominant cost of `reindex`
 # (see `benches/parallel_simd.rs`).
 rayon.workspace = true
-# Already in the dependency tree via regex/arrow-json; promoted for SIMD byte/UTF-8 scanning.
+# SIMD byte/UTF-8 scanning.
 memchr = "2"
 simdutf8 = "0.1"
 
 tokio.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, features = ["alloc"] }
 async-trait.workspace = true
 
 tracing.workspace = true

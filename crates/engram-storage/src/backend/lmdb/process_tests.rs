@@ -399,7 +399,7 @@ async fn a_writer_killed_mid_stream_leaves_a_whole_index() {
     let db = tmp.path().join("db");
     // Created here, so the child only writes.
     drop(LmdbIndex::new(&db, CRASH_DIMS).await.unwrap());
-    let mut rng = super::parity_tests::Rng(0x5eed);
+    let mut rng = super::fixtures::Rng(0x5eed);
     let mut last = 0;
     for round in 0..8u64 {
         // A reader killed with its transaction open, every other round: its

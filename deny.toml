@@ -21,27 +21,14 @@ yanked = "warn"
 ignore = [
   # `paste` is archived upstream with no safe upgrade (RUSTSEC's own
   # "Solution: No safe upgrade is available!"). It is a proc-macro used at
-  # build time only, reaching us transitively through the datafusion, lance,
-  # and tokenizers stacks — nothing we can bump or replace locally.
+  # build time only, reaching us transitively through the burn and tokenizers
+  # stacks — nothing we can bump or replace locally.
   # Re-evaluate when those ecosystems migrate (e.g. to `pastey`).
-  { id = "RUSTSEC-2024-0436", reason = "unmaintained build-time proc-macro; unavoidable transitive dep of datafusion/lance" },
-  # `unsafe-libyaml` is the parser behind `serde_yaml_ng`. EngramDB's own YAML
-  # moved to the pure-Rust `serde-saphyr`, but `serde_yaml_ng` still reaches us
-  # through lancedb, which always enables lance-index's `tokenizer-lindera`:
-  #
-  #   lancedb -> lance-index -> lance-tokenizer -> lindera 3.0.7 -> serde_yaml_ng
-  #
-  # lindera only parses its own tokenizer config with it, which EngramDB never
-  # loads. REMOVE THIS once lancedb makes lindera optional or lindera drops
-  # serde_yaml_ng.
-  { id = "RUSTSEC-2024-0449", reason = "unmaintained; reaches us only via lancedb -> lindera, which EngramDB does not configure" },
-  # `chrono` is flagged unmaintained (no safe upgrade exists). It is not only
-  # our own dependency: arrow, datafusion, lance, lancedb and object_store all
-  # depend on it, so dropping it from our crates alone would not remove it.
-  # Moving our own code to `jiff` is a separate decision. REMOVE THIS once the
-  # Arrow/DataFusion stack leaves chrono, or once we migrate and it is gone
-  # from the graph.
-  { id = "RUSTSEC-2026-0543", reason = "unmaintained; a direct dependency and a transitive one of arrow/datafusion/lance, no safe upgrade" },
+  { id = "RUSTSEC-2024-0436", reason = "unmaintained build-time proc-macro; unavoidable transitive dep of burn/tokenizers" },
+  # `chrono` is flagged unmaintained (no safe upgrade exists). It is our own
+  # direct dependency. Moving our code to `jiff` is a separate decision.
+  # REMOVE THIS once we migrate and it is gone from the graph.
+  { id = "RUSTSEC-2026-0543", reason = "unmaintained; a direct dependency, no safe upgrade" },
 ]
 
 [licenses]
@@ -75,28 +62,8 @@ crate = "ring"
 expression = "MIT AND ISC AND OpenSSL"
 license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
 
-# `inferno` is CDDL-1.0 — the only crate in the resolved tree outside the
-# permissive allow-list above. It is a Rust port of Brendan Gregg's FlameGraph
-# and inherits that project's license. It reaches us through the same path as
-# the two quick-xml advisories ignored above:
-#
-#   lancedb 0.31 -> lance-testing 8.0.0 -> pprof 0.15 (feature "flamegraph")
-#                -> inferno 0.11
-#
-# Accepted rather than allow-listed globally: CDDL-1.0 is OSI-approved and
-# file-level reciprocal (the same shape as MPL-2.0, already allowed) — the
-# obligation is to publish the source of any CDDL-covered *file* we modify,
-# and we vendor `inferno` unmodified via crates.io. Scoping the grant to this
-# one crate keeps a *different* CDDL dependency failing the check.
-#
-# REMOVE THIS once lance-testing drops the pprof dependency (or makes it
-# optional) — it retires together with the two RUSTSEC ignores above.
-[[licenses.exceptions]]
-crate = "inferno"
-allow = ["CDDL-1.0"]
-
 [bans]
-# The arrow/datafusion/ort stack inevitably drags in duplicate crate versions;
+# The burn and tokenizers stacks drag in duplicate crate versions;
 # report them without blocking.
 multiple-versions = "warn"
 wildcards = "allow"

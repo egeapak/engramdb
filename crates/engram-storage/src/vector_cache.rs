@@ -1,27 +1,20 @@
-//! A process-wide cache of each store's chunk vectors, keyed by the chunks
-//! table (its URI and its directory's inode) and its version.
+//! A process-wide cache of each store's int8 chunk vectors (plan D12),
+//! keyed by the vectors environment (its path and its directory's inode)
+//! and its generation.
 //!
 //! Off by default. The network server turns it on (`[server]
-//! vector_cache`). Without it, every semantic query over every store opens
-//! the chunks table's fragments, plans a scan and decodes every vector again.
-//! With it, the query computes the same exact (flat) k-nearest search over
-//! vectors already in memory.
+//! vector_cache`). Without it, every semantic query over every store reads
+//! every vector from the environment again. With it, the query computes the
+//! same exact (flat) k-nearest search over vectors already in memory, so its
+//! output is the same.
 //!
-//! **Same output.** Lance's flat search computes each row's distance with
-//! `DistanceType::batch` (lance `compute_distance`), sorts by
-//! `(_distance, _rowid)` and keeps the first `k`. This module calls the same
-//! distance function on the same vectors and sorts by the same key, so the
-//! chunks it returns, and their distances, are bit-identical. A table with a
-//! vector index is never searched here: an index search is approximate and
-//! has its own plan, so it stays with Lance.
+//! Freshness: every read reads the environment's generation; a different
+//! generation rebuilds the entry, as in [`crate::row_cache`], but at most
+//! once per [`MIN_REBUILD`]; until then the search reads the environment.
 //!
-//! Freshness: every read opens the table and reads its version; a different
-//! version rebuilds the entry, as in [`crate::row_cache`], but at most once
-//! per [`MIN_REBUILD`]; until then the search goes through Lance.
-//!
-//! Memory: one entry per chunks table (the newest version only), dropped once
-//! unused for [`crate::row_cache::IDLE`]. An entry costs about the vectors'
-//! own size: `4 × dimensions` bytes per chunk (1.5 KiB at 384 dimensions),
+//! Memory: one entry per environment (the newest generation only), dropped
+//! once unused for [`crate::row_cache::IDLE`]. An entry costs about the
+//! vectors' own size: `dimensions` bytes plus a scale and a norm per chunk,
 //! plus the memory ids once each.
 
 use std::collections::HashMap;
@@ -29,46 +22,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use arrow_array::FixedSizeListArray;
-
-/// A chunks table's rows, as the flat search needs them.
-pub(crate) struct ChunkVectors {
-    /// Each row's memory, as an index into `ids`.
-    pub memory: Vec<u32>,
-    /// Each memory id once.
-    pub ids: Vec<String>,
-    /// Each row's `_rowid`, Lance's tie-break.
-    pub row_ids: Vec<u64>,
-    /// Each row's vector, in row order.
-    pub vectors: FixedSizeListArray,
-}
-
-/// What a table's entry holds.
-#[derive(Clone)]
-pub(crate) enum Cached {
-    /// The table has a vector index: search it through Lance.
-    Indexed,
-    /// The table's rows.
-    Vectors(Arc<ChunkVectors>),
-    /// An LMDB index's int8 vectors (plan D12).
-    #[cfg(feature = "store-lmdb")]
-    Int8(Arc<crate::backend::lmdb::vectors::Resident>),
-}
+/// What an entry holds: an LMDB index's int8 vectors.
+pub(crate) type Cached = Arc<crate::backend::lmdb::vectors::Resident>;
 
 struct Entry {
     version: u64,
     /// `None` while a build is running, or once a newer version was seen
     /// and the rows were dropped.
     value: Option<Cached>,
-    /// A build of this table is running: other queries go through Lance
-    /// instead of loading every vector again at the same time.
+    /// A build of this table is running: other queries read the
+    /// environment instead of loading every vector again at the same time.
     building: bool,
     used: Instant,
     built: Instant,
 }
 
 /// A table's entry is built again at most this often. A store written to
-/// more often is searched through Lance until its writes pause: each build
+/// more often is searched in the environment until its writes pause: each build
 /// reads every vector of the table, and on a server under steady writes
 /// rebuilding at every version cost more than the searches it saved.
 pub const MIN_REBUILD: std::time::Duration = std::time::Duration::from_secs(30);
@@ -80,7 +50,7 @@ pub(crate) enum Lookup {
     /// Build the entry and hand it to [`BuildClaim::finish`].
     Build(BuildClaim),
     /// The table changed less than [`MIN_REBUILD`] after the last build:
-    /// search through Lance.
+    /// search the environment.
     Skip,
 }
 

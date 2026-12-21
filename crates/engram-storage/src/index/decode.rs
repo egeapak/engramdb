@@ -20,17 +20,6 @@ pub(crate) fn warn_bad_decay_json(id: &str, err: &serde_json::Error) {
     );
 }
 
-#[cold]
-#[inline(never)]
-pub(crate) fn warn_bad_audience_json(id: &str, err: &serde_json::Error) {
-    tracing::warn!(
-        "ignoring unparseable audience JSON for memory {} (treating it as \
-         unrestricted; fix the memory file and reindex): {}",
-        id,
-        err
-    );
-}
-
 pub(crate) fn parse_memory_type(s: &str) -> Result<MemoryType> {
     // Tolerant: a newer binary's type reads as `MemoryType::Other`, or every
     // list and filter on a store holding one would fail.

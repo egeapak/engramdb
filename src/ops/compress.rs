@@ -1582,7 +1582,7 @@ fn dot_unit_scalar(a: &[f32], b: &[f32]) -> f64 {
 /// vectors (a metadata row plus one per content chunk), so "how similar are
 /// these two memories" needs a reduction. Max matches what the query path
 /// already does when it aggregates chunk hits by `memory_id`
-/// (`LanceIndex::vector_search`), so consolidation and search agree on what
+/// (`LmdbIndex::vector_search`), so consolidation and search agree on what
 /// "similar" means. Mean would dilute a strong match on one chunk against
 /// unrelated chunks in a long memory — precisely the case consolidation is
 /// looking for.

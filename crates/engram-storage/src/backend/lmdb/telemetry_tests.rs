@@ -1,31 +1,15 @@
-//! The LMDB telemetry tables against the LanceDB ones (plan, "Parity test"),
-//! on the same generated events. Every read must match exactly: nothing here
-//! depends on a vector distance.
-
-use std::sync::atomic::{AtomicU64, Ordering};
+//! The LMDB telemetry tables on their own: dedupe, windows, prunes that
+//! commit nothing, frozen rollup rows and long memory ids. (Until 0.12 the
+//! same events were also held to the LanceDB tables' answers.)
 
 use chrono::{DateTime, Duration, Utc};
 
-use super::parity_tests::Rng;
+use super::fixtures::Rng;
 use super::telemetry::LmdbTelemetry;
-use crate::backend::lance::telemetry::{hook_events, memory_events, stats_events};
 use crate::telemetry::collector::{EventRow as StatRow, EventType};
 use crate::telemetry::daemon_metrics::MetricsSnapshot;
 use crate::telemetry::hook_events::{HookEvent, HookPath};
-use crate::telemetry::memory_events::{DailySeries, EventRow, UsageKind};
-
-/// A store id whose LanceDB folder can be created (its parent exists).
-async fn lance_store() -> String {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let sid = format!("test-lmdb-tel-{:016x}", N.fetch_add(1, Ordering::Relaxed));
-    let parent = crate::telemetry::persistence::lancedb_root(&sid)
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    tokio::fs::create_dir_all(&parent).await.unwrap();
-    sid
-}
+use crate::telemetry::memory_events::{EventRow, UsageKind};
 
 async fn lmdb() -> (tempfile::TempDir, LmdbTelemetry) {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -67,96 +51,6 @@ fn usage_event(rng: &mut Rng, store: &str, i: u64, now: DateTime<Utc>) -> EventR
         query_mode: (rng.below(3) == 0).then(|| "rank".to_owned()),
         related_id: None,
     }
-}
-
-async fn same_usage(store: &str, t: &LmdbTelemetry, now: DateTime<Utc>) {
-    let lance = memory_events::load_table_usage(store, None).await.unwrap();
-    let ours = t.load_table_usage(None).await.unwrap();
-    assert_eq!(ours.finish(store), lance.finish(store), "table usage");
-    let lance = memory_events::load_table_usage(store, Some("m3"))
-        .await
-        .unwrap();
-    let ours = t.load_table_usage(Some("m3")).await.unwrap();
-    assert_eq!(
-        ours.finish(store),
-        lance.finish(store),
-        "one memory's usage"
-    );
-    let rollup = memory_events::load_rollup_entries(store).await.unwrap();
-    assert_eq!(rollup.len(), 7, "every memory has a rollup row");
-    assert_eq!(t.load_rollup_entries().await.unwrap(), rollup, "rollup");
-    for memory in [None, Some("m2")] {
-        let mut a = DailySeries::empty(30, now.date_naive());
-        let mut b = a.clone();
-        memory_events::load_series(store, memory, &mut a)
-            .await
-            .unwrap();
-        t.load_series(memory, &mut b).await.unwrap();
-        assert_eq!(b, a, "series of {memory:?}");
-    }
-    for since in [None, Some(now - Duration::days(10))] {
-        assert_eq!(
-            t.returned_sessions(since).await.unwrap(),
-            memory_events::returned_sessions(store, since)
-                .await
-                .unwrap(),
-            "returned sessions since {since:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn the_lmdb_usage_events_match_the_lance_ones() {
-    let store = lance_store().await;
-    let (_tmp, t) = lmdb().await;
-    let now = Utc::now();
-    let mut rng = Rng(21);
-    let rows: Vec<EventRow> = (0..400)
-        .map(|i| usage_event(&mut rng, &store, i, now))
-        .collect();
-
-    // Batches, one of them a re-ingest of rows already in.
-    for (batch, dedupe) in [
-        (&rows[..150], false),
-        (&rows[100..250], true),
-        (&rows[250..], false),
-    ] {
-        memory_events::ingest_rows(&store, batch, dedupe)
-            .await
-            .unwrap();
-        t.ingest_rows(&store, batch, dedupe).await.unwrap();
-    }
-    same_usage(&store, &t, now).await;
-
-    // A prune folds the old events into the bases; a second at a later cut
-    // moves the watermarks on.
-    for days in [40, 20] {
-        let cutoff = now - Duration::days(days);
-        memory_events::prune_at(&store, cutoff).await.unwrap();
-        t.prune_at(&store, cutoff).await.unwrap();
-        same_usage(&store, &t, now).await;
-        let entries = t.load_rollup_entries().await.unwrap();
-        assert!(entries.values().all(|e| e.watermark.is_some()), "pruned");
-    }
-
-    // Events older than a watermark (a late drain) are not counted; newer
-    // ones are.
-    let late: Vec<EventRow> = (400..460)
-        .map(|i| {
-            let mut e = usage_event(&mut rng, &store, i, now);
-            if i.is_multiple_of(2) {
-                e.ts = back(now, i, 1) - Duration::days(50);
-            }
-            e
-        })
-        .collect();
-    memory_events::ingest_rows(&store, &late, true)
-        .await
-        .unwrap();
-    t.ingest_rows(&store, &late, true).await.unwrap();
-    memory_events::refresh(&store, None).await.unwrap();
-    t.refresh(&store, None).await.unwrap();
-    same_usage(&store, &t, now).await;
 }
 
 #[tokio::test]
@@ -215,36 +109,43 @@ async fn a_frozen_row_keeps_its_events_and_a_second_prune_commits_nothing() {
 }
 
 #[tokio::test]
-async fn long_memory_ids_match_lance_or_are_refused() {
-    let store = lance_store().await;
+async fn long_memory_ids_are_kept_or_refused() {
     let (_tmp, t) = lmdb().await;
     let now = Utc::now();
     let mut rng = Rng(8);
-    // 200 bytes: the index key hashes it; it matches Lance through a prune.
+    // 200 bytes: the index key hashes it; its counts survive a prune.
     let long = "l".repeat(200);
     let rows: Vec<EventRow> = (0..60)
         .map(|i| {
-            let mut e = usage_event(&mut rng, &store, i, now);
+            let mut e = usage_event(&mut rng, "s", i, now);
             if i % 3 == 0 {
                 e.memory_id = long.clone();
             }
             e
         })
         .collect();
-    memory_events::ingest_rows(&store, &rows, false)
-        .await
-        .unwrap();
-    t.ingest_rows(&store, &rows, false).await.unwrap();
-    let cutoff = now - Duration::days(30);
-    memory_events::prune_at(&store, cutoff).await.unwrap();
-    t.prune_at(&store, cutoff).await.unwrap();
-    for memory in [None, Some(long.as_str())] {
-        let lance = memory_events::load_table_usage(&store, memory)
-            .await
-            .unwrap();
-        let ours = t.load_table_usage(memory).await.unwrap();
-        assert_eq!(ours.finish(&store), lance.finish(&store), "{memory:?}");
-    }
+    t.ingest_rows("s", &rows, false).await.unwrap();
+    let counts =
+        |u: &std::collections::BTreeMap<String, crate::telemetry::memory_events::MemoryUsage>| {
+            u.get(&long)
+                .map(|u| (u.counts.returned, u.counts.injected, u.counts.fetched))
+        };
+    let before = t.load_table_usage(Some(&long)).await.unwrap().finish("s");
+    let want = (
+        rows.iter()
+            .filter(|e| e.memory_id == long && e.kind == UsageKind::Returned.as_str())
+            .count() as u64,
+        rows.iter()
+            .filter(|e| e.memory_id == long && e.kind == UsageKind::Injected.as_str())
+            .count() as u64,
+        rows.iter()
+            .filter(|e| e.memory_id == long && e.kind == UsageKind::Fetched.as_str())
+            .count() as u64,
+    );
+    assert_eq!(counts(&before), Some(want));
+    t.prune_at("s", now - Duration::days(30)).await.unwrap();
+    let after = t.load_table_usage(Some(&long)).await.unwrap().finish("s");
+    assert_eq!(counts(&after), Some(want), "the prune folded them");
 
     // 600 bytes cannot key a rollup row: refused at ingest, not lost later.
     let huge = "h".repeat(600);
@@ -320,8 +221,7 @@ fn hook(i: u64, ts: DateTime<Utc>, name: &str, path: HookPath) -> HookEvent {
 }
 
 #[tokio::test]
-async fn the_lmdb_hook_events_match_the_lance_ones() {
-    let store = lance_store().await;
+async fn hook_events_dedupe_group_and_prune() {
     let (_tmp, t) = lmdb().await;
     let now = Utc::now();
     let events: Vec<HookEvent> = (0..300u64)
@@ -335,25 +235,28 @@ async fn the_lmdb_hook_events_match_the_lance_ones() {
             hook(i, back(now, i, 45), name, path)
         })
         .collect();
+    // The second batch repeats 50 events: deduped by id.
     for (batch, dedupe) in [(&events[..200], false), (&events[150..], true)] {
-        hook_events::append(&store, batch, dedupe).await.unwrap();
         t.append_hook_events(batch, dedupe).await.unwrap();
     }
+    let calls =
+        |g: &crate::telemetry::hook_events::Groups| g.values().map(|g| g.calls).sum::<u64>();
     for (days, cap) in [(None, 16), (Some(30), 16), (Some(30), 1000)] {
         let groups = t.load_hook_groups(days, cap).await.unwrap();
         assert_eq!(groups.len(), 6, "three hooks on two paths");
-        assert_eq!(
-            t.load_hook_groups(days, cap).await.unwrap(),
-            hook_events::load_groups(&store, days, cap).await.unwrap(),
-            "window {days:?}, cap {cap}"
-        );
+        let since = days.map(|d| now - Duration::days(d as i64));
+        let want = events
+            .iter()
+            .filter(|e| since.is_none_or(|s| e.ts >= s))
+            .count() as u64;
+        assert_eq!(calls(&groups), want, "window {days:?}, cap {cap}");
     }
-    hook_events::prune(&store, 20).await.unwrap();
     t.prune_hook_events(20).await.unwrap();
-    assert_eq!(
-        t.load_hook_groups(None, 1000).await.unwrap(),
-        hook_events::load_groups(&store, None, 1000).await.unwrap(),
-    );
+    let left = events
+        .iter()
+        .filter(|e| e.ts >= now - Duration::days(20))
+        .count() as u64;
+    assert_eq!(calls(&t.load_hook_groups(None, 1000).await.unwrap()), left);
 }
 
 // ---- stats_events -------------------------------------------------------------
@@ -380,29 +283,29 @@ fn stat(i: u64, ts: DateTime<Utc>) -> StatRow {
 }
 
 #[tokio::test]
-async fn the_lmdb_stats_events_match_the_lance_ones() {
-    let store = lance_store().await;
+async fn stats_events_read_back_newest_first_and_prune() {
     let (_tmp, t) = lmdb().await;
     let now = Utc::now();
     let events: Vec<StatRow> = (0..200).map(|i| stat(i, back(now, i, 50))).collect();
     for batch in events.chunks(70) {
-        stats_events::append(&store, batch).await.unwrap();
         t.append_stats_events(batch).await.unwrap();
     }
-    let dbg = |rows: Vec<StatRow>| format!("{rows:?}");
+    let newest = |rows: &[StatRow], n: usize| {
+        let mut rows = rows.to_vec();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.ts));
+        rows.truncate(n);
+        format!("{rows:?}")
+    };
     for cap in [10, 1000] {
-        assert_eq!(
-            dbg(t.load_recent_stats(cap).await.unwrap()),
-            dbg(stats_events::load_recent(&store, cap).await.unwrap()),
-            "cap {cap}"
-        );
+        let got = t.load_recent_stats(cap).await.unwrap();
+        assert_eq!(newest(&got, cap), newest(&events, cap), "cap {cap}");
     }
-    stats_events::prune_older_than(&store, 25).await.unwrap();
     t.prune_stats_events(25).await.unwrap();
-    assert_eq!(
-        dbg(t.load_recent_stats(1000).await.unwrap()),
-        dbg(stats_events::load_recent(&store, 1000).await.unwrap()),
-    );
+    let left = events
+        .iter()
+        .filter(|e| e.ts >= now - Duration::days(25))
+        .count();
+    assert_eq!(t.load_recent_stats(1000).await.unwrap().len(), left);
 }
 
 // ---- daemon_metrics -----------------------------------------------------------

@@ -564,9 +564,8 @@ pub async fn find_memory_in_dir(dir: &Path, id: &str) -> Option<PathBuf> {
 }
 
 /// The folder a store's index lives in, given the store's `lancedb/`
-/// folder: that folder on the LanceDB backend, the `db/` folder beside it
-/// on LMDB (`store-lmdb`). A read-only probe checks this folder, never
-/// `lancedb/` itself.
+/// folder path: the `db/` folder beside it. A read-only probe checks this
+/// folder, never `lancedb/` itself (an older release's, no longer read).
 pub fn index_dir_for(lancedb_dir: &Path) -> PathBuf {
     crate::backend::index_dir(lancedb_dir)
 }
@@ -624,14 +623,12 @@ pub async fn holds_irreplaceable_data(dir: &Path) -> bool {
             .any(|rel| dir.join(rel).try_exists().unwrap_or(true))
 }
 
-/// Where each backend keeps a store's harvest index, relative to its data
-/// directory: the LanceDB `conversations` table and the LMDB
-/// `db/conversations/` environment. Both are checked whichever backend this
-/// binary uses: an upgraded store keeps its LanceDB table (the LMDB build
-/// imports it and leaves it in place), and a store an LMDB build wrote must
-/// stay protected from a LanceDB build sharing the data directory.
-/// `conversation_index_paths_name_both_backends` holds the list to the
-/// backends' own paths.
+/// Where a store's harvest index is, relative to its data directory: the
+/// LMDB `db/conversations/` environment, and the LanceDB `conversations`
+/// table an older release left. That table is no longer read, but it holds
+/// curated summaries that engramdb 0.11 can still import, so it keeps the
+/// directory too. `conversation_index_paths_name_both_backends` holds the
+/// list to the index's own path.
 const CONVERSATION_INDEXES: [&str; 2] = ["lancedb/conversations.lance", "db/conversations"];
 
 /// Whether a directory holds at least one file with the given extension.
@@ -760,9 +757,8 @@ mod tests {
         assert!(!dir.exists());
     }
 
-    // Each backend's harvest index keeps the directory, in either build: an
-    // upgraded store still has its LanceDB table, and an LMDB index must not
-    // read as derived to a LanceDB build.
+    // The harvest index keeps the directory, and so does the LanceDB table
+    // an older release left (0.11 can still import its summaries).
     #[tokio::test]
     async fn either_backends_conversation_index_keeps_a_data_directory() {
         for rel in CONVERSATION_INDEXES {
@@ -783,10 +779,6 @@ mod tests {
             CONVERSATION_INDEXES.iter().any(|rel| dir.join(rel) == own),
             "{} is not in CONVERSATION_INDEXES",
             own.display()
-        );
-        assert_eq!(
-            crate::backend::lance::conversations::ConversationIndex::table_path_in(&lance),
-            dir.join(CONVERSATION_INDEXES[0])
         );
     }
 

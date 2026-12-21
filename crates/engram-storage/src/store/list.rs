@@ -233,11 +233,9 @@ impl MemoryStore {
             .map_err(StorageError::index("list_for_filtering"))
     }
 
-    /// Like [`Self::list_for_filtering`], but pushes an optional LanceDB
-    /// `WHERE`-clause predicate into the index scan so selective scalar
-    /// filters (type, criticality, expiry) narrow the row set before any
-    /// disk I/O. See `LanceIndex::list_for_filtering_where` for the
-    /// predicate-safety contract (trusted, escaped inputs only).
+    /// Like [`Self::list_for_filtering`] with an optional SQL predicate, kept
+    /// for the benches. The LMDB index has no SQL: `Some(..)` is refused,
+    /// never ignored; stores filter through `list_for_filtering_matching`.
     pub async fn list_for_filtering_where(
         &self,
         predicate: Option<String>,
@@ -263,7 +261,7 @@ impl MemoryStore {
     }
 
     /// The filtering rows that pass `filter`, which the index applies while
-    /// it reads (see [`crate::index_filter`]). An empty filter reads every
+    /// it reads. An empty filter reads every
     /// row. The filter only narrows: callers still run their own Rust
     /// filters, so the final result does not depend on it.
     pub async fn list_for_filtering_matching(
@@ -278,7 +276,7 @@ impl MemoryStore {
     }
 
     /// Every filtering row from the process's row cache, or `None` when the
-    /// cache is off. See `LanceIndex::list_for_filtering_cached`.
+    /// cache is off. See `LmdbIndex::list_for_filtering_cached`.
     pub async fn list_for_filtering_cached(&self) -> Result<Option<Vec<IndexForFiltering>>> {
         self.index
             .list_for_filtering_cached()
@@ -287,7 +285,7 @@ impl MemoryStore {
     }
 
     /// The rows that watch at least one path (the PostToolUse hook's read).
-    /// See `LanceIndex::list_watched`.
+    /// See `LmdbIndex::list_watched`.
     pub async fn list_watched(&self) -> Result<Vec<crate::index::WatchedEntry>> {
         self.index
             .list_watched()
@@ -295,21 +293,8 @@ impl MemoryStore {
             .map_err(StorageError::index("list_watched"))
     }
 
-    /// [`Self::list_for_filtering_where`] driven by a type-safe expression.
-    /// See `LanceIndex::list_for_filtering_where_expr`. Tests only.
-    #[cfg(all(test, not(feature = "store-lmdb")))]
-    pub(crate) async fn list_for_filtering_where_expr(
-        &self,
-        predicate: lancedb::expr::DfExpr,
-    ) -> Result<Vec<IndexForFiltering>> {
-        self.index
-            .list_for_filtering_where_expr(predicate)
-            .await
-            .map_err(StorageError::index("list_for_filtering_where_expr"))
-    }
-
     /// Build the memories-table scalar indexes. See
-    /// `LanceIndex::create_scalar_indexes`. Best-effort: a scalar index only
+    /// `LmdbIndex::create_scalar_indexes`. Best-effort: a scalar index only
     /// changes predicate speed, never which rows match.
     pub async fn create_scalar_indexes(&self) -> Result<Vec<String>> {
         self.index
@@ -319,7 +304,7 @@ impl MemoryStore {
     }
 
     /// Build the FM substring index on `tags`. See
-    /// `LanceIndex::create_tag_search_index`.
+    /// `LmdbIndex::create_tag_search_index`.
     pub async fn create_tag_search_index(&self) -> Result<bool> {
         self.index
             .create_tag_search_index()
@@ -370,7 +355,7 @@ impl MemoryStore {
     }
 
     /// List every memory in this store that cites a source session
-    /// (schema v0.7.0). See `LanceIndex::list_source_session_links`.
+    /// (schema v0.7.0). See `LmdbIndex::list_source_session_links`.
     pub async fn list_source_session_links(&self) -> Result<Vec<crate::index::SourceSessionLink>> {
         self.index
             .list_source_session_links()
@@ -378,12 +363,9 @@ impl MemoryStore {
             .map_err(StorageError::index("source-session scan"))
     }
 
-    /// How many uncompacted fragments this store's tables carry.
-    ///
-    /// Cheap enough for a command hot path (fragment metadata only). Used to
-    /// decide whether compaction is due *before* the time-based maintenance
-    /// window expires — a write-heavy session degrades scans several-fold
-    /// within a single window, see `docs/contributors/query-latency-profile.md`.
+    /// How many uncompacted fragments this store's tables carry. Always none
+    /// on LMDB, which has no fragments; kept for the callers that decide
+    /// whether compaction is due.
     pub async fn fragmentation(&self) -> Result<crate::index::Fragmentation> {
         self.index
             .fragmentation()
@@ -391,13 +373,9 @@ impl MemoryStore {
             .map_err(StorageError::index("stats"))
     }
 
-    /// Compact fragments and prune old LanceDB dataset versions for the
-    /// memories and chunks tables. See `LanceIndex::optimize`.
-    ///
-    /// Every create/update/delete commits a new immutable Lance version, so
-    /// this is the disk-space reclamation path. Safe to run concurrently
-    /// with readers (version pruning keeps the lancedb-default 7 days of
-    /// versions). Callers should treat failures as non-fatal.
+    /// Free dead processes' reader slots and mark an environment whose file
+    /// is mostly free space for compaction on its next writable open. See
+    /// `LmdbIndex::optimize`. Callers should treat failures as non-fatal.
     pub async fn optimize(&self) -> Result<crate::index::IndexOptimizeStats> {
         self.index
             .optimize()
@@ -422,20 +400,10 @@ impl MemoryStore {
             .map_err(StorageError::index("index space"))
     }
 
-    /// What this store's copy of its LanceDB data into LMDB recorded, for
-    /// `doctor`: `None` on LanceDB, and for a store with no LanceDB table.
-    /// Reads only.
-    pub async fn storage_migration(&self) -> Result<Option<crate::index::StorageMigration>> {
-        self.index
-            .storage_migration()
-            .await
-            .map_err(StorageError::index("storage migration"))
-    }
-
     /// Return the count of memories without loading data.
     /// Count memories grouped by type in one single-column index scan.
     ///
-    /// See `LanceIndex::count_by_type`. Cheaper than deriving the histogram
+    /// See `LmdbIndex::count_by_type`. Cheaper than deriving the histogram
     /// from [`Self::list_summary`], which decodes six columns this does not
     /// need.
     pub async fn count_by_type(&self) -> Result<HashMap<MemoryType, usize>> {

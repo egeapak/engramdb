@@ -96,12 +96,6 @@ pub(crate) fn allow_compaction() {
     COMPACTION_ALLOWED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether [`allow_compaction`] was called: the process is one of the CLI's
-/// ordinary commands, which may wait at an open.
-pub(crate) fn compaction_allowed() -> bool {
-    COMPACTION_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// How long an open waits for another process's compaction to finish.
 const OPEN_LOCK_WAIT: Duration = Duration::from_secs(60);
 
@@ -1052,8 +1046,8 @@ pub(super) fn worth_compacting(file: u64, used: u64) -> bool {
 /// binary from before [`OPEN_LOCK`] or a read-only open that found no lock
 /// file is seen too. Declared: a process that skips [`OPEN_LOCK`] and opens
 /// the environment between that check and the rename writes to the old
-/// file, and its writes are lost; only builds of the unreleased
-/// `store-lmdb` feature from before compaction do that.
+/// file, and its writes are lost; only unreleased LMDB builds from before
+/// compaction do that.
 /// The copy is written beside `data.mdb` and renamed over it, after
 /// `lock.mdb` is removed: a compacted copy restarts LMDB's transaction ids,
 /// which an old reader table would contradict. A crash before the rename

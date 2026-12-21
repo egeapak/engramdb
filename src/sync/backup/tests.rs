@@ -182,12 +182,8 @@ async fn a_backup_restores_into_an_empty_machine() {
 
 #[test]
 fn the_store_walk_leaves_out_the_index_and_the_feed() {
-    // On LMDB `lancedb/` is copied: until the phase-3 import it holds an
-    // upgraded store's only copy of its conversations and telemetry.
-    assert_eq!(
-        skip_in_store(Path::new("lancedb")),
-        crate::storage::INDEX_BACKEND == "lance"
-    );
+    // A `lancedb/` an older release left is copied as it is.
+    assert!(!skip_in_store(Path::new("lancedb")));
     assert!(skip_in_store(Path::new("db")));
     assert!(!skip_in_store(Path::new("transcripts/db")));
     assert!(skip_in_store(Path::new("index_state.toml")));
@@ -367,11 +363,11 @@ fn a_manifest_of_another_format_is_refused() {
 }
 
 /// Format 1 is what 0.10 and earlier wrote (LanceDB, no `index_backend`):
-/// still read. The LMDB build writes format 2, which 0.10 refuses, so a 0.10
-/// restore never drops an LMDB backup's tables without a word; the LanceDB
-/// build still writes format 1.
+/// refused with a message naming 0.11, which still reads it. This build
+/// writes format 2, which 0.10 refuses, so a 0.10 restore never drops a
+/// backup's tables without a word.
 #[test]
-fn a_format_1_backup_is_read_and_format_2_is_written() {
+fn a_format_1_lancedb_backup_is_refused_and_format_2_is_written() {
     let tmp = TempDir::new().unwrap();
     let write = |format: u32, backend: Option<&str>| {
         let m = Manifest {
@@ -389,14 +385,17 @@ fn a_format_1_backup_is_read_and_format_2_is_written() {
         .unwrap();
     };
     assert_eq!(FORMAT, 2);
-    let lmdb = crate::storage::INDEX_BACKEND == "lmdb";
-    assert_eq!(writes_format(), if lmdb { 2 } else { 1 });
+    assert_eq!(writes_format(), 2);
+    // A LanceDB backup (0.10) is refused, naming the release that reads it.
     write(1, None);
-    // Both builds read a LanceDB backup.
-    read_manifest(tmp.path()).unwrap();
+    let err = read_manifest(tmp.path()).unwrap_err().to_string();
+    assert!(
+        err.contains("LanceDB backup") && err.contains("0.11"),
+        "{err}"
+    );
     // A pre-release LMDB build wrote format 1 with its backend named.
     write(1, Some("lmdb"));
-    assert_eq!(read_manifest(tmp.path()).is_ok(), lmdb);
+    read_manifest(tmp.path()).unwrap();
     write(0, None);
     assert!(read_manifest(tmp.path()).is_err());
 }
@@ -553,7 +552,6 @@ async fn a_restore_until_a_time_a_snapshot_folded_past_is_refused() {
 
 /// On LMDB a backup carries the memory vectors (plan D14), and the restore's
 /// reindex keeps them instead of dropping or re-embedding them.
-#[cfg(feature = "store-lmdb")]
 #[tokio::test]
 async fn the_memory_vectors_come_back_from_a_restore() {
     const { assert!(backup_tables::RESTORES_VECTORS) };
@@ -598,9 +596,8 @@ async fn the_memory_vectors_come_back_from_a_restore() {
     );
 }
 
-/// A backup records the index backend that wrote it. A restore reads its
-/// own backend's backups, and the LMDB build a LanceDB one too (an older
-/// release's); anything else is refused before anything is written.
+/// A backup records the index backend that wrote it. A restore reads only
+/// LMDB backups; anything else is refused before anything is written.
 #[tokio::test]
 async fn a_backup_of_another_index_backend_is_refused() {
     let tmp = TempDir::new().unwrap();
@@ -619,110 +616,20 @@ async fn a_backup_of_another_index_backend_is_refused() {
         )
         .unwrap();
     };
-    let lmdb = crate::storage::INDEX_BACKEND == "lmdb";
-    for (backend, readable) in [
-        (Some(crate::storage::INDEX_BACKEND), true),
-        (Some("lance"), true),
+    for (backend, readable, says) in [
+        (Some("lmdb"), true, ""),
+        (Some("lance"), false, "LanceDB backup"),
         // Before the field, only LanceDB wrote backups.
-        (None, true),
-        (Some("lmdb"), lmdb),
-        (Some("sqlite"), false),
+        (None, false, "LanceDB backup"),
+        (Some("sqlite"), false, "index backend"),
     ] {
         write(backend);
         match read_manifest(tmp.path()) {
             Ok(_) => assert!(readable, "{backend:?} was read"),
             Err(e) => {
                 assert!(!readable, "{backend:?}: {e:#}");
-                assert!(e.to_string().contains("index backend"), "{e:#}");
+                assert!(e.to_string().contains(says), "{e:#}");
             }
         }
     }
-}
-
-/// An older release's (LanceDB) backup restores on LMDB: its Arrow tables
-/// go into the stores' `lancedb/` folders and the restore's reindex, which
-/// opens each store, imports them; the memories are indexed from the files.
-#[cfg(feature = "store-lmdb")]
-#[tokio::test]
-async fn a_lancedb_backup_restores_on_lmdb() {
-    let registry = FileRegistry::new(paths::registry_path().unwrap());
-    let tmp = TempDir::new().unwrap();
-    let (project, store) = a_project(tmp.path(), &registry).await;
-    let id = store.project_id.clone();
-    crate::storage::test_support::write_lance_tables(&id, "sess-old", "m1", 384).await;
-
-    // A backup as the LanceDB release wrote it: Arrow tables, no
-    // `index_backend`, and no `lancedb/` or `db/` folder under `data/`.
-    let out = tmp.path().join("backup");
-    backup(&registry, &out).await.unwrap();
-    let mut m = read_manifest(&out).unwrap();
-    m.index_backend = None;
-    for s in &mut m.stores {
-        let dump = out.join("tables").join(&s.id);
-        std::fs::remove_dir_all(&dump).ok();
-        std::fs::create_dir_all(&dump).unwrap();
-        s.tables = backup_tables::lance::dump_tables(&s.id, &dump)
-            .await
-            .unwrap();
-    }
-    let ours = m.stores.iter().find(|s| s.id == id).unwrap();
-    assert!(
-        ours.tables.contains(&"conversations".to_owned())
-            && ours.tables.contains(&"memory_events".to_owned()),
-        "{:?}",
-        ours.tables
-    );
-    std::fs::write(
-        out.join("manifest.json"),
-        serde_json::to_vec_pretty(&m).unwrap(),
-    )
-    .unwrap();
-    std::fs::remove_dir_all(out.join("data/projects").join(&id).join("lancedb")).ok();
-
-    let data = paths::global_data_dir().unwrap();
-    let config = paths::global_config_dir().unwrap();
-    drop(store);
-    empty_dir(&data);
-    empty_dir(&config);
-    std::fs::remove_dir_all(paths::project_dir(&project)).unwrap();
-
-    let restored = restore(&registry, &out, None, None).await.unwrap();
-    assert!(restored.tables >= 2, "{restored:?}");
-    assert!(restored.reindexed.iter().any(|(s, n)| *s == id && *n == 2));
-    assert!(
-        !restored
-            .warnings
-            .iter()
-            .any(|w| w.contains("LanceDB table")),
-        "every restored table was imported: {:?}",
-        restored.warnings
-    );
-    let store = MemoryStore::open(&project).await.unwrap();
-    let mut ids = store.list_ids().await.unwrap();
-    ids.sort();
-    assert_eq!(ids, vec!["m1", "m2"]);
-    // The conversation and the usage events came through the import.
-    let conv = crate::storage::ConversationIndex::open_existing(&id)
-        .await
-        .unwrap()
-        .expect("the conversations were imported");
-    assert_eq!(
-        conv.fetch("sess-old")
-            .await
-            .unwrap()
-            .unwrap()
-            .summary
-            .as_deref(),
-        Some("a curated summary")
-    );
-    let usage = crate::storage::telemetry::usage::load_current_usage(&store.project_dir, &id)
-        .await
-        .unwrap();
-    assert_eq!(
-        usage.by_memory["m1"].counts.fetched, 2,
-        "{:?}",
-        usage.by_memory
-    );
-    let migration = store.storage_migration().await.unwrap().unwrap();
-    assert!(migration.tables.iter().all(|t| !t.failed), "{migration:?}");
 }

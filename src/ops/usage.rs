@@ -884,10 +884,7 @@ pub(crate) mod tests {
         let index = crate::storage::paths::index_dir_for(
             &crate::storage::paths::group_lancedb_dir(&gid).unwrap(),
         );
-        let table = match crate::storage::INDEX_BACKEND {
-            "lmdb" => index.join("telemetry"),
-            _ => index.join("memory_events.lance"),
-        };
+        let table = index.join("telemetry");
         assert!(table.exists(), "{}", table.display());
 
         let report = memory_usage_report(&project, &gm).await.unwrap();

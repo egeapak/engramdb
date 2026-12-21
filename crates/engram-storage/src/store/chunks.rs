@@ -19,7 +19,7 @@ impl MemoryStore {
 
     /// [`Self::clear_chunks`], keeping the vectors (and `has_embedding`) of
     /// the memories in `keep` — the unparseable files of a forced re-embed
-    /// under an unchanged model. See `LanceIndex::clear_chunks_keeping`.
+    /// under an unchanged model. See `LmdbIndex::clear_chunks_keeping`.
     pub async fn clear_chunks_keeping(&self, keep: &[String]) -> Result<()> {
         let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
         self.index
@@ -29,7 +29,7 @@ impl MemoryStore {
     }
 
     /// The vector width of the on-disk chunks table, or `None` when the
-    /// table doesn't exist yet. See `LanceIndex::chunks_table_dimensions`.
+    /// table doesn't exist yet. See `LmdbIndex::chunks_table_dimensions`.
     pub async fn chunks_table_dimensions(&self) -> Result<Option<usize>> {
         self.index
             .chunks_table_dimensions()
@@ -255,7 +255,7 @@ impl MemoryStore {
 
     /// Every indexed row's content digest (schema v0.8.0).
     ///
-    /// See `LanceIndex::list_digests`.
+    /// See `LmdbIndex::list_digests`.
     pub async fn index_digests(&self) -> Result<Vec<crate::index::IndexDigest>> {
         self.index
             .list_digests()
@@ -331,7 +331,7 @@ impl MemoryStore {
     }
 
     /// Every embedded memory's `embed_sha256` (schema v0.8.0), keyed by memory
-    /// id. See `LanceIndex::list_embed_digests`.
+    /// id. See `LmdbIndex::list_embed_digests`.
     pub async fn embed_digests(&self) -> Result<HashMap<String, Option<String>>> {
         self.index
             .list_embed_digests()

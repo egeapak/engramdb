@@ -1377,7 +1377,7 @@ mod tests {
         assert_eq!(store.chunks_table_dimensions().await.unwrap(), Some(384));
 
         // The store's own `config.toml` is what fixes the LanceDB column
-        // width (`LanceIndex::new(.., config.embeddings.dimensions)`), so a
+        // width (`LmdbIndex::new(.., config.embeddings.dimensions)`), so a
         // real dimension change edits that file. Changing only the engine's
         // in-memory config would leave the table at 384 and every upsert would
         // fail — which is precisely the state this code path exists to repair,

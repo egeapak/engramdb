@@ -1,6 +1,5 @@
-//! The harvest index on LMDB: what `backend::lance::conversations` does for
-//! the `conversations` table, over the `conversations` database of
-//! `db/conversations/`. The rows, and what the table holds, are in
+//! The harvest index on LMDB: the `conversations` table, over the
+//! `conversations` database of `db/conversations/`. The rows, and what the table holds, are in
 //! [`crate::index::conversations`].
 //!
 //! One value per session, keyed by the session id. Both vectors are int8 with
@@ -223,22 +222,6 @@ impl LmdbConversationIndex {
         .context("LMDB open task failed")?
     }
 
-    /// The width the index under `db_dir` was set up with, or `None` when
-    /// there is none. Creates nothing. Blocking: it opens the environment
-    /// read-only.
-    pub(crate) fn stored_width_at(db_dir: &Path) -> Option<usize> {
-        match LmdbEnv::open_read_only(db_dir, &CONVERSATIONS) {
-            Ok(Some(env)) => env
-                .read("lmdb conversation width", |txn, t| match t.meta() {
-                    Some(meta) => stored_width(txn, meta),
-                    None => Ok(None),
-                })
-                .ok()
-                .flatten(),
-            _ => None,
-        }
-    }
-
     /// Opens an **existing** index at whatever width it was set up with, or
     /// `None` when there is none. Never creates one.
     pub(crate) async fn open_existing_at(db_dir: &Path) -> Result<Option<Self>> {
@@ -426,95 +409,6 @@ impl LmdbConversationIndex {
                     None => return Err(to_heed(dropped())),
                 }
                 dbs.rows.put(txn, put_key(&id)?, &value)
-            })
-        })
-        .await
-    }
-
-    /// Writes each row whose session has none here (when its `bool` allows
-    /// a new row), in one transaction, and records `model` when no model is
-    /// recorded (rows of another model than the recorded one are not
-    /// written); returns how many rows were written. The import of an
-    /// upgraded store's LanceDB rows (plan phase 3), which never replaces a
-    /// row this index already holds, except its curated summary: a row here
-    /// whose summary is older than the imported row's (or which has none)
-    /// takes the imported summary, its vector and its time, and keeps
-    /// everything else (an older process may add a summary after the first
-    /// copy, and a summary cannot be recreated).
-    pub(crate) async fn fill_missing(
-        &self,
-        rows: &[(ConversationRow, bool)],
-        model: Option<String>,
-    ) -> Result<usize> {
-        let mut values = Vec::with_capacity(rows.len());
-        for (row, may_insert) in rows {
-            if super::memories::id_key(&row.session_id).is_none() {
-                tracing::warn!(
-                    "conversations: a session id of {} bytes cannot be an LMDB key; its row \
-                     is not imported",
-                    row.session_id.len()
-                );
-                continue;
-            }
-            values.push((row.session_id.clone(), *may_insert, self.encode_row(row)?));
-        }
-        let width = self.dimensions;
-        self.blocking(move |this| {
-            this.write("lmdb fill missing conversations", |txn, dbs| {
-                match stored_width(txn, dbs.meta)? {
-                    Some(stored) if stored != width => {
-                        return Err(to_heed(width_mismatch(stored, width)));
-                    }
-                    Some(_) => {}
-                    None => return Err(to_heed(dropped())),
-                }
-                if let Some(model) = &model {
-                    match dbs.meta.get(txn, MODEL_KEY)? {
-                        None => dbs.meta.put(txn, MODEL_KEY, model.as_bytes())?,
-                        // Rows of another model would be searched as if
-                        // they were this one's: they are left out.
-                        Some(stored) if stored != model.as_bytes() => {
-                            tracing::warn!(
-                                "the LanceDB conversations were embedded by {model}, this \
-                                 index by {}; they are not imported (`engramdb reindex \
-                                 --archive-only` rebuilds them from the transcript copies)",
-                                String::from_utf8_lossy(stored)
-                            );
-                            return Ok(0);
-                        }
-                        Some(_) => {}
-                    }
-                }
-                let mut n = 0;
-                for (id, may_insert, value) in &values {
-                    let Some(here) = get_id(dbs.rows, txn, id)? else {
-                        if *may_insert {
-                            dbs.rows.put(txn, put_key(id)?, value)?;
-                            n += 1;
-                        }
-                        continue;
-                    };
-                    let here: Stored<'_> = codec::decode_borrowed(here)?;
-                    let imported: Stored<'_> = codec::decode_borrowed(value)?;
-                    let at = |s: &Stored<'_>| s.summary_updated_at.and_then(|t| t.at().ok());
-                    let newer = match (at(&imported), at(&here)) {
-                        (Some(theirs), Some(ours)) => theirs > ours,
-                        (Some(_), None) => true,
-                        (None, _) => false,
-                    };
-                    if !newer || imported.summary.is_none() {
-                        continue;
-                    }
-                    let merged = codec::encode(&Stored {
-                        summary: imported.summary,
-                        summary_updated_at: imported.summary_updated_at,
-                        summary_vec: imported.summary_vec,
-                        ..here
-                    })?;
-                    dbs.rows.put(txn, put_key(id)?, &merged)?;
-                    n += 1;
-                }
-                Ok(n)
             })
         })
         .await

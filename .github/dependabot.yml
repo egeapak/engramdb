@@ -24,13 +24,6 @@ updates:
       patch-and-minor:
         patterns: ["*"]
         update-types: ["minor", "patch"]
-    ignore:
-      # The arrow major must match what lancedb requires (`^58` from 0.37
-      # to 0.41, `^59` from 0.42).
-      # Moving it independently forks the arrow types at the lancedb boundary
-      # and does not compile — see docs/contributors/architecture.md.
-      - dependency-name: "arrow*"
-        update-types: ["version-update:semver-major"]
 
   # `fuzz/` declares its own `[workspace]` (the cargo-fuzz layout, so libfuzzer
   # and its nightly sanitizer flags stay out of ordinary builds), which makes it
@@ -41,9 +34,6 @@ updates:
   # that owns a workspace cannot inherit from an outer one, and the crates that
   # actually drift are transitive (through the `engramdb` path dep), which
   # inheritance would not unify anyway. So give it its own schedule.
-  #
-  # The `ignore` list is duplicated deliberately rather than shared — dependabot
-  # has no include mechanism, and every reason above applies identically here.
   # `ci.yml`'s lockfile-parity job is the backstop if this drifts again.
   - package-ecosystem: cargo
     directory: "/fuzz"
@@ -59,9 +49,6 @@ updates:
       patch-and-minor:
         patterns: ["*"]
         update-types: ["minor", "patch"]
-    ignore:
-      - dependency-name: "arrow*"
-        update-types: ["version-update:semver-major"]
 
   # The one npm dependency in the repository: `playwright-core`, the driver of
   # the dashboard's browser checks (never embedded, never shipped). Pinned by

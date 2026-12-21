@@ -17,16 +17,13 @@ name = "engramdb"
 path = "src/main.rs"
 
 [features]
-default = ["ollama", "burn", "custom-models", "store-lmdb"]
+default = ["ollama", "burn", "custom-models"]
 # Forward the model/backend feature flags down to the engramdb core crate.
 ollama = ["engramdb/ollama", "engram-mcp/ollama", "engram-dashboard/ollama", "engram-server/ollama"]
 # The local models on the `engram-burn` engine.
 burn = ["engramdb/burn", "engram-mcp/burn", "engram-dashboard/burn", "engram-server/burn"]
 # Models activated with `engramdb train` replace the built-in ones.
 custom-models = ["burn", "engramdb/custom-models"]
-# The LMDB index backend (`engram-storage`'s `store-lmdb`), on by default.
-# Off, `engramdb` is built on LanceDB.
-store-lmdb = ["engramdb/store-lmdb"]
 
 [dependencies]
 engramdb = { path = "../..", default-features = false }

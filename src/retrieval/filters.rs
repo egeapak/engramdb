@@ -177,8 +177,8 @@ pub fn apply_index_filters<T: Filterable>(entries: Vec<T>, filters: &SearchFilte
 /// The result is a *conservative narrowing* of [`apply_index_filters`] plus
 /// the engine's expiry and validity gates: the caller still runs those Rust
 /// filters afterwards, so the index filter never changes the final result
-/// set, it only reduces how many rows are read. How a backend applies it is
-/// the storage crate's business (`engram_storage::index_filter`).
+/// set, it only reduces how many rows are read. How the index applies it is
+/// the storage crate's business.
 ///
 /// `exclude_expired_before` / `exclude_invalidated_before` are `Some(now)`
 /// when expired or invalidated memories must be dropped; `None` leaves them
@@ -291,8 +291,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ids(&both), vec!["1", "2"]);
-        // The index filter names the type; its stored spelling is pinned in
-        // `engram_storage::index_filter`.
+        // The index filter names the type.
         assert_eq!(
             index_filter(Some(&[MemoryType::Handoff]), None, None, None, None).types,
             vec![MemoryType::Handoff]

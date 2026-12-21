@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Fail when engram-storage's public API names a LanceDB, Arrow or DataFusion type.
+"""Fail when engram-storage's public API names a storage-engine type (heed, LMDB, or the removed LanceDB, Arrow and DataFusion).
 
 Run from the repository root:
 
     python3 .github/scripts/check_storage_api.py              # the CI gate
     python3 .github/scripts/check_storage_api.py --self-test  # test the scanner
 
-Why: the storage engine is being replaced (LanceDB -> LMDB). Every crate above
+Why: the storage engine (LMDB through heed, LanceDB before 0.11) stays inside one crate. Every crate above
 `engram-storage` must reach storage through our own types, so that the engine
 can change inside one crate. This scan keeps the seam closed.
 
@@ -394,7 +394,7 @@ def main() -> int:
             "See .github/scripts/check_storage_api.py."
         )
         return 1
-    print("engram-storage's public API names no LanceDB, Arrow or DataFusion type")
+    print("engram-storage's public API names no heed, LMDB, LanceDB, Arrow or DataFusion type")
     return 0
 
 

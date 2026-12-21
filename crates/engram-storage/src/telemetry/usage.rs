@@ -750,19 +750,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((report.events, report.skipped_lines), (2, 0));
-        // The stored row count, read from the LanceDB table directly.
-        #[cfg(not(feature = "store-lmdb"))]
-        {
-            let conn = crate::backend::lance::telemetry::connect_for(&sid)
-                .await
-                .unwrap();
-            let table = conn
-                .open_table(crate::telemetry::memory_events::MEMORY_EVENTS_TABLE)
-                .execute()
-                .await
-                .unwrap();
-            assert_eq!(table.count_rows(None).await.unwrap(), 2);
-        }
     }
 
     #[tokio::test]

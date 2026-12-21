@@ -1,14 +1,12 @@
-//! The telemetry calls under the names and arguments of
-//! `backend::lance::telemetry`, so `crate::telemetry` reaches whichever
-//! backend is active through the same paths. A store's telemetry
+//! The telemetry calls `crate::telemetry` makes, by store. A store's telemetry
 //! environment is `db/telemetry/` beside its `lancedb/` folder
 //! (`telemetry::persistence::lancedb_root`).
 //!
-//! Like Lance's connection cache, a writable handle is kept per folder for
+//! A writable handle is kept per folder for
 //! the process's life, unless the folder is deleted or created again (it is
 //! then opened again). A read with no cached handle opens read-only and
 //! creates nothing; a prune or refresh of a store with no telemetry
-//! environment does nothing, as on Lance.
+//! environment does nothing.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -293,17 +291,12 @@ pub(crate) mod daemon_metrics {
             .await
     }
 
-    /// The newest snapshot; with none here, the one an older binary left in
-    /// the LanceDB folder `dir` (a daemon of this build seeds its totals
-    /// from it, even before the global store's import has run).
+    /// The newest snapshot of the store whose LanceDB-era folder path is
+    /// `dir` (its index is the `db/` folder beside it).
     pub(crate) async fn load_latest_at(dir: &Path) -> Result<Option<PersistedMetrics>> {
-        let here = match readable(&super::super::db_dir_beside(dir)).await? {
-            Some(t) => t.load_latest_metrics().await?,
-            None => None,
-        };
-        if here.is_some() || !dir.join("daemon_metrics.lance").is_dir() {
-            return Ok(here);
+        match readable(&super::super::db_dir_beside(dir)).await? {
+            Some(t) => t.load_latest_metrics().await,
+            None => Ok(None),
         }
-        crate::backend::lance::telemetry::daemon_metrics::load_latest_at(dir).await
     }
 }

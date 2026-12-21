@@ -101,25 +101,6 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Storage-engine targets pinned to `warn` in the default filter.
-///
-/// LanceDB logs every manifest load, scan plan and commit at `info`, and the
-/// daemon writes its metrics to LanceDB *on shutdown* — so `RUST_LOG=info`
-/// yielded a daemon log where 16 of 19 lines were storage bookkeeping and the
-/// daemon's own three were buried. That output is now persisted and capped, so
-/// crowding out a real failure is the difference between a diagnosis and a
-/// haystack. These are a baseline, not an override: a later `RUST_LOG`
-/// directive for the same target still wins.
-const LANCE_QUIET: &[&str] = &[
-    "lance=warn",
-    "lance_core=warn",
-    "lance_table=warn",
-    "lance_datafusion=warn",
-    "lance_io=warn",
-    "lance_encoding=warn",
-    "lancedb=warn",
-];
-
 use app::{Cli, Command, HookCommand, ProjectsCommand, TaskCommand};
 use commands::{AddParams, ChallengeParams, QueryParams, UpdateParams};
 use output::OutputFormatter;
@@ -307,18 +288,12 @@ async fn dispatch_hook(
     Ok(())
 }
 
-/// Install the stderr tracing subscriber: WARN by default, with the
-/// [`LANCE_QUIET`] baseline under any `RUST_LOG` directives.
+/// Install the stderr tracing subscriber: WARN by default, with any
+/// `RUST_LOG` directives on top.
 fn init_tracing() {
     // Initialize tracing so warnings (e.g. from reindex) are visible.
     // Defaults to WARN level; override with RUST_LOG env var.
-    //
-    // [`LANCE_QUIET`] is laid down first as a baseline, so a later `RUST_LOG`
-    // directive for the same target still wins.
-    let baseline = LANCE_QUIET.iter().fold(
-        tracing_subscriber::EnvFilter::new("warn"),
-        |filter, directive| filter.add_directive(directive.parse().expect("static directive")),
-    );
+    let baseline = tracing_subscriber::EnvFilter::new("warn");
     let filter = match std::env::var("RUST_LOG") {
         Ok(spec) if !spec.trim().is_empty() => spec
             .split(',')

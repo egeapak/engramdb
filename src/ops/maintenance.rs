@@ -753,25 +753,10 @@ mod tests {
         );
         drop(store);
         std::fs::remove_dir_all(&index).unwrap();
-        let reopened = MemoryStore::open(dir.path())
-            .await
-            .unwrap()
-            .count()
-            .await
-            .unwrap();
-        if crate::storage::INDEX_BACKEND == "lmdb" {
-            // A new LMDB index beside a store that was indexed before owes a
-            // rebuild, which the open itself does.
-            assert_eq!(reopened, 3, "rebuilt at open");
-            return;
-        }
-        assert_eq!(reopened, 0, "precondition: the reopened index is empty");
-
-        let report = auto_maintain(dir.path(), &registry, &cfg(0), false).await;
-        assert_eq!(report.rebuilt_rows, Some(3));
+        // A new index beside a store that was indexed before owes a
+        // rebuild, which the open itself does.
         let store = MemoryStore::open(dir.path()).await.unwrap();
-        assert_eq!(store.count().await.unwrap(), 3);
-        assert!(report.doctor.expect("doctor must have run").healthy);
+        assert_eq!(store.count().await.unwrap(), 3, "rebuilt at open");
 
         // A store with rows is left alone.
         assert_eq!(rebuild_empty_index(&store).await, None);
@@ -1022,60 +1007,6 @@ mod tests {
         std::env::set_var("ENGRAMDB_AUTO_MAINTENANCE_INTERVAL_SECS", "0");
         let report = auto_maintain(dir.path(), &registry, &cfg(100_000), false).await;
         assert!(report.ran, "env interval override must win over config");
-    }
-
-    /// A store written one memory at a time accumulates uncompacted fragments,
-    /// and `auto_compact` is what clears them without waiting out the 6-hour
-    /// full-maintenance window. Fragment count — not row count — is what sets
-    /// scan latency, so this is the trigger that keeps a write-heavy session
-    /// from serving several-fold slower queries for the rest of the window.
-    #[tokio::test]
-    async fn auto_compact_clears_fragments_from_incremental_writes() {
-        // LanceDB fragments: an LMDB index has none to compact.
-        if crate::storage::INDEX_BACKEND == "lmdb" {
-            return;
-        }
-        let dir = TempDir::new().unwrap();
-        let registry = InMemoryRegistry::new();
-        let store = MemoryStore::init(dir.path(), &registry).await.unwrap();
-
-        for i in 0..12 {
-            let mut m = Memory::new(
-                MemoryType::Convention,
-                format!("content {i}"),
-                format!("summary {i}"),
-                Provenance::agent("test"),
-            );
-            m.tags = vec![format!("t{i}")];
-            store.create(&m).await.unwrap();
-        }
-        let before = store.fragmentation().await.unwrap();
-        assert!(
-            before.small_fragments > 1,
-            "12 separate creates should leave several uncompacted fragments, got {}",
-            before.small_fragments
-        );
-
-        // Threshold below what we just produced, and no throttle to wait on.
-        let config = MaintenanceConfig {
-            enabled: true,
-            interval_secs: 0,
-            compaction_fragment_threshold: 2,
-            compaction_min_interval_secs: 0,
-        };
-        let stats = auto_compact(dir.path(), &config, false).await;
-        assert!(stats.is_some(), "compaction should have run");
-
-        let after = store.fragmentation().await.unwrap();
-        assert!(
-            after.small_fragments < before.small_fragments,
-            "compaction should reduce uncompacted fragments: {} -> {}",
-            before.small_fragments,
-            after.small_fragments
-        );
-
-        // And the data is intact.
-        assert_eq!(store.count().await.unwrap(), 12);
     }
 
     /// Below the threshold the pass must not fire — otherwise every command on

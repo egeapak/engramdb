@@ -20,7 +20,7 @@ METRICS = [("p_at_1", "P@1"), ("recall_at_5", "R@5"),
 
 def pick(report, agg):
     """The variant/agg/mode cell to report. `agg=max` matches production:
-    LanceIndex::vector_search aggregates chunk scores per memory by max."""
+    LmdbIndex::vector_search aggregates chunk scores per memory by max."""
     for variant, aggs in report["results"].items():
         modes = aggs.get(agg)
         if not modes:
@@ -57,7 +57,7 @@ def main():
 
     order = [a.baseline] + [k for k in sorted(cells) if k != a.baseline]
     cells = {k: cells[k] for k in order if k in cells}
-    print(f"variant: {label}   (agg=max matches LanceIndex::vector_search)\n")
+    print(f"variant: {label}   (agg=max matches LmdbIndex::vector_search)\n")
     print("=== OVERALL ===")
     hdr = f"{'model':<18}{'dims':>5}{'ms/text':>9}" + "".join(f"{n:>8}" for _, n in METRICS)
     print(hdr); print("-" * len(hdr))

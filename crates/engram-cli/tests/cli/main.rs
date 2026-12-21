@@ -24,5 +24,4 @@ mod snapshot;
 mod stats;
 mod sync;
 mod update;
-mod upgrade;
 mod worktree;
