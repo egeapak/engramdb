@@ -306,16 +306,20 @@ pub fn delete_imported(state: &LegacyLance, stamp: Option<&str>) -> std::io::Res
 }
 
 /// One line naming what a store that skipped 0.11 lost, for the warning at
-/// its first open and for `doctor`.
-pub fn lost_data_message(state: &LegacyLance) -> Option<String> {
+/// its first open and for `doctor`. `reembed` names what embeds the
+/// vectors again while some live memory still has none; `None` once none
+/// is missing, which leaves the vectors out of the loss.
+pub fn lost_data_message(state: &LegacyLance, reembed: Option<&str>) -> Option<String> {
     let (path, tables) = match state {
         LegacyLance::NotImported { path, tables, .. } => (path, tables),
         LegacyLance::Partly { path, tables, .. } => (path, tables),
         _ => return None,
     };
     let mut lost = Vec::new();
-    if tables.iter().any(|t| t == "chunks") {
-        lost.push("its memory vectors (embedded again by `engramdb reindex --embeddings-only`)");
+    let vectors;
+    if let Some(reembed) = reembed.filter(|_| tables.iter().any(|t| t == "chunks")) {
+        vectors = format!("its memory vectors (embedded again by {reembed})");
+        lost.push(vectors.as_str());
     }
     if tables.iter().any(|t| t == "conversations") {
         lost.push(
@@ -386,11 +390,15 @@ mod tests {
         assert_eq!(tables, &["chunks", "conversations", "hook_events"]);
         assert!(*bytes > 0);
         assert!(state.has_unread_data());
-        let msg = lost_data_message(&state).unwrap();
+        let msg = lost_data_message(&state, Some("`engramdb reindex --embeddings-only`")).unwrap();
         assert!(msg.contains("memory vectors"), "{msg}");
         assert!(msg.contains("conversation index"), "{msg}");
         assert!(msg.contains("hook and tool statistics"), "{msg}");
         assert!(msg.contains("0.11"), "{msg}");
+        // Once no live memory lacks vectors, they are no longer named lost.
+        let msg = lost_data_message(&state, None).unwrap();
+        assert!(!msg.contains("memory vectors"), "{msg}");
+        assert!(msg.contains("conversation index"), "{msg}");
         assert!(delete_imported(&state, None).is_err());
         assert!(dir.exists());
     }
@@ -412,7 +420,7 @@ mod tests {
         let state = classify(&dir, Some(stamp));
         assert!(matches!(state, LegacyLance::Imported { .. }), "{state:?}");
         assert!(!state.has_unread_data());
-        assert_eq!(lost_data_message(&state), None);
+        assert_eq!(lost_data_message(&state, None), None);
         assert!(state.can_delete());
         assert!(delete_imported(&state, Some(stamp)).unwrap() > 0);
         assert!(!dir.exists());
@@ -479,7 +487,7 @@ mod tests {
         table(&dir, "edges", &[1]);
         let state = classify(&dir, None);
         assert!(matches!(state, LegacyLance::Imported { .. }), "{state:?}");
-        assert_eq!(lost_data_message(&state), None);
+        assert_eq!(lost_data_message(&state, None), None);
         assert!(state.can_delete());
         assert!(delete_imported(&state, None).unwrap() > 0);
         assert!(!dir.exists());

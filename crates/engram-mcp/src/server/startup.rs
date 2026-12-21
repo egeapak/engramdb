@@ -164,6 +164,9 @@ impl EngramDbServer {
         // a quick store health check). Best-effort: never fails startup.
         self.maintain_main_project().await;
         self.check_embedding_model().await;
+        // Stores that skipped 0.11 get their vectors back in the background,
+        // so tool calls never wait for it.
+        self.spawn_legacy_reembed();
         // Load the embedding model in the background now so the first tool
         // call doesn't pay the ~240ms ONNX session init synchronously.
         self.spawn_provider_warmup();

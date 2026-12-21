@@ -561,7 +561,7 @@ again unless the stated condition has changed.
 ### The allocation harness
 
 ```bash
-# protoc and the staged models as in .claude/CLAUDE.md, then:
+# the staged models as in .claude/CLAUDE.md, then:
 cargo build --profile bench -p engram-cli --example alloc_profile
 B=target/release/examples/alloc_profile
 $B /tmp/allocm build                  # the persistent stores, once

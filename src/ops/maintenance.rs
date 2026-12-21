@@ -120,25 +120,14 @@ pub async fn rebuild_empty_index(store: &MemoryStore) -> Option<usize> {
     }
 }
 
-/// Embeds again the live memories that have no vectors, in a store whose
-/// vectors only its `lancedb/` folder held (it skipped 0.11, which copied
-/// them; 0.12 no longer reads that folder). Needs an engine with an
-/// embedding model, so it runs where the maintenance pass has one (MCP
-/// stdio startup, the network server's timer); elsewhere `doctor` names
-/// `engramdb reindex --embeddings-only`. `None` when there was nothing to
-/// do.
-///
-/// It runs **once** per store (a marker in the index meta, set before the
-/// reindex): some memories never get vectors from it (a file that does not
-/// parse, a model that fails), and trying again on every pass would read
-/// every file each time. After that, `doctor`'s "Memory vectors" check
-/// names the command. The cheap checks (marker, rows) come before the one
-/// that reads the folder.
-pub async fn reembed_after_skipped_import(
-    store: &MemoryStore,
-    engine: Option<&crate::retrieval::engine::RetrievalEngine>,
-) -> Option<usize> {
-    let engine = engine.filter(|e| e.embeddings_available())?;
+/// How many live memories [`reembed_after_skipped_import`] would embed
+/// again, without an engine: the store's vectors were only in its
+/// `lancedb/` folder (it skipped 0.11, which copied them; 0.12 no longer
+/// reads that folder), the one automatic re-embed has not finished, and
+/// some live memory has none. `None` when nothing is due. The cheap checks
+/// (marker, rows) come before the one that reads the folder, so a caller
+/// can ask on every start and build an engine only when this says so.
+pub async fn legacy_reembed_due(store: &MemoryStore) -> Option<usize> {
     if store.legacy_reembed_tried().await {
         return None;
     }
@@ -157,22 +146,85 @@ pub async fn reembed_after_skipped_import(
         }
         _ => false,
     };
-    if !vectors_unread {
-        return None;
-    }
-    if let Err(e) = store.mark_legacy_reembed_tried().await {
-        tracing::warn!(
-            "engramdb: could not record the re-embed of {}: {e}",
-            store.project_dir.display()
-        );
-        return None;
-    }
+    vectors_unread.then_some(missing)
+}
+
+/// The lock file beside a store's index that one legacy re-embed holds.
+const REEMBED_LOCK_FILE: &str = "legacy_reembed.lock";
+
+/// Takes the store's re-embed lock without waiting: `None` when another
+/// process holds it, or when it cannot be opened (warned; the run is then
+/// skipped, never run unguarded).
+fn try_reembed_lock(store: &MemoryStore) -> Option<std::fs::File> {
+    let dir = crate::storage::paths::store_data_dir(&store.project_id).ok()?;
+    let path = dir.join(REEMBED_LOCK_FILE);
+    // The store's data dir is the owner's, 0700 (`paths::ensure_private_dir`).
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::warn!(
+                "engramdb: could not open {} ({e}); the re-embed of {} waits for the next start",
+                path.display(),
+                store.project_dir.display()
+            );
+            return None;
+        }
+    };
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+/// Embeds again the live memories that have no vectors, in a store whose
+/// vectors only its `lancedb/` folder held ([`legacy_reembed_due`]). Needs
+/// an engine with an embedding model, so it runs where one is at hand: MCP
+/// stdio startup (for the session's project, the global store and the
+/// subscribed groups, whenever it is due, not on the maintenance throttle)
+/// and the network server's maintenance timer; elsewhere `doctor` names
+/// the command. `None` when there was nothing to do.
+///
+/// It runs to its end **once** per store: the marker in the index meta is
+/// written after the reindex returns (done or failed), so a run cut short
+/// (the session ended, the process was killed) runs again next time, and
+/// the memories it already embedded are skipped (their embed digests
+/// match: the reindex writes vectors in batches of
+/// [`super::reindex::EMBED_BATCH`] memories, so a cut costs at most one
+/// batch). One run per store at a time: a non-blocking lock file beside the
+/// index (`legacy_reembed.lock`) makes another process's start skip it. After that, some memories may still have no vectors (a file
+/// that does not parse, a model that fails), and trying again on every
+/// start would read every file each time: `doctor`'s "Memory vectors"
+/// check names the command instead.
+pub async fn reembed_after_skipped_import(
+    store: &MemoryStore,
+    engine: Option<&crate::retrieval::engine::RetrievalEngine>,
+) -> Option<usize> {
+    let engine = engine.filter(|e| e.embeddings_available())?;
+    legacy_reembed_due(store).await?;
+    // One run per store at a time, machine-wide: every MCP session checks
+    // the global store and its groups at start, and N sessions opened
+    // after an upgrade would each embed the same store. Another process's
+    // run holds the lock; this one does nothing and the next start checks
+    // again. Held until the end of this function.
+    let _lock = try_reembed_lock(store)?;
+    // Checked again under the lock: the run that held it may have finished.
+    let missing = legacy_reembed_due(store).await?;
     let options = super::reindex::ReindexOptions {
         embeddings_only: true,
         ..Default::default()
     };
     let plural = |n: usize| if n == 1 { "y" } else { "ies" };
-    match super::reindex::reindex(store, Some(engine), options).await {
+    let outcome = super::reindex::reindex(store, Some(engine), options).await;
+    if let Err(e) = store.mark_legacy_reembed_tried().await {
+        tracing::warn!(
+            "engramdb: could not record the re-embed of {}: {e}",
+            store.project_dir.display()
+        );
+    }
+    match outcome {
         Ok(result) => {
             if result.embedded > 0 {
                 tracing::warn!(
@@ -187,12 +239,13 @@ pub async fn reembed_after_skipped_import(
             if left > 0 {
                 tracing::warn!(
                     "engramdb: {left} memor{} of {} still ha{} no vectors ({} failed to embed, \
-                     {} do not parse) — fix them and run `engramdb reindex --embeddings-only`",
+                     {} do not parse) — fix them, then embed them with {}",
                     plural(left),
                     store.project_dir.display(),
                     if left == 1 { "s" } else { "ve" },
                     result.errors.len(),
-                    result.unparseable.len()
+                    result.unparseable.len(),
+                    store.reembed_hint()
                 );
             }
             Some(result.embedded)
@@ -200,9 +253,10 @@ pub async fn reembed_after_skipped_import(
         Err(e) => {
             tracing::warn!(
                 "engramdb: {missing} memor{} of {} have no vectors and embedding them again \
-                 failed ({e}) — run `engramdb reindex --embeddings-only`",
+                 failed ({e}) — embed them with {}",
                 plural(missing),
-                store.project_dir.display()
+                store.project_dir.display(),
+                store.reembed_hint()
             );
             None
         }
@@ -850,6 +904,8 @@ mod tests {
         // rebuild, which the open itself does.
         let store = MemoryStore::open(dir.path()).await.unwrap();
         assert_eq!(store.count().await.unwrap(), 3, "rebuilt at open");
+        // No LanceDB folder: nothing was lost, so nothing was warned.
+        assert!(!store.legacy_warned().await);
 
         // A store with rows is left alone.
         assert_eq!(rebuild_empty_index(&store).await, None);
@@ -888,11 +944,15 @@ mod tests {
             }
             other => panic!("expected NotImported, got {other:?}"),
         }
+        // The rebuild warned what was lost, and recorded that it did.
+        assert!(store.legacy_warned().await);
         let rows = store.list_for_filtering().await.unwrap();
         assert!(rows.iter().all(|r| !r.has_embedding), "no vectors yet");
 
-        // No engine: nothing to embed with.
+        // No engine: nothing to embed with, and nothing recorded.
+        assert_eq!(legacy_reembed_due(&store).await, Some(3));
         assert_eq!(reembed_after_skipped_import(&store, None).await, None);
+        assert_eq!(legacy_reembed_due(&store).await, Some(3));
         // A stub of the configured width (the shared one is 8 wide).
         struct Stub384;
         #[async_trait::async_trait]
@@ -925,6 +985,7 @@ mod tests {
         let rows = store.list_for_filtering().await.unwrap();
         assert!(rows.iter().all(|r| r.has_embedding), "embedded again");
         // It runs once: the marker stops a second pass, whatever is left.
+        assert_eq!(legacy_reembed_due(&store).await, None);
         assert_eq!(
             reembed_after_skipped_import(&store, Some(&engine)).await,
             None

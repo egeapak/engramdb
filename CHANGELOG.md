@@ -25,14 +25,16 @@ Upgrade steps and the full detail:
 - `doctor` reports an old `lancedb/` folder ("Old LanceDB data"): Info when
   0.11 copied everything, with `doctor --fix` to delete it; Warn naming what
   is lost when the store skipped 0.11 (#272).
-- An MCP session embeds a store that skipped 0.11 again once, by itself
-  (#272).
+- An MCP session embeds the memories of a store that skipped 0.11 again
+  when it starts, in the background: its project, the global store and its
+  subscribed groups (#272).
 
 ### Changed
 
 - Building from source no longer needs `protoc`.
-- The release binary is 42.5 MB instead of 118.9 MB (x86_64 Linux), and
-  commands and hooks are faster (#271).
+- The release binary is 42.5 MB (x86_64 Linux; 0.10.0's was 118.9 MB).
+  Commands and hooks are 1.3 to 3 times faster than in 0.10.0 at 100 and
+  1,000 memories, most of it from the LMDB index 0.11 brought (#271).
 
 ## [0.11.0] - 2026-12-21
 

@@ -168,7 +168,9 @@ fn link_error(e: anyhow::Error) -> String {
 // Server struct
 // ---------------------------------------------------------------------------
 
-/// The one background compaction a server runs at a time.
+/// One background task a server runs at most once at a time: the
+/// query-triggered compaction, or the startup re-embed of stores that
+/// skipped 0.11. Shutdown awaits it (bounded).
 #[derive(Default)]
 pub(crate) struct CompactionTask {
     running: std::sync::atomic::AtomicBool,
@@ -272,6 +274,9 @@ pub struct EngramDbServer {
     /// The background compaction a `query` starts (at most one at a time),
     /// so `query` never waits for an `optimize()` and shutdown can await it.
     compaction: Arc<CompactionTask>,
+    /// The background re-embed startup starts for stores that skipped 0.11
+    /// ([`Self::spawn_legacy_reembed`]); shutdown awaits it (bounded).
+    legacy_reembed: Arc<CompactionTask>,
     /// Progress of the startup work deferred past the MCP handshake. Tool
     /// calls and resource reads wait on it; `initialize`, `server/discover`
     /// and the list calls do not. Servers built without deferral start
@@ -330,6 +335,7 @@ impl EngramDbServer {
             embedding_notice: Arc::default(),
             registration_notice: Arc::default(),
             compaction: Arc::default(),
+            legacy_reembed: Arc::default(),
             startup: StartupStatus::ready_receiver(),
             network: None,
             tool_router: Self::default_tool_router(),
@@ -381,6 +387,7 @@ impl EngramDbServer {
             embedding_notice: Arc::default(),
             registration_notice: Arc::default(),
             compaction: Arc::default(),
+            legacy_reembed: Arc::default(),
             startup: StartupStatus::ready_receiver(),
             network: Some(state),
             tool_router: Self::default_tool_router(),
@@ -421,6 +428,7 @@ impl EngramDbServer {
             embedding_notice: Arc::default(),
             registration_notice: Arc::default(),
             compaction: Arc::default(),
+            legacy_reembed: Arc::default(),
             startup: StartupStatus::ready_receiver(),
             network: None,
             tool_router: Self::default_tool_router(),
@@ -581,6 +589,124 @@ impl EngramDbServer {
     /// server itself is consumed by `serve`).
     fn compaction_task(&self) -> Arc<CompactionTask> {
         Arc::clone(&self.compaction)
+    }
+
+    /// The startup re-embed slot, for the shutdown sequence.
+    fn legacy_reembed_task(&self) -> Arc<CompactionTask> {
+        Arc::clone(&self.legacy_reembed)
+    }
+
+    /// Start [`Self::reembed_legacy_stores`] in the background (stdio only:
+    /// the network server re-embeds on its maintenance timer). Tool calls
+    /// never wait for it; shutdown waits a bounded time, then stops it, and
+    /// a re-embed stopped that way runs again at the next start.
+    pub(super) fn spawn_legacy_reembed(&self) {
+        if self.network.is_some() {
+            return;
+        }
+        use std::sync::atomic::Ordering;
+        if self.legacy_reembed.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let server = self.clone();
+        let task = Arc::clone(&self.legacy_reembed);
+        let handle = tokio::spawn(async move {
+            struct Clear(Arc<CompactionTask>);
+            impl Drop for Clear {
+                fn drop(&mut self) {
+                    self.0.running.store(false, Ordering::SeqCst);
+                }
+            }
+            let _clear = Clear(task);
+            server.reembed_legacy_stores().await;
+        });
+        *self
+            .legacy_reembed
+            .handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+
+    /// Embeds again the memories of the stores this session reaches (its
+    /// project, the global store, the groups the project subscribes to)
+    /// whose vectors only a `lancedb/` folder held (they skipped 0.11).
+    /// Independent of the maintenance throttle, which any other command
+    /// can use up: the check is cheap ([`ops::maintenance::legacy_reembed_due`]:
+    /// a meta read, the rows, a directory read), and an engine is built
+    /// only for a store that needs one. Best-effort: failures are logged.
+    async fn reembed_legacy_stores(&self) {
+        use engramdb::ops::maintenance::legacy_reembed_due;
+        use engramdb::storage::paths;
+        // The session's project, then the global store; a store that does
+        // not exist is not created here.
+        for global in [false, true] {
+            let dir = if global {
+                match paths::global_store_dir() {
+                    Ok(dir) => dir,
+                    Err(_) => continue,
+                }
+            } else {
+                self.effective_dir.clone()
+            };
+            if !paths::project_dir(&dir).exists() {
+                continue;
+            }
+            let opened = if global {
+                MemoryStore::open_global().await
+            } else {
+                MemoryStore::open(&dir).await
+            };
+            let Ok(store) = opened else {
+                continue;
+            };
+            if legacy_reembed_due(&store).await.is_none() {
+                continue;
+            }
+            let pid = self.project_id_for_dir(&dir, global.then_some("global"));
+            self.reembed_store(store, &dir, pid).await;
+        }
+        // The subscribed groups (one whose store does not exist is skipped,
+        // not created).
+        let Ok(registry) = self.registry.load().await else {
+            return;
+        };
+        let project_id = self.pid_for_input(None);
+        let groups: Vec<String> =
+            engramdb::storage::registry::subscriptions_of(&registry, &project_id).to_vec();
+        for gid in groups {
+            let Ok(dir) = paths::group_store_dir(&gid) else {
+                continue;
+            };
+            if !paths::project_dir(&dir).exists() {
+                continue;
+            }
+            let Ok(store) = MemoryStore::open_group(&gid).await else {
+                continue;
+            };
+            if legacy_reembed_due(&store).await.is_none() {
+                continue;
+            }
+            self.reembed_store(store, &dir, gid).await;
+        }
+    }
+
+    /// Runs [`engramdb::ops::maintenance::reembed_after_skipped_import`] on
+    /// an open store, with an engine that has only the embedding model
+    /// ([`ops::embed_model_config`] of the store's own config): the re-embed
+    /// needs nothing else, so no NLI, T5 or reranker is loaded for it.
+    async fn reembed_store(&self, store: MemoryStore, dir: &std::path::Path, pid: String) {
+        let config_path = dir.join(".engramdb").join("config.toml");
+        let config = load_config_or_default(&config_path).await;
+        let providers = Self::resolve_providers(
+            &self.provider_cache,
+            self.model_daemon(),
+            self.embedding_backend,
+            &ops::embed_model_config(&config),
+        )
+        .await;
+        let engine = self.finish_engine(store, config, providers, pid);
+        engramdb::ops::maintenance::reembed_after_skipped_import(engine.store(), Some(&engine))
+            .await;
     }
 
     /// Await the background compaction a `query` started, if any.

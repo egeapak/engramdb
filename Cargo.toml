@@ -45,7 +45,7 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 # Single source of truth for the workspace version. Every crate sets
 # `version.workspace = true`, so a release bump is a one-line change here.
 [workspace.package]
-version = "0.11.0"
+version = "0.12.0"
 
 [package]
 name = "engramdb"

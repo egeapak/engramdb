@@ -574,8 +574,11 @@ fn collect_fix_actions(result: &EnvironmentDoctorResult) -> Vec<FixAction> {
             "Handoff links" if warn && check.suggestion.is_some() => {
                 push(FixAction::RepairHandoffMarkers)
             }
-            // Only the copied folder carries a suggestion.
-            engramdb::ops::doctor::LEGACY_LANCE_CHECK if check.suggestion.is_some() => {
+            // Only the copied folder is an Info with a suggestion (the
+            // Warns suggest deleting by hand, never a fix).
+            engramdb::ops::doctor::LEGACY_LANCE_CHECK
+                if check.status == Some(CheckStatus::Info) && check.suggestion.is_some() =>
+            {
                 push(FixAction::DeleteLegacyLance)
             }
             _ => {}
@@ -638,12 +641,31 @@ async fn apply_fixes(
 
     let interactive = !yes && std::io::stdout().is_terminal() && !formatter.is_json();
     if !interactive && !yes {
-        formatter.print_warning(&format!(
-            "{} fixable issue(s) found. Re-run with `--fix --yes` to apply them:",
-            actions.len()
-        ));
+        let with_yes = actions.iter().filter(|a| a.applies_with_yes()).count();
+        let asked = actions.len() - with_yes;
+        formatter.print_warning(&match (with_yes, asked) {
+            (_, 0) => format!(
+                "{with_yes} fixable issue(s) found. Re-run with `--fix --yes` to apply them:"
+            ),
+            (0, _) => format!(
+                "{asked} fixable issue(s) found. Re-run `doctor --fix` in a terminal to be \
+                 asked about them:"
+            ),
+            _ => format!(
+                "{} fixable issue(s) found. Re-run with `--fix --yes` to apply {with_yes} of \
+                 them; the rest are asked only in a terminal (`doctor --fix`):",
+                actions.len()
+            ),
+        });
         for action in &actions {
-            note(formatter, &format!("  - {}", action.prompt()));
+            if action.applies_with_yes() {
+                note(formatter, &format!("  - {}", action.prompt()));
+            } else {
+                note(
+                    formatter,
+                    &format!("  - {} (asked only in a terminal)", action.prompt()),
+                );
+            }
         }
         return Ok(FixOutcome {
             applied: 0,
