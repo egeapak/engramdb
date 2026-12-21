@@ -51,6 +51,11 @@ const VECTOR_DIMS_KEY: &[u8] = b"vector_dims";
 /// it, so a restore keeps the record that `lancedb/` was copied.
 const LANCE_IMPORT_KEY: &[u8] = b"lance_import";
 
+/// Set once the maintenance pass tried to embed again a store that skipped
+/// 0.11 (its vectors were only in `lancedb/`), so it runs once, not on every
+/// pass. Lives in the index meta like the import record.
+const LEGACY_REEMBED_KEY: &[u8] = b"legacy_reembed";
+
 /// The most chunks one search keeps before folding them into memories: the
 /// same bound as the LanceDB search's over-fetch.
 const MAX_CHUNK_FETCH: usize = 65_536;
@@ -337,6 +342,28 @@ impl LmdbIndex {
                         .map(|b| String::from_utf8_lossy(b).into_owned()))
                 },
             )
+        })
+        .await
+    }
+
+    /// Whether [`LEGACY_REEMBED_KEY`] is set.
+    pub(crate) async fn legacy_reembed_tried(&self) -> Result<bool> {
+        self.blocking(|this| {
+            this.read(
+                "lmdb legacy re-embed marker",
+                || false,
+                |txn, dbs| Ok(dbs.meta.get(txn, LEGACY_REEMBED_KEY)?.is_some()),
+            )
+        })
+        .await
+    }
+
+    /// Sets [`LEGACY_REEMBED_KEY`].
+    pub(crate) async fn mark_legacy_reembed_tried(&self) -> Result<()> {
+        self.blocking(|this| {
+            this.write("legacy re-embed marker", |txn, dbs| {
+                dbs.meta.put(txn, LEGACY_REEMBED_KEY, b"1")
+            })
         })
         .await
     }

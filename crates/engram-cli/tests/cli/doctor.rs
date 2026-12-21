@@ -685,3 +685,54 @@ fn a_lancedb_backup_is_refused_naming_0_11() {
         "{stderr}"
     );
 }
+
+/// A `lancedb/` holding nothing the index needs (here only the derived
+/// memories table) is an Info with a fix, which `--fix --yes` skips: only an
+/// answered prompt deletes what an older engramdb still reads.
+#[test]
+fn doctor_fix_yes_keeps_the_old_lancedb_folder() {
+    let dir = TempDir::new().unwrap();
+    helpers::init_store(dir.path());
+    let data = helpers::data_dir()
+        .join("projects")
+        .join(project_id(dir.path()));
+    let versions = data
+        .join("lancedb")
+        .join("memories.lance")
+        .join("_versions");
+    std::fs::create_dir_all(&versions).unwrap();
+    std::fs::write(versions.join("1.manifest"), b"x").unwrap();
+
+    let output = helpers::cmd()
+        .args(["--dir", dir.path().to_str().unwrap(), "--json", "doctor"])
+        .output()
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = value["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["checks"].as_array().unwrap().iter())
+        .find(|c| c["name"] == "Old LanceDB data")
+        .unwrap_or_else(|| panic!("no Old LanceDB data check: {value}"));
+    assert_eq!(check["status"], "info", "{check}");
+    assert!(check["suggestion"].is_string(), "{check}");
+
+    let output = helpers::cmd()
+        .args([
+            "--dir",
+            dir.path().to_str().unwrap(),
+            "doctor",
+            "--fix",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(all.contains("Skipped with --yes"), "{all}");
+    assert!(versions.join("1.manifest").exists(), "--yes deleted it");
+}

@@ -2991,18 +2991,30 @@ async fn check_legacy_lance(store: &MemoryStore) -> Option<EnvironmentCheck> {
     let state = store.legacy_lance().await;
     match &state {
         LegacyLance::Absent => None,
-        LegacyLance::Imported { path, bytes } => Some(EnvironmentCheck {
-            name: LEGACY_LANCE_CHECK.to_string(),
-            passed: true,
-            message: format!(
-                "{} ({}) was copied into the index by engramdb 0.11 and is no longer read",
-                path.display(),
-                format_bytes(*bytes)
-            ),
-            suggestion: Some("Run `engramdb doctor --fix` to delete it".to_string()),
-            details: vec![],
-            status: Some(CheckStatus::Info),
-        }),
+        LegacyLance::Imported { path, bytes } => {
+            // A symlinked folder is never deleted through, so no fix is
+            // offered for one.
+            let deletable = {
+                let state = state.clone();
+                tokio::task::spawn_blocking(move || state.can_delete())
+                    .await
+                    .unwrap_or(false)
+            };
+            Some(EnvironmentCheck {
+                name: LEGACY_LANCE_CHECK.to_string(),
+                passed: true,
+                message: format!(
+                    "{} ({}) is no longer read: engramdb 0.11 copied what it holds into the \
+                     index, or it holds nothing the index needs",
+                    path.display(),
+                    format_bytes(*bytes)
+                ),
+                suggestion: deletable
+                    .then(|| "Run `engramdb doctor --fix` in a terminal to delete it".to_string()),
+                details: vec![],
+                status: Some(CheckStatus::Info),
+            })
+        }
         LegacyLance::NotImported { bytes, .. } | LegacyLance::Partly { bytes, .. } => {
             Some(EnvironmentCheck {
                 name: LEGACY_LANCE_CHECK.to_string(),
@@ -3663,13 +3675,7 @@ mod tests {
         assert_eq!(check.status, Some(CheckStatus::Warn), "{check:?}");
         std::fs::remove_file(versions.join("2.manifest")).unwrap();
 
-        let state = store.legacy_lance().await;
-        let freed = tokio::task::spawn_blocking(move || {
-            crate::storage::legacy_lance::delete_imported(&state)
-        })
-        .await
-        .unwrap()
-        .unwrap();
+        let freed = store.delete_legacy_lance().await.unwrap();
         assert!(freed > 0);
         assert!(!lance.exists());
         assert!(check_legacy_lance(&store).await.is_none());

@@ -44,8 +44,10 @@ pub const IMPORTED_TABLES: &[&str] = &[
 pub enum LegacyLance {
     /// There is no `lancedb/` folder.
     Absent,
-    /// 0.11 copied every table that holds data, and none moved since: the
-    /// folder is no longer read and can be deleted.
+    /// Nothing in the folder is lost: 0.11 copied every table that holds
+    /// data and none moved since, or it holds no such table (a store that
+    /// kept neither vectors nor statistics). It is no longer read and can be
+    /// deleted ([`LegacyLance::can_delete`]).
     Imported { path: PathBuf, bytes: u64 },
     /// The store was never opened by 0.11: only the folder holds its
     /// vectors, telemetry and conversation index.
@@ -84,6 +86,16 @@ impl LegacyLance {
             LegacyLance::NotImported { .. } | LegacyLance::Partly { .. }
         )
     }
+
+    /// Whether [`delete_imported`] may delete the folder: it lost nothing,
+    /// and it is a real directory (a symlink is never deleted through, so
+    /// it is not offered either). Blocking: one `lstat`.
+    pub fn can_delete(&self) -> bool {
+        match self {
+            LegacyLance::Imported { path, .. } => path.symlink_metadata().is_ok_and(|m| m.is_dir()),
+            _ => false,
+        }
+    }
 }
 
 /// What 0.11's import recorded of one table (the parts read here; the
@@ -110,16 +122,31 @@ struct Stamp {
 /// A stamp that does not parse counts as no stamp: the folder is then never
 /// called copied, so `doctor --fix` never deletes it on a guess.
 pub fn classify(lance_dir: &Path, stamp: Option<&str>) -> LegacyLance {
+    classify_with(lance_dir, stamp, true)
+}
+
+/// [`classify`] without the walk that measures the folder (`bytes` is 0):
+/// for callers that only need to know what is lost.
+pub fn classify_unsized(lance_dir: &Path, stamp: Option<&str>) -> LegacyLance {
+    classify_with(lance_dir, stamp, false)
+}
+
+fn classify_with(lance_dir: &Path, stamp: Option<&str>, measure: bool) -> LegacyLance {
     let Some(tables) = fingerprints(lance_dir) else {
         return LegacyLance::Absent;
     };
     let stamp: Option<Stamp> = stamp.and_then(|s| serde_json::from_str(s).ok());
-    let bytes = dir_size(lance_dir);
+    let bytes = if measure { dir_size(lance_dir) } else { 0 };
     let path = lance_dir.to_path_buf();
     let with_data: Vec<(&String, &String)> = tables
         .iter()
         .filter(|(name, _)| IMPORTED_TABLES.contains(&name.as_str()))
         .collect();
+    // No table of what 0.11 imports: the rows come back from the files, so
+    // nothing is lost, with a stamp or without.
+    if with_data.is_empty() {
+        return LegacyLance::Imported { path, bytes };
+    }
     let Some(stamp) = stamp else {
         return LegacyLance::NotImported {
             path,
@@ -225,14 +252,23 @@ fn dir_size(dir: &Path) -> u64 {
 }
 
 /// Deletes a store's `lancedb/` folder that [`classify`] found
-/// [`LegacyLance::Imported`], and the `lance_import.lock` 0.11 left beside
-/// it. Refuses any other state: the folder is the only copy of what it
-/// holds. A symlink at the folder's path is refused, never followed.
-pub fn delete_imported(state: &LegacyLance) -> std::io::Result<u64> {
-    let LegacyLance::Imported { path, bytes } = state else {
+/// [`LegacyLance::Imported`] (and [`LegacyLance::can_delete`]), checked again
+/// against the same import `stamp` after it is moved aside, so a table an
+/// older process wrote to between the check and the delete is never deleted:
+/// the folder is first renamed to `lancedb.deleting-<pid>` (an older process
+/// that writes after that creates a new `lancedb/`, which is kept), then
+/// classified again; it is deleted only when it still lost nothing, else it
+/// is renamed back. A symlink at the folder's path is refused, never
+/// followed. `lance_import.lock` beside it is left alone: a running 0.11 may
+/// hold it. Returns the bytes deleted.
+pub fn delete_imported(state: &LegacyLance, stamp: Option<&str>) -> std::io::Result<u64> {
+    if !matches!(state, LegacyLance::Imported { .. }) {
         return Err(std::io::Error::other(
-            "the LanceDB folder was not copied completely by engramdb 0.11; it is kept",
+            "the LanceDB folder holds data engramdb 0.11 did not copy; it is kept",
         ));
+    }
+    let Some(path) = state.path() else {
+        return Ok(0);
     };
     let meta = path.symlink_metadata()?;
     if !meta.is_dir() {
@@ -241,17 +277,32 @@ pub fn delete_imported(state: &LegacyLance) -> std::io::Result<u64> {
             path.display()
         )));
     }
-    std::fs::remove_dir_all(path)?;
-    if let Some(parent) = path.parent() {
-        let lock = parent.join("lance_import.lock");
-        if lock
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_file())
-        {
-            let _ = std::fs::remove_file(lock);
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(format!(".deleting-{}", std::process::id()));
+    let aside = PathBuf::from(aside);
+    std::fs::rename(path, &aside)?;
+    match classify(&aside, stamp) {
+        LegacyLance::Imported { bytes, .. } => {
+            std::fs::remove_dir_all(&aside)?;
+            Ok(bytes)
+        }
+        _ => {
+            let back = std::fs::rename(&aside, path);
+            Err(std::io::Error::other(match back {
+                Ok(()) => format!(
+                    "{} changed while it was being deleted (an older engramdb wrote to it); \
+                     it is kept",
+                    path.display()
+                ),
+                Err(e) => format!(
+                    "{} changed while it was being deleted (an older engramdb wrote to it) and \
+                     could not be moved back ({e}); it is kept at {}",
+                    path.display(),
+                    aside.display()
+                ),
+            }))
         }
     }
-    Ok(*bytes)
 }
 
 /// One line naming what a store that skipped 0.11 lost, for the warning at
@@ -340,7 +391,7 @@ mod tests {
         assert!(msg.contains("conversation index"), "{msg}");
         assert!(msg.contains("hook and tool statistics"), "{msg}");
         assert!(msg.contains("0.11"), "{msg}");
-        assert!(delete_imported(&state).is_err());
+        assert!(delete_imported(&state, None).is_err());
         assert!(dir.exists());
     }
 
@@ -362,9 +413,18 @@ mod tests {
         assert!(matches!(state, LegacyLance::Imported { .. }), "{state:?}");
         assert!(!state.has_unread_data());
         assert_eq!(lost_data_message(&state), None);
-        assert!(delete_imported(&state).unwrap() > 0);
+        assert!(state.can_delete());
+        assert!(delete_imported(&state, Some(stamp)).unwrap() > 0);
         assert!(!dir.exists());
-        assert!(!tmp.path().join("lance_import.lock").exists());
+        assert!(
+            tmp.path().join("lance_import.lock").exists(),
+            "a running 0.11 may hold its lock"
+        );
+        assert_eq!(
+            std::fs::read_dir(tmp.path()).unwrap().count(),
+            1,
+            "nothing left aside"
+        );
     }
 
     #[test]
@@ -387,7 +447,7 @@ mod tests {
             tables,
             &["chunks", "conversations", "hook_events", "stats_events"]
         );
-        assert!(delete_imported(&state).is_err());
+        assert!(delete_imported(&state, Some(stamp)).is_err());
         // A stamp that does not parse is no stamp.
         assert!(matches!(
             classify(&dir, Some("{not json")),
@@ -403,11 +463,45 @@ mod tests {
         table(&real, "chunks", &[1]);
         let link = tmp.path().join("lancedb");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let state = LegacyLance::Imported {
-            path: link.clone(),
-            bytes: 1,
-        };
-        assert!(delete_imported(&state).is_err());
+        let stamp = r#"{"tables":{"chunks":{"fp":"1:1","at":"x"}}}"#;
+        let state = classify(&link, Some(stamp));
+        assert!(matches!(state, LegacyLance::Imported { .. }), "{state:?}");
+        assert!(!state.can_delete(), "a symlink is not offered");
+        assert!(delete_imported(&state, Some(stamp)).is_err());
         assert!(real.join("chunks.lance").exists());
+    }
+
+    #[test]
+    fn a_folder_with_no_imported_table_lost_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("lancedb");
+        table(&dir, "memories", &[1, 2]);
+        table(&dir, "edges", &[1]);
+        let state = classify(&dir, None);
+        assert!(matches!(state, LegacyLance::Imported { .. }), "{state:?}");
+        assert_eq!(lost_data_message(&state), None);
+        assert!(state.can_delete());
+        assert!(delete_imported(&state, None).unwrap() > 0);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_table_written_after_the_check_keeps_the_folder() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("lancedb");
+        table(&dir, "chunks", &[1]);
+        let stamp = r#"{"tables":{"chunks":{"fp":"1:1","at":"x"}}}"#;
+        let state = classify(&dir, Some(stamp));
+        assert!(state.can_delete());
+        // An older process commits a version between the check and the
+        // delete.
+        table(&dir, "chunks", &[2]);
+        assert!(delete_imported(&state, Some(stamp)).is_err());
+        assert!(dir.join("chunks.lance/_versions/2.manifest").exists());
+        assert_eq!(
+            std::fs::read_dir(tmp.path()).unwrap().count(),
+            1,
+            "moved back"
+        );
     }
 }

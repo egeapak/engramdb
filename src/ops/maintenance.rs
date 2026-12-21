@@ -126,22 +126,20 @@ pub async fn rebuild_empty_index(store: &MemoryStore) -> Option<usize> {
 /// embedding model, so it runs where the maintenance pass has one (MCP
 /// stdio startup, the network server's timer); elsewhere `doctor` names
 /// `engramdb reindex --embeddings-only`. `None` when there was nothing to
-/// do. The reindex skips every memory whose vectors are current, so a
-/// second pass costs one read of the rows.
+/// do.
+///
+/// It runs **once** per store (a marker in the index meta, set before the
+/// reindex): some memories never get vectors from it (a file that does not
+/// parse, a model that fails), and trying again on every pass would read
+/// every file each time. After that, `doctor`'s "Memory vectors" check
+/// names the command. The cheap checks (marker, rows) come before the one
+/// that reads the folder.
 pub async fn reembed_after_skipped_import(
     store: &MemoryStore,
     engine: Option<&crate::retrieval::engine::RetrievalEngine>,
 ) -> Option<usize> {
     let engine = engine.filter(|e| e.embeddings_available())?;
-    let legacy = store.legacy_lance().await;
-    let vectors_unread = match &legacy {
-        crate::storage::legacy_lance::LegacyLance::NotImported { tables, .. }
-        | crate::storage::legacy_lance::LegacyLance::Partly { tables, .. } => {
-            tables.iter().any(|t| t == "chunks")
-        }
-        _ => false,
-    };
-    if !vectors_unread {
+    if store.legacy_reembed_tried().await {
         return None;
     }
     let rows = store.list_for_filtering().await.ok()?;
@@ -152,26 +150,58 @@ pub async fn reembed_after_skipped_import(
     if missing == 0 {
         return None;
     }
+    let vectors_unread = match store.legacy_lance_unsized().await {
+        crate::storage::legacy_lance::LegacyLance::NotImported { tables, .. }
+        | crate::storage::legacy_lance::LegacyLance::Partly { tables, .. } => {
+            tables.iter().any(|t| t == "chunks")
+        }
+        _ => false,
+    };
+    if !vectors_unread {
+        return None;
+    }
+    if let Err(e) = store.mark_legacy_reembed_tried().await {
+        tracing::warn!(
+            "engramdb: could not record the re-embed of {}: {e}",
+            store.project_dir.display()
+        );
+        return None;
+    }
     let options = super::reindex::ReindexOptions {
         embeddings_only: true,
         ..Default::default()
     };
+    let plural = |n: usize| if n == 1 { "y" } else { "ies" };
     match super::reindex::reindex(store, Some(engine), options).await {
         Ok(result) => {
-            tracing::warn!(
-                "engramdb: embedded {} memor{} of {} again: their vectors were only in the \
-                 LanceDB folder, which this engramdb no longer reads",
-                result.embedded,
-                if result.embedded == 1 { "y" } else { "ies" },
-                store.project_dir.display()
-            );
+            if result.embedded > 0 {
+                tracing::warn!(
+                    "engramdb: embedded {} memor{} of {} again: their vectors were only in the \
+                     LanceDB folder, which this engramdb no longer reads",
+                    result.embedded,
+                    plural(result.embedded),
+                    store.project_dir.display()
+                );
+            }
+            let left = result.errors.len() + result.unparseable.len();
+            if left > 0 {
+                tracing::warn!(
+                    "engramdb: {left} memor{} of {} still ha{} no vectors ({} failed to embed, \
+                     {} do not parse) — fix them and run `engramdb reindex --embeddings-only`",
+                    plural(left),
+                    store.project_dir.display(),
+                    if left == 1 { "s" } else { "ve" },
+                    result.errors.len(),
+                    result.unparseable.len()
+                );
+            }
             Some(result.embedded)
         }
         Err(e) => {
             tracing::warn!(
                 "engramdb: {missing} memor{} of {} have no vectors and embedding them again \
                  failed ({e}) — run `engramdb reindex --embeddings-only`",
-                if missing == 1 { "y" } else { "ies" },
+                plural(missing),
                 store.project_dir.display()
             );
             None
@@ -894,7 +924,7 @@ mod tests {
         );
         let rows = store.list_for_filtering().await.unwrap();
         assert!(rows.iter().all(|r| r.has_embedding), "embedded again");
-        // Every memory has vectors now: a second pass does nothing.
+        // It runs once: the marker stops a second pass, whatever is left.
         assert_eq!(
             reembed_after_skipped_import(&store, Some(&engine)).await,
             None

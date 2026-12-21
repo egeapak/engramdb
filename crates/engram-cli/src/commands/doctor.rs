@@ -428,6 +428,12 @@ impl FixAction {
         !matches!(self, FixAction::DeleteLegacyLance)
     }
 
+    /// Whether `--yes` applies this fix without a prompt: not the one that
+    /// deletes what an older engramdb still reads.
+    fn applies_with_yes(&self) -> bool {
+        !matches!(self, FixAction::DeleteLegacyLance)
+    }
+
     /// Apply the fix by delegating to the existing command/op.
     async fn apply(
         &self,
@@ -513,13 +519,10 @@ impl FixAction {
             }
             FixAction::DeleteLegacyLance => {
                 let store = super::open_store(dir, global).await?;
-                // Classified again here: a check result is a report, and the
-                // folder may have moved since (an older process wrote to it).
-                let state = store.legacy_lance().await;
-                let freed = tokio::task::spawn_blocking(move || {
-                    engramdb::storage::legacy_lance::delete_imported(&state)
-                })
-                .await??;
+                // Classified again (and once more after it is moved aside):
+                // a check result is a report, and an older process may have
+                // written to the folder since.
+                let freed = store.delete_legacy_lance().await?;
                 formatter
                     .print_success(&format!("Deleted the old LanceDB folder ({freed} bytes)."));
                 Ok(())
@@ -664,6 +667,19 @@ async fn apply_fixes(
     let mut error = None;
     for action in actions {
         let apply = if yes {
+            // `--yes` applies the repairs; deleting the folder an older
+            // engramdb still reads is not one, so it is only ever done on an
+            // answered prompt.
+            if !action.applies_with_yes() {
+                note(
+                    formatter,
+                    &format!(
+                        "Skipped with --yes: {} (asked only in a terminal)",
+                        action.prompt()
+                    ),
+                );
+                continue;
+            }
             true
         } else {
             prompter.confirm(action.prompt(), action.default_answer())?
@@ -1101,6 +1117,40 @@ mod tests {
             check("Registered projects", true, None),
         ]);
         assert!(collect_fix_actions(&result).is_empty());
+    }
+
+    /// The delete fix, end to end: it classifies the folder again and
+    /// deletes one that lost nothing, refuses one holding data 0.11 did not
+    /// copy, and is never applied by `--yes` alone.
+    #[tokio::test]
+    async fn the_legacy_lance_fix_deletes_only_a_folder_that_lost_nothing() {
+        let temp_dir = TempDir::new().unwrap();
+        let store = MemoryStore::init(temp_dir.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        let lance = engramdb::storage::paths::lancedb_dir(&store.project_id).unwrap();
+        // Only derived tables: nothing is lost.
+        std::fs::create_dir_all(lance.join("memories.lance/_versions")).unwrap();
+        std::fs::write(lance.join("memories.lance/_versions/1.manifest"), b"m").unwrap();
+        assert!(!FixAction::DeleteLegacyLance.applies_with_yes());
+        assert!(!FixAction::DeleteLegacyLance.default_answer());
+
+        // A table 0.11 imports appears before the fix runs: refused, kept.
+        std::fs::create_dir_all(lance.join("chunks.lance/_versions")).unwrap();
+        std::fs::write(lance.join("chunks.lance/_versions/1.manifest"), b"m").unwrap();
+        let formatter = OutputFormatter::silent();
+        assert!(FixAction::DeleteLegacyLance
+            .apply(temp_dir.path(), false, None, &formatter)
+            .await
+            .is_err());
+        assert!(lance.join("chunks.lance").exists());
+
+        std::fs::remove_dir_all(lance.join("chunks.lance")).unwrap();
+        FixAction::DeleteLegacyLance
+            .apply(temp_dir.path(), false, None, &formatter)
+            .await
+            .unwrap();
+        assert!(!lance.exists());
     }
 
     #[tokio::test]
