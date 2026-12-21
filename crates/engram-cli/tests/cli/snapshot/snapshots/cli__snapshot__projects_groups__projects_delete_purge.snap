@@ -6,5 +6,5 @@ $ engramdb --no-maintenance --dir [PROJECT] --format plain projects delete [PROJ
 exit: 0
 --- stdout ---
 Removed project from registry (path: [PROJECT])
-Deleted global data (LanceDB, personal memories, transcripts).
+Deleted global data (index, personal memories, transcripts).
 --- stderr ---

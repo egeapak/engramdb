@@ -229,7 +229,7 @@ fn apply_registration(
         // Keep the first registration. Two independent clones of the same
         // git remote hash to the same project ID (a deliberate feature:
         // the ID is stable across moves and re-clones), so they share one
-        // LanceDB index, write lock, and personal-memories dir. The
+        // index, write lock, and personal-memories dir. The
         // registry's `project_path` records which checkout *owns* the ID;
         // silently repointing it on every open would let the second clone
         // steal ownership. Repoint only when the registered path no
@@ -454,7 +454,7 @@ pub fn resolve_root_project_id(registry: &Registry, project_id: &str) -> String 
 /// different, still-existing checkout recorded in the registry.
 ///
 /// Two independent clones of the same git remote hash to the same project ID
-/// and therefore share one machine-global LanceDB index, write lock, and
+/// and therefore share one machine-global index, write lock, and
 /// personal-memories dir — while each keeps its own
 /// `<clone>/.engramdb/memories/` files. Destructive index operations run from
 /// the non-registered clone would silently delete the registered clone's

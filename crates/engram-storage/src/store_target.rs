@@ -45,7 +45,7 @@ pub enum StoreTarget {
 ///   (creating a project store is `MemoryStore::init`, which also writes the
 ///   registry and `.gitignore`). On the **global** and **group** tiers it
 ///   creates the store when absent. Every writable open may backfill files,
-///   create the LanceDB directory and run the schema migration.
+///   create the index directory and run the schema migration.
 /// - `ReadOnly` writes nothing on any tier: a store that was never created is
 ///   `NotInitialized`, one never indexed on this machine is a `Validation`
 ///   error naming the remedy.

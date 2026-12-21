@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 use crate::projects::Location;
 use crate::ApiError;
 
-/// Open stores kept at once. Each holds a LanceDB connection; the dashboard
+/// Open stores kept at once. Each holds an index handle; the dashboard
 /// is usually looking at one project and occasionally switching.
 pub const DEFAULT_CAPACITY: usize = 8;
 
@@ -30,7 +30,7 @@ pub struct ReadStore {
 }
 
 /// How long opening a store (a directory stat, the project id's `.git`
-/// reads, the LanceDB connect) may take before the request is a 409.
+/// reads, the index open) may take before the request is a 409.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a whole-store read that hashes every file (`doctor`, the
@@ -88,7 +88,7 @@ impl ReadStore {
         })
     }
 
-    /// The id the store's own data is keyed by (its LanceDB directory and
+    /// The id the store's own data is keyed by (its index directory and
     /// usage tables), which is what usage reads need.
     pub fn store_id(&self) -> &str {
         &self.inner.project_id
@@ -109,7 +109,7 @@ impl ReadStore {
         .await
     }
 
-    /// Map a failed *index* read. Storage types a LanceDB failure as
+    /// Map a failed *index* read. Storage types an index failure as
     /// `StorageError::Index`, which arrives here as a 500. A store whose
     /// schema is behind this binary is the usual cause — the dashboard does
     /// not migrate (it opens read-only), so a pre-0.3.0 table is missing
@@ -400,8 +400,8 @@ impl ReadStore {
 
 /// Open stores by location, least recently used evicted first.
 ///
-/// Freshness does not depend on the cache: every LanceDB call reopens its
-/// table, an LMDB handle whose folder was replaced is dropped on its next
+/// Freshness does not depend on the cache: every read sees the latest
+/// committed snapshot, an LMDB handle whose folder was replaced is dropped on its next
 /// use, files are read per request, and the schema state is re-read from
 /// the manifest each time. A failed open is never cached, so a store that is
 /// indexed (or comes back) after a failure is picked up on the next request.
@@ -432,7 +432,7 @@ impl StoreCache {
                 }
             }
         }
-        // Opened outside the lock: a slow LanceDB connect for one project
+        // Opened outside the lock: a slow index open for one project
         // must not stall every other request.
         let store = Arc::new(ReadStore::open(location).await?);
         let mut entries = self.entries.lock().await;

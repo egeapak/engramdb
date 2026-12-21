@@ -1,4 +1,4 @@
-//! Per-memory usage: the `memory_events` LanceDB table and its derived
+//! Per-memory usage: the `memory_events` index table and its derived
 //! `memory_usage` rollup.
 //!
 //! Every time a memory is **returned** by a query, **injected** into an
@@ -98,8 +98,8 @@
 //! - Metrics do not travel with a clone and are lost with `lancedb/`. Accepted:
 //!   counts are churn and never belong in the `.md` files.
 //!
-//! **Reads never create anything.** Every read connects through the
-//! backend's `connect_existing` and opens tables without creating them, so a
+//! **Reads never create anything.** Every read opens the telemetry
+//! environment only if it exists and creates no table, so a
 //! read-only consumer leaves a store exactly as it found it. A missing
 //! directory or table reads as empty; any other failure is an error, never a
 //! silent zero.

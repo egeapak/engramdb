@@ -203,7 +203,7 @@ impl MemoryStore {
             }
         }
 
-        // Upsert metadata to LanceDB (vectors stored separately in chunks table).
+        // Upsert metadata to the index (vectors stored separately in chunks table).
         // A re-create of an existing memory (worktree consolidation, or a
         // personal/shared visibility flip — see the sweep above) must not reset
         // `has_embedding`: the chunks table is untouched here, so carry the
@@ -540,7 +540,7 @@ impl MemoryStore {
         for (given, canonical, old_visibility, memory) in pending {
             // File writes stay per-memory: each is an atomic rename to its own
             // path, and the rename-on-title-change cleanup is inherently
-            // per-file. It is the LanceDB commits and the manifest scan that
+            // per-file. It is the index commits and the manifest scan that
             // were quadratic, not this.
             let digest = match self
                 .write_updated_file_locked(&canonical, &memory, old_visibility)
@@ -756,7 +756,7 @@ impl MemoryStore {
         memory: &Memory,
         digest: &crate::digest::FileDigest,
     ) -> Result<()> {
-        // Upsert metadata to LanceDB (chunks are managed separately). An update
+        // Upsert metadata to the index (chunks are managed separately). An update
         // must not reset `has_embedding`: the memory may already have chunks
         // that this update isn't touching. Carry the current chunk-presence
         // state forward (a content-changing update's re-embed will set it true
@@ -838,7 +838,7 @@ impl MemoryStore {
     /// one chunk delete and one manifest-stats refresh.
     ///
     /// The per-id version costs a lock, an id resolution scan, a directory
-    /// scan, two LanceDB commits and a full manifest-stats scan *each* — the
+    /// scan, two index commits and a full manifest-stats scan *each* — the
     /// heaviest per-item primitive in the store, and GC calls it once per
     /// candidate. On a sweep that is quadratic.
     ///
@@ -947,7 +947,7 @@ impl MemoryStore {
         // masked by the personal lookup's NotFound.
         self.delete_files_in_both_dirs(full_id).await?;
 
-        // Delete from LanceDB (metadata + chunks)
+        // Delete from the index (metadata + chunks)
         self.index
             .delete(full_id)
             .await

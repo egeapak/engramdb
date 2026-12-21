@@ -124,7 +124,7 @@ pub async fn run_migrate(
                     ));
                 }
             }
-            // No store to refresh (no manifest, no LanceDB): the files were
+            // No store to refresh (no manifest, no index): the files were
             // still migrated, and there is no index to have gone stale.
             Err(e) => {
                 tracing::debug!("skipping post-migration index refresh: {e}");

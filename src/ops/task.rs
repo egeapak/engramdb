@@ -339,7 +339,7 @@ pub struct PromotionReport {
 
 /// Count, per memory id, the DISTINCT sessions whose retrievals returned it,
 /// from the legacy `stats_events` `Retrieval` rows. Pure so the counting is
-/// testable without LanceDB.
+/// testable without a store.
 ///
 /// Those rows are no longer written (the engine recorded them only for the
 /// MCP server); promotion now reads `returned` usage events. Only events

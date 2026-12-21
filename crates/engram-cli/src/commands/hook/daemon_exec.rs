@@ -117,12 +117,12 @@ const STORE_CACHE_IDLE: std::time::Duration = std::time::Duration::from_secs(600
 
 /// Warm stores, one per project root, kept by the daemon across hook calls.
 ///
-/// Freshness does not depend on this cache: every LanceDB operation reopens
-/// its table and so reads the latest version, an LMDB handle whose index
+/// Freshness does not depend on this cache: every read sees the latest
+/// committed snapshot, an LMDB handle whose index
 /// folder was deleted or created again is dropped on its next use
 /// (`MemoryStore::index_replaced`), and memory files are read from disk on
-/// each query. What the cache keeps is the open connection and
-/// LanceDB's metadata caches. An entry is reopened when `config.toml` or
+/// each query. What the cache keeps is the open LMDB
+/// environment. An entry is reopened when `config.toml` or
 /// `manifest.toml` changes (the store reads its dimensions from them at
 /// open), and refused when `.engramdb/` is gone.
 #[derive(Default)]

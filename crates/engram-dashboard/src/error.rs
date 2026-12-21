@@ -91,7 +91,7 @@ mod tests {
     #[test]
     fn a_typed_index_error_is_a_500_and_an_ambiguous_id_a_400() {
         let index = ApiError::from_storage(StorageError::index("list_summary")(anyhow::anyhow!(
-            "Ambiguous ID prefix in a LanceDB message"
+            "Ambiguous ID prefix in an index message"
         )));
         assert_eq!(
             (index.status, index.code),

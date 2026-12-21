@@ -3,7 +3,7 @@
 use super::*;
 
 impl MemoryStore {
-    /// Check whether the LanceDB index has fallen behind the memory files on
+    /// Check whether the index has fallen behind the memory files on
     /// disk, at the tier `cfg` asks for.
     ///
     /// Returns `Some(warning_message)` if drift was confirmed, `None` if the

@@ -3,7 +3,7 @@
 use super::*;
 
 impl MemoryStore {
-    /// Rebuild the LanceDB metadata index from memory files on disk.
+    /// Rebuild the metadata index from memory files on disk.
     ///
     /// Clears and rebuilds only the memories (metadata) table. Existing
     /// embedding vectors in the chunks table are preserved — chunks are
@@ -117,13 +117,9 @@ impl MemoryStore {
             engram_types::NORMALIZER_STAMP
         );
         // The chunks table has no `.md` files to rebuild from — recreating it
-        // would destroy the vectors the rebuild exists to preserve — so any new
-        // column there is added in place, as all-nulls (= "provenance
-        // unknown" = re-embed when asked). Done HERE rather than at store open
-        // because it commits a Lance `Merge`, which conflicts with any
-        // concurrent write: unlocked at open, a parallel MCP session writing
-        // chunks would fail the loser's `MemoryStore::open` and break an
-        // ordinary read command.
+        // would destroy the vectors the rebuild exists to preserve. On LMDB
+        // its layout already holds every field and a layout change ships a
+        // migration step, so this call is a no-op kept for the index API.
         self.index
             .add_missing_chunk_columns()
             .await

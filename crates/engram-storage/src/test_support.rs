@@ -9,13 +9,12 @@
 //! (or any MCP entrypoint that routes to `project: "global"`), they race on:
 //!
 //! - directory creation (mostly benign),
-//! - LanceDB table creation (`create_empty_table` fails if a concurrent task
+//! - index table creation (`create_empty_table` fails if a concurrent task
 //!   already created it), and
 //! - data mutations (one test's writes leak into another's reads).
 //!
 //! Under `cargo nextest` each test is its own process so this isn't observed;
-//! under `cargo test` it surfaces as flaky "Failed to create LanceDB memories
-//! table" errors and cross-test state bleed.
+//! under `cargo test` it surfaces as flaky index errors and cross-test state bleed.
 //!
 //! # Fix
 //!
@@ -56,7 +55,7 @@ pub struct GlobalTestLock {
 /// `<ENGRAMDB_DATA_DIR>/projects/<id>/` is left alone because each
 /// project-scoped test has a unique project id (derived from its own
 /// tempdir path) and may be running concurrently — wiping the shared
-/// `projects/` tree would nuke their LanceDB tables mid-flight.
+/// `projects/` tree would nuke their index tables mid-flight.
 pub async fn acquire_global_test_lock() -> GlobalTestLock {
     let guard = Arc::clone(&GLOBAL_TEST_LOCK).lock_owned().await;
 

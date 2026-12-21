@@ -1,4 +1,4 @@
-//! Long-term hook call log: the per-project `hook_events` LanceDB table.
+//! Long-term hook call log: the per-project `hook_events` index table.
 //!
 //! Hook calls reach this table two ways:
 //! - **Daemon path.** When a running daemon executes a hook, it buffers the
@@ -7,7 +7,7 @@
 //! - **In-process path.** A hook that runs in its own process appends a line
 //!   to `.engramdb/state/hook_stats.jsonl` ([`super::hooks`]), and a
 //!   long-running process later *drains* that file into this table. The
-//!   drain uses `merge_insert` on `id`, so ingesting the same file twice (a
+//!   drain inserts keyed on `id`, so ingesting the same file twice (a
 //!   crash between the insert and the file delete) adds nothing.
 //!
 //! **A separate table from `stats_events`, on purpose.** `pre-tool-use` fires

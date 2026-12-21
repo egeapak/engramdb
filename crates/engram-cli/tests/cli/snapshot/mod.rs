@@ -561,7 +561,7 @@ impl Fixture {
     /// Add three memories with *distinct* type and criticality values.
     ///
     /// Distinctness is load-bearing: `ops::list` stable-sorts on top of an
-    /// unordered LanceDB scan, so equal sort keys leave the order unspecified
+    /// unordered index scan, so equal sort keys leave the order unspecified
     /// and the snapshot would flake.
     pub fn seed(&self) {
         for (type_, summary, content, crit) in [
@@ -794,7 +794,7 @@ static FILTERS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
             "[TIMESTAMP]",
         ),
         (Regex::new(r"\d{4}-\d{2}-\d{2}").unwrap(), "[DATE]"),
-        // Sizes that depend on LanceDB's files (an index, a data dir that
+        // Sizes that depend on the index's files (an index, a data dir that
         // holds one, a store's total) are redacted by their label; any other
         // size is the fixture's and stays asserted. A size that turns out to
         // differ between machines goes here with its label, never back into

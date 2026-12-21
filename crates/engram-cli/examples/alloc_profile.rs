@@ -7,11 +7,11 @@
 //! - allocation count and bytes allocated (the allocation rate),
 //! - peak live heap above the scenario's starting point,
 //! - peak RSS of the measured phase (`VmHWM` after a `clear_refs` reset),
-//! - CPU time (user + sys, the whole process: tokio workers and LanceDB's
-//!   threads included) and wall time.
+//! - CPU time (user + sys, the whole process: tokio workers
+//!   included) and wall time.
 //!
 //! No model is loaded: queries run on the keyword path, hooks use keyword
-//! situations. So the numbers are EngramDB's own code plus LanceDB, never ONNX.
+//! situations. So the numbers are EngramDB's own code plus LMDB, never a model.
 //!
 //! ```bash
 //! # once: the persistent stores (100 / 1,000 / 5,000 memories)

@@ -158,7 +158,7 @@ A typical session-start injection looks like:
 ## Facts (2):
 - [convention] Memories always use TOML frontmatter; never YAML (id: 01a0f6c2-d017-7d82-aefd-6a43d853d1d7; source: shared/human)
   Every memory file starts with a +++ TOML block. YAML frontmatter is rejected by the parser since 0.4.
-- [hazard] LanceDB advisory lock is per-project; concurrent writes serialize (id: 01a0f6c3-1b2e-7f10-9c4d-2e8a7b6c5d4f; source: shared/human)
+- [hazard] The write lock is per-project; concurrent writes serialize (id: 01a0f6c3-1b2e-7f10-9c4d-2e8a7b6c5d4f; source: shared/human)
   Two agents writing to one project queue on the flock in write_lock.rs; reads never block.
 
 ## Decisions (1):

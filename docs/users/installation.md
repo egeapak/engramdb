@@ -3,10 +3,6 @@
 ## Prerequisites
 
 - **A recent stable Rust toolchain** to build from source. Get it from <https://rustup.rs>.
-- **protoc** (Protocol Buffers compiler) — required to build LanceDB, which 0.11 still compiles to copy an older index.
-  - macOS: `brew install protobuf`
-  - Debian/Ubuntu: `sudo apt-get install -y protobuf-compiler`
-  - Fedora: `sudo dnf install protobuf-compiler`
 - Network access on first use, to download the models. The default embedding
   model is about 33 MB. The reranker (about 37 MB) and the T5 title model
   (about 77 MB) are also on by default. After that, EngramDB works offline.

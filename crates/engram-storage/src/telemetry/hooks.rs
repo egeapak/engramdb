@@ -4,7 +4,7 @@
 //! into the long-term `hook_events` table ([`super::hook_events`]). When a
 //! hook runs in its own short-lived process instead (no daemon, an older
 //! daemon, `--in-process`), that process has no flush task and must not pay
-//! for a LanceDB write, so it appends one JSON line to
+//! for an index write, so it appends one JSON line to
 //! `.engramdb/state/hook_stats.jsonl` through [`crate::state_file`] — one
 //! `open` + `write`, no lock, the same crash story as the harvest ledger (a
 //! torn write costs the torn line, which [`load_hook_calls`] skips and
@@ -287,7 +287,7 @@ pub struct DrainReport {
 ///    `hook_stats.draining.<pid>.<n>.jsonl`. New hooks then write a fresh live
 ///    file. Files left by a drain that crashed are picked up too.
 /// 2. Wait [`DRAIN_GRACE`], then read every claimed file.
-/// 3. Insert with `merge_insert` on `id`.
+/// 3. Insert keyed on `id`.
 /// 4. Delete the claimed files — only after the insert succeeded. A crash or
 ///    an insert error leaves them for the next drain; the ids make the
 ///    re-insert harmless.

@@ -27,7 +27,7 @@ pub async fn run_stdio(
     let stats = engramdb::telemetry::StatsCollector::new(stats_cfg.clone());
 
     // Drain the collector's persistence channel into the per-project
-    // LanceDB tables in the background. Capture the JoinHandle so we can
+    // index tables in the background. Capture the JoinHandle so we can
     // await it on shutdown — without this, tokio runtime teardown
     // cancels mid-`append_events` and tail events are lost.
     let flush_handle = stats.take_receiver().map(|rx| {

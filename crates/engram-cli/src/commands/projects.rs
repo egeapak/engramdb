@@ -199,10 +199,10 @@ pub async fn run_projects(
             if result.global_data_removed {
                 if purge {
                     formatter.print_success(
-                        "Deleted global data (LanceDB, personal memories, transcripts).",
+                        "Deleted global data (index, personal memories, transcripts).",
                     );
                 } else {
-                    formatter.print_success("Deleted global data (LanceDB index).");
+                    formatter.print_success("Deleted global data (index).");
                 }
             }
             if !result.retained_irreplaceable.is_empty() {

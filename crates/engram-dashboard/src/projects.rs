@@ -3,7 +3,7 @@
 //!
 //! Built from the registry and each store's `manifest.toml` — never by
 //! opening a store, so listing a machine with fifty projects costs fifty
-//! small file reads, not fifty LanceDB connections. A project whose path is
+//! small file reads, not fifty index handles. A project whose path is
 //! gone, or that never had a store of its own (a worktree), is listed as
 //! unavailable with the reason; it never fails the whole list.
 //!
@@ -236,7 +236,7 @@ fn dir_mtime(path: &Path) -> Option<DateTime<Utc>> {
         .map(DateTime::<Utc>::from)
 }
 
-/// Where a store's LanceDB index is.
+/// Where a store's index is.
 #[derive(Clone)]
 enum IndexDir {
     /// A fixed directory (groups, the global store).
@@ -255,7 +255,7 @@ struct StoreFacts {
     worktree: bool,
     /// The id its store is keyed by (projects only).
     store_id: Option<String>,
-    /// The store's LanceDB directory; its index state file sits beside it.
+    /// The store's index directory; its index state file sits beside it.
     index_dir: Option<PathBuf>,
     available: bool,
     reason: Option<String>,

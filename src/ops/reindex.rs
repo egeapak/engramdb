@@ -273,7 +273,7 @@ pub async fn reindex(
     let embeddings_available = engine.is_some_and(|e| e.embeddings_available());
 
     // Shared-ID guard: a different, still-existing checkout (second clone of
-    // the same remote) owns this project ID. The LanceDB index is shared but
+    // the same remote) owns this project ID. The index is shared but
     // only this checkout's memory files are visible here, so every
     // destructive step below must be skipped or scoped to local files —
     // otherwise the other clone's rows and vectors are silently destroyed.
@@ -587,7 +587,7 @@ pub async fn reindex(
 
             // One batched inference + one batched chunk write for the whole
             // store. `embed_memory` per memory was a small `embed_batch`, a
-            // write lock, a full directory scan and two LanceDB commits EACH —
+            // write lock, a full directory scan and two index commits EACH —
             // quadratic over a store, and reindex by definition runs over the
             // whole store. The batched load above (finding #5) was being
             // undone one frame down.
@@ -623,7 +623,7 @@ pub async fn reindex(
     }
 
     // Reindex churns the index heavily (table rebuilds plus a per-memory
-    // upsert each, every one committing a new Lance version) — reclaim disk
+    // upsert each) — reclaim disk
     // opportunistically. Best-effort: maintenance must never fail a reindex
     // that already succeeded.
     if let Err(e) = store.optimize().await {
@@ -1376,7 +1376,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.chunks_table_dimensions().await.unwrap(), Some(384));
 
-        // The store's own `config.toml` is what fixes the LanceDB column
+        // The store's own `config.toml` is what fixes the index's vector
         // width (`LmdbIndex::new(.., config.embeddings.dimensions)`), so a
         // real dimension change edits that file. Changing only the engine's
         // in-memory config would leave the table at 384 and every upsert would
@@ -1728,7 +1728,7 @@ mod tests {
         let store_b = MemoryStore::init(&b, &registry).await.unwrap();
 
         // Clone A's memory file is invisible from B; its index row and
-        // vector live in the shared LanceDB table.
+        // vector live in the shared index table.
         let mem_a = Memory::new(MemoryType::Decision, "A", "C", Provenance::human());
         store_a.create(&mem_a).await.unwrap();
         store_a
@@ -1860,7 +1860,7 @@ mod tests {
     /// **Review finding.** A file that was never indexed must be reported.
     ///
     /// `on_disk` and `not_indexed` were both derived from `store.list_ids()`,
-    /// which reads the LanceDB table — the same table the rows come from. The
+    /// which reads the index table — the same table the rows come from. The
     /// two sets were therefore identical by construction: `not_indexed` could
     /// never be non-empty, `on_disk` was a row count wearing a file count's
     /// name, and the single loudest thing a dry run should report was

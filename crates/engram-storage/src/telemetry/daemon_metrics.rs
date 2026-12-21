@@ -1,11 +1,11 @@
-//! Daemon request metrics, persisted to the global store's LanceDB
+//! Daemon request metrics, persisted to the global store's index
 //! directory.
 //!
 //! Counters are cumulative across daemon restarts: at startup the daemon
 //! seeds its in-memory counters from the most recent persisted snapshot,
 //! and it appends a fresh snapshot row periodically and on graceful
 //! shutdown. The data lives in a
-//! `daemon_metrics` table inside the *global* store's LanceDB directory, so
+//! `daemon_metrics` table inside the *global* store's index directory, so
 //! `engramdb stats --daemon` can report figures even when no daemon is
 //! running.
 

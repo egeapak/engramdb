@@ -58,7 +58,7 @@ impl MemoryStore {
             .await?;
         }
 
-        // Create global LanceDB directory
+        // Create global index directory
         let index_path = crate::backend::index_dir(&paths::lancedb_dir(&project_id)?);
         paths::ensure_private_parent(&index_path)?;
         async_fs::create_dir_all(&index_path).await?;
@@ -213,7 +213,7 @@ impl MemoryStore {
         // Serialize lazy creation on the per-store advisory write lock, exactly
         // as `init` does. Group stores are created lazily on first open (from a
         // query fan-in or a `--group` write), so two concurrent multi-repo
-        // sessions can race here on LanceDB table creation without it — the
+        // sessions can race here on index table creation without it — the
         // loser would get a hard "table create failed". `acquire_write_lock`
         // creates its own lock dir, so there is no bootstrap-ordering problem.
         let _lock = write_lock::acquire_write_lock(group_id).await?;
@@ -313,7 +313,7 @@ impl MemoryStore {
             }
         };
 
-        // Open (or create) global LanceDB. Every open (the hot path for all
+        // Open (or create) the global index. Every open (the hot path for all
         // CLI commands and the MCP server) must migrate a store that predates
         // the current schema, exactly like the init/global paths — otherwise
         // reads that project the new columns fail and writes hit a schema
@@ -331,7 +331,7 @@ impl MemoryStore {
     }
 
     /// The tail every writable open but [`Self::init`] shares: create the
-    /// LanceDB directory (owner-only parent), open the index at the
+    /// index directory (owner-only parent), open the index at the
     /// configured width, then migrate the schema if it is behind.
     ///
     /// `lock` is the store's write lock when the caller holds it (the lazy
@@ -478,8 +478,8 @@ impl MemoryStore {
     /// Open an existing project store for reading only, with no side effects.
     ///
     /// [`Self::open`] is not side-effect free, and must not be for its
-    /// callers: it backfills `.engramdb/.gitignore`, creates the LanceDB
-    /// directory and tables when missing, and runs the schema migration (a
+    /// callers: it backfills `.engramdb/.gitignore`, creates the index
+    /// environments and tables when missing, and runs the schema migration (a
     /// full reindex under the write lock). A long-running viewer (the
     /// dashboard) opening every store on the machine must do none of that —
     /// looking at a store is not a reason to rewrite it, and a migration run
@@ -594,7 +594,7 @@ impl MemoryStore {
     /// [`Self::schema_state`] for the store rooted at `project_dir` whose
     /// index state file is `index_state_path`, without opening it: a
     /// listing of every store on the machine reads this per row and must not
-    /// connect to each LanceDB to do so. Creates nothing. With no index
+    /// open each index to do so. Creates nothing. With no index
     /// state it is [`SchemaState::unknown`]: nothing says the store is behind.
     pub async fn schema_state_at(project_dir: &Path, index_state_path: &Path) -> SchemaState {
         schema_state_of(crate::index_state::read(index_state_path, project_dir).await)

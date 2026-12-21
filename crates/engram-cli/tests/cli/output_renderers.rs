@@ -628,7 +628,7 @@ fn projects_repair_reports_an_index_failure_without_losing_the_document() {
     drift_via_git_remote(dir.path(), "https://example.com/repair-index.git");
     let new_id = project_id_of(&env, dir.path());
 
-    // Break the live ID's index by putting a regular file where LanceDB
+    // Break the live ID's index by putting a regular file where the index
     // expects its directory. It has to be replaced AFTER the id is resolved:
     // reading the project id opens the store, which creates the directory.
     let lancedb = env

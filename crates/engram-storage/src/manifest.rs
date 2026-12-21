@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// Current memories-table schema version. Bumped when the LanceDB `memories`
+/// Current memories-table schema version. Bumped when the `memories`
 /// table gains columns so an existing store can be migrated (rebuilt from its
 /// `.md` files) on open. `0.2.0` added the `decay` + `has_embedding` columns
 /// (R2/R3); `0.3.0` added the seven epistemic columns (`epistemic`,
@@ -46,7 +46,7 @@ use std::path::Path;
 ///
 /// That column is also why the evidence link is a *field* rather than a join
 /// table: the migration rebuilds this table from the `.md` files, so a relation
-/// held only in LanceDB is destroyed by the very mechanism that adds the
+/// held only in the index is destroyed by the very mechanism that adds the
 /// column. Unlike `keyword_stems` — a cache the rebuild recomputes — a citation
 /// cannot be recomputed from anything.
 pub const CURRENT_SCHEMA_VERSION: &str = "0.9.0";
@@ -211,7 +211,7 @@ pub struct EmbeddingFingerprint {
     /// Stable model id, e.g. `onnx/all-MiniLM-L6-v2-q` or
     /// `ollama/all-minilm` (from `EmbeddingProvider::model_id`).
     pub model: String,
-    /// Embedding dimensionality (also baked into the Arrow schema; kept
+    /// Embedding dimensionality (also fixed in the index's vectors; kept
     /// here for diagnostics and early, clear dimension-change detection).
     pub dimensions: usize,
     /// Embed-text composition the vectors were built from. `None` = legacy
@@ -231,7 +231,7 @@ pub enum EmbeddingModelStatus {
     Match,
     /// A different model is in use — search would mix/stale-compare vectors.
     Mismatch { stored: String, current: String },
-    /// Embedding dimensionality changed (writes would fail the Arrow schema).
+    /// Embedding dimensionality changed (the index would refuse the vectors).
     DimensionMismatch { stored: usize, current: usize },
     /// Same model, but the embed-text composition changed (e.g. the
     /// metadata-vector default flipped on upgrade): old vectors lack the

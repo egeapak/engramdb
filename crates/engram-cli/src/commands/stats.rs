@@ -193,7 +193,7 @@ async fn run_memory_usage(
 ///
 /// Prefers a live query to the running daemon (authoritative, includes
 /// in-flight counts); falls back to the last snapshot persisted to the global
-/// LanceDB store when no daemon is currently running.
+/// store's index when no daemon is currently running.
 async fn run_daemon_stats(formatter: &OutputFormatter) -> Result<()> {
     // The daemon is shared by every project, so its socket comes from the
     // global config, whatever directory this runs in.

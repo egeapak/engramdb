@@ -177,7 +177,7 @@ async fn main() -> Result<()> {
         );
     }
     // The index projection is the dominant term, so break it down: is the cost
-    // per-row (Arrow -> Rust for 20 columns) or fixed (table open + plan)?
+    // per-row (decode for 20 fields) or fixed (table open + plan)?
     println!("\nindex-scan breakdown:");
 
     let mut ms = vec![];

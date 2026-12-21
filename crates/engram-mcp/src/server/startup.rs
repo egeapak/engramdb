@@ -150,7 +150,7 @@ impl EngramDbServer {
     /// [`serve_with_deferred_startup`]); `run_http` runs it before accepting.
     pub(super) async fn run_startup(&self) -> anyhow::Result<()> {
         // Hydrate counters by replaying recent events from each project's
-        // LanceDB `stats_events` table. Replay resets a project's counters,
+        // `stats_events` table. Replay resets a project's counters,
         // which is one reason tool calls wait for startup to finish.
         if let Err(e) = engramdb::telemetry::persistence::hydrate_collector(&self.stats).await {
             tracing::warn!("stats hydrate failed: {e}");

@@ -830,13 +830,13 @@ pub async fn aggregate_stats(registry: &dyn RegistryBackend) -> Result<Aggregate
     let reg = registry.load().await?;
     let total_projects = reg.projects.len();
 
-    // Each project is an independent store open (config load, LanceDB
-    // connect, possible schema migration) followed by one index scan, so the
+    // Each project is an independent store open (config load, index
+    // open, possible schema migration) followed by one index scan, so the
     // walk is I/O-bound and the per-project cost dominates — it does not
     // shrink with a better query. Run a bounded number concurrently: on a
     // slow disk this is the difference between N serial round trips and
     // roughly N/CONCURRENCY. The cap keeps a machine with hundreds of
-    // registered projects from opening hundreds of LanceDB connections at
+    // registered projects from opening hundreds of index handles at
     // once. Per-project write locks are independent, so concurrent opens of
     // *different* projects never contend.
     const CONCURRENCY: usize = 8;

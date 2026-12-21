@@ -381,7 +381,7 @@ async fn run_validate(dir: &Path, global: bool, formatter: &OutputFormatter) -> 
 enum FixAction {
     /// Initialize EngramDB in this project.
     Init,
-    /// Rebuild the LanceDB index (and re-embed unless `embeddings_only`).
+    /// Rebuild the index (and re-embed unless `embeddings_only`).
     Reindex { embeddings_only: bool },
     /// Download the embedding model into the shared cache.
     DownloadEmbedding,

@@ -116,7 +116,7 @@ impl MemoryStore {
     /// Takes the per-project write lock **once**, re-reads every memory in a
     /// single batched directory scan, drops the entries `still_current`
     /// refuses (called with the re-read memory and the entry's digest) or that
-    /// vanished, and writes what is left in one merge_insert. Returns the ids
+    /// vanished, and writes what is left in one write. Returns the ids
     /// actually written.
     pub async fn upsert_chunks_batch_if<F>(
         &self,
@@ -167,7 +167,7 @@ impl MemoryStore {
     /// engine's own writes use [`Self::upsert_chunks_batch_if`].
     ///
     /// The per-memory version costs a lock, a full directory scan and two
-    /// LanceDB commits *each*, so re-embedding a whole store through it is
+    /// index commits *each*, so re-embedding a whole store through it is
     /// quadratic. The freshness guarantee is unchanged: every surviving entry
     /// was verified inside the same lock that performs the write.
     ///
@@ -386,7 +386,7 @@ impl MemoryStore {
     /// Perform vector similarity search.
     ///
     /// `restrict_to` optionally pushes a candidate `memory_id` set down into
-    /// the LanceDB predicate so the top-k window isn't saturated by memories
+    /// the index predicate so the top-k window isn't saturated by memories
     /// the caller has already filtered out. `Some(&[])` returns no matches;
     /// `None` searches the whole store.
     pub async fn vector_search(

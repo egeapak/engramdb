@@ -2,9 +2,9 @@
 //! per-memory usage events ([`super::usage`]).
 //!
 //! Both have the same shape: a short-lived process must record something
-//! without paying for a LanceDB write, so it appends one line under
+//! without paying for an index write, so it appends one line under
 //! `.engramdb/state/` through [`crate::state_file`] (one `open` + `write`, no
-//! lock), and a long-running process later moves the lines into a LanceDB
+//! lock), and a long-running process later moves the lines into an index
 //! table. Everything about that life cycle that is not the line format lives
 //! here, so the two logs cannot drift apart in their loss behavior:
 //!

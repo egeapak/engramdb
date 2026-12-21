@@ -1571,7 +1571,7 @@ fn a_sweep_that_cannot_enumerate_pins_evicts_nothing() {
     )
     .unwrap();
 
-    // Break the store the pin scan has to read: a plain file where the LanceDB
+    // Break the store the pin scan has to read: a plain file where the index
     // directory belongs makes `MemoryStore::open` fail with something that is
     // *not* "no store here", which is exactly the case the guess would cover up.
     let lance = data_dir()

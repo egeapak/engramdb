@@ -564,7 +564,7 @@ where
     // we ever filter (data-integrity review). A deeper pool lets the filter see
     // them; the final cut to `max` happens afterward. Bounded, never below
     // `max`. (The ideal fix is an index-level `audience` predicate pushed into
-    // the store query — the LanceDB column exists — tracked as a follow-up.)
+    // the store query — the index row carries it — tracked as a follow-up.)
     // A viewer who sees every audience (the network server's one user)
     // loses nothing to the audience filter, so with no equalization the
     // deeper pool would only load and score files the cut drops.
@@ -1482,7 +1482,7 @@ mod tests {
         drop(group_ok);
 
         // A "corrupt" group: initialize it, build its engine (open succeeds),
-        // then delete its LanceDB directory out from under the open handle so
+        // then delete its index directory out from under the open handle so
         // the subsequent query errors.
         let gid_bad = crate::storage::paths::compute_group_id("corrupt-test-broken");
         let _group_bad = MemoryStore::init_group(&gid_bad).await.unwrap();

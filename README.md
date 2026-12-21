@@ -32,7 +32,7 @@ EngramDB runs its models on its own inference engine, so it needs no other
 library on the machine. The models download on first use (about 33 MB for the
 default embedding model).
 
-Build from source (needs a recent stable Rust toolchain and `protoc`):
+Build from source (needs a recent stable Rust toolchain):
 
 ```bash
 cargo install --locked --git https://github.com/egeapak/engramdb engram-cli

@@ -400,13 +400,13 @@ async fn run_auto_maintenance(
         engramdb::ops::auto_maintain(dir, registry, maintenance, no_maintenance).await;
     }
 
-    // Compaction rides a much shorter cadence than the full pass above,
-    // because query latency tracks LanceDB fragment count and a write-heavy
-    // session degrades every scan several-fold long before the 6-hour window
-    // expires. The common case is one file stat: the throttle is checked
-    // before the store is opened. Unlike the full pass it also runs from a
-    // linked worktree: `dir` is already the main project there, which is the
-    // store a worktree session writes to and fragments.
+    // The fragment-pressure compaction check rides a much shorter cadence
+    // than the full pass above. On LMDB it is inert: the index reports no
+    // fragments, so the check never optimizes (`[maintenance]
+    // compaction_fragment_threshold` has no effect). The common case is one
+    // file stat: the throttle is checked before the store is opened. Unlike
+    // the full pass it also runs from a linked worktree: `dir` is already the
+    // main project there.
     if should_auto_compact(is_exempt, is_hook) {
         engramdb::ops::auto_compact(dir, maintenance, no_maintenance).await;
     }

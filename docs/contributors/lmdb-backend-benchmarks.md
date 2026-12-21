@@ -1,8 +1,9 @@
 # LMDB and LanceDB backends: measured side by side
 
 This page holds the Phase 2 measurements of the LMDB backend (`store-lmdb`)
-against LanceDB, the backend the default build still uses. Both builds come
-from one commit; only the `engram-storage/store-lmdb` feature differs.
+against LanceDB, the backend the default build still used then. Both builds
+came from one commit; only the `engram-storage/store-lmdb` feature differed.
+The last section compares the 0.12 release with 0.10.0.
 
 ## How the numbers were taken
 
@@ -84,10 +85,69 @@ stays below the LanceDB figure. The bench's bound (64 MiB) holds.
   default features (LanceDB); the other test jobs run on LMDB, because
   `--all-features` turns `store-lmdb` on.
 
-## Not measured here
+## Release-build gates (phase 4.3, 0.12 against 0.10.0)
 
-The plan's other gates need a release build or a server and are measured
-in phase 3, before the release that switches the default: hook latency
-through the daemon, CLI query latency at 5,000 memories, the server's
-all-stores query and RSS, `examples/reindex_incremental_bench.rs`, and the
-release binary size.
+Phase 2 left the gates below for a release build. They were measured in
+phase 4.3 on the same machine, with the fat-LTO release binary of 0.12
+(commit a6db935c) and the published 0.10.0 binary (LanceDB). Both binaries
+read the same memory files.
+
+**Binary size** (x86_64 Linux): 42.5 MB, against 118.9 MB for 0.10.0. The
+plan's gate is 55 MB. `Cargo.lock` went from 1,076 to 886 packages
+(PR #271).
+
+**CLI and hooks** (`tools/cli-latency-bench/bench.py`): each binary indexes
+the same files, then each command runs 30 times. The time is wall-clock p50
+with process start-up, no model loaded, hooks in-process. `reindex` and
+`add` are one run each.
+
+| Measure | 100: 0.12 | 100: 0.10 | 1,000: 0.12 | 1,000: 0.10 | 5,000: 0.12 | 5,000: 0.10 |
+|---|---:|---:|---:|---:|---:|---:|
+| `query` (filter, text) | 12.9 ms | 22.6 ms | 48.3 ms | 64.3 ms | 232 ms | 250 ms |
+| `query --mode rank` (path) | 10.5 ms | 21.9 ms | 43.9 ms | 60.3 ms | 200 ms | 193 ms |
+| `list` | 9.6 ms | 18.5 ms | 43.2 ms | 58.1 ms | 183 ms | 201 ms |
+| hook `pre-tool-use` | 6.1 ms | 16.6 ms | 9.4 ms | 20.5 ms | 18.0 ms | 27.4 ms |
+| hook `post-tool-use` | 5.3 ms | 10.8 ms | 5.3 ms | 10.9 ms | 8.9 ms | 10.7 ms |
+| hook `session-start` | 7.8 ms | 16.4 ms | 11.0 ms | 20.2 ms | 23.5 ms | 29.6 ms |
+| hook `user-prompt-submit` | 8.2 ms | 15.1 ms | 14.2 ms | 26.8 ms | 47.3 ms | 60.9 ms |
+| `add` one memory | 8.3 ms | 21.3 ms | 8.6 ms | 23.7 ms | 8.4 ms | 26.1 ms |
+
+The one-run `reindex` and the 5,000-memory queries were noisy, so they were
+measured again, 8 `reindex` runs and 40 queries per binary, alternating
+the binaries:
+
+| Measure (p50) | 0.12 | 0.10 |
+|---|---:|---:|
+| `reindex`, 1,000 memories | 72 ms | 113 ms |
+| `reindex`, 5,000 memories | 320 ms | 343 ms |
+| `query --mode rank`, 5,000 | 194 ms | 196 ms |
+| `query` (filter), 5,000 | 228 ms | 219 ms |
+
+At 5,000 memories a query takes the same time on both: within the noise of
+this machine, and most of the time is outside the index (the staleness
+check, the scoring of every row, the file reads after the cut). Every other
+command is faster on 0.12.
+
+**Server** (`crates/engram-server/src/tests/server_budgets.rs`, 20 stores
+of 1,000 memories, models staged):
+
+| Measure | 0.12 | 0.10 | Budget |
+|---|---:|---:|---:|
+| Fill: 20,000 ops pushed and applied | 36.3 s | 46.6 s | |
+| One-store query p50 | 56.3 ms | 64.8 ms | |
+| All-stores query p50 / p95 | 78.9 / 104.6 ms | 79.5 / 97.8 ms | 80 / 200 |
+| RSS at start | 64 MiB | 96 MiB | |
+| RSS after 101 queries | 457 MiB | 470 MiB | 400 |
+| RSS after 1,000 queries and 500 creates | 670 MiB | 707 MiB | 800 |
+| Time and CPU of that load | 110 s, 265 s CPU | 184 s, 493 s CPU | |
+
+The all-stores query is not slower and meets its 80 ms target on both (the
+0.10 number already includes the server performance pass). The load with
+writes takes 40% less time and 46% less CPU. RSS is a little lower, under
+the plan's 800 MiB gate, but both releases are over the test's 400 MiB
+bound after 101 queries, so the test fails on both: most of that memory is
+the models and their pools, not the index. This is not new in 0.12 and is
+left open.
+
+**Not measured again here:** `memory_footprint` (Phase 2 above: every bound
+holds on LMDB) and `examples/reindex_incremental_bench.rs`.

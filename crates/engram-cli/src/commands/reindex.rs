@@ -84,8 +84,8 @@ pub async fn run_reindex(
     let store = super::open_store(dir, global).await?;
 
     // Set up engine with embeddings if not index_only. `MemoryStore` is
-    // `Clone` — a second `open` here paid a redundant config load + LanceDB
-    // connection.
+    // `Clone` — a second `open` here paid a redundant config load + index
+    // open.
     //
     // A dry run always wants one: the stale-vector half of the report is
     // exactly what needs a live provider to compute, and `--index-only`

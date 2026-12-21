@@ -1104,7 +1104,7 @@ async fn test_retrieve_filters_by_type() {
     assert_eq!(result.memories[0].memory.type_, MemoryType::Decision);
 }
 
-/// The LanceDB scalar-filter pushdown must be a pure narrowing: for a mixed
+/// The index-level filter must be a pure narrowing: for a mixed
 /// store (multiple types, varied criticality, some expired), the id set
 /// surviving `list_for_filtering_matching(filter)` + the Rust filters must
 /// be byte-identical to the pre-pushdown path (`list_for_filtering()` with
@@ -2875,7 +2875,7 @@ async fn test_filter_mode_logical_matches_ancestors_not_siblings() {
 
 /// Deterministic embedding stub: marker substrings map to fixed vectors so
 /// vector-search distances are fully controlled without loading any
-/// model. Distances from the query marker's vector (e0), whether LanceDB
+/// model. Distances from the query marker's vector (e0), whether the index
 /// reports plain or squared L2 — the ordering is identical:
 ///   "queryvec" → v[0]=1.0, "closevec" → v[0]=0.4 (near),
 ///   "fillvec" → v[0]=0.1 (mid), anything else → v[1]=1.0 (orthogonal).
@@ -3447,7 +3447,7 @@ async fn test_unembedded_memory_keeps_no_evidence_path() {
 /// panic in the 3x vector-search over-fetch (debug overflow) or wrap to a
 /// tiny window (release). The semantic path runs end-to-end via the stub
 /// provider, exercising both the engine's `saturating_mul(3)` + cap and
-/// the LanceDB layer's `saturating_mul(5)` + chunk-fetch clamp.
+/// the index layer's `saturating_mul(5)` + chunk-fetch clamp.
 #[tokio::test]
 async fn test_max_results_usize_max_does_not_panic() {
     use crate::types::EngramConfig;
@@ -3683,7 +3683,7 @@ async fn test_vector_search_pushdown_keeps_real_semantic_scores() {
     );
 }
 
-/// Regression: a filter that is ENTIRELY served by the LanceDB predicate
+/// Regression: a filter that is ENTIRELY served by the index predicate
 /// pushdown (here `types`) must still restrict the vector search. After
 /// the pushdown landed, `total_entry_count` counted post-predicate rows,
 /// so `filtered == total` and the restriction never fired — the window

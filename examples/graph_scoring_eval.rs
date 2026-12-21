@@ -18,7 +18,7 @@
 //! numbers are deterministic and the harness runs without any model.
 //!
 //! Run: `cargo run --profile eval --example graph_scoring_eval`
-//! (debug timings mostly measure unoptimized LanceDB).
+//! (debug timings mostly measure unoptimized code).
 
 use std::collections::HashMap;
 use std::time::Instant;

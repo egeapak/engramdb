@@ -207,7 +207,7 @@ pub async fn run_update(
     };
 
     // Build engine for auto-embedding on update. `MemoryStore` is `Clone` —
-    // a second `open` here paid a redundant config load + LanceDB connection.
+    // a second `open` here paid a redundant config load + index handle.
     let engine = engine_for(store.clone(), embedding_backend, cell, policy).await;
 
     let type_ = params.type_.map(|s| parse_memory_type(&s)).transpose()?;

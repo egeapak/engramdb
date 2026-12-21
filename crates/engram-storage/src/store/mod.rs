@@ -5,12 +5,12 @@
 //! - Initialize new EngramDB stores with `init()`
 //! - Open existing stores with `open()`
 //! - Create, read, update, delete memories (CRUD operations)
-//! - List all memories via unified LanceDB index
+//! - List all memories via unified index
 //! - Rebuild index from files with `reindex()`
-//! - Vector search and embedding storage via LanceDB
+//! - Vector search and embedding storage in the index
 //!
 //! MemoryStore handles both shared (project-level) and personal (user-level)
-//! memories in a single LanceDB table with a `visibility` column. It also
+//! memories in a single index table with a `visibility` column. It also
 //! manages the global registry of projects and updates manifest statistics
 //! automatically.
 //!
@@ -136,7 +136,7 @@ impl SchemaState {
 
 /// Main storage interface for EngramDB operations.
 ///
-/// Manages memory files, a unified LanceDB index, its index state, and coordinates
+/// Manages memory files, a unified index, its index state, and coordinates
 /// between shared (project-level) and personal (user-level) storage locations.
 ///
 /// # Concurrency
@@ -144,7 +144,7 @@ impl SchemaState {
 /// `upsert_chunks`, `delete_chunks`) acquire an advisory file lock
 /// (`flock(2)`) per project, serializing concurrent writes across processes.
 /// Read operations (`get`, `list_*`, `count`, `get_batch`, `batch_exists`)
-/// are lock-free — LanceDB MVCC handles concurrent readers.
+/// are lock-free — LMDB's MVCC handles concurrent readers.
 ///
 /// File writes use atomic temp-then-rename to prevent partial reads.
 #[derive(Clone)]
@@ -153,7 +153,7 @@ pub struct MemoryStore {
     pub project_dir: PathBuf,
     /// Unique identifier for this project
     pub project_id: String,
-    /// Unified LanceDB index (metadata + optional vectors)
+    /// Unified index (metadata + optional vectors)
     index: MemoryIndex,
     /// The store's op log, when sync is on for it ([`sync`]). Only writable
     /// opens attach one.
@@ -211,7 +211,7 @@ impl MemoryStore {
         }
     }
 
-    /// Delete just the .md file(s) from a directory (does not touch LanceDB).
+    /// Delete just the .md file(s) from a directory (does not touch the index).
     ///
     /// All files matching the ID are removed: `find_memory_files` guarantees
     /// they share one full ID, so any extra file is a stale duplicate left by
@@ -308,7 +308,7 @@ impl MemoryStore {
         Ok(())
     }
 
-    /// Resolve a prefix ID to a full ID using a LanceDB WHERE filter.
+    /// Resolve a prefix ID to a full ID through the index.
     async fn resolve_full_id(&self, id: &str) -> Result<String> {
         self.resolve_id(id).await
     }
@@ -564,9 +564,7 @@ impl MemoryStore {
         // ~16ms per 1,000 memories serially, ~5.7ms across four cores
         // (`benches/parallel_simd.rs`, `stems/*`).
         //
-        // One batched merge_insert instead of one commit (and one LanceDB
-        // dataset version) per memory — reindexing a 1,000-memory store used
-        // to perform 1,000 sequential commits that optimize() then compacted.
+        // One batched upsert instead of one commit per memory.
 
         // Incremental mode drops the rows whose file still hashes to what the
         // row was built from. This happens AFTER phase 4, never before: phase 4
