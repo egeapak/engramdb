@@ -10,7 +10,7 @@
 
 [graph]
 # Match CI's `--all-features` convention so feature-gated dependencies
-# (ollama/reqwest, coreml, xnnpack) are part of the audited graph.
+# (ollama/reqwest) are part of the audited graph.
 all-features = true
 
 [advisories]
@@ -33,7 +33,7 @@ ignore = [
 
 [licenses]
 # Permissive allow-list for the licenses expected in this dependency tree
-# (Rust / Arrow / DataFusion / ONNX ecosystem). Anything outside the list
+# (Rust ecosystem). Anything outside the list
 # fails the check so a new license gets a deliberate review before it enters
 # the tree. Copyleft is limited to file-level MPL-2.0.
 allow = [

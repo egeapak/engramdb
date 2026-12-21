@@ -386,7 +386,7 @@ def main() -> int:
         return self_test()
     found = scan()
     if found:
-        print("engram-storage's public API names a LanceDB/Arrow/DataFusion type:")
+        print("engram-storage's public API names a storage-engine type (heed, LMDB, LanceDB, Arrow, DataFusion):")
         for f in found:
             print("  " + f)
         print(

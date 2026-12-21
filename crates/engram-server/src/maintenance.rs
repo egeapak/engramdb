@@ -11,10 +11,6 @@
 //!   promotion, consolidation and conversation indexing
 //!   ([`engramdb::ops::maintain_store`]). The first pass of each store runs
 //!   one tick after start.
-//! - **Compaction check** between full passes, at most every
-//!   `[maintenance] compaction_min_interval_secs`: when the store has
-//!   `compaction_fragment_threshold` small fragments or more, compact it (the
-//!   check a local `query` makes).
 //! - **Registry cleanup** (stale entries, orphan data dirs), on the global
 //!   store's interval.
 //!
@@ -54,7 +50,6 @@ pub const TICK: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub struct Schedule {
     full: HashMap<StoreKey, Instant>,
-    compaction: HashMap<StoreKey, Instant>,
     registry: Option<Instant>,
     /// Run each project's transcript retention sweep in its full pass
     /// (`[server] keep_all_transcripts = false`). Off by default.
@@ -66,8 +61,6 @@ pub struct Schedule {
 pub struct TickReport {
     /// Stores that had a full pass.
     pub full: Vec<String>,
-    /// Stores that were compacted between full passes.
-    pub compacted: Vec<String>,
     /// Whether the registry cleanup ran.
     pub registry: bool,
     /// Stores whose maintenance is off that had the sync step alone.
@@ -93,10 +86,9 @@ pub fn spawn(
                 _ = shutdown.changed() => return,
             }
             let report = tick(&state, &cache, hub.as_deref(), &mut schedule, &shutdown).await;
-            if !report.full.is_empty() || !report.compacted.is_empty() {
+            if !report.full.is_empty() {
                 tracing::debug!(
                     full = report.full.len(),
-                    compacted = report.compacted.len(),
                     "engramdb server: maintenance tick"
                 );
             }
@@ -177,23 +169,9 @@ pub async fn tick(
             .is_none_or(|t| t.elapsed() >= status.interval);
         if full_due {
             schedule.full.insert(key.clone(), Instant::now());
-            schedule.compaction.insert(key.clone(), Instant::now());
             full_pass(state, cache, hub, &key, config, schedule.prune_transcripts).await;
             report.full.push(key.spec());
             continue;
-        }
-
-        let m = &config.maintenance;
-        let compaction_due = m.compaction_fragment_threshold > 0
-            && schedule
-                .compaction
-                .get(&key)
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(m.compaction_min_interval_secs));
-        if compaction_due {
-            schedule.compaction.insert(key.clone(), Instant::now());
-            if compact_if_fragmented(&key, m.compaction_fragment_threshold).await {
-                report.compacted.push(key.spec());
-            }
         }
     }
     report
@@ -327,33 +305,5 @@ async fn sweep_transcripts(
     .await;
     if let Err(e) = joined {
         tracing::warn!("engramdb server maintenance: the transcript sweep failed: {e}");
-    }
-}
-
-/// Compact `key` when it has `threshold` small fragments or more. Returns
-/// whether it compacted.
-async fn compact_if_fragmented(key: &StoreKey, threshold: usize) -> bool {
-    let Ok(store) = key.open(OpenMode::ReadWrite).await else {
-        return false;
-    };
-    match store.fragmentation().await {
-        Ok(f) if f.small_fragments >= threshold => match store.optimize().await {
-            Ok(_) => true,
-            Err(e) => {
-                tracing::warn!(
-                    "engramdb server maintenance: compaction of {} failed: {e}",
-                    key.spec()
-                );
-                false
-            }
-        },
-        Ok(_) => false,
-        Err(e) => {
-            tracing::debug!(
-                "engramdb server maintenance: fragmentation of {} unreadable: {e}",
-                key.spec()
-            );
-            false
-        }
     }
 }

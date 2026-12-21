@@ -96,6 +96,13 @@ then reports the folder as not copied and never deletes it.
   outside the index. The full numbers are in
   [docs/contributors/lmdb-backend-benchmarks.md](./contributors/lmdb-backend-benchmarks.md).
 
+- **No fragment check.** `[maintenance] compaction_fragment_threshold` and
+  `compaction_min_interval_secs` are still accepted in a config file but do
+  nothing. The check they configured looked for LanceDB fragments; LMDB has
+  none, yet the check still opened the store after each command, MCP
+  `query` and daemon-served hook. LMDB's own compaction (`optimize`, run by
+  the maintenance pass) is unchanged.
+
 ## For contributors
 
 - Building no longer needs `protoc`. CI checks that no crate depends on
@@ -106,3 +113,5 @@ then reports the folder as not copied and never deletes it.
 - The "Upgrade from 0.10.0" CI job is back. It builds a store with the
   released 0.10.0 binary and checks that this build rebuilds it, warns once,
   and embeds it again (`crates/engram-cli/tests/cli/upgrade.rs`).
+  The upgrade from 0.11 has no CI job yet: it needs a released 0.11.0
+  binary.

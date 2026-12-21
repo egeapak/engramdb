@@ -51,7 +51,6 @@ pub async fn run_stdio(
         _,
         _,
     >::new(stdin, stdout));
-    let compaction = server.compaction_task();
     let reembed = server.legacy_reembed_task();
     let (service, startup) = serve_with_deferred_startup(server, transport, |server| async move {
         server.run_startup().await
@@ -66,7 +65,7 @@ pub async fn run_stdio(
     // runs the shutdown sequence: the ingest drain and the stats flush must
     // not depend on how the session ended. The error is returned after.
     let waited = service.waiting().await;
-    finish_session(startup, &[&compaction, &reembed], stats, flush_handle).await;
+    finish_session(startup, &[&reembed], stats, flush_handle).await;
     waited?;
     Ok(())
 }
@@ -79,7 +78,7 @@ pub async fn run_stdio(
 pub const SHUTDOWN_STARTUP_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// How long the shutdown sequence waits for background work tool calls
-/// started (the query-triggered compaction and in-flight ingests).
+/// started (the startup re-embed and in-flight ingests).
 pub const SHUTDOWN_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long the shutdown sequence waits for the stats flush task.
@@ -90,7 +89,7 @@ const SHUTDOWN_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// 1. **Startup** (≤ [`SHUTDOWN_STARTUP_WAIT`]): let unfinished deferred
 ///    startup finish; abort it only past the bound.
 /// 2. **Drain** (≤ [`SHUTDOWN_DRAIN_WAIT`]): background work — the
-///    query-triggered compaction, the startup re-embed of stores that
+///    startup re-embed of stores that
 ///    skipped 0.11 (stopped past the bound, it runs again at the next
 ///    start) and the detached ingest tasks
 ///    (`engramdb::retrieval::drain_ingests`), waited for together. This is the
@@ -102,7 +101,7 @@ const SHUTDOWN_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// so a stats `Arc`), which is why they all end before step 3.
 pub(crate) async fn finish_session(
     mut startup: tokio::task::JoinHandle<()>,
-    background: &[&CompactionTask],
+    background: &[&BackgroundTask],
     stats: Arc<engramdb::telemetry::StatsCollector>,
     flush_handle: Option<tokio::task::JoinHandle<()>>,
 ) {
@@ -119,9 +118,9 @@ pub(crate) async fn finish_session(
         let _ = startup.await;
     }
 
-    // 2. Drain: background work started by tool calls. The compaction and
-    // the detached ingests (`create`/`update` with `embed_async`) run
-    // concurrently, so both share the one bound.
+    // 2. Drain: background work. The startup re-embed and the detached
+    // ingests (`create`/`update` with `embed_async`) run concurrently, so
+    // both share the one bound.
     let (_, left) = tokio::join!(
         futures_util::future::join_all(background.iter().map(|t| t.wait(SHUTDOWN_DRAIN_WAIT))),
         engramdb::retrieval::drain_ingests(SHUTDOWN_DRAIN_WAIT),

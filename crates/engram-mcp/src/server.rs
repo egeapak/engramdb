@@ -168,19 +168,19 @@ fn link_error(e: anyhow::Error) -> String {
 // Server struct
 // ---------------------------------------------------------------------------
 
-/// One background task a server runs at most once at a time: the
-/// query-triggered compaction, or the startup re-embed of stores that
-/// skipped 0.11. Shutdown awaits it (bounded).
+/// One background task a server runs at most once at a time: today the
+/// startup re-embed of stores that skipped 0.11. Shutdown awaits it
+/// (bounded).
 #[derive(Default)]
-pub(crate) struct CompactionTask {
+pub(crate) struct BackgroundTask {
     running: std::sync::atomic::AtomicBool,
     handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-impl CompactionTask {
-    /// Await the running compaction for at most `limit`, then abort it. A
-    /// compaction cancelled this way is a dropped transaction: commits
-    /// are atomic, and the next pass redoes it.
+impl BackgroundTask {
+    /// Await the running task for at most `limit`, then abort it. A task
+    /// cancelled this way loses its open transaction: commits are atomic,
+    /// and the next pass redoes the work.
     async fn wait(&self, limit: std::time::Duration) {
         let handle = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut handle) = handle {
@@ -188,32 +188,6 @@ impl CompactionTask {
                 handle.abort();
                 let _ = handle.await;
             }
-        }
-    }
-}
-
-/// A one-shot pause point at the start of `compact_if_needed`, for tests that
-/// prove a `query` does not wait for compaction.
-#[cfg(test)]
-pub(crate) mod compaction_pause {
-    use std::sync::{Arc, Mutex};
-    use tokio::sync::Notify;
-
-    type Gate = (Arc<Notify>, Arc<Notify>);
-    static GATE: Mutex<Option<Gate>> = Mutex::new(None);
-
-    /// Arm the pause for the next compaction: returns `(entered, release)`.
-    pub(crate) fn arm() -> Gate {
-        let gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        *GATE.lock().unwrap() = Some(gate.clone());
-        gate
-    }
-
-    pub(super) async fn wait() {
-        let gate = GATE.lock().unwrap().take();
-        if let Some((entered, release)) = gate {
-            entered.notify_one();
-            release.notified().await;
         }
     }
 }
@@ -271,12 +245,9 @@ pub struct EngramDbServer {
     /// an entry at a path that is gone) and was registered. Delivered the
     /// same way as `embedding_notice`.
     registration_notice: Arc<StartupNotice>,
-    /// The background compaction a `query` starts (at most one at a time),
-    /// so `query` never waits for an `optimize()` and shutdown can await it.
-    compaction: Arc<CompactionTask>,
     /// The background re-embed startup starts for stores that skipped 0.11
     /// ([`Self::spawn_legacy_reembed`]); shutdown awaits it (bounded).
-    legacy_reembed: Arc<CompactionTask>,
+    legacy_reembed: Arc<BackgroundTask>,
     /// Progress of the startup work deferred past the MCP handshake. Tool
     /// calls and resource reads wait on it; `initialize`, `server/discover`
     /// and the list calls do not. Servers built without deferral start
@@ -334,7 +305,6 @@ impl EngramDbServer {
             daemon: Arc::new(engramdb::daemon::DaemonCell::new()),
             embedding_notice: Arc::default(),
             registration_notice: Arc::default(),
-            compaction: Arc::default(),
             legacy_reembed: Arc::default(),
             startup: StartupStatus::ready_receiver(),
             network: None,
@@ -386,7 +356,6 @@ impl EngramDbServer {
             daemon: Arc::new(engramdb::daemon::DaemonCell::new()),
             embedding_notice: Arc::default(),
             registration_notice: Arc::default(),
-            compaction: Arc::default(),
             legacy_reembed: Arc::default(),
             startup: StartupStatus::ready_receiver(),
             network: Some(state),
@@ -427,7 +396,6 @@ impl EngramDbServer {
             daemon: Arc::new(engramdb::daemon::DaemonCell::new()),
             embedding_notice: Arc::default(),
             registration_notice: Arc::default(),
-            compaction: Arc::default(),
             legacy_reembed: Arc::default(),
             startup: StartupStatus::ready_receiver(),
             network: None,
@@ -529,70 +497,10 @@ impl EngramDbServer {
             engine.as_ref(),
         )
         .await;
-        self.compact_if_needed().await;
-    }
-
-    /// Compact the main project's tables if they have accumulated enough
-    /// uncompacted fragments.
-    ///
-    /// Unlike [`Self::maintain_main_project`] this is cheap enough to call on
-    /// every query: it stats one marker file and returns unless the short
-    /// throttle has expired. It has to run per-call rather than only at
-    /// startup, because an MCP session is long-lived and writes memories
-    /// throughout — which is exactly what fragments the tables.
-    ///
-    /// Runs for a worktree session too: it opens `effective_dir` (the main
-    /// project), and the throttle marker is keyed by that project's id, so
-    /// several worktree sessions share one window.
-    pub async fn compact_if_needed(&self) {
-        #[cfg(test)]
-        compaction_pause::wait().await;
-        let config_path = self.effective_dir.join(".engramdb").join("config.toml");
-        let config = engramdb::storage::config::load_config_or_default(&config_path).await;
-        engramdb::ops::auto_compact(&self.effective_dir, &config.maintenance, false).await;
-    }
-
-    /// Start [`Self::compact_if_needed`] in the background unless one is
-    /// already running. The handle is kept so shutdown (and tests) can await
-    /// it ([`Self::wait_for_compaction`]).
-    fn spawn_compaction(&self) {
-        // The network server compacts every store on its maintenance
-        // schedule; its requests have no project of their own to compact.
-        if self.network.is_some() {
-            return;
-        }
-        use std::sync::atomic::Ordering;
-        if self.compaction.running.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let server = self.clone();
-        let task = Arc::clone(&self.compaction);
-        let handle = tokio::spawn(async move {
-            /// Clears the flag however the task ends (panic, abort).
-            struct Clear(Arc<CompactionTask>);
-            impl Drop for Clear {
-                fn drop(&mut self) {
-                    self.0.running.store(false, Ordering::SeqCst);
-                }
-            }
-            let _clear = Clear(task);
-            server.compact_if_needed().await;
-        });
-        *self
-            .compaction
-            .handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(handle);
-    }
-
-    /// The background-compaction slot, for the shutdown sequence (the
-    /// server itself is consumed by `serve`).
-    fn compaction_task(&self) -> Arc<CompactionTask> {
-        Arc::clone(&self.compaction)
     }
 
     /// The startup re-embed slot, for the shutdown sequence.
-    fn legacy_reembed_task(&self) -> Arc<CompactionTask> {
+    fn legacy_reembed_task(&self) -> Arc<BackgroundTask> {
         Arc::clone(&self.legacy_reembed)
     }
 
@@ -611,7 +519,7 @@ impl EngramDbServer {
         let server = self.clone();
         let task = Arc::clone(&self.legacy_reembed);
         let handle = tokio::spawn(async move {
-            struct Clear(Arc<CompactionTask>);
+            struct Clear(Arc<BackgroundTask>);
             impl Drop for Clear {
                 fn drop(&mut self) {
                     self.0.running.store(false, Ordering::SeqCst);
@@ -706,14 +614,6 @@ impl EngramDbServer {
         .await;
         let engine = self.finish_engine(store, config, providers, pid);
         engramdb::ops::maintenance::reembed_after_skipped_import(engine.store(), Some(&engine))
-            .await;
-    }
-
-    /// Await the background compaction a `query` started, if any.
-    #[cfg(test)]
-    pub(crate) async fn wait_for_compaction(&self) {
-        self.compaction
-            .wait(std::time::Duration::from_secs(60))
             .await;
     }
 
@@ -1594,18 +1494,6 @@ impl EngramDbServer {
             }
         }
         let r = trusted_payload(body)?;
-        // Compaction's trigger rides the *read* path, not the write path.
-        // Fragments are produced by writes but only ever paid for by reads,
-        // so a query is where the cost lands. It runs in the background: the
-        // answer no longer waits for an `optimize()`. Deliberately not
-        // triggered from `create`: that tool returns while a background
-        // ingest task is still running (`embed_async: true`), and that task
-        // stamps the embedding fingerprint on first embed — anything that
-        // awaits between the write and the tool's return reorders the two
-        // (this does not await). A compaction overlapping a later write is an
-        // existing, supported state: the daemon's hook maintenance already
-        // compacts from another process.
-        self.spawn_compaction();
         _scope.mark_success();
         Ok(r)
     }

@@ -78,8 +78,8 @@ pub const HOOK_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 /// and hook events written to the data dir of the session that spawned the
 /// daemon.
 ///
-/// The two maintenance variables are here because a daemon-served hook runs
-/// `auto_compact` under the daemon's environment: without them a session's
+/// The two maintenance variables are here because the daemon runs its
+/// after-hook maintenance under its own environment: without them a session's
 /// `ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1` was ignored whenever the daemon had
 /// been started without it. Cost: such a session pays the in-process hook
 /// latency (about 28.9 vs 18.9 ms p50 for `pre-tool-use`) while the daemon's
@@ -482,7 +482,7 @@ fn usage_housekeeping_due(store_id: &str) -> bool {
 }
 
 /// Background maintenance for a project the daemon just served: drain its
-/// hook JSONL into `hook_events`, then the cheap compaction check. Both are
+/// hook JSONL into `hook_events`, then its usage JSONL. Both are
 /// best-effort.
 pub(crate) async fn maintain(project: HookProject) {
     if project.stats_enabled {
@@ -511,9 +511,6 @@ pub(crate) async fn maintain(project: HookProject) {
         &usage_housekeeping_due,
     )
     .await;
-    let config_path = project.root.join(".engramdb").join("config.toml");
-    let config = crate::storage::config::load_config_or_default(&config_path).await;
-    crate::ops::auto_compact(&project.root, &config.maintenance, false).await;
 }
 
 #[cfg(test)]

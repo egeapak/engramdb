@@ -2025,7 +2025,7 @@ async fn daemon_refuses_a_hook_from_a_different_environment() {
 }
 
 /// A session that opted out of auto-maintenance must not have its hook run
-/// by a daemon that did not: the daemon would run `auto_compact` for it.
+/// by a daemon that did not: the daemon runs its own maintenance after it.
 #[tokio::test]
 async fn a_hook_with_a_different_maintenance_opt_out_is_refused() {
     let tmp = super::private_tempdir();
