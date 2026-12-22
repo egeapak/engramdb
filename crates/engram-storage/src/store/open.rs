@@ -14,10 +14,11 @@ use super::*;
 /// stores are not checked: nothing under the data directory comes from a
 /// repository.
 ///
-/// Checked by path at every project open. Declared limits: a link put there
-/// after the open is seen by the next open only (the daemon asks again
-/// before it reuses a cached store). A single linked memory *file* does not
-/// stop the open: it does not read (`bounded_read`).
+/// Checked by path at every project open, and again each time the store got
+/// its write lock ([`MemoryStore::write_lock`]). Declared limits: a link put
+/// there after the open is seen by the next open or write only (the daemon
+/// asks again before it reuses a cached store). A single linked memory *file*
+/// does not stop the open: it does not read (`bounded_read`).
 pub fn refuse_linked_store(project_dir: &Path) -> Result<()> {
     for dir in [
         paths::project_dir(project_dir),
@@ -40,6 +41,16 @@ pub fn refuse_linked_store(project_dir: &Path) -> Result<()> {
 }
 
 impl MemoryStore {
+    /// This store's write lock. Refuses a store that became a link since it
+    /// was opened, or while this waited.
+    pub(super) async fn write_lock(&self) -> Result<write_lock::WriteLockGuard> {
+        let lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        if !self.is_global() && !self.is_group() {
+            refuse_linked_store(&self.project_dir)?;
+        }
+        Ok(lock)
+    }
+
     /// Initialize a new EngramDB store in the given directory.
     ///
     /// Idempotent: re-running `init` on an already-initialized project is
@@ -58,6 +69,8 @@ impl MemoryStore {
         // bootstrap-ordering problem with the project dirs created below.
         let project_id = project_id::compute_project_id(dir);
         let _lock = write_lock::acquire_write_lock(&project_id).await?;
+        // The wait can be long.
+        refuse_linked_store(dir)?;
 
         // A `.engramdb/` made again where the op log last scanned one (a
         // `git clean -fdx`, a deleted folder): the memories it lacks were
@@ -462,7 +475,7 @@ impl MemoryStore {
                 if due.contains_key("chunks") {
                     let _own = match held {
                         Some(_) => None,
-                        None => Some(write_lock::acquire_write_lock(&self.project_id).await?),
+                        None => Some(self.write_lock().await?),
                     };
                     // Looked at again under the lock: another process may
                     // have imported meanwhile.

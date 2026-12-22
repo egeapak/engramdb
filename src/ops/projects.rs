@@ -134,7 +134,8 @@ pub(crate) fn registry_entry_alive(e: &RegistryEntry) -> bool {
 /// What [`ensure_registered`] found, and did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistrationCheck {
-    /// `dir` has no EngramDB store, so there is nothing to register.
+    /// `dir` has no EngramDB store, or a linked one, which no command opens
+    /// (`refuse_linked_store`), so there is nothing to register.
     NotInitialized,
     /// The registry already has an entry for this project ID.
     AlreadyRegistered,
@@ -208,7 +209,7 @@ pub async fn ensure_registered(
     let engramdb_dir = paths::project_dir(dir);
     let initialized =
         engramdb_dir.join("manifest.toml").is_file() || engramdb_dir.join("memories").is_dir();
-    if !initialized {
+    if !initialized || crate::storage::store::refuse_linked_store(dir).is_err() {
         return Ok(RegistrationCheck::NotInitialized);
     }
     let project_id = crate::storage::project_id::compute_project_id(dir);
@@ -1175,6 +1176,26 @@ mod tests {
         assert_eq!(check, RegistrationCheck::NotInitialized);
         assert!(check.agent_notice().is_none());
         assert!(registry.load().await.unwrap().projects.is_empty());
+    }
+
+    /// A linked store is never opened, so nobody is told it was registered.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_registered_leaves_a_linked_store_alone() {
+        for linked in [".engramdb", ".engramdb/memories"] {
+            let tmp = TempDir::new().unwrap();
+            MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+                .await
+                .unwrap();
+            let elsewhere = TempDir::new().unwrap();
+            let (link, target) = (tmp.path().join(linked), elsewhere.path().join("moved"));
+            std::fs::rename(&link, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let registry = InMemoryRegistry::new();
+            let check = ensure_registered(tmp.path(), &registry).await.unwrap();
+            assert_eq!(check, RegistrationCheck::NotInitialized, "{linked}");
+            assert!(registry.load().await.unwrap().projects.is_empty());
+        }
     }
 
     #[tokio::test]

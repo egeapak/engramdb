@@ -146,6 +146,40 @@ async fn a_store_linked_to_another_projects_memories_is_refused() {
         .unwrap();
 }
 
+/// SEC-F4: a store whose memories become a link after it was opened (a `git
+/// checkout` while a server runs) writes nothing through it.
+#[tokio::test]
+async fn a_store_that_becomes_a_link_after_the_open_is_not_written() {
+    use crate::state_file::link_tests::{link_dir, tree};
+    let reg = InMemoryRegistry::new();
+    let victim = TempDir::new().unwrap();
+    let other = MemoryStore::init(victim.path(), &reg).await.unwrap();
+    let theirs = create_test_memory("m-1", Visibility::Shared);
+    other.create(&theirs).await.unwrap();
+    drop(other);
+    let before = tree(victim.path());
+
+    let clone = TempDir::new().unwrap();
+    let store = MemoryStore::init(clone.path(), &reg).await.unwrap();
+    let memories = paths::memories_dir(clone.path());
+    std::fs::remove_dir(&memories).unwrap();
+    link_dir(&paths::memories_dir(victim.path()), &memories);
+
+    let ours = create_test_memory("m-2", Visibility::Shared);
+    for (what, done) in [
+        ("create", store.create(&ours).await.map(|_| ())),
+        ("delete", store.delete("m-1").await.map(|_| ())),
+        ("reindex", store.reindex().await.map(|_| ())),
+        ("chunks", store.clear_chunks().await),
+    ] {
+        match done {
+            Err(StorageError::Validation(msg)) => assert!(msg.contains("is a link"), "{msg}"),
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+    assert_eq!(tree(victim.path()), before);
+}
+
 /// SEC-F8: no open creates a file through a dangling link in the checkout.
 #[cfg(unix)]
 #[tokio::test]

@@ -110,7 +110,7 @@ impl MemoryStore {
         // table in turn — while the lock was released between the column
         // add, the rebuild and the stamp, so another writer could land
         // between any two of them.
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
         let (_, state) = self.index_state_for_update().await?;
         let stored = state.schema_version.clone();
         let stored_normalizer = state.normalizer.clone();
@@ -226,7 +226,7 @@ impl MemoryStore {
     pub(super) async fn index_new_files(&self) -> Result<usize> {
         #[cfg(test)]
         ADDITIVE_PASSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
         let mut shared = self
             .scan_dir(&paths::memories_dir(&self.project_dir), Tidy::No)
             .await?;
@@ -378,7 +378,7 @@ impl MemoryStore {
                 tracing::warn!("external-change scan before reindex failed: {e}");
             }
         }
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
         self.reindex_locked(force_schema_reset, incremental).await
     }
 
