@@ -66,8 +66,10 @@ writable open, 0.11:
   call stats, tool call stats and the newest daemon metrics.
 
 The copy is recorded in the new index, per table. A table that could not be
-read is reported by `doctor` and read again when it changes. A write that
-failed is tried again on the next open. Neither stops the command.
+read is reported by `doctor`, which names what is missing. `engramdb reindex`
+reads it again (`engramdb reindex --archive-only` does so for the
+conversations), and so does an ordinary command, at most once an hour. A
+write that failed is tried again on the next open. Neither stops the command.
 
 ## Mixed versions
 

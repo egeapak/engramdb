@@ -314,7 +314,7 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
         std::fs::write(&touch, b"").unwrap();
         std::fs::remove_file(&touch).unwrap();
     }
-    assert!(lance_import::due(&lance_dir, &store.index)
+    assert!(lance_import::due(&lance_dir, &store.index, false)
         .await
         .unwrap()
         .is_none());
@@ -498,7 +498,7 @@ async fn an_unreadable_table_does_not_stop_the_open() {
     let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
     store.create(&memory("mem-a")).await.unwrap();
     let lance_dir = paths::lancedb_dir(&store.project_id).unwrap();
-    assert!(lance_import::due(&lance_dir, &store.index)
+    assert!(lance_import::due(&lance_dir, &store.index, false)
         .await
         .unwrap()
         .is_none());
@@ -526,7 +526,7 @@ async fn an_unreadable_table_does_not_stop_the_open() {
         serde_json::from_str(&store.index.lance_import_stamp().await.unwrap().unwrap()).unwrap();
     assert_eq!(stamp.failed(), vec!["chunks".to_owned()]);
     assert!(
-        lance_import::due(&lance_dir, &store.index)
+        lance_import::due(&lance_dir, &store.index, false)
             .await
             .unwrap()
             .is_none(),
@@ -753,7 +753,7 @@ async fn conversations_of_another_width_are_recorded_as_not_read() {
         "{conv:?}"
     );
     assert!(
-        lance_import::due(&lance_dir, &store.index)
+        lance_import::due(&lance_dir, &store.index, false)
             .await
             .unwrap()
             .is_none(),
@@ -866,4 +866,98 @@ async fn a_store_from_0_9_keeps_its_embedding_fingerprint() {
     assert_eq!(state.schema_version, manifest::CURRENT_SCHEMA_VERSION);
     let committed = manifest::load_manifest(&manifest_path).await.unwrap();
     assert!(!committed.has_legacy_index_fields());
+}
+
+/// Rewrites the recorded import stamp as JSON.
+async fn edit_stamp(
+    store: &MemoryStore,
+    edit: impl Fn(&mut serde_json::Value) + Send + Sync + 'static,
+) {
+    store
+        .index
+        .update_lance_import_stamp(move |s| {
+            let mut v: serde_json::Value = serde_json::from_str(s?).ok()?;
+            edit(&mut v);
+            Some(v.to_string())
+        })
+        .await
+        .unwrap();
+}
+
+/// LI-2: a read error that passes (too many open files, an I/O error, a
+/// permission) does not cost the table for good, although nothing writes
+/// `lancedb/` any more: an open an hour after the failed read tries again,
+/// one before that does not, and an explicit `reindex` tries at once.
+#[tokio::test]
+async fn a_failed_table_is_read_again_an_hour_later() {
+    a_failed_table_is_read_again(false).await;
+}
+
+#[tokio::test]
+async fn a_failed_table_is_read_again_by_reindex() {
+    a_failed_table_is_read_again(true).await;
+}
+
+async fn a_failed_table_is_read_again(explicit: bool) {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    store.create(&memory("mem-a")).await.unwrap();
+    let dims = store.index.dimensions();
+    let lance_dir = paths::lancedb_dir(&store.project_id).unwrap();
+    drop(store);
+    let old = lance::memories::LanceIndex::new(&lance_dir, dims)
+        .await
+        .unwrap();
+    old.upsert_chunks_batch(&[("mem-a".into(), vec![vector(dims, 3)], None)])
+        .await
+        .unwrap();
+    drop(old);
+    forget_lmdb(&lance_dir).await;
+    // The table's data cannot be read for a while; its versions can.
+    let data = lance_dir.join("chunks.lance/data");
+    let aside = lance_dir.join("chunks.lance/data.aside");
+    std::fs::rename(&data, &aside).unwrap();
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    let failed = migrated(&store).await["chunks"].clone();
+    assert!(failed.failed && !failed.changed, "{failed:?}");
+    drop(store);
+    std::fs::rename(&aside, &data).unwrap();
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert!(
+        migrated(&store).await["chunks"].failed,
+        "not tried again at once: a damaged table must not cost every open a read"
+    );
+    let store = if explicit {
+        // What `engramdb reindex` runs first.
+        store.retry_lance_import().await;
+        store
+    } else {
+        edit_stamp(&store, |v| {
+            v["tables"]["chunks"]["tried"] = (Utc::now() - chrono::Duration::minutes(61))
+                .to_rfc3339()
+                .into();
+        })
+        .await;
+        drop(store);
+        MemoryStore::open(tmp.path()).await.unwrap()
+    };
+    let chunks = migrated(&store).await["chunks"].clone();
+    assert!(!chunks.failed && chunks.read_at.is_some(), "{chunks:?}");
+    assert_eq!(
+        store.index.chunks_for_memory("mem-a").await.unwrap().len(),
+        1
+    );
+    assert!(
+        store
+            .index
+            .list_for_filtering()
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.has_embedding),
+        "the row's flag follows its vectors"
+    );
 }

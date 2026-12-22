@@ -40,8 +40,11 @@
 //! stored again but not counted, until the next prune deletes them).
 //!
 //! **A table that cannot be read is skipped**, warned, and recorded as
-//! failed: the store still opens, and that table is read again only when it
-//! moves. A failed **write** here (a full disk, a refused layout) records
+//! failed: the store still opens. The error may pass (too many open files,
+//! an I/O error, a permission) and nothing writes `lancedb/` after the
+//! upgrade, so an open at least [`RETRY_AFTER`] after the failed read tries
+//! again, and `engramdb reindex` does at once
+//! (`MemoryStore::retry_lance_import`). A failed **write** here (a full disk, a refused layout) records
 //! nothing, so the next open tries that table again. Two `stats_events`
 //! rows identical to the microsecond become one (they have no id; declared).
 //! A table that holds what it cannot take (another vector width) is
@@ -73,6 +76,9 @@ pub(crate) struct TableStamp {
     /// Whether it could not be read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) failed: bool,
+    /// When a failed read was tried (RFC 3339); `None` unless it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tried: Option<String>,
     /// Rows the first good read wrote here.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) rows: u64,
@@ -87,6 +93,34 @@ pub(crate) struct TableStamp {
     /// What a newer binary records here, kept through every rewrite.
     #[serde(flatten)]
     pub(crate) extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// How long after a failed read an open reads the table again.
+const RETRY_AFTER: chrono::Duration = chrono::Duration::hours(1);
+
+impl TableStamp {
+    /// Whether the table is read again although it did not move: it failed
+    /// at least [`RETRY_AFTER`] ago (or at a time that cannot be told, or in
+    /// the future by a clock since corrected). `now` (an explicit
+    /// `reindex`) also reads one that failed since, and one left unread on
+    /// purpose, whose cause (a configured width, the conversation index's
+    /// model) may be gone.
+    fn retry_due(&self, now: bool) -> bool {
+        if now && self.skipped.is_some() {
+            return true;
+        }
+        if !self.failed {
+            return false;
+        }
+        let tried = self
+            .tried
+            .as_deref()
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok());
+        now || tried.is_none_or(|t| {
+            let since = Utc::now().signed_duration_since(t);
+            since >= RETRY_AFTER || since < chrono::Duration::zero()
+        })
+    }
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -262,11 +296,13 @@ pub(crate) async fn recorded(index: &LmdbIndex) -> Result<Option<Stamp>> {
 }
 
 /// The tables to import, with their fingerprints, when any is due: the
-/// store has a LanceDB folder, and a table was never read or moved since it
-/// was read (a table that failed is read again only once it moved).
+/// store has a LanceDB folder, and a table was never read, moved since it
+/// was read, or is due for another try ([`TableStamp::retry_due`], with
+/// `retry_now`).
 pub(crate) async fn due(
     lance_dir: &Path,
     index: &LmdbIndex,
+    retry_now: bool,
 ) -> Result<Option<BTreeMap<String, String>>> {
     let dir = lance_dir.to_path_buf();
     let dims = index.dimensions();
@@ -279,7 +315,12 @@ pub(crate) async fn due(
     let stamp = recorded(index).await?.unwrap_or_default();
     let moved: BTreeMap<String, String> = now
         .into_iter()
-        .filter(|(table, fp)| stamp.tables.get(table).map(|t| &t.fp) != Some(fp))
+        .filter(|(table, fp)| {
+            stamp
+                .tables
+                .get(table)
+                .is_none_or(|t| t.fp != *fp || t.retry_due(retry_now))
+        })
         .collect();
     Ok((!moved.is_empty()).then_some(moved))
 }
@@ -335,7 +376,8 @@ enum Outcome<'a> {
 
 /// Where an import of one table failed.
 enum Failure {
-    /// Reading LanceDB: recorded, read again once the table moves.
+    /// Reading LanceDB: recorded, read again once the table moves or
+    /// [`RETRY_AFTER`] has passed.
     Read(anyhow::Error),
     /// Writing here: nothing recorded, so the next open tries again.
     Write(anyhow::Error),
@@ -454,6 +496,7 @@ pub(crate) async fn run(
                                 fp: fp.clone(),
                                 at: String::new(),
                                 failed: false,
+                                tried: None,
                                 rows: 0,
                                 again: 0,
                                 skipped: Some(why.clone()),
@@ -488,6 +531,7 @@ pub(crate) async fn run(
                                 fp: fp.clone(),
                                 at: now.clone(),
                                 failed: false,
+                                tried: None,
                                 rows,
                                 again,
                                 skipped: None,
@@ -504,7 +548,8 @@ pub(crate) async fn run(
             Err(Failure::Read(e)) => {
                 tracing::warn!(
                     "{}: LanceDB table {} could not be read for the import into LMDB: {e:#}. \
-                     The store opens without it; it is read again when it changes",
+                     The store opens without it; `engramdb reindex` tries again at once, \
+                     and an open an hour from now does too",
                     lance_dir.display(),
                     group.join(" + ")
                 );
@@ -521,6 +566,7 @@ pub(crate) async fn run(
                                 fp: fp.clone(),
                                 at,
                                 failed: true,
+                                tried: Some(now.clone()),
                                 rows,
                                 again,
                                 skipped: None,

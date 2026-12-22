@@ -3088,24 +3088,16 @@ fn storage_migration_check(status: &crate::storage::StorageMigration) -> Environ
 
     let name = "Storage migration".to_string();
     if !failed.is_empty() {
+        let names: Vec<&str> = failed.iter().map(|t| t.name.as_str()).collect();
         return EnvironmentCheck {
             name,
             passed: true,
             message: format!(
                 "{} LanceDB table(s) in lancedb/ could not be read: {}",
-                failed.len(),
-                failed
-                    .iter()
-                    .map(|t| t.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                names.len(),
+                names.join(", ")
             ),
-            suggestion: Some(
-                "A table is read again when it changes. Without its data the store still \
-                 works: `engramdb reindex --embeddings-only` embeds memories that have no \
-                 vectors; lost telemetry only resets usage counts"
-                    .to_string(),
-            ),
+            suggestion: Some(failed_tables_advice(&names)),
             details,
             status: Some(CheckStatus::Warn),
         };
@@ -3191,6 +3183,35 @@ fn storage_migration_check(status: &crate::storage::StorageMigration) -> Environ
         details,
         status: Some(CheckStatus::Info),
     }
+}
+
+/// What to do about LanceDB tables that could not be read, and what is
+/// missing until they are.
+fn failed_tables_advice(failed: &[&str]) -> String {
+    let mut advice = "Run `engramdb reindex`: it reads them again (so does an ordinary command, \
+                      at most once an hour). Keep lancedb/ until they are copied; the store \
+                      works without them"
+        .to_string();
+    if failed.contains(&"chunks") {
+        advice.push_str(
+            ". chunks holds the memories' vectors: `reindex` embeds the memories that have none",
+        );
+    }
+    if failed.contains(&"conversations") {
+        advice.push_str(
+            ". conversations holds the harvest search index: until it is copied `harvest search` \
+             misses those sessions, and their curated summaries exist only in lancedb/ \
+             (`engramdb reindex --archive-only` rebuilds the sessions from the transcript copies, \
+             without the summaries)",
+        );
+    }
+    if failed
+        .iter()
+        .any(|t| !matches!(*t, "chunks" | "conversations"))
+    {
+        advice.push_str(". The rest is telemetry: without it only usage counts start again");
+    }
+    advice
 }
 
 /// Check for orphaned chunks (chunk memory_ids not in the memories table).
@@ -3832,13 +3853,23 @@ mod tests {
             "1 LanceDB table(s) in lancedb/ could not be read: chunks"
         );
         assert_eq!(failed.details[0], "chunks: could not be read");
+        let advice = failed.suggestion.unwrap();
+        assert!(advice.contains("Run `engramdb reindex`"), "{advice}");
+        assert!(!advice.contains("conversations"), "{advice}");
         assert_eq!(
             done.details[0],
             "chunks: copied on 2025-12-17 19:33 UTC, 10 memories with vectors"
         );
 
-        // A failed read after a good one keeps the good one's time.
+        // A failed read after a good one keeps the good one's time. The
+        // conversations are named: their summaries are nowhere else.
         let again = migration(vec![table("conversations", true, true, true, 0)]);
+        let advice = again.suggestion.as_deref().unwrap();
+        assert!(
+            advice.contains("curated summaries exist only in lancedb/"),
+            "{advice}"
+        );
+        assert!(!advice.contains("telemetry"), "{advice}");
         assert_eq!(
             again.details[0],
             "conversations: could not be read (last read 2025-12-17 19:33 UTC), 10 rows"
