@@ -2210,3 +2210,18 @@ async fn a_squashed_deletion_rebased_onto_its_source_sends_no_delete() {
     assert!(!f.is_on_disk(&ids[0]).await);
     f.scan_sends_nothing(&ids, "rebased").await;
 }
+
+/// Seed 8323: a dropped stash took a memory git never held, and the rule
+/// that ignores it was written after.
+#[tokio::test]
+async fn an_ignore_rule_written_after_a_stash_does_not_send_a_delete() {
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    let id = untracked(&f, "stashed and dropped").await;
+    f.git(&["stash", "-q", "-u"]);
+    f.git(&["stash", "drop", "-q"]);
+    std::fs::write(f.project().join(".gitignore"), format!("{MEMORIES}/\n")).unwrap();
+    assert!(!f.is_on_disk(&id).await);
+    f.scan_sends_nothing(&[id], "dropped").await;
+}

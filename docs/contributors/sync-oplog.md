@@ -193,7 +193,7 @@ missing shared file, whether HEAD moved or not, and gets one of six answers:
 
 | Answer | When | The scan |
 |---|---|---|
-| Committed | The file was in the working tree, the user's own `commit` took it out of HEAD, and git did nothing after that which may touch it. A reset of that commit and a new one keeps the answer; so does a rebase that replays it, unless git ignores the path or an ignore file differs between the commits of the window (a rebase refuses to write over a file, but not over an ignored one). | sends the delete |
+| Committed | The file was in the working tree, the user's own `commit` took it out of HEAD, and git did nothing after that which may touch it. A reset of that commit and a new one keeps the answer; so does a rebase that replays it, unless git ignores the path or a `.gitignore` differs between the commits of the window or is changed and not committed (a rebase refuses to write over a file, but not over an ignored one). | sends the delete |
 | Staged | The file was in the working tree, git did nothing that takes it out, HEAD lists it and the index does not (`git rm`, not committed yet). | sends the delete, also when the directory went with its last file |
 | By hand | The same, and HEAD or the index still lists it; or git never held it. | sends the delete |
 | Git | A commit HEAD was at held it, and a checkout, reset, rebase, merge, cherry-pick, `git revert` (a revert is git's work, also when the user commits it with git's message), … left it behind; a stash made since the last scan took it (`stash`, `stash -u`, `stash -a`, with or without a path); HEAD holds it and `git status` calls it clean (a sparse checkout). | records it absent, no op |
@@ -257,8 +257,8 @@ so a scan right after the removal sends it:
   brought back a file git had taken;
 - a committed removal before a `git stash` or a `reset`;
 - a file git does not track, deleted by hand, when a `reset`, a `stash` or a
-  move to another commit happened too, unless git ignores it and no commit has
-  it;
+  move to another commit happened too, unless git ignores it (by a
+  committed rule) and no commit has it;
 - a file stashed, brought back with `stash apply` and then deleted by hand;
 - any removal in a window with a gap in the reflog, or with a commit that was
   pruned.
