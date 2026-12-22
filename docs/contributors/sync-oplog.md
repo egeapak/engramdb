@@ -189,11 +189,12 @@ its files. What the scan decides uses the reflog read again after the listing.
 A **removed** file has a stricter rule, because a delete is final on every
 replica: **an unclear case never sends one** (`git_rule::judge_removals`).
 The scan asks git about every missing shared file, whether HEAD moved or
-not, and gets one of four answers:
+not, and gets one of five answers:
 
 | Answer | When | The scan |
 |---|---|---|
 | Committed | The last thing that took the file out of HEAD since the last scan is the user's own `commit`. A finished rebase counts as one step, so a deletion a `pull --rebase` replays is still the user's; so does a checkout away and back, or a merge, when HEAD contains that commit. | sends the delete |
+| Staged | HEAD lists the file and the index does not (`git rm`, not committed yet). | sends the delete, also when the directory went with its last file |
 | By hand | HEAD or the index still lists the file; or git never held it and did nothing since the last scan that removes such a file (HEAD stayed on the same content, or git ignores the path). | sends the delete |
 | Git | A commit named in the new reflog entries (old or new end) held it and a checkout, reset, rebase, merge, … left it behind; a stash made since the last scan took it (`stash`, `stash -u`, `stash -a`, with or without a path; the stashes there were are in `oplog/git_stashes`), unless a commit of the user after that stash removed it; HEAD holds it and `git status` calls it clean (a sparse checkout); HEAD is not where the reflog ends (`git switch --orphan` writes no entry). | records it absent, no op |
 | Unclear | Git never held it, but a `reset` or a move to another commit happened (a staged file lost to `reset --hard` or `checkout -f`, a stash dropped since); a commit of the window was pruned; there is no reflog and the file is not in HEAD or the index. | records it absent, no op, warns with the ids |

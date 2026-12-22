@@ -1729,3 +1729,35 @@ async fn a_single_reflog_position_of_an_older_binary_still_reads() {
     f.git(&["commit", "-q", "-am", "edit again"]);
     assert_eq!(f.scan().await.replicated, vec![id.clone()]);
 }
+
+/// `git rm` of the last memory file removes the directory too. The removal is
+/// staged: the user's, not a directory that was lost.
+#[tokio::test]
+async fn a_staged_removal_of_the_last_memory_file_replicates() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.git(&["rm", "-q", "-r", ".engramdb/memories"]);
+    assert!(!paths::memories_dir(&f.project()).exists());
+    f.scan_deletes(&id).await;
+    assert!(!f.is_on_disk(&id).await, "written back");
+
+    // Not staged: the directory as a whole is gone, which says nothing
+    // about each file.
+    let (f, id) = committed().await.unwrap();
+    std::fs::remove_dir_all(paths::memories_dir(&f.project())).unwrap();
+    assert!(f.scan().await.deleted.is_empty());
+    assert!(f.is_on_disk(&id).await);
+
+    // Staged only because a soft reset moved HEAD under the index.
+    let (f, id) = committed().await.unwrap();
+    f.git(&["checkout", "-q", "--orphan", "without"]);
+    f.git(&["rm", "-q", "-r", "--cached", ".engramdb/memories"]);
+    f.git(&["commit", "-q", "--allow-empty", "-m", "empty"]);
+    f.git(&["checkout", "-q", "-f", "main"]);
+    f.scan().await;
+    f.git(&["checkout", "-q", "without"]);
+    f.git(&["reset", "-q", "--soft", "main"]);
+    assert!(f.scan().await.deleted.is_empty());
+    assert!(!f.deleted_in_log(&id));
+}

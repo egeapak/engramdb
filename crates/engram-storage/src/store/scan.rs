@@ -540,11 +540,15 @@ impl MemoryStore {
                                 }
                                 // Written back, whoever removed it.
                                 Removal::Unclear => {}
-                                Removal::Committed if !new_owner && unwritten.contains(id) => {
+                                // The directory went with the last file the
+                                // user removed through git.
+                                Removal::Committed | Removal::Staged
+                                    if !new_owner && unwritten.contains(id) =>
+                                {
                                     unwritten.retain(|u| u != id);
                                     removed.push(id.clone());
                                 }
-                                Removal::Committed | Removal::ByHand => {}
+                                Removal::Committed | Removal::Staged | Removal::ByHand => {}
                             }
                         }
                         if !unclear.is_empty() {
