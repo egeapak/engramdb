@@ -187,24 +187,44 @@ checkout after the listing is a new entry to the next scan, the first to see
 its files. What the scan decides uses the reflog read again after the listing.
 
 A **removed** file has a stricter rule, because a delete is final on every
-replica: **an unclear case never sends one** (`git_rule::judge_removals`).
-The scan asks git about every missing shared file, whether HEAD moved or
-not, and gets one of five answers:
+replica: **the default is that git took the file, and a delete needs evidence
+that the user did** (`git_rule::judge_removals`). The scan asks git about every
+missing shared file, whether HEAD moved or not, and gets one of six answers:
 
 | Answer | When | The scan |
 |---|---|---|
-| Committed | The last thing that took the file out of HEAD since the last scan is the user's own `commit`. A finished rebase counts as one step, so a deletion a `pull --rebase` replays is still the user's; so does a checkout away and back, or a merge, when HEAD contains that commit. The file must have been in the working tree: a commit after a `reset --soft` onto a branch that has it is no removal. | sends the delete |
-| Staged | HEAD lists the file and the index does not (`git rm`, not committed yet). | sends the delete, also when the directory went with its last file |
-| By hand | HEAD or the index still lists the file; or git never held it and did nothing since the last scan that removes such a file (HEAD stayed on the same content, or git ignores the path). | sends the delete |
-| Git | A commit named in the new reflog entries (old or new end) held it and a checkout, reset, rebase, merge, … left it behind; a stash made since the last scan took it (`stash`, `stash -u`, `stash -a`, with or without a path; the stashes there were are in `oplog/git_stashes`), unless a commit of the user after that stash removed it; HEAD holds it and `git status` calls it clean (a sparse checkout); HEAD is not where the reflog ends (`git switch --orphan` writes no entry). | records it absent, no op |
-| Unclear | Git never held it, but a `reset` or a move to another commit happened (a staged file lost to `reset --hard` or `checkout -f`, a stash dropped since); a commit of the window was pruned; there is no reflog and the file is not in HEAD or the index. | records it absent, no op, warns with the ids |
+| Committed | The file was in the working tree, the user's own `commit` took it out of HEAD, and git did nothing after that which may touch it. A reset of that commit and a new one keeps the answer; so does a rebase that replays it, unless git ignores the path or an ignore file differs between the commits of the window (a rebase refuses to write over a file, but not over an ignored one). | sends the delete |
+| Staged | The file was in the working tree, git did nothing that takes it out, HEAD lists it and the index does not (`git rm`, not committed yet). | sends the delete, also when the directory went with its last file |
+| By hand | The same, and HEAD or the index still lists it; or git never held it. | sends the delete |
+| Git | A commit HEAD was at held it, and a checkout, reset, rebase, merge, cherry-pick, `git revert` (a revert is git's work, also when the user commits it with git's message), … left it behind; a stash made since the last scan took it (`stash`, `stash -u`, `stash -a`, with or without a path); HEAD holds it and `git status` calls it clean (a sparse checkout). | records it absent, no op |
+| Unclear | Everything else: see below. | records it absent, no op, warns with the ids |
+| Wait | HEAD lists the file and a `SQUASH_MSG` is there: a `merge --squash` may have removed it, also when it was unstaged since. The next commit removes the message. | holds the file, see below |
+
+The reflog entries since the last scan are replayed for each file
+(`store/git_replay.rs`), from "in the working tree" (or "gone", for one git
+took before). Two checks can still turn a "the user did" into Unclear:
+
+- **The reflog must be whole** (`is_whole`): the first new entry starts at the
+  commit the last scan recorded, each entry starts where the one before ends,
+  and the last ends at HEAD. `git switch --orphan`, `git checkout --orphan`
+  and `git reflog delete` leave a gap. With no reflog at all a file is "by
+  hand" only when every branch, tag, HEAD and `ORIG_HEAD` hold it.
+- **No other commit deletes the file** (`deleting_commits`, one `git log --all
+  --reflog` from the last scan's commit, with `FETCH_HEAD`): what a `merge
+  --squash` or a `cherry-pick -n` of someone's deletion stages, or leaves in
+  the working tree, looks like the user's own.
+
+The known stashes are in `oplog/git_stashes`. One younger than a minute is not
+recorded: git writes the stash before it takes the files, and a scan in between
+sees both.
 
 When git gives **no answer** (missing, over the 2 s timeout, an error), a
 memory file has a conflict, or **an operation is under way** (`index.lock`,
 `MERGE_HEAD`, `rebase-merge`, `rebase-apply`, `CHERRY_PICK_HEAD`,
 `REVERT_HEAD`, `sequencer`, or `SQUASH_MSG` while the index differs from HEAD
 for a memory file: files are gone that no reflog
-entry accounts for yet), nothing is decided: the files are in
+entry accounts for yet), nothing is decided (after a finished squash that is so
+for the "Wait" files only): the files are in
 `ScanReport::held`, the scan warns, and `git_reflog` is **not**
 recorded, so the next scan sees the same entries. The position is recorded
 only after every removal of git's is, for the same reason. Just before a
@@ -220,18 +240,34 @@ from the fold. An `init` that makes `.engramdb/` again in the checkout the log
 last scanned marks the log like a restore does (`sync::checkout_made_again`),
 so its first scan is a take-over.
 
-Declared: a removal committed on a branch is sent by a scan that runs while
-that branch is checked out, or in the window that ends elsewhere; when a scan
-already found the file back on another branch, a later merge that removes it is
-git's. A file stashed, brought back with `stash apply` and then deleted by
-hand, all between two scans, looks like one the stash took: no delete is sent.
-An unclear memory is gone here and live everywhere else; a change
-to it on another device writes it back, and deleting it for good is done
-there. A deletion committed and then moved around in the same window in a
-way that brought the file back other than by a checkout counts as undone. A
-`merge --squash`, `cherry-pick -n` or `git restore --source` that removes a
-memory, committed by the user, is the user's own deletion; so is
-`git clean` of an untracked file.
+**Real removals that are not sent** (declared). The memory is gone here and
+live everywhere else; a change to it on another device writes it back, and it
+is deleted for good with `engramdb delete` on a device that has it. The scan
+warns for "unclear" ones. All of these are about one window between two scans,
+so a scan right after the removal sends it:
+
+- a removal committed on a branch, then a checkout of a branch that has the
+  file and a merge back: git was the last to take it, and `git rm --cached`
+  followed by the same looks alike (it keeps the file, git takes it);
+- a removal, by hand or committed, of a file that another commit deletes too:
+  a teammate's branch, one's own earlier commit on another branch, a squash;
+- a removal that is not committed (`rm`, `git rm`) before a checkout, merge or
+  rebase onto a commit without the file, or after a `reset --hard` that
+  brought back a file git had taken;
+- a committed removal before a `git stash` or a `reset`, unless git ignores
+  the file;
+- a file stashed, brought back with `stash apply` and then deleted by hand;
+- any removal in a window with a gap in the reflog, or with a commit that was
+  pruned.
+
+**Deletes that are sent although git did it** (declared): a new file that was
+staged and never committed, lost to `checkout -f` without a branch or
+`git restore --staged --worktree` (git keeps no trace); a file taken by
+`stash -u -- <path>` when that stash was dropped again; `git clean`; a
+`revert -n` or `git restore --source`, and a conflicted `revert`, that the user
+commits in their own words; a `merge --squash` of a branch that is gone from
+every ref, reflog and `FETCH_HEAD` when the message is not git's; an entry
+deleted from the reflog whose neighbours fit together (`--rewrite` makes them).
 
 A memory the fold has never seen (a teammate's memory on a branch) that
 git brought is skipped like any other; on later scans it is not a

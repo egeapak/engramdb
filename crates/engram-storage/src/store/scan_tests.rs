@@ -93,8 +93,27 @@ impl Fixture {
 }
 
 fn git_in(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .arg("-C")
+    let out = git_command(dir, args).output().expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `git stash` with `args`, made long ago: a scan does not take a stash of
+/// the last minute for settled.
+fn old_stash(dir: &Path, args: &[&str]) {
+    let out = git_command(dir, &[&["stash", "push", "-q"], args].concat())
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "{out:?}");
+}
+
+fn git_command(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(dir)
         .args([
             "-c",
@@ -109,14 +128,8 @@ fn git_in(dir: &Path, args: &[&str]) {
         .args(args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .expect("git runs");
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+        .env_remove("GIT_INDEX_FILE");
+    cmd
 }
 
 fn have_git() -> bool {
@@ -1042,7 +1055,7 @@ async fn a_deletion_is_sent_while_an_old_stash_exists() {
     // By hand, and by a commit.
     for commit in [false, true] {
         let id = untracked(&f, "stashed once").await;
-        f.git(&["stash", "-q", "-u"]);
+        old_stash(&f.project(), &["-u"]);
         f.git(&["stash", "apply", "-q"]);
         let path = f.path_of(&id).await;
         if commit {
@@ -1303,14 +1316,16 @@ async fn a_deletion_by_the_user_replicates_whatever_git_did_around_it() {
     assert!(!paths::memories_dir(&f.project()).exists());
     f.scan_deletes(&id).await;
 
-    // Committed on a branch, then away and back, and merged.
+    // Committed on a branch and scanned there; then away and back, and
+    // merged.
     let (f, id) = committed().await.unwrap();
     f.git(&["checkout", "-q", "-b", "feature"]);
     f.git(&["rm", "-q", "-r", ".engramdb/memories"]);
     f.git(&["commit", "-q", "-m", "drop"]);
+    f.scan_deletes(&id).await;
     f.git(&["checkout", "-q", "main"]);
     f.git(&["merge", "-q", "--no-ff", "-m", "merge", "feature"]);
-    f.scan_deletes(&id).await;
+    assert!(f.scan().await.deleted.is_empty());
 }
 
 /// `git rm`, a commit, and a `git pull --rebase` that replays it: step by
@@ -1769,10 +1784,11 @@ async fn a_staged_removal_of_the_last_memory_file_replicates() {
     assert!(!f.deleted_in_log(&id));
 }
 
-/// `merge --squash` stages what it removes: held until it is committed. A
-/// restore undoes the merge and leaves its message, which holds nothing.
+/// `merge --squash` stages what it removes. A restore undoes the merge and
+/// leaves its message: deletes of files HEAD lists are held until the next
+/// commit removes it, and others are sent.
 #[tokio::test]
-async fn a_squash_merge_holds_deletes_only_while_it_is_staged() {
+async fn a_squash_merge_holds_deletes_until_the_next_commit() {
     let Some((f, id)) = committed().await else {
         return;
     };
@@ -1790,8 +1806,14 @@ async fn a_squash_merge_holds_deletes_only_while_it_is_staged() {
 
     f.git(&["restore", "-q", "--staged", "--worktree", "."]);
     assert!(f.git_file("SQUASH_MSG").exists());
-    f.scan().await;
+    let loose = untracked(&f, "never committed").await;
     std::fs::remove_file(f.path_of(&kept).await).unwrap();
+    std::fs::remove_file(f.path_of(&loose).await).unwrap();
+    let report = f.scan().await;
+    assert_eq!(report.held, vec![kept.clone()]);
+    assert_eq!(report.deleted, vec![loose]);
+    f.git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+    assert!(!f.git_file("SQUASH_MSG").exists());
     f.scan_deletes(&kept).await;
     assert!(!f.deleted_in_log(&id));
 }
@@ -1840,7 +1862,8 @@ async fn a_deletion_committed_on_another_branch_and_back_replicates() {
     assert!(report.is_empty(), "{report:?}");
     f.scan_deletes(&id).await;
 
-    // Deleted on a third branch, then merged into `main`.
+    // Deleted on a third branch, then merged into `main` before a scan: the
+    // merge took the file, so it is kept (declared).
     let (f, id) = committed().await.unwrap();
     leave(&f);
     f.git(&["checkout", "-q", "main"]);
@@ -1852,7 +1875,7 @@ async fn a_deletion_committed_on_another_branch_and_back_replicates() {
     f.git(&["commit", "-q", "-m", "drop"]);
     f.git(&["checkout", "-q", "main"]);
     f.git(&["merge", "-q", "--no-ff", "-m", "merge", "feature"]);
-    f.scan_deletes(&id).await;
+    f.scan_none(&id).await;
 }
 
 /// The soft reset and the commit in one window, from a tree that had the file.
@@ -1881,4 +1904,250 @@ async fn a_commit_after_a_soft_reset_goes_by_who_removed_the_file() {
     f.git(&["reset", "-q", "--soft", "HEAD~1"]);
     f.git(&["commit", "-q", "-m", "drop it"]);
     f.scan_deletes(&id).await;
+}
+
+const MEMORIES: &str = ".engramdb/memories";
+
+/// Two committed memories, scanned once.
+async fn two_committed() -> Option<(Fixture, [String; 2])> {
+    let (f, a) = committed().await?;
+    let b = untracked(&f, "summary B").await;
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "two"]);
+    assert!(f.scan().await.is_empty());
+    Some((f, [a, b]))
+}
+
+impl Fixture {
+    /// Two scans that send no delete at all, with no file of `ids` here.
+    async fn scan_sends_nothing(&self, ids: &[String], why: &str) {
+        for _ in 0..2 {
+            let report = self.scan().await;
+            assert!(report.deleted.is_empty(), "{why}: {report:?}");
+        }
+        for id in ids {
+            assert!(!self.deleted_in_log(id), "{why}");
+        }
+    }
+}
+
+/// `git rm --cached` keeps the file; the checkout, the merge or the pull
+/// after it is what takes it out of the working tree.
+#[tokio::test]
+async fn memories_that_are_no_longer_tracked_are_not_deleted() {
+    let untrack = |f: &Fixture| {
+        f.git(&["rm", "-q", "-r", "--cached", MEMORIES]);
+        std::fs::write(f.project().join(".gitignore"), format!("{MEMORIES}/\n")).unwrap();
+        f.git(&["add", ".gitignore"]);
+        f.git(&["commit", "-q", "-m", "untrack"]);
+    };
+    // On a branch, then merged.
+    for with_dir in [true, false] {
+        let Some((f, ids)) = two_committed().await else {
+            return;
+        };
+        f.git(&["checkout", "-q", "-b", "un"]);
+        untrack(&f);
+        f.git(&["checkout", "-q", "main"]);
+        f.git(&["merge", "-q", "un"]);
+        assert!(!f.is_on_disk(&ids[0]).await);
+        let dir = paths::memories_dir(&f.project());
+        if with_dir {
+            std::fs::create_dir_all(&dir).unwrap();
+        } else {
+            assert!(!dir.exists());
+        }
+        f.scan_sends_nothing(&ids, "merged").await;
+    }
+    // On main, and away to an older branch and back.
+    let (f, ids) = two_committed().await.unwrap();
+    f.git(&["branch", "old"]);
+    untrack(&f);
+    f.git(&["checkout", "-q", "old"]);
+    f.git(&["checkout", "-q", "main"]);
+    assert!(!f.is_on_disk(&ids[0]).await);
+    f.scan_sends_nothing(&ids, "away and back").await;
+    // And replayed by a rebase, which writes over ignored files.
+    let (f, ids) = two_committed().await.unwrap();
+    f.git(&["checkout", "-q", "-b", "upstream"]);
+    f.git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+    f.git(&["checkout", "-q", "main"]);
+    untrack(&f);
+    f.git(&["rebase", "-q", "upstream"]);
+    assert!(!f.is_on_disk(&ids[0]).await);
+    f.scan_sends_nothing(&ids, "rebased").await;
+}
+
+/// The same with no ignore rule: git refuses to write over the files, and a
+/// forced checkout does.
+#[tokio::test]
+async fn memories_no_longer_tracked_and_not_ignored_are_not_deleted() {
+    let untrack = |f: &Fixture| {
+        f.git(&["checkout", "-q", "-b", "un"]);
+        f.git(&["rm", "-q", "-r", "--cached", MEMORIES]);
+        f.git(&["commit", "-q", "-m", "untrack"]);
+    };
+    let Some((f, ids)) = two_committed().await else {
+        return;
+    };
+    untrack(&f);
+    let refused = git_command(&f.project(), &["checkout", "-q", "main"]).output();
+    assert!(!refused.unwrap().status.success());
+    f.scan_sends_nothing(&ids, "refused").await;
+    assert!(f.is_on_disk(&ids[0]).await);
+
+    let (f, ids) = two_committed().await.unwrap();
+    untrack(&f);
+    f.git(&["checkout", "-q", "-f", "main"]);
+    f.git(&["merge", "-q", "un"]);
+    std::fs::create_dir_all(paths::memories_dir(&f.project())).unwrap();
+    assert!(!f.is_on_disk(&ids[0]).await);
+    f.scan_sends_nothing(&ids, "forced").await;
+}
+
+/// What a `merge --squash` removed stays removed when it is unstaged, and
+/// looks like the user's own work: in the index, and in a commit of it.
+#[tokio::test]
+async fn a_removal_squashed_from_another_branch_sends_no_delete() {
+    async fn squashed() -> Option<(Fixture, [String; 2])> {
+        let (f, ids) = two_committed().await?;
+        let path = f.path_of(&ids[0]).await;
+        f.git(&["checkout", "-q", "-b", "feature"]);
+        f.git(&["rm", "-q", "--cached", path.to_str().unwrap()]);
+        f.git(&["commit", "-q", "-m", "drop"]);
+        f.git(&["checkout", "-q", "-f", "main"]);
+        f.scan().await;
+        f.git(&["merge", "-q", "--squash", "feature"]);
+        assert_eq!(f.scan().await.held, vec![ids[0].clone()]);
+        Some((f, ids))
+    }
+    let Some((f, ids)) = squashed().await else {
+        return;
+    };
+    f.git(&["restore", "--staged", "."]);
+    assert_eq!(f.scan().await.held, vec![ids[0].clone()]);
+    // Any commit removes git's note that a squash was under way.
+    f.git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+    assert!(!f.git_file("SQUASH_MSG").exists());
+    f.scan_sends_nothing(&ids, "unstaged").await;
+
+    let (f, ids) = squashed().await.unwrap();
+    f.git(&["commit", "-q", "-m", "my words"]);
+    f.scan_sends_nothing(&ids, "committed").await;
+
+    // With the branch gone its commit is still in the reflog here. Someone
+    // else's branch leaves only the message git wrote.
+    let (f, ids) = squashed().await.unwrap();
+    f.git(&["commit", "-q", "--no-edit"]);
+    f.git(&["branch", "-q", "-D", "feature"]);
+    f.scan_sends_nothing(&ids, "with git's message").await;
+}
+
+/// HEAD moves without an entry in its reflog, or an entry is gone.
+#[tokio::test]
+async fn a_gap_in_the_head_reflog_sends_no_delete() {
+    let Some((f, ids)) = two_committed().await else {
+        return;
+    };
+    f.git(&["switch", "-q", "--orphan", "gh"]);
+    f.git(&["commit", "-q", "--allow-empty", "-m", "pages"]);
+    f.scan_sends_nothing(&ids, "switch --orphan").await;
+
+    let (f, ids) = two_committed().await.unwrap();
+    f.git(&["checkout", "-q", "--orphan", "gh"]);
+    f.git(&["rm", "-q", "-r", "-f", "."]);
+    f.git(&["commit", "-q", "--allow-empty", "-m", "pages"]);
+    f.scan_sends_nothing(&ids, "checkout --orphan").await;
+
+    let (f, ids) = two_committed().await.unwrap();
+    f.git(&["checkout", "-q", "-b", "un"]);
+    f.git(&["rm", "-q", "-r", "--cached", MEMORIES]);
+    f.git(&["commit", "-q", "-m", "untrack"]);
+    f.git(&["checkout", "-q", "-f", "main"]);
+    f.git(&["merge", "-q", "un"]);
+    // The checkout.
+    f.git(&["reflog", "delete", "HEAD@{1}"]);
+    std::fs::create_dir_all(paths::memories_dir(&f.project())).unwrap();
+    f.scan_sends_nothing(&ids, "reflog delete").await;
+}
+
+/// Git writes `refs/stash` first and takes the files out after: a scan in
+/// between sees both the stash and the files.
+#[tokio::test]
+async fn a_stash_that_is_still_taking_files_is_not_known_yet() {
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    let id = untracked(&f, "stashed").await;
+    f.git(&["stash", "-q", "-u"]);
+    f.git(&["stash", "apply", "-q"]);
+    f.scan().await;
+    std::fs::remove_file(f.path_of(&id).await).unwrap();
+    f.scan_keeps(&id).await;
+}
+
+/// The stash took the file, and the commit after a `reset --soft` onto a
+/// branch that has it only lacks it because the working tree did.
+#[tokio::test]
+async fn a_commit_after_a_stash_and_a_soft_reset_sends_no_delete() {
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    let id = untracked(&f, "on feature").await;
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "add"]);
+    let path = f.path_of(&id).await;
+    let bytes = std::fs::read(&path).unwrap();
+    f.git(&["checkout", "-q", "main"]);
+    f.scan().await;
+    std::fs::write(&path, bytes).unwrap();
+    f.scan().await;
+
+    f.git(&["stash", "-q", "-u"]);
+    f.git(&["reset", "-q", "--soft", "feature"]);
+    f.git(&["commit", "-q", "-m", "x"]);
+    f.scan_sends_nothing(&[id], "stashed").await;
+}
+
+/// Seed 9 of the random test: a push into this checkout moved its branch to
+/// a commit that has the file again, and wrote no file.
+#[tokio::test]
+async fn a_branch_moved_under_the_checkout_is_no_sign_of_a_file() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.git(&["rm", "-q", "-r", "--cached", MEMORIES]);
+    f.git(&["commit", "-q", "-m", "untrack"]);
+    f.git(&["branch", "team"]);
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "track"]);
+    f.scan().await;
+    f.git(&["checkout", "-q", "team"]);
+    f.git(&["update-ref", "refs/heads/team", "main"]);
+    f.git(&["commit", "-q", "--allow-empty", "-m", "staged"]);
+    f.scan_sends_nothing(&[id], "moved").await;
+}
+
+/// Seed 58: a revert that stopped on a conflict had taken the file, and the
+/// commit that concludes it is logged as an ordinary one.
+#[tokio::test]
+async fn a_revert_concluded_by_a_commit_sends_no_delete() {
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    let readme = f.project().join("README");
+    let id = untracked(&f, "reverted").await;
+    std::fs::write(&readme, "1").unwrap();
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "add"]);
+    std::fs::write(&readme, "2").unwrap();
+    f.git(&["commit", "-q", "-am", "readme"]);
+    f.scan().await;
+    let revert = git_command(&f.project(), &["revert", "--no-edit", "HEAD~1"]).output();
+    assert!(!revert.unwrap().status.success(), "no conflict");
+    f.git(&["add", "README"]);
+    f.git(&["commit", "-q", "--no-edit"]);
+    assert!(!f.is_on_disk(&id).await);
+    f.scan_sends_nothing(&[id], "reverted").await;
 }
