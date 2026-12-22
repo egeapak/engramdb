@@ -409,6 +409,17 @@ pub struct Status {
     pub tracked: HashSet<String>,
     /// Whether a memory file has an unresolved conflict.
     pub conflict: bool,
+    /// Git lists the whole directory as ignored or untracked, in one line
+    /// that names no file (`! .engramdb/`): it holds none of them.
+    pub outside: bool,
+}
+
+impl Status {
+    /// Whether the file of memory `id` is exactly git's committed content.
+    /// A file git ignores or does not track is never git's.
+    pub fn is_git_content(&self, id: &str) -> bool {
+        !self.outside && !self.unclean.contains(id)
+    }
 }
 
 /// `git status` for the memory files. `None` when git cannot answer.
@@ -427,13 +438,24 @@ pub async fn memory_status(probe: &GitProbe, co: &Checkout) -> Option<Status> {
         ],
     )
     .await?;
-    Some(parse_status(&out))
+    Some(parse_status(&out, co.rel))
 }
 
 /// Read `git status --porcelain=v2 -z` output. A rename entry (`2 …`) is
 /// followed by its original path as a separate field, which names a memory
-/// too.
-fn parse_status(out: &[u8]) -> Status {
+/// too. `rel` is the memories directory the query named. Git lists a
+/// directory that is ignored as a whole as one entry ending in `/`, with
+/// its path from the top of the repository. Within that query it is the
+/// memories directory, a parent of it, or a directory inside it.
+fn parse_status(out: &[u8], rel: &str) -> Status {
+    let inside = |path: &str| {
+        path.match_indices(rel).any(|(at, _)| {
+            (at == 0 || path.as_bytes()[at - 1] == b'/')
+                && path[at + rel.len()..]
+                    .strip_prefix('/')
+                    .is_some_and(|rest| !rest.is_empty())
+        })
+    };
     let mut st = Status::default();
     let mut fields = out.split(|b| *b == 0).filter(|f| !f.is_empty());
     while let Some(f) = fields.next() {
@@ -462,7 +484,14 @@ fn parse_status(out: &[u8]) -> Status {
                 st.conflict = true;
             }
             // `? path` / `! path`
-            Some(b'?') | Some(b'!') => add(f.get(2..), false),
+            Some(b'?') | Some(b'!') => {
+                let path = f.get(2..).unwrap_or_default();
+                if path.ends_with('/') && !inside(path) {
+                    st.outside = true;
+                } else {
+                    add(Some(path), false);
+                }
+            }
             _ => {}
         }
     }
@@ -915,7 +944,7 @@ mod tests {
 ? .engramdb/memories/bbbb-y.md\0\
 2 R. N... 100644 100644 100644 a b R100 .engramdb/memories/cccc-z.md\0.engramdb/memories/dddd-w.md\0\
 ! .engramdb/memories/eeee-v.md\0";
-        let st = parse_status(out);
+        let st = parse_status(out, ".engramdb/memories");
         let ids = &st.unclean;
         for stem in ["aaaa-x", "bbbb-y", "cccc-z", "dddd-w", "eeee-v"] {
             assert!(
@@ -924,7 +953,27 @@ mod tests {
             );
         }
         assert_eq!(st.tracked.len(), 3, "{st:?}");
-        assert!(!st.conflict);
+        assert!(!st.conflict && !st.outside);
+        assert!(st.is_git_content("another"));
+
+        for whole in [
+            "! .engramdb/\0",
+            "! .engramdb/memories/\0",
+            "? .engramdb/\0",
+            // The project is a subdirectory of the repository.
+            "! sub/project/.engramdb/\0",
+            "! sub/\0",
+        ] {
+            let st = parse_status(whole.as_bytes(), ".engramdb/memories");
+            assert!(!st.is_git_content("another"), "{whole}");
+        }
+        for part in [
+            "! .engramdb/memories/old/\0",
+            "! sub/.engramdb/memories/old/\0",
+        ] {
+            let st = parse_status(part.as_bytes(), ".engramdb/memories");
+            assert!(st.is_git_content("another"), "{part}");
+        }
     }
 
     #[test]

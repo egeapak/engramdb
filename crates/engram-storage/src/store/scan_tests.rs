@@ -1500,3 +1500,36 @@ async fn a_directory_that_cannot_be_listed_fails_the_scan() {
     std::fs::rename(&away, &dir).unwrap();
     assert!(f.scan().await.is_empty());
 }
+
+/// With `.engramdb/` ignored, a file that changed was changed by the user:
+/// git holds none of them, so a checkout before the scan makes no edit git's
+/// (SY-6).
+#[tokio::test]
+async fn an_edit_in_an_ignored_directory_replicates_after_a_checkout() {
+    if !have_git() {
+        return;
+    }
+    // Each with the repository at the project, and one level above it.
+    let patterns = [".engramdb/\n", "memories/\n", "*.md\n", "project/\n"];
+    for (pattern, above) in patterns.iter().flat_map(|p| [(p, false), (p, true)]) {
+        let f = fixture().await;
+        let root = if above {
+            f.project().parent().unwrap().to_path_buf()
+        } else {
+            f.project()
+        };
+        std::fs::write(root.join(".gitignore"), pattern).unwrap();
+        git_in(&root, &["init", "-q"]);
+        git_in(&root, &["add", ".gitignore"]);
+        git_in(&root, &["commit", "-q", "-m", "init"]);
+        let id = untracked(&f, "ignored").await;
+        f.edit(&id, |m| m.summary = "edited by hand".into()).await;
+        git_in(&root, &["checkout", "-q", "-b", "other"]);
+        let case = format!("{pattern:?}, repository above: {above}");
+        let report = f.scan().await;
+        assert_eq!(report.replicated, vec![id.clone()], "{case}");
+        assert!(report.git_skipped.is_empty(), "{case}: {report:?}");
+        assert!(f.sync.baseline(&id).unwrap().is_none(), "{case}");
+        assert_eq!(f.folded(&id).summary, "edited by hand", "{case}");
+    }
+}
