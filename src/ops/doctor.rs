@@ -3067,7 +3067,7 @@ fn storage_migration_check(status: &crate::storage::StorageMigration) -> Environ
                 .read_at
                 .map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string());
             let state = match (t.failed, when) {
-                (false, None) if t.skipped.is_some() => {
+                (false, _) if t.skipped.is_some() => {
                     format!("not copied: {}", t.skipped.as_deref().unwrap_or_default())
                 }
                 (true, Some(when)) => format!("could not be read (last read {when})"),

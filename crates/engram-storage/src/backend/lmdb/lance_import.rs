@@ -39,10 +39,18 @@
 //! import: the vectors of memories whose row was created since (a memory
 //! whose vectors were cleared on purpose, or re-embedded by an older process,
 //! does not get the old ones back; `reindex` finds a stale digest), the
-//! conversations indexed since (a row deleted here does not come back; a
-//! row here takes a curated summary written since), and
+//! conversations indexed since (a row here takes a curated summary written
+//! since), and
 //! the events this environment lacks (events a prune here already folded are
 //! stored again but not counted, until the next prune deletes them).
+//!
+//! **A conversation removed here does not come back** (`harvest ledger rm`),
+//! whatever the reason of the read: its row stays in `lancedb/`, so every
+//! read, a first one after a failure included, leaves out a session the
+//! ledger says was removed after the row was indexed. Only a removal since
+//! the store's first import counts: an older binary's `ledger rm` deleted
+//! the LanceDB row itself, and its `harvest reset`, which writes the same
+//! line, kept it. Declared: a reset by this binary counts as a removal.
 //!
 //! **A table that cannot be read is skipped**, warned, and recorded as
 //! failed: the store still opens. The error may pass (too many open files,
@@ -56,7 +64,7 @@
 //! conversations of another embedding model) is
 //! recorded as left unread, with the reason `doctor` shows.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -74,10 +82,10 @@ pub(crate) struct TableStamp {
     /// The table's fingerprint ([`fingerprints`]) when it was read.
     pub(crate) fp: String,
     /// When it was last read with success (RFC 3339); empty when never:
-    /// a failed read keeps the last good time, so the read after it still
-    /// takes only what is new since, and a table left unread on purpose (a
-    /// width that does not match) records none, so its next read is a first
-    /// one.
+    /// a failed read, and conversations left unread on purpose, keep the last
+    /// good time, so the read after it still takes only what is new since;
+    /// vectors left unread on purpose (another width) record none, so their
+    /// next read is a first one.
     pub(crate) at: String,
     /// Whether it could not be read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -148,6 +156,9 @@ fn is_zero(n: &u64) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Stamp {
     pub(crate) tables: BTreeMap<String, TableStamp>,
+    /// When the store's first import began (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) started: Option<String>,
     /// What a newer binary records here, kept through every rewrite.
     #[serde(flatten)]
     pub(crate) extra: serde_json::Map<String, serde_json::Value>,
@@ -433,8 +444,7 @@ const REREAD_SLACK: chrono::Duration = chrono::Duration::minutes(10);
 enum Outcome<'a> {
     /// Read: the rows written, per table of the group.
     Read(Vec<(&'a str, usize)>),
-    /// Left unread on purpose, and why (recorded with no read time, so the
-    /// next read, once the fingerprint moves, is a first one).
+    /// Left unread on purpose, and why.
     Skipped(String),
 }
 
@@ -467,11 +477,13 @@ const TELEMETRY_GROUPS: &[&[&str]] = &[
 /// Imports what is missing from the `due` tables of `lance_dir` into the
 /// store's LMDB environments, recording each table after it is done. The
 /// caller holds the store's write lock and found them [`due`] under it.
-/// `store_id` is the store's id (the telemetry rollup rows carry it).
+/// `store_id` is the store's id (the telemetry rollup rows carry it), and
+/// `project_dir` its directory (the harvest ledger).
 pub(crate) async fn run(
     lance_dir: &Path,
     index: &LmdbIndex,
     store_id: &str,
+    project_dir: &Path,
     due: BTreeMap<String, String>,
     file_ids: Option<HashSet<String>>,
 ) -> Result<ImportReport> {
@@ -480,6 +492,21 @@ pub(crate) async fn run(
         first: stamp.tables.is_empty(),
         ..ImportReport::default()
     };
+    // Recorded before anything is read: a removal after a first import that
+    // failed must count.
+    if stamp.started.is_none() {
+        let now = Utc::now().to_rfc3339();
+        stamp.started = Some(now.clone());
+        update_stamp(index, move |s| {
+            s.started.get_or_insert_with(|| now.clone());
+        })
+        .await?;
+    }
+    let started = stamp
+        .started
+        .as_deref()
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&Utc));
     let db_dir = super::db_dir_beside(lance_dir);
     let path = lance_dir
         .to_str()
@@ -508,18 +535,24 @@ pub(crate) async fn run(
         // would otherwise be missed for good. What this index already holds
         // is never replaced, so a second look adds nothing twice.
         let since = stamp.read_at(name).map(|t| t - REREAD_SLACK);
-        let outcome: std::result::Result<Outcome<'_>, Failure> =
-            match name {
-                "chunks" => import_vectors(&conn, index, since, file_ids.as_ref())
-                    .await
-                    .map(|n| match n {
-                        Ok(n) => {
-                            report.vectors += n;
-                            Outcome::Read(vec![("chunks", n)])
-                        }
-                        Err(why) => Outcome::Skipped(why),
-                    }),
-                "conversations" => import_conversations(lance_dir, &db_dir, since)
+        let outcome: std::result::Result<Outcome<'_>, Failure> = match name {
+            "chunks" => import_vectors(&conn, index, since, file_ids.as_ref())
+                .await
+                .map(|n| match n {
+                    Ok(n) => {
+                        report.vectors += n;
+                        Outcome::Read(vec![("chunks", n)])
+                    }
+                    Err(why) => Outcome::Skipped(why),
+                }),
+            "conversations" => {
+                let dir = project_dir.to_path_buf();
+                let mut removed =
+                    tokio::task::spawn_blocking(move || crate::harvest_state::removals(&dir))
+                        .await
+                        .context("harvest ledger")?;
+                removed.retain(|_, at| started.is_none_or(|t| *at >= t));
+                import_conversations(lance_dir, &db_dir, since, &removed)
                     .await
                     .map(|n| match n {
                         Ok(n) => {
@@ -527,43 +560,48 @@ pub(crate) async fn run(
                             Outcome::Read(vec![("conversations", n)])
                         }
                         Err(why) => Outcome::Skipped(why),
-                    }),
-                "memory_events" | "hook_events" | "stats_events" | "daemon_metrics" => {
-                    import_telemetry(&conn, lance_dir, &db_dir, store_id, name)
-                        .await
-                        .map(|c| {
-                            report.telemetry.add(c);
-                            Outcome::Read(vec![
-                                ("memory_events", c.events),
-                                ("memory_usage", c.rollup),
-                                ("hook_events", c.hooks),
-                                ("stats_events", c.stats),
-                                ("daemon_metrics", c.metrics),
-                            ])
-                        })
-                }
-                // `edges` is rebuilt from the files (`memories` too, and
-                // recorded by `record_rows`); a table this build does not
-                // know holds nothing it reads.
-                _ => Ok(Outcome::Read(Vec::new())),
-            };
+                    })
+            }
+            "memory_events" | "hook_events" | "stats_events" | "daemon_metrics" => {
+                import_telemetry(&conn, lance_dir, &db_dir, store_id, name)
+                    .await
+                    .map(|c| {
+                        report.telemetry.add(c);
+                        Outcome::Read(vec![
+                            ("memory_events", c.events),
+                            ("memory_usage", c.rollup),
+                            ("hook_events", c.hooks),
+                            ("stats_events", c.stats),
+                            ("daemon_metrics", c.metrics),
+                        ])
+                    })
+            }
+            // `edges` is rebuilt from the files (`memories` too, and
+            // recorded by `record_rows`); a table this build does not
+            // know holds nothing it reads.
+            _ => Ok(Outcome::Read(Vec::new())),
+        };
         let now = Utc::now().to_rfc3339();
         let mut entries: Vec<(String, TableStamp)> = Vec::new();
         match outcome {
             Ok(Outcome::Skipped(why)) => {
                 for t in &group {
                     if let Some(fp) = due.get(*t) {
-                        // Not read: the next read (once the fingerprint
-                        // moves) is a first one, and `doctor` says why.
+                        // Not read, and `doctor` says why. The next read of
+                        // the vectors is a first one: another width emptied
+                        // them here. The conversations an earlier read
+                        // brought are still here, so theirs still takes
+                        // only what is new since.
+                        let prev = stamp.tables.get(*t).filter(|_| *t != "chunks");
                         entries.push((
                             (*t).to_owned(),
                             TableStamp {
                                 fp: fp.clone(),
-                                at: String::new(),
+                                at: prev.map_or_else(String::new, |p| p.at.clone()),
                                 failed: false,
                                 tried: None,
-                                rows: 0,
-                                again: 0,
+                                rows: prev.map_or(0, |p| p.rows),
+                                again: prev.map_or(0, |p| p.again),
                                 skipped: Some(why.clone()),
                                 checkouts: Vec::new(),
                                 trying: BTreeMap::new(),
@@ -667,20 +705,12 @@ pub(crate) async fn run(
         }
         // Merged into the recorded stamp in one transaction: the vectors
         // and the other tables are imported under different locks.
-        index
-            .update_lance_import_stamp(move |current| {
-                // One that does not parse is left as it is (the write
-                // fails, and the next open tries again).
-                let mut recorded: Stamp = match current {
-                    Some(s) => serde_json::from_str(s).ok()?,
-                    None => Stamp::default(),
-                };
-                for (t, entry) in &entries {
-                    recorded.tables.insert(t.clone(), entry.clone());
-                }
-                serde_json::to_string(&recorded).ok()
-            })
-            .await?;
+        update_stamp(index, move |recorded| {
+            for (t, entry) in &entries {
+                recorded.tables.insert(t.clone(), entry.clone());
+            }
+        })
+        .await?;
     }
     report.failed = stamp.failed();
     Ok(report)
@@ -722,13 +752,25 @@ async fn update_rows(
     index: &LmdbIndex,
     change: impl Fn(&mut TableStamp) + Send + 'static,
 ) -> Result<()> {
+    update_stamp(index, move |recorded| {
+        change(recorded.tables.entry(ROWS_TABLE.to_owned()).or_default());
+    })
+    .await
+}
+
+/// Changes the recorded stamp in one transaction; one that does not parse is
+/// left as it is (an error).
+async fn update_stamp(
+    index: &LmdbIndex,
+    change: impl Fn(&mut Stamp) + Send + 'static,
+) -> Result<()> {
     index
         .update_lance_import_stamp(move |current| {
             let mut recorded: Stamp = match current {
                 Some(s) => serde_json::from_str(s).ok()?,
                 None => Stamp::default(),
             };
-            change(recorded.tables.entry(ROWS_TABLE.to_owned()).or_default());
+            change(&mut recorded);
             serde_json::to_string(&recorded).ok()
         })
         .await
@@ -810,6 +852,7 @@ async fn import_conversations(
     lance_dir: &Path,
     db_dir: &Path,
     since: Option<DateTime<Utc>>,
+    removed: &HashMap<String, DateTime<Utc>>,
 ) -> std::result::Result<std::result::Result<usize, String>, Failure> {
     let Some(table) =
         read(lance::conversations::ConversationIndex::open_for_import_at(lance_dir).await)?
@@ -837,13 +880,18 @@ async fn import_conversations(
         )));
     }
     let rows = read(table.all_rows().await)?;
-    // A re-import inserts only the sessions indexed since the last one: a
-    // row deleted here (`harvest ledger rm`, a forgotten session) is still
-    // in LanceDB, which nothing writes any more, and must not come back. A
-    // row whose summary an older process wrote since only gives that
+    // A conversation removed here (`harvest ledger rm`) is still in LanceDB
+    // and must not come back; one an older process indexed again since is a
+    // new one. A re-import inserts only the sessions indexed since the last
+    // one. A row whose summary an older process wrote since only gives that
     // summary to the row here, if there is one.
     let rows: Vec<(_, bool)> = rows
         .into_iter()
+        .filter(|r| {
+            removed
+                .get(&r.session_id)
+                .is_none_or(|at| r.indexed_at > *at)
+        })
         .filter_map(|r| {
             let Some(since) = since else {
                 return Some((r, true));

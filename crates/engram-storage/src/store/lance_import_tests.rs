@@ -1020,6 +1020,85 @@ async fn conversations_of_another_model_are_recorded_as_not_read() {
     );
 }
 
+/// A conversation removed here after the upgrade does not come back from
+/// `lancedb/`: not when the table that failed is read later (LI-2), not
+/// after a read left out for another model (LI-3), and not within the
+/// re-import's look back. One an older binary reset still comes, as does one
+/// indexed again since the removal.
+#[tokio::test]
+async fn a_conversation_removed_here_does_not_come_back() {
+    use crate::harvest_state::HarvestDecision;
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    let dims = store.index.dimensions();
+    let lance_dir = paths::lancedb_dir(&store.project_id).unwrap();
+    drop(store);
+    let table = lance::conversations::ConversationIndex::open_at(&lance_dir, dims)
+        .await
+        .unwrap();
+    let just_now = |id: &str| {
+        let mut c = conversation(id, dims);
+        c.indexed_at = Utc::now();
+        c
+    };
+    for id in ["sess-failed", "sess-slack", "sess-reset"] {
+        table.upsert(&just_now(id)).await.unwrap();
+    }
+    table.record_model("model-x").await.unwrap();
+    let remove = |id: &str| {
+        crate::harvest_state::mark_harvested(tmp.path(), id, &[], HarvestDecision::Skipped, None)
+            .unwrap();
+        crate::harvest_state::clear_harvested(tmp.path(), id).unwrap();
+    };
+    // `harvest reset` by the older binary: the row was kept.
+    remove("sess-reset");
+    forget_lmdb(&lance_dir).await;
+    let db = crate::backend::lmdb::db_dir_beside(&lance_dir);
+    let here = || async {
+        let conv = LmdbConversationIndex::open_at(&db, dims).await.unwrap();
+        let mut ids = Vec::new();
+        for id in ["sess-failed", "sess-slack", "sess-reset", "sess-again"] {
+            if conv.fetch(id).await.unwrap().is_some() {
+                ids.push(id);
+            }
+        }
+        ids
+    };
+
+    // The first read fails; the user removes a conversation meanwhile.
+    let data = lance_dir.join("conversations.lance/data");
+    let aside = lance_dir.join("conversations.lance/data.aside");
+    std::fs::rename(&data, &aside).unwrap();
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert!(migrated(&store).await["conversations"].failed);
+    remove("sess-failed");
+    std::fs::rename(&aside, &data).unwrap();
+    store.retry_lance_import().await;
+    assert_eq!(here().await, ["sess-slack", "sess-reset"]);
+
+    // Removed, then an older process adds one within the look back.
+    let conv = LmdbConversationIndex::open_at(&db, dims).await.unwrap();
+    conv.delete("sess-slack").await.unwrap();
+    remove("sess-slack");
+    remove("sess-again");
+    table.upsert(&just_now("sess-again")).await.unwrap();
+    drop(store);
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert_eq!(here().await, ["sess-reset", "sess-again"]);
+
+    // A read left out for another model keeps the time of the last good one.
+    let read_at = migrated(&store).await["conversations"].read_at;
+    assert!(read_at.is_some());
+    conv.record_model("model-new").await.unwrap();
+    table.upsert(&just_now("sess-other")).await.unwrap();
+    drop(store);
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    let skipped = migrated(&store).await["conversations"].clone();
+    assert!(skipped.skipped.is_some(), "{skipped:?}");
+    assert_eq!(skipped.read_at, read_at);
+}
+
 /// The file of memory `id` in the store's shared directory.
 fn file_of(dir: &Path, id: &str) -> PathBuf {
     std::fs::read_dir(paths::memories_dir(dir))

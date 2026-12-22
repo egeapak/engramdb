@@ -726,6 +726,20 @@ pub fn read_harvested(project_dir: &Path) -> HashMap<String, HarvestEntry> {
         .collect()
 }
 
+/// When each session of the log was last removed (`ledger rm`, a review
+/// reset without a transcript copy), also one collected again since.
+#[cfg(feature = "store-lmdb")]
+pub(crate) fn removals(project_dir: &Path) -> HashMap<String, DateTime<Utc>> {
+    let mut out: HashMap<String, DateTime<Utc>> = HashMap::new();
+    for line in parse_lines(&read_ledger_text(&ledger_path(project_dir))) {
+        if line.removed {
+            let at = out.entry(line.session_id).or_insert(line.at);
+            *at = line.at.max(*at);
+        }
+    }
+    out
+}
+
 /// The fold, with the per-entry high-water timestamp compaction needs.
 fn read_folded(project_dir: &Path) -> HashMap<String, Folded> {
     migrate_legacy_map(project_dir);

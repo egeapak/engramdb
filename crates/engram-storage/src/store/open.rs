@@ -441,6 +441,7 @@ impl MemoryStore {
                             lance_path,
                             &self.index,
                             &self.project_id,
+                            &self.project_dir,
                             tables,
                             file_ids,
                         )
@@ -464,6 +465,7 @@ impl MemoryStore {
                             lance_path,
                             &self.index,
                             &self.project_id,
+                            &self.project_dir,
                             tables,
                             None,
                         )
