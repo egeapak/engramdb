@@ -410,8 +410,9 @@ pub async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next)
             &path,
             StatusCode::FORBIDDEN,
             "host_not_allowed",
-            "This dashboard only answers to localhost and its public origin. Open the URL \
-             `engramdb dashboard` printed.",
+            "This dashboard only answers to localhost and its public origin. Run \
+             `engramdb dashboard` again, or run it with `--no-open` and open the sign-in URL \
+             it prints.",
         );
     };
 
@@ -428,8 +429,9 @@ pub async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next)
                 &path,
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
-                "Missing or wrong dashboard token. Open the URL `engramdb dashboard` printed \
-                 (each run has a new token).",
+                "Missing or wrong dashboard token (each run has a new one). Run \
+                 `engramdb dashboard` again, or run it with `--no-open` and open the sign-in \
+                 URL it prints.",
             );
         }
     }
