@@ -109,6 +109,7 @@ then reports the folder as not copied and never deletes it.
 - **Edit warnings.** The "this edit may invalidate memory" hook text put a memory's summary into the agent's context as it was written, so a committed memory could imitate a harness instruction. It is now escaped, cut to one line of 200 characters, marked as stored data, and limited to five memories per edit.
 - **Links to devices.** `.engramdb/config.toml` or a memory file linked to `/dev/zero` made a hook, or the daemon serving it, read until memory ran out. These files must now be regular files of at most 1 MiB (settings) or 64 MiB (a memory). A link to a regular file is still followed.
 - **Linked stores.** A project whose `.engramdb` or `.engramdb/memories` is a symlink (on Windows also a junction) is no longer opened: a cloned repository could point it at another project's memories, and queries, updates and deletes then worked on that project. If you made such a link yourself, replace it with a real directory, and share memories with `engramdb groups subscribe` or `engramdb projects link`. A link above `.engramdb` (a linked checkout) still works, and a git worktree with such a link keeps using the main checkout's store.
+- **MCP maintenance tools.** `doctor`, `projects_info`, `reindex` and `gc` returned stored text (memory summaries, the committed project name, quoted parse errors) as it was. They now start with a `trust` field and escape harness tags, and so do `projects_list` paths and all error messages.
 
 ## For contributors
 

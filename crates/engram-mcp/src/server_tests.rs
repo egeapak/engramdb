@@ -8604,6 +8604,123 @@ async fn no_mcp_read_surface_returns_a_raw_harness_tag() {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
 }
 
+/// SEC-F5: the maintenance and project tools hand out stored text too:
+/// summaries (`doctor`), the committed project name (`projects_info`) and the
+/// file line a parse error quotes (`doctor`, `reindex`, `gc`, any error).
+#[tokio::test]
+async fn no_mcp_maintenance_surface_returns_a_raw_harness_tag() {
+    let (dir, server) = setup().await;
+    let id = parse_ok(
+        &server
+            .memory_create(Parameters(CreateInput {
+                invalidated_by: Some(vec!["src/**".into()]),
+                ..create_input("decision", &format!("watched {FORGED}"), "content")
+            }))
+            .await,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // A watched file newer than the memory gives `doctor` a finding.
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    let watched = std::fs::File::create(dir.path().join("src/lib.rs")).unwrap();
+    watched
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+        .unwrap();
+    let engramdb = dir.path().join(".engramdb");
+    let manifest = engramdb.join("manifest.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let text: String = text
+        .lines()
+        .map(|l| match l.starts_with("project =") {
+            true => format!("project = \"named {FORGED}\"\n"),
+            false => format!("{l}\n"),
+        })
+        .collect();
+    std::fs::write(&manifest, text).unwrap();
+    let lead = format!(
+        "{{\"trust\":{}",
+        serde_json::to_string(ops::harvest::MEMORY_TRUST_HEADER).unwrap()
+    );
+    let check = |surface: &str, r: Result<String, String>| {
+        let r = r.unwrap();
+        assert_defanged(surface, &r);
+        assert!(r.starts_with(&lead), "{surface}: {r}");
+        r
+    };
+    let doctor = || {
+        server.memory_doctor(Parameters(DoctorInput {
+            project: None,
+            fix: None,
+        }))
+    };
+
+    let r = check("doctor findings", doctor().await);
+    assert!(r.contains("epistemic_findings"), "{r}");
+    check(
+        "projects_info",
+        server
+            .projects_info(Parameters(ProjectsInfoInput { project: None }))
+            .await,
+    );
+
+    // The memory's file with a merge conflict; the error quotes the line.
+    let file = std::fs::read_dir(engramdb.join("memories"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().contains(&id))
+        .unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let broken = text.replacen(
+        "<!-- engramdb\n",
+        &format!("<!-- engramdb\n<<<<<<< {FORGED}\n"),
+        1,
+    );
+    assert_ne!(broken, text);
+    std::fs::write(&file, broken).unwrap();
+    check("doctor unparseable", doctor().await);
+    let get = server
+        .memory_get(Parameters(GetInput {
+            id: id.clone(),
+            project: None,
+        }))
+        .await;
+    assert_defanged("get error", &get.unwrap_err());
+    check(
+        "reindex",
+        server
+            .memory_reindex(Parameters(ReindexInput {
+                embeddings_only: None,
+                index_only: Some(true),
+                dry_run: None,
+                force: None,
+                project: None,
+            }))
+            .await,
+    );
+    // Neither of these quotes the error today; the marker says what they are.
+    let dry = server
+        .memory_reindex(Parameters(ReindexInput {
+            embeddings_only: None,
+            index_only: None,
+            dry_run: Some(true),
+            force: None,
+            project: None,
+        }))
+        .await
+        .unwrap();
+    assert!(dry.starts_with(&lead), "{dry}");
+    let gc = server
+        .memory_gc(Parameters(GcInput {
+            dry_run: Some(true),
+            threshold: None,
+            project: None,
+        }))
+        .await
+        .unwrap();
+    assert!(gc.starts_with(&lead), "{gc}");
+}
+
 /// `trust` is the first key of every payload that carries stored text, so a
 /// reader meets it before any memory.
 #[tokio::test]

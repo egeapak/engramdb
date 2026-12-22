@@ -47,6 +47,7 @@ Upgrade steps and the full detail:
 - The PostToolUse warning shows a memory's summary defanged, on one line of at most 200 characters, under a trust note, and names at most five memories.
 - `config.toml`, `manifest.toml` and memory files are read only when they are regular files, up to 1 MiB (settings) or 64 MiB (memories). A link to `/dev/zero` in a cloned repository made every hook read until memory ran out.
 - A project store whose `.engramdb` or `.engramdb/memories` is a symlink is refused. A cloned repository could link another project's memories there, and `query` and `delete` then worked on them. A git worktree with such a link still uses the main checkout's store.
+- MCP `doctor`, `projects_info`, `reindex` and `gc` mark their payload as stored text (`trust` first) and escape it, and so do `projects_list` paths and every error message.
 
 ## [0.11.0] - 2026-12-21
 

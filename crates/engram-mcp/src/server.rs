@@ -2715,8 +2715,7 @@ impl EngramDbServer {
             // Post-deletion index maintenance (compaction + version pruning).
             response["index_bytes_reclaimed"] = serde_json::json!(m.bytes_removed);
         }
-        let r = serde_json::to_string(&response)
-            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        let r = trusted_payload(response)?;
         _scope.mark_success();
         Ok(r)
     }
@@ -2770,7 +2769,7 @@ impl EngramDbServer {
             let plan = ops::reindex_dry_run(store, engine.as_ref())
                 .await
                 .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
-            let r = serde_json::to_string(&serde_json::json!({
+            let r = trusted_payload(serde_json::json!({
                 "dry_run": true,
                 "current": plan.is_current(),
                 "on_disk": plan.on_disk,
@@ -2782,8 +2781,7 @@ impl EngramDbServer {
                 "undetermined": plan.undetermined,
                 "without_digest": plan.without_digest,
                 "embeddings_unavailable": plan.embeddings_unavailable,
-            }))
-            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+            }))?;
             _scope.mark_success();
             return Ok(r);
         }
@@ -2804,7 +2802,7 @@ impl EngramDbServer {
         .await
         .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
 
-        let r = serde_json::to_string(&serde_json::json!({
+        let r = trusted_payload(serde_json::json!({
             "indexed": result.indexed,
             "embedded": result.embedded,
             "skipped": result.skipped,
@@ -2812,8 +2810,7 @@ impl EngramDbServer {
             "errors": result.errors,
             "warnings": result.warnings,
             "unparseable": result.unparseable
-        }))
-        .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        }))?;
         _scope.mark_success();
         Ok(r)
     }
@@ -2952,8 +2949,7 @@ impl EngramDbServer {
         if epistemic.gaps.any() {
             response["enrichment_gaps"] = serde_json::json!(epistemic.gaps);
         }
-        let r = serde_json::to_string(&response)
-            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        let r = trusted_payload(response)?;
         _scope.mark_success();
         Ok(r)
     }
@@ -2968,7 +2964,7 @@ impl EngramDbServer {
             .await
             .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
 
-        let json: Vec<serde_json::Value> = entries
+        let mut json: serde_json::Value = entries
             .into_iter()
             .map(|e| {
                 let mut obj = serde_json::json!({
@@ -2982,6 +2978,9 @@ impl EngramDbServer {
                 obj
             })
             .collect();
+        // A path is a directory name someone else may have chosen. The payload
+        // is an array, so it has no `trust` key.
+        defang_json(&mut json);
 
         let r = serde_json::to_string(&json)
             .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
@@ -3014,8 +3013,7 @@ impl EngramDbServer {
         if let Some(parent) = info.parent_project_id {
             obj["parent_project_id"] = serde_json::Value::String(parent);
         }
-        let r = serde_json::to_string(&obj)
-            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        let r = trusted_payload(obj)?;
         _scope.mark_success();
         Ok(r)
     }
