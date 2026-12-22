@@ -26,15 +26,22 @@ pub async fn delete_memory(
         // Live in sync, with no file here (a checkout took it away).
         DeleteTarget::Absent { memory, .. } => memory.map(|m| *m),
     };
-    let targets = memory.map(|m| m.supersedes).unwrap_or_default();
+    let mut targets = memory.map(|m| m.supersedes).unwrap_or_default();
+    let synced = store.synced_memory(&full).await?;
+    for target in synced.into_iter().flat_map(|s| s.memory.supersedes) {
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    // Asked of sync first: the file here can be a branch's version that
+    // nothing supersedes, or missing.
     let mut named = Vec::with_capacity(targets.len());
     for target in &targets {
-        named.push(
-            store
-                .get(target)
-                .await
-                .is_ok_and(|t| t.superseded_by.as_deref() == Some(full.as_str())),
-        );
+        let by = match store.synced_memory(target).await? {
+            Some(s) => s.memory.superseded_by,
+            None => store.get(target).await.ok().and_then(|t| t.superseded_by),
+        };
+        named.push(by.as_deref() == Some(full.as_str()));
     }
     store.delete(&full).await?;
     for (target, named) in targets.iter().zip(named) {

@@ -94,7 +94,7 @@ pub const KNOWN_FIELDS: [&str; 29] = [
 /// it did not know, cannot change them on every replica.
 pub const WRITE_ONCE_FIELDS: [&str; 2] = ["handoff", "predecessors"];
 
-const SET_SUPERSEDES: &str = "supersedes";
+pub(crate) const SET_SUPERSEDES: &str = "supersedes";
 const SET_SOURCE_SESSIONS: &str = "source_sessions";
 const SET_SUCCESSORS: &str = "successors";
 const SET_LOADED_BY_SESSIONS: &str = "loaded_by_sessions";

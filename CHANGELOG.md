@@ -92,7 +92,8 @@ Upgrade steps and the full detail of the index change:
   `sync status` and `doctor` name the memories that are live in sync and have
   no file in this checkout, and `delete` accepts their ids.
 - Sync: deleting a memory that replaced another one opens the replaced one
-  again, as it does with sync off.
+  again on every device, also from a branch that has neither. `doctor` names a
+  memory that is open although another one supersedes it.
 - Sync: the first sync of a store gives every memory its own edit time, so an
   older copy no longer wins over a newer one from another device.
 - Sync: `sync restore` into another data directory no longer changes the live

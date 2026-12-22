@@ -48,7 +48,7 @@ pub mod scan;
 mod staleness;
 pub mod sync;
 mod write;
-pub use absent::DeleteTarget;
+pub use absent::{DeleteTarget, SyncedMemory};
 pub use open::refuse_linked_store;
 pub use write::SuccessorView;
 

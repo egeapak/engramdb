@@ -1030,35 +1030,49 @@ pub(crate) async fn release_from_deleted(
         })
         .map(|r| r.src_id)
         .collect();
-    let successor = store
+    let mut successor = store
         .get_batch(&others.iter().map(String::as_str).collect::<Vec<_>>())
         .await
         .unwrap_or_default()
         .into_iter()
         .find(|(_, m)| m.supersedes.iter().any(|s| s == target_id))
         .map(|(id, _)| id);
-    let mut reopened = false;
-    // Nothing to release (and no write, which a target this binary may not
-    // rewrite would refuse) unless the target names this source.
-    match store.get(target_id).await {
-        Ok(t) if names_source(&t) => {}
-        _ => return Ok(false),
+    if successor.is_none() {
+        // One that has no file here.
+        successor = store.superseder_in_sync(target_id, Some(source_id)).await?;
     }
-    store
-        .update_with(target_id, |m| {
-            if names_source(m) {
-                match successor {
-                    Some(next) => m.superseded_by = Some(next),
-                    None => {
-                        m.superseded_by = None;
-                        m.invalidated_at = None;
-                        reopened = true;
-                    }
-                }
+    // Nothing to release (and no write, which a target this binary may not
+    // rewrite would refuse) unless the target names this source. The file
+    // here can be a branch's version that nothing supersedes, while the
+    // memory is closed on every other device: then the change is made to
+    // what sync holds.
+    let in_sync = store
+        .synced_memory(target_id)
+        .await?
+        .is_some_and(|s| s.baselined && names_source(&s.memory));
+    if !in_sync && !store.get(target_id).await.is_ok_and(|t| names_source(&t)) {
+        return Ok(false);
+    }
+    let mut reopened = false;
+    let mut release = |m: &mut Memory| {
+        if names_source(m) {
+            m.superseded_by = successor.clone();
+            if successor.is_none() {
+                m.invalidated_at = None;
+                reopened = true;
             }
-            Ok(())
-        })
-        .await?;
+        }
+    };
+    if in_sync {
+        store.update_in_sync(target_id, release).await?;
+    } else {
+        store
+            .update_with(target_id, |m| {
+                release(m);
+                Ok(())
+            })
+            .await?;
+    }
     Ok(reopened)
 }
 

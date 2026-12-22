@@ -499,3 +499,90 @@ async fn deleting_a_superseding_memory_reopens_its_targets_with_or_without_a_fil
         s.assert_fold_matches_files().await;
     }
 }
+
+/// What the fold holds of `old`, closed by `new`, while this checkout has a
+/// branch's version of `old` that nothing supersedes, or no file of it. The
+/// reopen must be an op, or `old` stays closed on every other device.
+async fn delete_new_on_a_branch_without_it(old_file: bool, third: bool) -> (bool, Option<String>) {
+    use crate::storage::store::sync::Baseline;
+    let s = synced().await;
+    let old = crate::types::Memory::new(MemoryType::Decision, "old", "C", Provenance::human());
+    s.store.create(&old).await.unwrap();
+    let mut new = crate::types::Memory::new(MemoryType::Decision, "new", "C", Provenance::human());
+    new.supersedes = vec![old.id.clone()];
+    s.store.create(&new).await.unwrap();
+    let mut gone = vec![new.id.clone()];
+    if third {
+        let mut m = crate::types::Memory::new(MemoryType::Decision, "n3", "C", Provenance::human());
+        m.supersedes = vec![old.id.clone()];
+        s.store.create(&m).await.unwrap();
+        gone.push(m.id);
+    }
+    let by = new.id.clone();
+    s.store
+        .update_with(&old.id, |m| {
+            m.superseded_by = Some(by);
+            m.invalidated_at = Some(chrono::Utc::now());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // The checkout of a branch from before `new`, as the scan records it.
+    let dir = crate::storage::paths::memories_dir(&s.store.project_dir);
+    let path_of = |id: &str| {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.to_string_lossy().contains(id))
+            .unwrap()
+    };
+    for id in &gone {
+        std::fs::remove_file(path_of(id)).unwrap();
+        s.sync.set_baseline(id, &Baseline::Absent).unwrap();
+    }
+    if old_file {
+        let text = crate::storage::memory_file::write_memory_file(&old).unwrap();
+        std::fs::write(path_of(&old.id), text).unwrap();
+        let base = Baseline::File(Box::new(old.clone()));
+        s.sync.set_baseline(&old.id, &base).unwrap();
+    } else {
+        std::fs::remove_file(path_of(&old.id)).unwrap();
+        s.sync.set_baseline(&old.id, &Baseline::Absent).unwrap();
+    }
+
+    ops::delete_memory(&s.store, &new.id, Surface::Cli)
+        .await
+        .unwrap();
+    let fold = s.sync.log().fold().unwrap();
+    let there = crate::storage::oplog::convert::materialize(&fold, &old.id).unwrap();
+    if old_file {
+        let here = s.store.get(&old.id).await.unwrap();
+        assert_eq!(here.is_invalidated(), there.is_invalidated(), "{here:?}");
+    }
+    let by = there.superseded_by.clone();
+    (
+        there.is_invalidated(),
+        by.map(|by| if gone.contains(&by) { "n3".into() } else { by }),
+    )
+}
+
+#[tokio::test]
+async fn deleting_an_absent_superseder_reopens_its_target_for_every_device() {
+    for old_file in [true, false] {
+        assert_eq!(
+            delete_new_on_a_branch_without_it(old_file, false).await,
+            (false, None),
+            "old_file: {old_file}"
+        );
+    }
+}
+
+/// Another memory that is absent here too still supersedes it.
+#[tokio::test]
+async fn a_target_another_absent_memory_supersedes_stays_closed() {
+    assert_eq!(
+        delete_new_on_a_branch_without_it(false, true).await,
+        (true, Some("n3".to_string()))
+    );
+}
