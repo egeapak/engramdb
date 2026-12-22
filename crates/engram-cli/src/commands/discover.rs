@@ -6,6 +6,7 @@
 
 use crate::engine::engine_for_project;
 use crate::output::{outln, OutputFormatter};
+use crate::progress::set_message;
 use crate::prompter::Prompter;
 use anyhow::{bail, Result};
 use engramdb::daemon::{DaemonCell, DaemonPolicy};
@@ -98,7 +99,7 @@ pub async fn run_discover(
         pb
     };
     let report = ops::discover::discover_projects(&params.root, registry, &opts, |dir| {
-        scan_pb.set_message(dir.display().to_string());
+        set_message(&scan_pb, &dir.display().to_string());
     })
     .await;
     scan_pb.finish_and_clear();
@@ -213,7 +214,7 @@ pub async fn run_discover(
     let mut adopted: Vec<Adopted> = Vec::new();
     let mut errors: Vec<(PathBuf, String)> = Vec::new();
     for candidate in &accepted {
-        pb.set_message(short_name(&candidate.path));
+        set_message(&pb, &short_name(&candidate.path));
         match adopt(
             candidate,
             registry,

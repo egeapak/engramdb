@@ -295,16 +295,32 @@ fn init_tracing() {
             }),
         _ => baseline,
     };
-    tracing_subscriber::fmt()
+    // Colour only when a terminal is attached. `daemon run` redirects
+    // stderr to a file when it is not, and escape sequences there defeat
+    // `grep` and show up as literal bytes in `doctor`'s log tail.
+    log_format(std::io::stderr().is_terminal(), std::io::stderr)
         .with_env_filter(filter)
-        // Colour only when a terminal is attached. `daemon run` redirects
-        // stderr to a file when it is not, and escape sequences there defeat
-        // `grep` and show up as literal bytes in `doctor`'s log tail.
-        .with_ansi(std::io::stderr().is_terminal())
-        .with_writer(std::io::stderr)
+        .init();
+}
+
+/// How log lines look, written through [`output::LogWriter`].
+fn log_format<W: std::io::Write + 'static>(
+    ansi: bool,
+    make: impl Fn() -> W + Send + Sync + 'static,
+) -> tracing_subscriber::fmt::SubscriberBuilder<
+    tracing_subscriber::fmt::format::DefaultFields,
+    tracing_subscriber::fmt::format::Format<tracing_subscriber::fmt::format::Full, ()>,
+    tracing_subscriber::filter::LevelFilter,
+    impl Fn() -> output::LogWriter<W> + Send + Sync + 'static,
+> {
+    tracing_subscriber::fmt()
+        .with_ansi(ansi)
+        .with_writer(move || output::LogWriter {
+            inner: make(),
+            ansi,
+        })
         .without_time()
         .with_target(false)
-        .init();
 }
 
 /// Commands that own their own worktree handling or touch no memory store.

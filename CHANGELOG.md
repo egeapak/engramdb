@@ -44,12 +44,12 @@ Upgrade steps and the full detail:
 ### Security
 
 - Hooks no longer read, write or delete anything through a symlink at `.engramdb`, `.engramdb/state` or a folder in it. SessionEnd deleted files older than two days in whatever directory a cloned repository linked there.
-- The PostToolUse warning shows a memory's summary defanged, on one line of at most 200 characters, under a trust note, and names at most five memories.
+- The PostToolUse warning shows a memory's summary defanged, on one line of at most 200 characters, under a trust note, and names at most five memories. One edit reads at most 20 memory files for it.
 - `config.toml`, `manifest.toml` and memory files are read only when they are regular files, up to 1 MiB (settings) or 64 MiB (memories). A link to `/dev/zero` in a cloned repository made every hook read until memory ran out.
 - Files under `.engramdb/state/` are read up to 4 MiB (session records) or 32 MiB (the harvest ledger and the stats logs), and one index rebuild reads at most 256 MiB of memory files per directory. What is over a limit is reported and kept, never replaced or dropped from the index.
 - A project store whose `.engramdb` or `.engramdb/memories` is a symlink is refused. A cloned repository could link another project's memories there, and `query` and `delete` then worked on them. A git worktree with such a link still uses the main checkout's store. `doctor` fails with the reason, and SessionStart tells the agent.
 - MCP `doctor`, `projects_info`, `reindex` and `gc` mark their payload as stored text (`trust` first) and escape it, and so do `projects_list` paths and every error message.
-- CLI output neutralizes terminal escapes in stored text (summary, content, tags, challenges, …) and in error messages. Text in any script and emoji sequences are printed as written. `get --raw` still writes the exact file when its output is not a terminal, and JSON is unchanged.
+- CLI output neutralizes terminal escapes in stored text (summary, content, tags, challenges, …) and in error messages. Text in any script and emoji sequences are printed as written. `get --raw` still writes the exact file when its output is not a terminal. JSON is unchanged when piped; on a terminal the same characters are written as `\uXXXX`. Prompts, progress bars and log lines go through the same filter.
 - Opening a store no longer creates a file through a dangling link at `.engramdb/.gitignore` or `config.toml`, and `init --template` replaces a linked `config.toml` instead of writing to its target.
 - `update -e` no longer opens a memory file that is a symlink, or a file of a linked store, in the editor.
 

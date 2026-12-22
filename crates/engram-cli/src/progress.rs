@@ -49,6 +49,13 @@ pub(crate) fn prune_draw_target(json_mode: bool) -> ProgressDrawTarget {
     }
 }
 
+/// Set a bar's or spinner's message. `indicatif` writes to the terminal
+/// itself, past the formatter's filter, so a folder name goes through it
+/// here.
+pub(crate) fn set_message(pb: &ProgressBar, message: &str) {
+    pb.set_message(crate::output::clean(message).into_owned());
+}
+
 /// Build one `projects prune` phase bar.
 ///
 /// `len == 0` finishes-and-clears immediately: a zero-length bar would
@@ -70,6 +77,47 @@ pub(crate) fn make_bar(len: u64, prefix: &'static str, target: ProgressDrawTarge
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_never_carries_an_escape_to_the_terminal() {
+        let pb = ProgressBar::hidden();
+        set_message(&pb, "a\u{1b}[2Jb\u{202e}c\nd é");
+        assert_eq!(pb.message(), "a\u{fffd}[2Jb\u{fffd}c d é");
+    }
+
+    /// `inquire` and `indicatif` write past the formatter, so nothing but
+    /// the two modules that clean the text may hand them any.
+    #[test]
+    fn prompts_and_bars_get_their_text_through_the_filter() {
+        fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, found);
+                    continue;
+                }
+                let name = path.file_name().unwrap().to_str().unwrap();
+                if ["progress.rs", "prompter.rs"].contains(&name) {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&path).unwrap();
+                for call in [
+                    ".set_message(",
+                    ".with_message(",
+                    ".finish_with_message(",
+                    "inquire::",
+                ] {
+                    if src.contains(call) {
+                        found.push(format!("{}: {call}", path.display()));
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        walk(&src, &mut found);
+        assert!(found.is_empty(), "{found:?}");
+    }
     use indicatif::InMemoryTerm;
 
     /// 100 columns because the template alone is 40 columns of `{bar}` plus a
