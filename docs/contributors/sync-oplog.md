@@ -168,7 +168,9 @@ candidate is **skipped** when both hold:
 1. git lists the file as clean: `git status --porcelain=v2 -z
    --untracked-files=all --ignored=matching -- .engramdb/memories` does
    not name it (2 s timeout, no stdin, `GIT_*` location variables
-   removed);
+   removed). A directory ignored as a whole is one line (`! .engramdb/`)
+   that names no file: then none of the files is git's
+   (`Status::outside`);
 2. HEAD moved since the last scan: the HEAD reflog (`<gitdir>/logs/HEAD`)
    has a new entry that starts with `checkout:`, `pull`, `merge`,
    `rebase`, `reset:`, `cherry-pick`, `revert:`, `am`, or `commit (merge)`.

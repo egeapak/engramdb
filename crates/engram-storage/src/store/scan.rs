@@ -349,11 +349,8 @@ impl MemoryStore {
             })?;
             if !differing.is_empty() {
                 match git_rule::memory_status(git, co).await {
-                    Some(status) => owner_baselined.extend(
-                        differing
-                            .into_iter()
-                            .filter(|id| !status.unclean.contains(id)),
-                    ),
+                    Some(status) => owner_baselined
+                        .extend(differing.into_iter().filter(|id| status.is_git_content(id))),
                     None => tracing::warn!(
                         "{}: git cannot say which of {} memory files that differ from the \
                          op log are git's; they are sent as local edits",
@@ -483,7 +480,7 @@ impl MemoryStore {
                 match &status {
                     Some(status) => {
                         for id in shared_changes {
-                            if !status.unclean.contains(id) {
+                            if status.is_git_content(id) {
                                 skip.insert(id.clone());
                             }
                         }
