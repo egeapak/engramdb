@@ -312,6 +312,7 @@ fn filter_sessions(
 /// will ever match, so the tool reports the session settled while `list` keeps
 /// re-offering the real one forever.
 pub fn resolve_ledger_key(ledger_dir: &Path, prefix: &str) -> Result<String> {
+    crate::storage::StorageError::refuse_blank_id("session", prefix)?;
     match ledger_keys_matching(ledger_dir, prefix).as_slice() {
         // Names the way out. This is the terminal error for `harvest reset`,
         // `ledger show/export/rm` and MCP `harvest_mark --clear`, and a bare
@@ -450,8 +451,12 @@ where
 /// Exposed alongside [`resolve_ledger_key`] so a caller that wants to treat
 /// "no match" and "several matches" differently can, without parsing an error
 /// message: clearing a record that is not there is a true `false`, while
-/// clearing one of several is how the wrong record gets wiped.
+/// clearing one of several is how the wrong record gets wiped. A blank prefix
+/// names nothing.
 pub fn ledger_keys_matching(ledger_dir: &Path, prefix: &str) -> Vec<String> {
+    if prefix.trim().is_empty() {
+        return Vec::new();
+    }
     harvest_state::read_harvested(ledger_dir)
         .into_keys()
         .filter(|id| id.starts_with(prefix))
@@ -472,6 +477,9 @@ pub fn restore_archived_session(
     scope: &SessionScope,
     prefix: &str,
 ) -> Result<Option<(tempfile::TempDir, PathBuf)>> {
+    if prefix.trim().is_empty() {
+        return Ok(None);
+    }
     let dir = scope.root_dir.as_path();
     let project_id = scope.root_project_id.as_str();
     let held = |key: &str| -> Result<Option<crate::storage::transcript_archive::ArchiveRef>> {
@@ -2753,6 +2761,26 @@ mod tests {
 
         let scope = session_scope(&link, &registry).await.unwrap();
         assert_eq!(scope.paths, vec![real]);
+    }
+
+    /// A blank session id is a prefix of every id: with one session in the
+    /// ledger, `harvest reset ""` cleared it.
+    #[test]
+    fn a_blank_session_id_names_no_ledger_entry() {
+        let project = tempfile::TempDir::new().unwrap();
+        harvest_state::mark_harvested(
+            project.path(),
+            "sess-1",
+            &[],
+            harvest_state::HarvestDecision::Deferred,
+            None,
+        )
+        .unwrap();
+        for blank in ["", " "] {
+            let err = resolve_ledger_key(project.path(), blank).unwrap_err();
+            assert!(err.to_string().contains("session id is empty"), "{err}");
+            assert!(ledger_keys_matching(project.path(), blank).is_empty());
+        }
     }
 
     #[test]

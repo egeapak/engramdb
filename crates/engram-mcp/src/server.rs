@@ -130,15 +130,38 @@ fn is_not_found(e: &anyhow::Error) -> bool {
     )
 }
 
-/// True for an ambiguous id prefix, which is the caller's to fix. A typed
-/// check: storage reports it as `StorageError::AmbiguousId`, and an index
-/// failure as `StorageError::Index`, which must never read as the caller's
-/// fault.
-fn is_ambiguous_prefix(e: &anyhow::Error) -> bool {
+/// A blank session id would match every session as a prefix.
+fn refuse_blank_session(id: &str) -> Result<(), String> {
+    engramdb::storage::StorageError::refuse_blank_id("session", id)
+        .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))
+}
+
+/// True for an id that is ambiguous or blank, which is the caller's to fix. A
+/// typed check: storage reports them as `StorageError::AmbiguousId` and
+/// `StorageError::Validation`, and an index failure as `StorageError::Index`,
+/// which must never read as the caller's fault.
+fn is_unusable_id(e: &anyhow::Error) -> bool {
     matches!(
         e.downcast_ref::<engramdb::storage::StorageError>(),
-        Some(engramdb::storage::StorageError::AmbiguousId { .. })
+        Some(
+            engramdb::storage::StorageError::AmbiguousId { .. }
+                | engramdb::storage::StorageError::Validation(_)
+        )
     )
+}
+
+/// The error code of a failed `delete`, `challenge`, `resolve` or `verify`.
+/// An error that is not storage's own is a refused value (a summary over the
+/// limit), as in `update`.
+fn write_error_code(e: &anyhow::Error) -> ErrorCode {
+    let refused = e
+        .downcast_ref::<engramdb::storage::StorageError>()
+        .is_none();
+    if refused || is_unusable_id(e) {
+        ErrorCode::ValidationError
+    } else {
+        ErrorCode::MemoryNotFound
+    }
 }
 
 /// The error code of a failed `link` / `unlink` / `link_status`. The
@@ -152,7 +175,7 @@ fn link_error_code(e: &anyhow::Error) -> ErrorCode {
         ErrorCode::MemoryNotFound
     } else if e.downcast_ref::<ops::links::LinkRefused>().is_some()
         || e.downcast_ref::<ops::links::NotProposed>().is_some()
-        || is_ambiguous_prefix(e)
+        || is_unusable_id(e)
     {
         ErrorCode::ValidationError
     } else {
@@ -1716,7 +1739,7 @@ impl EngramDbServer {
         let store = self.open_store_for(input.project.as_deref()).await?;
         ops::delete_memory(&store, &input.id, ops::Surface::Mcp)
             .await
-            .map_err(|e| error_response(ErrorCode::MemoryNotFound, &e.to_string()))?;
+            .map_err(|e| error_response(write_error_code(&e), &e.to_string()))?;
 
         let r = serde_json::to_string(&serde_json::json!({
             "id": input.id,
@@ -1757,7 +1780,7 @@ impl EngramDbServer {
             ops::Surface::Mcp,
         )
         .await
-        .map_err(|e| error_response(ErrorCode::MemoryNotFound, &e.to_string()))?;
+        .map_err(|e| error_response(write_error_code(&e), &e.to_string()))?;
 
         let mut out = serde_json::json!({
             "challenged": result.challenged,
@@ -1879,7 +1902,7 @@ impl EngramDbServer {
             ops::Surface::Mcp,
         )
         .await
-        .map_err(|e| error_response(ErrorCode::MemoryNotFound, &e.to_string()))?;
+        .map_err(|e| error_response(write_error_code(&e), &e.to_string()))?;
 
         let r = serde_json::to_string(&serde_json::json!({
             "id": input.id,
@@ -2050,7 +2073,7 @@ impl EngramDbServer {
 
         let result = ops::verify_memory(&store, &input.id, ops::Surface::Mcp)
             .await
-            .map_err(|e| error_response(ErrorCode::MemoryNotFound, &e.to_string()))?;
+            .map_err(|e| error_response(write_error_code(&e), &e.to_string()))?;
 
         let r = serde_json::to_string(&serde_json::json!({
             "id": result.id,
@@ -2606,9 +2629,7 @@ impl EngramDbServer {
             let report = ops::memory_usage_report(&store, id).await.map_err(|e| {
                 let code = if is_not_found(&e) {
                     ErrorCode::MemoryNotFound
-                } else if is_ambiguous_prefix(&e) {
-                    // An ambiguous prefix is the caller's to fix; every other
-                    // `Validation` is a backend failure.
+                } else if is_unusable_id(&e) {
                     ErrorCode::ValidationError
                 } else {
                     ErrorCode::InternalError
@@ -3287,6 +3308,7 @@ impl EngramDbServer {
         let ledger_dir = scope.root_dir.as_path();
 
         if input.clear.unwrap_or(false) {
+            refuse_blank_session(&input.session_id)?;
             // Resolved, not taken verbatim: `harvest_show` advertises prefixes,
             // so clearing the prefix an agent just showed reported
             // `cleared: false` while the real record stayed put. An unmatched
@@ -3673,6 +3695,7 @@ impl EngramDbServer {
             all_projects,
             ..Default::default()
         };
+        refuse_blank_session(prefix)?;
         // The ledger dir is the scope's root, not the caller's — taking it from
         // the scope rather than a parameter is what stops the two drifting.
         let sessions = ops::harvest::select_sessions(scope, &scope.root_dir, &params)
@@ -4478,15 +4501,20 @@ mod error_mapping_tests {
     }
 
     #[test]
-    fn only_an_ambiguous_prefix_is_the_callers_validation_error() {
-        assert!(is_ambiguous_prefix(
+    fn an_unusable_id_is_the_callers_validation_error() {
+        assert!(is_unusable_id(
+            &StorageError::refuse_blank_id("memory", "")
+                .unwrap_err()
+                .into()
+        ));
+        assert!(is_unusable_id(
             &StorageError::AmbiguousId {
                 prefix: "a".into(),
                 matches: 2
             }
             .into()
         ));
-        assert!(!is_ambiguous_prefix(
+        assert!(!is_unusable_id(
             &StorageError::index("open")(anyhow::anyhow!("no such table")).into()
         ));
     }
@@ -4500,7 +4528,7 @@ mod error_mapping_tests {
             "Ambiguous ID prefix 'a': matches 2 memories"
         )))
         .context("resolving the target");
-        assert!(!is_ambiguous_prefix(&e));
+        assert!(!is_unusable_id(&e));
         assert!(!is_not_found(&e));
     }
 }

@@ -8909,3 +8909,44 @@ async fn shutdown_aborts_a_background_task_at_the_drain_bound() {
         "the task was not aborted"
     );
 }
+
+/// A blank id names nothing. As a prefix it matched the store's only memory,
+/// so `delete` with an empty `id` deleted it.
+#[tokio::test]
+async fn a_blank_id_is_refused_by_every_write() {
+    let (_dir, server) = setup().await;
+    let id = create_and_get_id(&server, "decision", "The only one", "Content").await;
+    let blank = " ".to_string();
+    let deleted = server
+        .memory_delete(Parameters(DeleteInput {
+            id: String::new(),
+            project: None,
+        }))
+        .await;
+    assert_eq!(parse_err(&deleted)["error"]["code"], "VALIDATION_ERROR");
+    for action in ["delete", "keep", "update", "invalidate"] {
+        let resolved = server
+            .memory_resolve(Parameters(ResolveInput {
+                superseded_by: None,
+                id: blank.clone(),
+                action: action.to_string(),
+                updated_content: None,
+                updated_summary: None,
+                project: None,
+            }))
+            .await;
+        assert_eq!(
+            parse_err(&resolved)["error"]["code"],
+            "VALIDATION_ERROR",
+            "{action}"
+        );
+    }
+    let mut clearing = mark_input("", None);
+    clearing.clear = Some(true);
+    let cleared = server.harvest_mark(Parameters(clearing)).await;
+    assert_eq!(parse_err(&cleared)["error"]["code"], "VALIDATION_ERROR");
+    let got = server
+        .memory_get(Parameters(GetInput { id, project: None }))
+        .await;
+    assert_eq!(parse_ok(&got)["status"], "active");
+}

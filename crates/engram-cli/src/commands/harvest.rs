@@ -361,6 +361,7 @@ searched. {}",
 /// transcript and no ledger entry at all is perfectly indexable, and refusing
 /// it would mean nothing could be indexed before it was reviewed.
 fn resolve_indexable(scope: &harvest::SessionScope, prefix: &str) -> Result<String> {
+    engramdb::storage::StorageError::refuse_blank_id("session", prefix)?;
     let mut matches: Vec<String> = harvest_index::all_indexable(scope)?
         .into_iter()
         .filter(|id| id.starts_with(prefix))
@@ -1334,6 +1335,7 @@ fn resolve_session(
     prefix: &str,
     all_projects: bool,
 ) -> Result<engramdb::storage::transcripts::SessionSummary> {
+    engramdb::storage::StorageError::refuse_blank_id("session", prefix)?;
     let params = harvest::SelectParams {
         include_harvested: true,
         all_projects,

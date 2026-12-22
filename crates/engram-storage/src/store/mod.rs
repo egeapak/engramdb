@@ -315,8 +315,9 @@ impl MemoryStore {
 
     /// The full id a unique prefix (or a full id) names, from the index.
     /// `NotFound` when nothing matches, `AmbiguousId` when the prefix is
-    /// ambiguous.
+    /// ambiguous, `Validation` when `id` is blank.
     pub async fn resolve_id(&self, id: &str) -> Result<String> {
+        StorageError::refuse_blank_id("memory", id)?;
         let matches = self
             .index
             .find_ids_by_prefix(id)
@@ -981,6 +982,7 @@ impl Listings {
 
     /// [`find_memory_files`] over the listing.
     pub(super) async fn find(&mut self, dir: &Path, id: &str) -> Result<Vec<PathBuf>> {
+        StorageError::refuse_blank_id("memory", id)?;
         let exact = self.exact;
         let by_id = self.dir(dir).await?;
         if exact {
@@ -1046,6 +1048,7 @@ impl Listings {
 ///
 /// Returns an empty Vec when the directory does not exist.
 async fn find_memory_files(dir: &Path, id: &str) -> Result<Vec<PathBuf>> {
+    StorageError::refuse_blank_id("memory", id)?;
     if !dir.exists() {
         return Ok(Vec::new());
     }

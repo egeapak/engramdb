@@ -83,6 +83,22 @@ impl StorageError {
         false
     }
 
+    /// Refuse an empty or blank id before it is looked up by prefix.
+    ///
+    /// Every id lookup accepts a prefix, and the empty string is a prefix of
+    /// every id: in a store with one memory, an unset shell variable would
+    /// name that memory, and `delete ""` would remove it. Every lookup that
+    /// takes an id from a caller goes through this (memories, sessions).
+    /// `what` names the kind of id in the message.
+    pub fn refuse_blank_id(what: &str, id: &str) -> Result<()> {
+        if id.trim().is_empty() {
+            return Err(StorageError::Validation(format!(
+                "the {what} id is empty; give an id or the start of one"
+            )));
+        }
+        Ok(())
+    }
+
     /// `map_err` adapter for an index operation:
     /// `.map_err(StorageError::index("upsert"))`.
     ///

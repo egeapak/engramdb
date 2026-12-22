@@ -5674,3 +5674,36 @@ async fn a_stale_group_store_migrates_on_open() {
     assert_eq!(store.get("group-stale").await.unwrap().id, "group-stale");
     assert!(has_embedding_flag(&store, "group-stale").await);
 }
+
+/// A blank id is a prefix of every id, so in a store with one memory it used
+/// to name that memory: `delete ""` deleted it.
+#[tokio::test]
+async fn a_blank_id_never_names_the_only_memory() {
+    let tmp = TempDir::new().unwrap();
+    let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+        .await
+        .unwrap();
+    let memory = create_test_memory("abcd1234-5678-90ab-cdef-1234567890ab", Visibility::Shared);
+    store.create(&memory).await.unwrap();
+    for blank in ["", "  ", "\t"] {
+        let refused = |r: Result<()>, what: &str| match r {
+            Err(StorageError::Validation(m)) => assert!(m.contains("id is empty"), "{m}"),
+            other => panic!("{what} with {blank:?}: {other:?}"),
+        };
+        refused(store.resolve_id(blank).await.map(|_| ()), "resolve_id");
+        refused(store.get(blank).await.map(|_| ()), "get");
+        refused(store.delete(blank).await.map(|_| ()), "delete");
+        refused(
+            store
+                .update(blank, engram_types::MemoryUpdate::new())
+                .await
+                .map(|_| ()),
+            "update",
+        );
+        refused(
+            store.update_with(blank, |_| Ok(())).await.map(|_| ()),
+            "update_with",
+        );
+    }
+    assert!(store.get(&memory.id).await.is_ok());
+}
