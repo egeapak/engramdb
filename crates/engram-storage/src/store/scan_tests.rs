@@ -2284,3 +2284,27 @@ async fn an_ignore_rule_written_after_a_stash_does_not_send_a_delete() {
     assert!(!f.is_on_disk(&id).await);
     f.scan_sends_nothing(&[id], "dropped").await;
 }
+
+/// Seed 9093: the directory is gone, and one of its files was a branch's
+/// version. It is written back like the others; left out, the next scan took
+/// it for deleted by hand.
+#[tokio::test]
+async fn a_branchs_version_is_written_back_with_its_directory() {
+    let Some((f, ids)) = two_committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    f.edit(&ids[0], |m| m.summary = "on feature".into()).await;
+    f.git(&["commit", "-q", "-am", "edit"]);
+    f.git(&["checkout", "-q", "main"]);
+    f.scan().await;
+    f.git(&["checkout", "-q", "feature"]);
+    f.scan().await;
+    assert!(matches!(
+        f.sync.baseline(&ids[0]).unwrap(),
+        Some(Baseline::File(_))
+    ));
+    std::fs::remove_dir_all(paths::memories_dir(&f.project())).unwrap();
+    f.scan_sends_nothing(&ids, "gone").await;
+    assert!(f.is_on_disk(&ids[0]).await && f.is_on_disk(&ids[1]).await);
+}
