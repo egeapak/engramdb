@@ -200,6 +200,7 @@ fn assert_same_work(rt: &tokio::runtime::Runtime, root: &Path, opts: &DiscoverOp
 
 /// Scaling in directory count, at a fixed breadth and a fixed project density.
 fn bench_walk_by_size(c: &mut Criterion) {
+    engram_test_support::arm();
     let rt = runtime();
     let mut group = c.benchmark_group("discover_walk");
     group.measurement_time(Duration::from_secs(10));

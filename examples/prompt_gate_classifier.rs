@@ -319,6 +319,7 @@ async fn embed_all(provider: &BurnProvider, items: &[Item]) -> Result<Vec<Embedd
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    engram_test_support::arm();
     let train = load("prompt_turn_train.json")?;
     let eval = load("prompt_turn_eval.json")?;
     // Larger test sets written by separate model runs that saw no other

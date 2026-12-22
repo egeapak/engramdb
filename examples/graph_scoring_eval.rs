@@ -443,6 +443,7 @@ async fn latency() {
 }
 
 fn main() {
+    engram_test_support::arm();
     // Keep the global data dir (LanceDB, usage tables) out of the real one.
     // Set before the runtime exists: `set_var` is only sound while no other
     // thread can read the environment.

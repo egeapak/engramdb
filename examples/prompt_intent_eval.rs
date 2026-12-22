@@ -210,6 +210,7 @@ fn percentile(sorted_ms: &[f64], p: f64) -> f64 {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    engram_test_support::arm();
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/examples/data/prompt_intent_eval.json"

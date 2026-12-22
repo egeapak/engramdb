@@ -95,3 +95,69 @@ fn no_test_mutates_the_global_dirs() {
         "tests must not move the isolation variables (use a fresh project id): {found:#?}"
     );
 }
+
+/// Every bench and example that uses EngramDB arms the test isolation. The
+/// `#[ctor]` in `engram-test-support` only runs in a binary that references
+/// it; one that does not works on the user's own data and config dirs, and
+/// with sync settings in the environment it pushes its fixtures to their
+/// server.
+#[cfg(test)]
+#[test]
+fn every_bench_and_example_is_isolated() {
+    use std::path::Path;
+    // The file, and why it must not be armed.
+    const EXEMPT: &[&str] = &[
+        // Profiles queries on a real store the user names.
+        "examples/query_stage_profile.rs",
+        // Sets its own dirs, which its daemon child must inherit: the arm
+        // would give the child others.
+        "benches/memory_footprint.rs",
+    ];
+    // How a file reaches the crates that resolve the data dir, itself or
+    // through a shared module.
+    const USES: &[&str] = &[
+        "engramdb::",
+        "engram_storage::",
+        "engram_dashboard::",
+        "engram_cli::",
+        "engram_mcp::",
+        "mod helpers;",
+        "mod dashboard_store;",
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut dirs = vec![root.to_path_buf()];
+    dirs.extend(
+        std::fs::read_dir(root.join("crates"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path()),
+    );
+    let mut checked = 0;
+    let mut found = Vec::new();
+    for dir in dirs
+        .iter()
+        .flat_map(|d| [d.join("benches"), d.join("examples")])
+    {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = e.path();
+            if path.extension().is_none_or(|x| x != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let name = path.strip_prefix(root).unwrap().to_string_lossy();
+            let name = name.replace('\\', "/");
+            if !USES.iter().any(|u| text.contains(u)) || EXEMPT.contains(&name.as_str()) {
+                continue;
+            }
+            checked += 1;
+            if !text.contains("engram_test_support::arm();") {
+                found.push(name);
+            }
+        }
+    }
+    assert!(checked > 10, "the scan found too few files: {checked}");
+    assert!(
+        found.is_empty(),
+        "call engram_test_support::arm() in: {found:#?}"
+    );
+}

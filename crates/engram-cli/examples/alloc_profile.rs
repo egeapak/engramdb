@@ -1021,6 +1021,7 @@ fn print_sizes() {
 // ---------------------------------------------------------------- main
 
 fn main() -> Result<()> {
+    engram_test_support::arm();
     let mut args = std::env::args().skip(1);
     let machine = PathBuf::from(
         args.next()
