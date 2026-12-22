@@ -1423,7 +1423,21 @@ impl RetrievalEngine {
                     .await?
             }
         };
+        // Counted before the next step: leaving rows out narrows the
+        // candidates, and the vector search must know.
         let total_entry_count = all_entries.len();
+        // Two clones of one repository share an index: a row whose file only
+        // the other one has cannot be returned, and must not take a place
+        // here from one that can. One clone lists nothing.
+        let local_only = self.store.index_may_be_shared();
+        let all_entries = if local_only {
+            let local = self.store.local_file_ids().await?;
+            let mut rows = all_entries;
+            rows.retain(|row| local.contains(&row.id));
+            rows
+        } else {
+            all_entries
+        };
 
         // Step 1.5: Relativize the query path against the project root.
         // Physical scopes are stored repo-relative, so an absolute path (the
@@ -1551,6 +1565,7 @@ impl RetrievalEngine {
                     graph,
                     signals.as_ref(),
                     expansion_parents,
+                    local_only,
                 )
                 .await;
         }
@@ -1815,15 +1830,24 @@ impl RetrievalEngine {
                 .filter(|id| !skipped(id)),
         )
         .await?;
-        // A row scored from the index whose file is gone or no longer parses
-        // (a drifted store) cannot be returned. Drop it, uncount it, and
+        // A row whose file is gone (a drifted store, another clone's row in
+        // an index this handle did not know is shared) starts the query over
+        // without such rows. One whose file no longer parses cannot be
+        // returned either. Drop it, uncount it, and
         // refill from the cut tail once, with exactly as many as went
         // missing; a refill that fails to load is dropped too, without a
         // second round. Before scores came from the index such a row was
         // never scored at all, so a healthy store answers exactly as before.
-        let before = candidates.len();
+        let absent: Vec<&str> = candidates
+            .iter()
+            .map(|c| c.id.as_str())
+            .filter(|id| !skipped(id) && !memory_map.contains_key(*id))
+            .collect();
+        if self.found_row_without_file(local_only, &absent).await? {
+            return Box::pin(self.query_expanding_from(query, expansion_parents)).await;
+        }
+        let missing = absent.len();
         candidates.retain(|c| skipped(&c.id) || memory_map.contains_key(&c.id));
-        let missing = before - candidates.len();
         if missing > 0 {
             total -= missing;
             let refill: Vec<ScoredCandidate> = tail.drain(..missing.min(tail.len())).collect();
@@ -2025,6 +2049,20 @@ impl RetrievalEngine {
         Ok(())
     }
 
+    /// Whether one of `absent`, survivors that did not load, has no file here
+    /// at all, in a query that had not left such rows out (`local_only`).
+    /// From then on this store's queries do.
+    async fn found_row_without_file(&self, local_only: bool, absent: &[&str]) -> Result<bool> {
+        if local_only || absent.is_empty() {
+            return Ok(false);
+        }
+        let found = self.store.batch_exists(absent).await?.len() < absent.len();
+        if found {
+            self.store.note_row_without_file();
+        }
+        Ok(found)
+    }
+
     /// Rank mode's relevance cut, on candidates already sorted by score.
     ///
     /// Keeps every candidate at or above `retrieval.relevance_threshold`.
@@ -2083,6 +2121,7 @@ impl RetrievalEngine {
         graph: Option<GraphSnapshot>,
         signals: Option<&HashMap<String, ScoreSignals>>,
         expansion_parents: Option<usize>,
+        local_only: bool,
     ) -> Result<RetrievalResult> {
         let now = Utc::now();
 
@@ -2164,6 +2203,13 @@ impl RetrievalEngine {
             .await?
             .into_iter()
             .collect();
+        let absent: Vec<&str> = survivor_ids
+            .into_iter()
+            .filter(|id| !loaded.contains_key(*id))
+            .collect();
+        if self.found_row_without_file(local_only, &absent).await? {
+            return Box::pin(self.query_expanding_from(query, expansion_parents)).await;
+        }
         let mut scored_memories: Vec<ScoredMemory> = candidates
             .into_iter()
             .filter_map(|c| {
@@ -3186,5 +3232,7 @@ mod epistemic_retrieval_tests;
 #[cfg(test)]
 mod graph_signal_tests;
 
+#[cfg(test)]
+mod shared_index_tests;
 #[cfg(test)]
 mod text_query_pin_tests;
