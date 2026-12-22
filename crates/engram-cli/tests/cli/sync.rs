@@ -550,6 +550,112 @@ fn two_devices_converge_through_the_server_and_a_lost_cursor_rebootstraps() {
     );
 }
 
+/// Run git in a checkout, as a user with no configuration of their own.
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", dir)
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// SY-1: branch work on one device between two of its cycles (a commit and
+/// a checkout, a stash, a cleaned and initialized-again checkout) takes
+/// memory files away there. The other device keeps every memory, and a
+/// deletion the user made still reaches it.
+#[test]
+fn branch_work_on_one_device_deletes_nothing_on_the_other() {
+    let server = start_server();
+    let a = Machine::new();
+    let b = Machine::new();
+    let repo_a = checkout(&a);
+    let repo_b = checkout(&b);
+    let memories_a = repo_a.join(".engramdb").join("memories");
+    let memories_b = repo_b.join(".engramdb").join("memories");
+    git(&repo_a, &["checkout", "-q", "-b", "main"]);
+    let base = add(&a, &repo_a, "On main");
+    git(&repo_a, &["add", "-A"]);
+    git(&repo_a, &["commit", "-q", "-m", "init"]);
+    a.json(&repo_a, &["remote", "attach", &server.url]);
+    b.json(&repo_b, &["remote", "attach", &server.url]);
+
+    // Committed on a branch and checked away before the next cycle.
+    git(&repo_a, &["checkout", "-q", "-b", "feature"]);
+    let kept = add(&a, &repo_a, "Only on the feature branch");
+    a.json(&repo_a, &["sync"]);
+    b.json(&repo_b, &["sync"]);
+    assert!(has_memory_file(&memories_b, &kept));
+    git(&repo_a, &["add", "-A"]);
+    git(&repo_a, &["commit", "-q", "-m", "memory"]);
+    git(&repo_a, &["checkout", "-q", "main"]);
+    assert!(!has_memory_file(&memories_a, &kept));
+
+    // Stashed before the next cycle.
+    let stashed = add(&a, &repo_a, "Stashed");
+    a.json(&repo_a, &["sync"]);
+    git(&repo_a, &["stash", "-q", "-u"]);
+    assert!(!has_memory_file(&memories_a, &stashed));
+    let report = a.json(&repo_a, &["sync"]);
+    assert_eq!(store_totals(&report, "pushed"), 0, "{report}");
+    b.json(&repo_b, &["sync"]);
+    for (id, summary) in [
+        (&base, "On main"),
+        (&kept, "Only on the feature branch"),
+        (&stashed, "Stashed"),
+    ] {
+        assert_eq!(summary_of(&b, &repo_b, id).as_deref(), Some(summary));
+    }
+
+    // Both are live again on A once their files are back.
+    git(&repo_a, &["stash", "pop", "-q"]);
+    git(&repo_a, &["checkout", "-q", "feature"]);
+    a.json(&repo_a, &["sync"]);
+    for id in [&base, &kept, &stashed] {
+        assert!(summary_of(&a, &repo_a, id).is_some());
+    }
+
+    // The checkout loses `.engramdb/` whole and is initialized again.
+    let config = std::fs::read(repo_a.join(".engramdb/config.toml")).unwrap();
+    std::fs::remove_dir_all(repo_a.join(".engramdb")).unwrap();
+    a.run(&repo_a, &["init", "--no-embeddings"]);
+    std::fs::write(repo_a.join(".engramdb/config.toml"), config).unwrap();
+    let report = a.json(&repo_a, &["sync"]);
+    assert_eq!(store_totals(&report, "pushed"), 0, "{report}");
+    assert!(has_memory_file(&memories_a, &stashed), "not written back");
+    b.json(&repo_b, &["sync"]);
+    for id in [&base, &kept, &stashed] {
+        assert!(has_memory_file(&memories_b, id));
+    }
+
+    // A file the user deletes is deleted on both.
+    let file = std::fs::read_dir(&memories_a)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains(stashed.as_str()))
+        .unwrap();
+    std::fs::remove_file(file).unwrap();
+    let report = a.json(&repo_a, &["sync"]);
+    assert_eq!(store_totals(&report, "pushed"), 1, "{report}");
+    b.json(&repo_b, &["sync"]);
+    assert!(!has_memory_file(&memories_b, &stashed));
+    assert!(has_memory_file(&memories_b, &kept));
+}
+
 /// A plain folder synced from two machines has two project ids, so two
 /// stores on the server. `projects alias` on one machine makes the server
 /// merge them, and from then on both machines share one memory set.

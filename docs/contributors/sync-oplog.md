@@ -177,18 +177,53 @@ candidate is **skipped** when both hold:
    line) is kept in `oplog/git_reflog`; a reflog that no longer ends there
    with that line (expired or rewritten) counts as unknown.
 
-A **removed** file is git's doing only when, in addition, the file was in
-the commit HEAD pointed at before the move (`git ls-tree` on the first new
-reflog entry's old id): a checkout never removes a file git did not track,
-so deleting a never-committed file by hand is a real delete.
+A **removed** file has a stricter rule, because a delete is final on every
+replica: **an unclear case never sends one** (`git_rule::judge_removals`).
+The scan asks git about every missing shared file, whether HEAD moved or
+not, and gets one of four answers:
+
+| Answer | When | The scan |
+|---|---|---|
+| Committed | The last thing that took the file out of HEAD since the last scan is the user's own `commit`. A finished rebase counts as one step, so a deletion a `pull --rebase` replays is still the user's; so does a checkout away and back, or a merge, when HEAD contains that commit. | sends the delete |
+| By hand | HEAD or the index still lists the file; or git never held it and did nothing since the last scan that removes such a file (HEAD stayed on the same content, or git ignores the path). | sends the delete |
+| Git | A commit named in the new reflog entries (old or new end) held it and a checkout, reset, rebase, merge, … left it behind; a stash took it (`stash`, `stash -u`, `stash -a`, with or without a path); HEAD holds it and `git status` calls it clean (a sparse checkout); HEAD is not where the reflog ends (`git switch --orphan` writes no entry). | records it absent, no op |
+| Unclear | Git never held it, but a `reset` or a move to another commit happened (a staged file lost to `reset --hard` or `checkout -f`, a stash dropped since); a commit of the window was pruned; there is no reflog and the file is not in HEAD or the index. | records it absent, no op, warns with the ids |
+
+When git gives **no answer** (missing, over the 2 s timeout, an error), a
+memory file has a conflict, or **an operation is under way** (`index.lock`,
+`MERGE_HEAD`, `rebase-merge`, `rebase-apply`, `CHERRY_PICK_HEAD`,
+`REVERT_HEAD`, `SQUASH_MSG`, `sequencer`: files are gone that no reflog
+entry accounts for yet), nothing is decided: the files are in
+`ScanReport::held`, the scan warns, and the reflog position is **not**
+recorded, so the next scan sees the same entries. The position is recorded
+only after every removal of git's is, for the same reason. Just before a
+delete is appended the directories are listed once more: a file that is
+back (an editor that saves through a rename) is not deleted.
+
+`.engramdb/` that is a repository of its own (a submodule, a nested clone) is
+the one asked (`git_rule::Checkout::find`).
+
+**The whole shared directory gone** (`git clean`, a wiped checkout) is not a
+deletion of each memory in it: what git does not account for is written back
+from the fold. An `init` that makes `.engramdb/` again in the checkout the log
+last scanned marks the log like a restore does (`sync::checkout_made_again`),
+so its first scan is a take-over.
+
+Declared: an unclear memory is gone here and live everywhere else; a change
+to it on another device writes it back, and deleting it for good is done
+there. A deletion committed and then moved around in the same window in a
+way that brought the file back other than by a checkout counts as undone. A
+`merge --squash`, `cherry-pick -n` or `git restore --source` that removes a
+memory, committed by the user, is the user's own deletion; so is
+`git clean` of an untracked file.
 
 A memory the fold has never seen (a teammate's memory on a branch) that
 git brought is skipped like any other; on later scans it is not a
 candidate while its file is still its baseline, and once the user edits
 it, it is sent whole.
 
-When git cannot answer (no binary, a timeout, no reflog), the change
-replicates. On the first scan there is no recorded reflog position, so
+When git cannot answer (no binary, a timeout, no reflog), a changed file
+replicates (a removed one never does, see above). On the first scan there is no recorded reflog position, so
 nothing counts as moved.
 
 **Git baselines** (`oplog/git_baseline/<id>.json`, or `<id>.absent` when
@@ -228,8 +263,10 @@ Declared limits:
   written from the fold.
 
 Tests: `store/scan_tests.rs` (a real git repository: checkout, pull,
-rebase and reset produce no ops; editor edits and quick commits do; git
-missing replicates; a merge conflict produces nothing; baselines in both
+rebase, reset, stash, an orphan branch, a sparse checkout and a pruned
+reflog produce no ops; editor edits, quick commits and the user's own
+deletions do; git missing replicates an edit and holds a deletion back; a
+merge conflict produces nothing; baselines in both
 directions) and `store/git_rule.rs` (reflog messages, status parsing).
 
 ### An apply cut short

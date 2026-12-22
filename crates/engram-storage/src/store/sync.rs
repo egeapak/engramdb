@@ -870,6 +870,21 @@ pub fn mark_owner_replaced_in(log_dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// The checkout `checkout` of this project is about to get a new, empty
+/// `.engramdb/`: when its op log last scanned that very path, the next scan
+/// is a take-over ([`mark_owner_replaced_in`]), which writes the memories
+/// the new directory lacks from the fold. With sync off too: it may be
+/// turned on again. A stamp that names another checkout is left alone.
+pub fn checkout_made_again(project_id: &str, checkout: &Path) -> Result<()> {
+    let log_dir = crate::oplog::oplog_dir(&store_key(project_id)?)?;
+    let stamp = state_file::read_state_file(&log_dir.join(PENDING_ERA_FILE))?;
+    let here = canonical_checkout(checkout);
+    if stamp.is_some_and(|s| Path::new(s.trim_end_matches('\n')) == here) {
+        mark_owner_replaced_in(&log_dir)?;
+    }
+    Ok(())
+}
+
 /// The owner stamp whose checkout state a take-over already dropped
 /// ([`StoreSync::forget_checkout_state_once`]).
 const FORGOT_FILE: &str = "materialize_pending.forgot";
