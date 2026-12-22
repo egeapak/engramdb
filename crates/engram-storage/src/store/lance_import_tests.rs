@@ -1069,6 +1069,8 @@ async fn a_conversation_removed_here_does_not_come_back() {
     // The first read fails; the user removes a conversation meanwhile.
     let data = lance_dir.join("conversations.lance/data");
     let aside = lance_dir.join("conversations.lance/data.aside");
+    // Windows renames no folder with an open file in it.
+    drop(table);
     std::fs::rename(&data, &aside).unwrap();
     let store = MemoryStore::open(tmp.path()).await.unwrap();
     assert!(migrated(&store).await["conversations"].failed);
@@ -1078,6 +1080,9 @@ async fn a_conversation_removed_here_does_not_come_back() {
     assert_eq!(here().await, ["sess-slack", "sess-reset"]);
 
     // Removed, then an older process adds one within the look back.
+    let table = lance::conversations::ConversationIndex::open_at(&lance_dir, dims)
+        .await
+        .unwrap();
     let conv = LmdbConversationIndex::open_at(&db, dims).await.unwrap();
     conv.delete("sess-slack").await.unwrap();
     remove("sess-slack");
