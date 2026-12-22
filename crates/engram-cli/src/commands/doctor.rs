@@ -4,10 +4,12 @@ use crate::app::{DoctorCommand, ProjectsCommand};
 use crate::output::{errln, outln, short_id, OutputFormatter};
 use crate::prompter::Prompter;
 use anyhow::Result;
+use engramdb::ops::EnvironmentCheck;
 use engramdb::ops::{
     doctor, doctor_environment, validate_models, CheckStatus, DoctorSection,
     EnvironmentDoctorResult,
 };
+use engramdb::storage::{MemoryStore, StorageError};
 use std::io::IsTerminal;
 use std::path::Path;
 
@@ -155,15 +157,16 @@ async fn run_environment_check(
     prompter: &dyn Prompter,
     formatter: &OutputFormatter,
 ) -> Result<()> {
-    let store = super::open_store(dir, global).await.ok();
+    let (store, open_error) = split_open(super::open_store(dir, global).await);
     let check_dir = store
         .as_ref()
         .map(|s| s.project_dir.clone())
         .unwrap_or_else(|| dir.to_path_buf());
     let daemon_check = engramdb::daemon::check_daemon().await;
     let supported_hooks = crate::supported_hook_subcommands();
-    let result =
+    let mut result =
         doctor_environment(&check_dir, store.as_ref(), daemon_check, &supported_hooks).await;
+    report_open_error(&mut result, open_error);
     // Under `--fix` in JSON mode the POST-fix report is the one document this
     // command emits, so the pre-fix one is held back rather than printed and
     // then contradicted.
@@ -291,10 +294,11 @@ async fn run_environment_check(
         // Re-run and report the POST-fix state. Without this, `doctor --fix
         // --yes` in CI exited 0 on a store the fixes did not actually repair,
         // and never told the user whether they worked.
-        let store = super::open_store(&check_dir, global).await.ok();
+        let (store, open_error) = split_open(super::open_store(&check_dir, global).await);
         let daemon_check = engramdb::daemon::check_daemon().await;
-        let after =
+        let mut after =
             doctor_environment(&check_dir, store.as_ref(), daemon_check, &supported_hooks).await;
+        report_open_error(&mut after, open_error);
         if !json_fix {
             formatter.print_message("\nRe-checked after applying fixes:");
         }
@@ -317,6 +321,40 @@ async fn run_environment_check(
         anyhow::bail!("environment check found failing checks");
     }
     Ok(())
+}
+
+/// The store, or why it did not open. A project without a store, or with an
+/// `.engramdb/` that holds only a config file, is no error here: there is
+/// nothing to open yet.
+fn split_open(
+    opened: engramdb::storage::Result<MemoryStore>,
+) -> (Option<MemoryStore>, Option<StorageError>) {
+    match opened {
+        Ok(store) => (Some(store), None),
+        Err(StorageError::NotInitialized) => (None, None),
+        Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+        Err(e) => (None, Some(e)),
+    }
+}
+
+/// Add a failed check for a store that exists and does not open. Without it
+/// the report left out every check that needs the store, said "Store
+/// initialized" and passed.
+fn report_open_error(result: &mut EnvironmentDoctorResult, error: Option<StorageError>) {
+    let Some(error) = error else {
+        return;
+    };
+    result.all_passed = false;
+    if let Some(project) = result.sections.first_mut() {
+        project.checks.push(EnvironmentCheck {
+            name: "Store open".to_string(),
+            passed: false,
+            message: error.to_string(),
+            suggestion: None,
+            details: vec![],
+            status: None,
+        });
+    }
 }
 
 /// Human commentary that must not land on stdout in JSON mode.
@@ -868,6 +906,45 @@ mod tests {
         // so the environment check must exit non-zero. It still prints the
         // full report rather than erroring out early.
         assert!(result.is_err());
+    }
+
+    /// A store that exists and is refused: the report said "Store
+    /// initialized", skipped every check of the store and passed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn doctor_fails_and_says_why_for_a_linked_store() {
+        for linked in [".engramdb", ".engramdb/memories"] {
+            let project = TempDir::new().unwrap();
+            let other = TempDir::new().unwrap();
+            let registry = InMemoryRegistry::new();
+            MemoryStore::init(project.path(), &registry).await.unwrap();
+            let link = project.path().join(linked);
+            let target = other.path().join("moved");
+            std::fs::rename(&link, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            for format in [
+                crate::app::OutputFormat::Pretty,
+                crate::app::OutputFormat::Json,
+            ] {
+                let (formatter, cap) = OutputFormatter::capturing(format);
+                let result = run_doctor(
+                    project.path(),
+                    false,
+                    None,
+                    false,
+                    false,
+                    None,
+                    &noop_prompter(),
+                    &formatter,
+                )
+                .await;
+                assert!(result.is_err(), "{linked}: a refused store passed");
+                let text = cap.transcript();
+                assert!(text.contains("Store open"), "{text}");
+                assert!(text.contains("is a link, so this store is not opened"));
+            }
+        }
     }
 
     #[tokio::test]
