@@ -20,6 +20,10 @@ Upgrade steps and the full detail of the index change:
   regular files, up to 1 MiB (settings) or 64 MiB (memories). A link to
   `/dev/zero` in a cloned repository made every hook read until memory ran
   out.
+- Files under `.engramdb/state/` are read up to 4 MiB (session records) or 32
+  MiB (the harvest ledger and the stats logs), and one index rebuild reads at
+  most 256 MiB of memory files per directory. What is over a limit is reported
+  and kept, never replaced or dropped from the index.
 
 ### Breaking
 

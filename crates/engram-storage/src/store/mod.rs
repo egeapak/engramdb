@@ -369,6 +369,11 @@ impl MemoryStore {
             }
         }
 
+        // A repository's files can check out far larger than they are in git:
+        // the passes below hold them all, so their total is bounded.
+        let (md_paths, over_budget) =
+            within_scan_budget(md_paths, crate::bounded_read::MAX_SCAN_BYTES).await?;
+
         // Phase 2 — read + stat, overlapped. Bounded at the same width as
         // `get_batch` so a large store cannot exhaust the fd table.
         use futures_util::{stream, StreamExt};
@@ -433,7 +438,7 @@ impl MemoryStore {
             })
             .collect();
         let mut parsed: Vec<(PathBuf, std::time::SystemTime, Memory, FileDigest)> = Vec::new();
-        let mut unparseable = Vec::new();
+        let mut unparseable = over_budget;
         for r in results {
             match r {
                 Ok(p) => parsed.push(p),
@@ -1187,7 +1192,8 @@ struct ScannedDir {
 ///
 /// Its row and vectors are kept as they were (`preserved`) rather than
 /// dropped: the file still exists, it is just unreadable right now — most
-/// often an unresolved merge conflict — and dropping the row would delete the
+/// often an unresolved merge conflict, or too large ([`within_scan_budget`]) —
+/// and dropping the row would delete the
 /// memory from every query until someone noticed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct UnparseableMemoryFile {
@@ -1222,6 +1228,63 @@ pub struct ReindexCounts {
     /// Files renamed because their name did not carry the id of the memory
     /// inside (so it could not be found by id): `(id, new path)`.
     pub renamed: Vec<(String, PathBuf)>,
+}
+
+/// Split memory files into the ones a pass reads and the ones it leaves out
+/// so as to hold at most `budget` bytes, smallest files first: a few huge
+/// files cannot push out the ordinary ones. A file over the limit of one
+/// memory file is left out as well.
+///
+/// What is left out is reported like a file that does not parse, so its row
+/// and vectors are kept and it is never taken for a deleted memory. The id is
+/// read from the start of the file.
+async fn within_scan_budget(
+    mut paths: Vec<PathBuf>,
+    budget: u64,
+) -> Result<(Vec<PathBuf>, Vec<UnparseableMemoryFile>)> {
+    use crate::bounded_read::{read_start, MAX_MEMORY_FILE_BYTES};
+    const FRONTMATTER: u64 = 64 << 10;
+
+    tokio::task::spawn_blocking(move || {
+        let size = |p: &PathBuf| std::fs::metadata(p).map_or(0, |m| m.len());
+        let sizes: Vec<u64> = paths.iter().map(size).collect();
+        let largest = sizes.iter().max().copied().unwrap_or(0);
+        let total = sizes.iter().fold(0u64, |a, b| a.saturating_add(*b));
+        if total <= budget && largest <= MAX_MEMORY_FILE_BYTES {
+            return Ok((paths, Vec::new()));
+        }
+        let mut order: Vec<usize> = (0..paths.len()).collect();
+        order.sort_by_key(|&i| sizes[i]);
+        let mut left_out = HashMap::new();
+        let mut held = 0u64;
+        for i in order {
+            held = held.saturating_add(sizes[i]);
+            if held <= budget && sizes[i] <= MAX_MEMORY_FILE_BYTES {
+                continue;
+            }
+            let start = read_start(&paths[i], FRONTMATTER).unwrap_or_default();
+            let file = UnparseableMemoryFile {
+                id: memory_file::recover_id(&String::from_utf8_lossy(&start), &paths[i]),
+                path: paths[i].clone(),
+                error: format!(
+                    "not read: {} bytes, and the memory files of one directory may take {budget} \
+                     together ({MAX_MEMORY_FILE_BYTES} each)",
+                    sizes[i]
+                ),
+                preserved: false,
+            };
+            tracing::warn!(
+                "{} is left out ({}); its index row and vectors are kept as they were",
+                file.path.display(),
+                file.error
+            );
+            left_out.insert(paths[i].clone(), file);
+        }
+        paths.retain(|p| !left_out.contains_key(p));
+        Ok((paths, left_out.into_values().collect()))
+    })
+    .await
+    .map_err(|e| StorageError::Validation(format!("memory file sizes: {e}")))?
 }
 
 /// Scan a directory for `.md` files, recording each one's path and length.

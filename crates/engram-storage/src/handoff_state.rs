@@ -227,7 +227,11 @@ pub fn take_carry(project_dir: &Path) -> Vec<String> {
     let path = state_dir(project_dir).join(CARRY_FILE);
     let text = match read_state_file(&path) {
         Ok(Some(text)) => text,
-        _ => return Vec::new(),
+        Ok(None) => return Vec::new(),
+        Err(e) => {
+            tracing::warn!("handoff carry-over {} not read: {e}", path.display());
+            return Vec::new();
+        }
     };
     let _ = remove_state_file(&path);
     let mut words = text.split_whitespace();

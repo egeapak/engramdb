@@ -87,11 +87,16 @@ fn load_mapping(project_dir: &Path) -> Stored {
         Ok(Some(s)) => match serde_json::from_str(&s) {
             Ok(map) => Stored::Mapping(map),
             Err(e) => {
-                warn_malformed_once(&path, &e);
+                warn_malformed_once(&path, &format!("does not parse ({e})"));
                 Stored::Malformed
             }
         },
         Ok(None) => Stored::Mapping(HashMap::new()),
+        // Not an empty mapping: the next write would replace the file.
+        Err(e) if crate::state_file::is_too_large(&e) => {
+            warn_malformed_once(&path, &format!("was not read ({e})"));
+            Stored::Malformed
+        }
         Err(e) => {
             tracing::warn!(
                 "session tasks: refusing to read {} ({e}); it reads as empty",
@@ -103,7 +108,7 @@ fn load_mapping(project_dir: &Path) -> Stored {
 }
 
 /// Warn once per process and path: every hook reads this file.
-fn warn_malformed_once(path: &Path, e: &serde_json::Error) {
+fn warn_malformed_once(path: &Path, why: &str) {
     static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
         std::sync::OnceLock::new();
     let first = WARNED
@@ -113,7 +118,7 @@ fn warn_malformed_once(path: &Path, e: &serde_json::Error) {
         .unwrap_or(false);
     if first {
         tracing::warn!(
-            "session tasks: {} does not parse ({e}); it reads as empty and is kept aside \
+            "session tasks: {} {why}; it reads as empty and is kept aside \
              as session_tasks.json.malformed before the next write",
             path.display()
         );
@@ -408,6 +413,29 @@ mod tests {
             std::fs::read_to_string(state.join("session_tasks.json.malformed")).unwrap(),
             "{\"s0\": {\"task\": \"half",
             "the unparseable bytes are kept for the user"
+        );
+    }
+
+    /// Read as empty, a file over the size limit was replaced by the next
+    /// write. It is kept aside like a malformed one.
+    #[test]
+    fn a_mapping_over_the_size_limit_is_kept_aside() {
+        use crate::state_file::MAX_RECORD_BYTES;
+        let dir = TempDir::new().unwrap();
+        let path = mapping_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // It parses, so only its size keeps it from reading as a mapping.
+        let text = format!("{{}}{}", " ".repeat(MAX_RECORD_BYTES as usize - 1));
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(current_task(dir.path(), "s-1"), None);
+        assert!(path.exists(), "a read changes nothing");
+
+        set_current_task(dir.path(), "s-1", "t").unwrap();
+        assert_eq!(current_task(dir.path(), "s-1").as_deref(), Some("t"));
+        let aside = path.with_extension("json.malformed");
+        assert_eq!(
+            std::fs::metadata(aside).unwrap().len(),
+            MAX_RECORD_BYTES + 1
         );
     }
 }

@@ -587,6 +587,51 @@ mod tests {
         assert_eq!(load_rollup(&sid).await.unwrap()["m1"].counts.fetched, 1);
     }
 
+    /// A log no writer here can make (a repository committed it) is not
+    /// read, does not hide the other generation and does not stop the drain:
+    /// it is moved aside, whether it was live or claimed already.
+    #[tokio::test]
+    async fn a_log_over_the_size_limit_is_moved_aside() {
+        use crate::state_file::{link_tests::sparse, MAX_LOG_BYTES};
+        let (tmp, sid) = store_with_id();
+        let state = tmp.path().join(".engramdb/state");
+        record_memory_events(tmp.path(), &[ev(&sid, "m1", UsageKind::Fetched, None)]).unwrap();
+        sparse(&state.join(LOG.rotated), MAX_LOG_BYTES + 1);
+        let left = state.join(format!("{MEMORY_EVENTS_DRAINING_PREFIX}1.1.0.jsonl"));
+        sparse(&left, MAX_LOG_BYTES + 1);
+        assert_eq!(load_memory_events(tmp.path()).unwrap().rows.len(), 1);
+
+        for _ in 0..2 {
+            drain_with_grace(tmp.path(), &sid, Duration::ZERO)
+                .await
+                .unwrap();
+        }
+        let rollup = load_rollup(&sid).await.unwrap();
+        assert_eq!(rollup["m1"].counts.fetched, 1);
+        let aside: Vec<u64> = std::fs::read_dir(&state)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("too_large."))
+            .map(|e| e.metadata().unwrap().len())
+            .collect();
+        assert_eq!(aside, [MAX_LOG_BYTES + 1; 2]);
+    }
+
+    /// Many claimed files are read over several drains, not all at once.
+    #[tokio::test]
+    async fn one_drain_reads_a_bounded_amount() {
+        use crate::state_file::{link_tests::sparse, MAX_LOG_BYTES};
+        let (tmp, sid) = store_with_id();
+        let state = tmp.path().join(".engramdb/state");
+        for i in 0..3 {
+            let name = format!("{MEMORY_EVENTS_DRAINING_PREFIX}1.1.{i}.jsonl");
+            sparse(&state.join(name), MAX_LOG_BYTES / 2);
+        }
+        let drain = || drain_with_grace(tmp.path(), &sid, Duration::ZERO);
+        assert_eq!(drain().await.unwrap().files, 2);
+        assert_eq!(drain().await.unwrap().files, 1);
+    }
+
     /// A drain that keeps failing retries the files it already claimed and
     /// claims no new generation, so the backlog stays bounded and new lines
     /// stay in the live log, visible to reads.

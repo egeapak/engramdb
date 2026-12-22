@@ -41,6 +41,13 @@ breaking changes and what you can notice.
   `/dev/zero` made a hook, or the daemon serving it, read until memory ran
   out. These files must now be regular files of at most 1 MiB (settings) or 64
   MiB (a memory). A link to a regular file is still followed.
+- **Oversized files.** A few megabytes in git can check out as gigabytes, and
+  hooks read the files under `.engramdb/state/` on every tool call. Session
+  records are now read up to 4 MiB, the harvest ledger and the stats logs up
+  to 32 MiB; a larger ledger reads as empty and refuses new entries, and a
+  larger stats log is moved aside as `too_large.*`. An index rebuild reads at
+  most 256 MiB of memory files per directory, smallest first; `reindex` lists
+  the files it left out, and their index rows and vectors are kept.
 
 ## Breaking
 
