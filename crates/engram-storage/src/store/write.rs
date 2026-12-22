@@ -802,14 +802,14 @@ impl MemoryStore {
         Ok(())
     }
 
-    /// Delete a memory.
+    /// Delete a memory, also one that is live in sync and has no file here
+    /// ([`Self::resolve_for_delete`]).
     pub async fn delete(&self, id: &str) -> Result<()> {
         let _lock = self.lock_for_local_write().await?;
 
-        // Resolve full ID first via the index
-        let full_id = self.resolve_full_id(id).await?;
+        let target = self.resolve_for_delete(id).await?;
 
-        self.delete_locked(&full_id).await
+        self.delete_locked(target.id()).await
     }
 
     /// Conditionally delete a memory under the per-project write lock.
@@ -961,11 +961,17 @@ impl MemoryStore {
             Ok(m) if !m.predecessors.is_empty() => Some(m),
             _ => None,
         };
+        let live_in_sync = self.is_live_in_sync(full_id).await?;
         self.record_deletes_locked(&[full_id.to_string()]).await?;
         // Try to delete file from shared. Only a NotFound falls through to
         // the personal dir — a real I/O error must propagate as-is, not be
         // masked by the personal lookup's NotFound.
-        self.delete_files_in_both_dirs(full_id).await?;
+        match self.delete_files_in_both_dirs(full_id).await {
+            // Git took the file, or the scan has not judged its removal
+            // yet: the recorded delete is what was asked for.
+            Err(StorageError::NotFound(_)) if live_in_sync => {}
+            other => other?,
+        }
 
         // Delete from the index (metadata + chunks)
         self.index

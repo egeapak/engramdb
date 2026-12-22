@@ -3,6 +3,7 @@
 use crate::output::{errraw, OutputFormatter};
 use anyhow::Result;
 use engramdb::ops::delete_memory;
+use engramdb::storage::store::DeleteTarget;
 use engramdb::storage::StorageError;
 use engramdb::types::Visibility;
 use std::io::{self, Write};
@@ -27,24 +28,28 @@ pub async fn run_delete(
     let store = super::open_store(dir, global).await?;
 
     // Get the memory to confirm what we're deleting
-    let (id, what) = match store.get(id).await {
-        Ok(memory) => (memory.id, memory.summary),
-        Err(
-            e @ (StorageError::NotFound(_)
-            | StorageError::BlankId { .. }
-            | StorageError::AmbiguousId { .. }),
-        ) => return Err(e.into()),
+    let target = store.resolve_for_delete(id).await?;
+    let id = target.id().to_string();
+    let found = match target {
+        DeleteTarget::Here(_) => store.get(&id).await.map(|m| m.summary),
+        // Git took its file (another branch), so only sync knows it.
+        DeleteTarget::Absent { memory, .. } => Ok(format!(
+            "{}, which has no file here; this deletes it on every device",
+            memory.map_or("not readable by this version".to_string(), |m| m.summary)
+        )),
+    };
+    let what = match found {
+        Ok(what) => what,
+        Err(e @ StorageError::NotFound(_)) => return Err(e.into()),
         // A file that does not parse has no summary to show; it can be
         // deleted all the same, as over MCP.
         Err(e) => {
-            let id = store.resolve_id(id).await?;
             let file = super::memory_file(&store, &id, Visibility::Shared).await?;
             let name = file.as_deref().and_then(Path::file_name);
             let Some(name) = name else {
                 return Err(e.into());
             };
-            let what = format!("{}, which cannot be read", name.to_string_lossy());
-            (id, what)
+            format!("{}, which cannot be read", name.to_string_lossy())
         }
     };
 

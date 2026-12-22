@@ -1,5 +1,6 @@
 //! Delete memory operation.
 
+use crate::storage::store::DeleteTarget;
 use crate::storage::MemoryStore;
 use anyhow::Result;
 
@@ -39,13 +40,19 @@ pub(super) async fn delete_memory_unrecorded(store: &MemoryStore, id: &str) -> R
     // A crash between them, or two memories of one chain deleted at the same
     // moment, can leave a target closed; nothing is lost, and
     // `update <id> --clear-invalidated` reopens it.
-    let (full, targets, heir) = match store.get(id).await {
-        Ok(memory) => {
+    let target = store.resolve_for_delete(id).await?;
+    let full = target.id().to_string();
+    let memory = match target {
+        DeleteTarget::Here(full) => store.get(&full).await.ok(),
+        // Live in sync, with no file here (a checkout took it away).
+        DeleteTarget::Absent { memory, .. } => memory.map(|m| *m),
+    };
+    let (targets, heir) = match memory {
+        Some(memory) => {
             let heir = super::links::heir_of(store, &memory).await;
-            (memory.id, memory.supersedes, heir)
+            (memory.supersedes, heir)
         }
-        Err(_) => {
-            let full = store.resolve_id(id).await?;
+        None => {
             let (targets, heir) = super::links::superseded_by_rows(store, &full)
                 .await
                 .unwrap_or_else(|e| {
@@ -56,10 +63,10 @@ pub(super) async fn delete_memory_unrecorded(store: &MemoryStore, id: &str) -> R
                     );
                     (Vec::new(), super::links::Heir::StayClosed)
                 });
-            (full, targets, heir)
+            (targets, heir)
         }
     };
-    store.delete(id).await?;
+    store.delete(&full).await?;
     for target in &targets {
         match super::links::release_from_deleted(store, &full, target, &heir).await {
             Ok(_) => {}

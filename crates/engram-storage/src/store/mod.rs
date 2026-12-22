@@ -34,6 +34,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tokio::fs as async_fs;
 
+mod absent;
 pub mod apply;
 mod checkouts;
 mod chunks;
@@ -48,6 +49,7 @@ pub mod scan;
 mod staleness;
 pub mod sync;
 mod write;
+pub use absent::DeleteTarget;
 pub use checkouts::{Forgotten, HeldElsewhere};
 pub use open::refuse_linked_store;
 use reindex::Pass;
