@@ -519,6 +519,21 @@ pub(super) async fn registration_notice(
     }
 }
 
+/// `notice`, and the repair when `error` is a damaged index file: the memories
+/// are missing from the whole session, and nothing else says so.
+fn or_damaged_index(
+    notice: Option<String>,
+    error: &(dyn std::error::Error + 'static),
+) -> Option<String> {
+    if !engramdb::storage::error::damaged_index_in(error) {
+        return notice;
+    }
+    let damaged = "[EngramDB] This project's index file is damaged, so no memory can be read. \
+                   Tell the user to run `engramdb reindex`, which builds it again from the \
+                   memory files.";
+    Some(notice.map_or(damaged.to_string(), |n| format!("{n}\n\n{damaged}")))
+}
+
 pub(super) async fn process_session_start_in(
     dir: &Path,
     min_criticality: f64,
@@ -539,7 +554,7 @@ pub(super) async fn process_session_start_in(
         Ok(s) => s,
         Err(e) => {
             tracing::debug!("Hook store open failed (non-fatal): {}", e);
-            return notice_only(notice);
+            return notice_only(or_damaged_index(notice, &e));
         }
     };
 
@@ -573,7 +588,7 @@ pub(super) async fn process_session_start_in(
         Ok(r) => r,
         Err(e) => {
             tracing::debug!("Hook retrieval failed (non-fatal): {}", e);
-            return notice_only(notice);
+            return notice_only(or_damaged_index(notice, e.as_ref()));
         }
     };
 

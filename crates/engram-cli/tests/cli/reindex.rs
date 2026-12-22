@@ -97,6 +97,13 @@ fn reindex_and_doctor_fix_repair_a_damaged_index() {
             .assert()
             .failure()
             .stdout(predicate::str::contains("is damaged"));
+        // The session is told, since its memories are missing.
+        helpers::cmd()
+            .args(["--dir", path, "hook", "session-start"])
+            .write_stdin("{}")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("engramdb reindex"));
         helpers::cmd()
             .args(["--dir", path])
             .args(repair)
@@ -112,4 +119,48 @@ fn reindex_and_doctor_fix_repair_a_damaged_index() {
             .success()
             .stdout(predicate::str::contains("Use Rust for backend"));
     }
+}
+
+#[test]
+fn forget_checkout_refuses_a_path_that_is_not_recorded() {
+    let dir = TempDir::new().unwrap();
+    helpers::init_store(dir.path());
+    let path = dir.path().to_str().unwrap();
+    helpers::cmd()
+        .args(["--dir", path, "projects", "forget-checkout", "/mnt/gone"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is not a recorded checkout"));
+}
+
+#[cfg(unix)]
+#[test]
+fn forget_checkout_removes_the_record() {
+    let dir = TempDir::new().unwrap();
+    helpers::init_store(dir.path());
+    let path = dir.path().to_str().unwrap();
+    let id = engramdb::storage::project_id::compute_project_id(dir.path());
+    let state = helpers::data_dir()
+        .join("projects")
+        .join(id)
+        .join("index_state.toml");
+    let gone = "/media/nobody-here/usb/repo";
+    let text = std::fs::read_to_string(&state).unwrap();
+    assert!(text.contains("[checkouts]\n"), "{text}");
+    let text = text.replace(
+        "[checkouts]\n",
+        &format!("[checkouts]\n\"{gone}\" = false\n"),
+    );
+    std::fs::write(&state, text).unwrap();
+
+    helpers::cmd()
+        .args(["--dir", path, "reindex", "--index-only"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("projects forget-checkout"));
+    helpers::cmd()
+        .args(["--dir", path, "projects", "forget-checkout", gone])
+        .assert()
+        .success();
+    assert!(!std::fs::read_to_string(&state).unwrap().contains(gone));
 }
