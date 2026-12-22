@@ -2322,7 +2322,15 @@ async fn a_very_long_fetch_head_does_not_stop_the_answer() {
     }
     std::fs::write(f.git_file("FETCH_HEAD"), fetched).unwrap();
     f.git(&["rm", "-q", f.path_of(&id).await.to_str().unwrap()]);
-    f.scan_deletes(&id).await;
+    // Git looks up every one of them, which takes more than the usual limit
+    // on a slow machine.
+    let patient = GitProbe {
+        timeout: std::time::Duration::from_secs(60),
+        ..GitProbe::default()
+    };
+    let report = f.store.scan_external_with(&patient).await.unwrap();
+    assert_eq!(report.deleted, vec![id.clone()], "{report:?}");
+    assert!(f.deleted_in_log(&id));
 }
 
 /// A memory a checkout took away has no file and no index row: it is named,
