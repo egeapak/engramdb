@@ -27,8 +27,10 @@ before; no package ships them.
 1. Tag a release so the archives exist.
 2. Scoop: copy `scoop/*.json` into the bucket, update `version` and the `hash`
    of every architecture (`scoop hash <url>`).
-3. Homebrew: update the formula in the tap repo (`url` + `sha256` for the source
-   tarball). Build with default features.
+3. Homebrew: update the formula in the tap repo. See
+   [The Homebrew formula](#the-homebrew-formula). Do not skip a release that
+   the next one needs for its upgrade: `engramdb` goes to 0.11.0 first, and
+   to 0.12.0 only after `engramdb@0.11` exists.
 4. Verify each one loads its models rather than falling back to keyword
    search:
 
@@ -49,6 +51,103 @@ before; no package ships them.
    ```
 
    Later releases push to the same package and keep its visibility.
+6. Which release is "Latest" and what the image tags `latest` and
+   `<major>.<minor>` name is decided by version, not by date
+   (`.github/scripts/release_channels.py`). A patch of an older version moves
+   none of them past a newer one. Tags pushed close together are released one
+   after the other.
+
+## The Homebrew formula
+
+The tap is <https://github.com/egeapak/homebrew-tap>, the formula
+`Formula/engramdb.rb`. It installs the release archives, so it needs one
+`url` and one `sha256` for each of the four platforms, not the source tarball.
+
+The formula there is still 0.9.0. **Steps for 0.11.0, once it is released:**
+
+1. Get the hashes:
+
+   ```
+   gh release download v0.11.0 -R egeapak/engramdb -p 'engramdb-*.tar.gz.sha256' -O -
+   ```
+
+2. Replace the formula with the one below. Against the 0.9.0 formula it drops
+   `depends_on "onnxruntime"` (nothing uses it since 0.10), allows ARM Linux
+   (an archive exists since 0.10.0), and has a new `test do`: the old one looks
+   for "ONNX Runtime" in the output of `doctor`, which 0.10 and later do not
+   print.
+3. Check it: `brew install --build-from-source ./Formula/engramdb.rb`,
+   `brew test engramdb`, `brew audit --strict engramdb`, then commit.
+
+```ruby
+class Engramdb < Formula
+  desc "Project-scoped persistent memory store for coding agents"
+  homepage "https://github.com/egeapak/engramdb"
+  version "0.11.0"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/egeapak/engramdb/releases/download/v#{version}/engramdb-aarch64-apple-darwin.tar.gz"
+      sha256 "<hash>"
+    end
+    on_intel do
+      url "https://github.com/egeapak/engramdb/releases/download/v#{version}/engramdb-x86_64-apple-darwin.tar.gz"
+      sha256 "<hash>"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/egeapak/engramdb/releases/download/v#{version}/engramdb-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "<hash>"
+    end
+    on_intel do
+      url "https://github.com/egeapak/engramdb/releases/download/v#{version}/engramdb-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "<hash>"
+    end
+  end
+
+  def install
+    bin.install "engramdb"
+    # Ad-hoc signature: an arm64 Mac does not start an unsigned binary.
+    system "codesign", "--force", "--sign", "-", bin/"engramdb" if OS.mac?
+  end
+
+  def caveats
+    <<~EOS
+      Set up Claude Code:      engramdb setup --global
+      Start in a project:      engramdb init
+      Check the installation:  engramdb doctor
+    EOS
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/engramdb --version")
+    # No model is downloaded: the memory is stored without a vector.
+    ENV["ENGRAMDB_OFFLINE"] = "1"
+    ENV["ENGRAMDB_IN_PROCESS"] = "1"
+    system bin/"engramdb", "init"
+    system bin/"engramdb", "add", "-t", "decision", "-s", "Brewed", "-c", "Installed with Homebrew."
+    assert_match "Brewed", shell_output("#{bin}/engramdb list")
+  end
+end
+```
+
+**Before `engramdb` moves to 0.12.0:** add the 0.11.0 formula as
+`Formula/engramdb@0.11.rb`, with the class name `EngramdbAT011` and the line
+`keg_only :versioned_formula`. A store that 0.11 never opened loses its
+vectors, curated conversation summaries and usage counts in 0.12, and this is
+how a Homebrew user who comes from 0.10 or older gets 0.11. Leave `engramdb` at
+0.11.0 for a while, then set the version and the four hashes of 0.12.0, and
+add to its `caveats`:
+
+```
+Coming from 0.10 or older? Open every project once with 0.11 first:
+  brew install egeapak/tap/engramdb@0.11
+  cd <project> && $(brew --prefix engramdb@0.11)/bin/engramdb doctor
+  $(brew --prefix engramdb@0.11)/bin/engramdb doctor --global
+```
 
 ## Upgrades and the shared daemon
 
