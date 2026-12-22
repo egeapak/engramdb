@@ -906,6 +906,8 @@ impl SyncHub {
                 format!("sync is off for store {key} on this server ([sync] settings)"),
             ));
         }
+        // Before the apply: a removal takes the blob's name out of the fold.
+        engramdb::sync::blobs::note_blobs(&store, ops).await;
         let engine = engramdb::sync::stores::engine_for(store.clone(), &self.cache).await;
         let (outcome, _embeds) = engramdb::ops::sync_apply::apply_remote(&engine, ops)
             .await

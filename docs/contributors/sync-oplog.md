@@ -802,8 +802,15 @@ the transcript step of the two-device e2e test.
   transcript directory and ledger, so its conversation search can index it.
   What to install is read from the fold, not the raw ops, so a record a
   later op removed installs nothing. A received removal retracts the
-  server's copy, its ledger reference and its blob. File reads and hashes
-  run on the blocking pool. Declared: the server holds each copy twice; an
+  server's copy, its ledger reference and every blob the session's records
+  named: a session that ended more than once has one per copy. Their names
+  are listed in `sync_blobs/sessions/<project>/<session>` as records arrive
+  (`blobs::note_blobs`, before the apply), since the fold holds only the
+  last one and compaction drops the ops; for a session removed on a server
+  from before that list, the names the fold and the kept ops hold are used
+  (declared: an older copy whose op was compacted away before the upgrade
+  stays). A removal is carried out also with `[sync] transcripts` off or
+  the copy evicted. File reads and hashes run on the blocking pool. Declared: the server holds each copy twice; an
   install that fails is not retried (the push is numbered, and a retry of
   it applies nothing); an uploaded blob no record names (a push that then
   failed) is never deleted; a removal leaves the server's `conversations`
