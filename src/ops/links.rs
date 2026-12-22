@@ -999,6 +999,24 @@ pub(crate) async fn release_superseded(
     source_id: &str,
     target_id: &str,
 ) -> Result<bool> {
+    release_from_deleted(store, source_id, target_id, false).await
+}
+
+/// [`release_superseded`] for a `source_id` that was deleted.
+///
+/// `named` says that the target's `superseded_by` named `source_id` before
+/// the delete. With sync on the delete itself takes that name out of the
+/// target's file, which stays closed, so it cannot be read afterwards.
+pub(crate) async fn release_from_deleted(
+    store: &MemoryStore,
+    source_id: &str,
+    target_id: &str,
+    named: bool,
+) -> Result<bool> {
+    let names_source = |t: &Memory| match t.superseded_by.as_deref() {
+        Some(by) => by == source_id,
+        None => named && t.is_invalidated(),
+    };
     let others: Vec<String> = store
         .list_edge_rows_touching(target_id)
         .await
@@ -1023,12 +1041,12 @@ pub(crate) async fn release_superseded(
     // Nothing to release (and no write, which a target this binary may not
     // rewrite would refuse) unless the target names this source.
     match store.get(target_id).await {
-        Ok(t) if t.superseded_by.as_deref() == Some(source_id) => {}
+        Ok(t) if names_source(&t) => {}
         _ => return Ok(false),
     }
     store
         .update_with(target_id, |m| {
-            if m.superseded_by.as_deref() == Some(source_id) {
+            if names_source(m) {
                 match successor {
                     Some(next) => m.superseded_by = Some(next),
                     None => {

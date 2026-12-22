@@ -26,20 +26,28 @@ pub async fn delete_memory(
         // Live in sync, with no file here (a checkout took it away).
         DeleteTarget::Absent { memory, .. } => memory.map(|m| *m),
     };
+    let targets = memory.map(|m| m.supersedes).unwrap_or_default();
+    let mut named = Vec::with_capacity(targets.len());
+    for target in &targets {
+        named.push(
+            store
+                .get(target)
+                .await
+                .is_ok_and(|t| t.superseded_by.as_deref() == Some(full.as_str())),
+        );
+    }
     store.delete(&full).await?;
-    if let Some(memory) = &memory {
-        for target in &memory.supersedes {
-            match super::links::release_superseded(store, &full, target).await {
-                Ok(_) => {}
-                // A target that is already gone has nothing to reopen.
-                Err(e) if store.get(target).await.is_err() => {
-                    tracing::debug!("supersession target {target} of deleted {full}: {e}");
-                }
-                Err(e) => tracing::warn!(
-                    "deleted {full}, but could not reopen {target}, which it superseded: {e} \
-                     (run `engramdb update {target} --clear-invalidated`)"
-                ),
+    for (target, named) in targets.iter().zip(named) {
+        match super::links::release_from_deleted(store, &full, target, named).await {
+            Ok(_) => {}
+            // A target that is already gone has nothing to reopen.
+            Err(e) if store.get(target).await.is_err() => {
+                tracing::debug!("supersession target {target} of deleted {full}: {e}");
             }
+            Err(e) => tracing::warn!(
+                "deleted {full}, but could not reopen {target}, which it superseded: {e} \
+                 (run `engramdb update {target} --clear-invalidated`)"
+            ),
         }
     }
     if recording {

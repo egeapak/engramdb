@@ -454,3 +454,48 @@ async fn applied_memories_are_embedded_once_per_text() {
     );
     assert_eq!(b.1.get("m1").await.unwrap().criticality, 0.9);
 }
+
+/// `delete` on the CLI and over MCP accepts a memory that is live in sync
+/// and has no file here. With a file or without one, what it superseded is
+/// open again: the delete's own op takes `superseded_by` out of the target.
+#[tokio::test]
+async fn deleting_a_superseding_memory_reopens_its_targets_with_or_without_a_file() {
+    for with_file in [true, false] {
+        let s = synced().await;
+        let old = crate::types::Memory::new(MemoryType::Decision, "old", "C", Provenance::human());
+        s.store.create(&old).await.unwrap();
+        let mut new =
+            crate::types::Memory::new(MemoryType::Decision, "new", "C", Provenance::human());
+        new.supersedes = vec![old.id.clone()];
+        s.store.create(&new).await.unwrap();
+        let new_id = new.id.clone();
+        s.store
+            .update_with(&old.id, |m| {
+                m.superseded_by = Some(new_id);
+                m.invalidated_at = Some(chrono::Utc::now());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        if !with_file {
+            let dir = crate::storage::paths::memories_dir(&s.store.project_dir);
+            let file = std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.to_string_lossy().contains(&new.id))
+                .unwrap();
+            std::fs::remove_file(file).unwrap();
+        }
+
+        ops::delete_memory(&s.store, &new.id, Surface::Mcp)
+            .await
+            .unwrap();
+        assert!(s.sync.log().fold().unwrap().deleted.contains_key(&new.id));
+        assert!(
+            !s.store.get(&old.id).await.unwrap().is_invalidated(),
+            "with_file: {with_file}"
+        );
+        s.assert_fold_matches_files().await;
+    }
+}
