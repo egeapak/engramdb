@@ -25,6 +25,22 @@ before; no package ships them.
 ## Publishing checklist
 
 1. Tag a release so the archives exist.
+   - **Never have more than one tag waiting.** Releases run one after the
+     other, and GitHub keeps only one waiting run: a third tag cancels the
+     release that waits. Push a tag only when at most one release is running
+     and none is waiting. To restore a cancelled release, run it again from the
+     Actions page.
+   - **Before the v0.11.0 tag, run the upgrade test through 0.11 by hand.** CI
+     has never run it (it is skipped until v0.11.0 is published) and runs it on
+     every pull request afterwards. In a 0.12 checkout, with the models staged
+     (`.claude/CLAUDE.md`):
+
+     ```
+     ENGRAMDB_UPGRADE_FROM=<0.10.0 release binary> \
+     ENGRAMDB_UPGRADE_VIA=<engramdb built from the 0.11 branch> \
+       cargo nextest run -p engram-cli --run-ignored only \
+       -E 'test(a_store_upgraded_through_0_11_keeps_vectors_summaries_and_usage)'
+     ```
 2. Scoop: copy `scoop/*.json` into the bucket, update `version` and the `hash`
    of every architecture (`scoop hash <url>`).
 3. Homebrew: update the formula in the tap repo. See
@@ -54,8 +70,7 @@ before; no package ships them.
 6. Which release is "Latest" and what the image tags `latest` and
    `<major>.<minor>` name is decided by version, not by date
    (`.github/scripts/release_channels.py`). A patch of an older version moves
-   none of them past a newer one. Tags pushed close together are released one
-   after the other.
+   none of them past a newer one.
 
 ## The Homebrew formula
 
