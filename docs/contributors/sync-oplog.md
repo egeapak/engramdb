@@ -269,6 +269,11 @@ commits in their own words; a `merge --squash` of a branch that is gone from
 every ref, reflog and `FETCH_HEAD` when the message is not git's; an entry
 deleted from the reflog whose neighbours fit together (`--rewrite` makes them).
 
+The test `random_git_work_sends_no_delete_the_user_did_not_ask_for`
+(`store/scan_tests/random.rs`) runs random sequences of git commands and scans
+against a model of who removed each file; run more seeds after any change here
+(`ENGRAMDB_GIT_SEEDS=0..1000`).
+
 A memory the fold has never seen (a teammate's memory on a branch) that
 git brought is skipped like any other; on later scans it is not a
 candidate while its file is still its baseline, and once the user edits
