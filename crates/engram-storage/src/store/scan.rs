@@ -42,8 +42,9 @@
 //! - A missing shared file in a git checkout is a delete only when git shows
 //!   that the user removed it ([`git_rule::judge_removals`]). When git gives
 //!   no answer the scan sends none, warns, and keeps the reflog position for
-//!   the next scan; when git answers but cannot tell (HEAD moved and the file
-//!   was never committed), the memory stays live everywhere and absent here.
+//!   the next scan; when git answers but cannot tell, the memory stays live
+//!   everywhere and absent here (the real removals this keeps are listed in
+//!   `docs/contributors/sync-oplog.md`).
 //! - "HEAD moved" is per store and per scan window: a user edit committed in
 //!   the same window as a checkout, and clean afterwards, is skipped with
 //!   the checkout's changes (the rule as the plan states it).
@@ -547,6 +548,7 @@ impl MemoryStore {
                         // Not even git knows what became of these: a delete
                         // would be final everywhere, so none is sent.
                         let mut unclear: Vec<&str> = Vec::new();
+                        let mut wait: Vec<String> = Vec::new();
                         for (id, verdict) in &judged {
                             if absent.contains(id) {
                                 if *verdict == Removal::Committed {
@@ -558,6 +560,8 @@ impl MemoryStore {
                                 Removal::Git => {
                                     skip.insert(id.clone());
                                 }
+                                Removal::Wait if new_owner => {}
+                                Removal::Wait => wait.push(id.clone()),
                                 Removal::Unclear if removed.contains(id) => {
                                     unclear.push(id);
                                     skip.insert(id.clone());
@@ -575,11 +579,24 @@ impl MemoryStore {
                                 Removal::Committed | Removal::Staged | Removal::ByHand => {}
                             }
                         }
+                        if !wait.is_empty() {
+                            wait.sort();
+                            removed.retain(|id| !wait.contains(id));
+                            unwritten.retain(|id| !wait.contains(id));
+                            tracing::warn!(
+                                "{}: these memory files are gone, but a `git merge --squash`, \
+                                 `cherry-pick -n` or `revert -n` may have removed them; no delete is sent before the next \
+                                 commit: {}",
+                                self.project_dir.display(),
+                                wait.join(", ")
+                            );
+                            report.held = wait;
+                        }
                         if !unclear.is_empty() {
                             unclear.sort_unstable();
                             tracing::warn!(
                                 "{}: git cannot tell whether these memory files were deleted \
-                                 or taken away by git (HEAD moved since the last scan); they \
+                                 or taken away by git; they \
                                  are kept on every other device, no delete is sent: {}",
                                 self.project_dir.display(),
                                 unclear.join(", ")
@@ -685,6 +702,11 @@ impl MemoryStore {
             .collect();
         let mut applied: Vec<Applied> = Vec::new();
         unwritten.retain(|id| !skip.contains(id));
+        // The branch's version went with the file, so the fold's is written:
+        // `pending_applied` leaves out what has a baseline.
+        for id in &unwritten {
+            sync.clear_baseline(id)?;
+        }
         if !unwritten.is_empty() {
             let s = sync.clone();
             let pending = super::sync::Pending {

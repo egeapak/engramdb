@@ -189,7 +189,9 @@ transcripts = false
 the server's copy. In a git checkout, a memory file you deleted is sent as a
 delete only after git has answered: while git is missing, too slow or in the
 middle of a merge or a rebase, the delete waits, the command warns, and the next
-sync looks again. A project that has no checkout on this machine can be
+sync looks again. When git also removed or moved memory files since the last
+sync, a delete may not be sent at all: use `engramdb delete` to delete a memory
+for good. A project that has no checkout on this machine can be
 replicated with `engramdb sync attach-project <id>`.
 
 Two clones of one repository on the same machine share one project id.

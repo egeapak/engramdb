@@ -21,6 +21,7 @@
 //! or is in the middle of an operation, nothing is decided
 //! ([`Removals::Hold`]) and the next scan asks again.
 
+use super::git_replay::{replay, Fate, Replay};
 use crate::memory_file;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -153,61 +154,79 @@ impl ReflogEntry {
     }
 
     /// The user committing their own work. Every other message, an unknown
-    /// or empty one included, is git (or a tool) moving HEAD.
-    fn is_own_commit(&self) -> bool {
-        ["commit:", "commit (amend):", "commit (initial):"]
+    /// or empty one included, is git (or a tool) moving HEAD, and so are the
+    /// commits that conclude a `revert` or a `merge --squash`, whose message
+    /// git wrote.
+    pub(super) fn is_own_commit(&self) -> bool {
+        const GIT_WROTE: [&str; 2] = ["Revert \"", "Squashed commit of the following"];
+        ["commit: ", "commit (amend): ", "commit (initial): "]
             .iter()
-            .any(|m| self.message.starts_with(m))
+            .find_map(|m| self.message.strip_prefix(m))
+            .is_some_and(|subject| !GIT_WROTE.iter().any(|g| subject.starts_with(g)))
+    }
+
+    pub(super) fn is_reset(&self) -> bool {
+        self.message.starts_with("reset:")
     }
 
     /// Whether git wrote the new commit's files into the working tree. A
-    /// `reset` may not have (`--soft`, `--mixed`).
-    fn writes_files(&self) -> bool {
-        is_head_move(&self.message) && !self.message.starts_with("reset:")
+    /// `reset` may not have (`--soft`, `--mixed`), and of a message git does
+    /// not write nothing is known.
+    pub(super) fn writes_files(&self) -> bool {
+        is_head_move(&self.message) && !self.is_reset()
+    }
+
+    /// A step of a rebase, `git pull --rebase` included.
+    pub(super) fn is_rebase(&self) -> bool {
+        self.message.starts_with("rebase") || self.message.starts_with("pull --rebase") || {
+            let steps = ["(start)", "(pick)", "(finish)", "(abort)"];
+            self.message.starts_with("pull") && steps.iter().any(|s| self.has_step(s))
+        }
+    }
+
+    /// The entry a rebase ends with.
+    pub(super) fn ends_rebase(&self) -> bool {
+        self.has_step("(finish)")
+            || self.has_step("(abort)")
+            || self.message.starts_with("rebase finished")
     }
 
     /// `rebase (start): …`, `pull --rebase origin main (finish): …`: the
     /// step a rebase entry names.
-    fn has_step(&self, step: &str) -> bool {
+    pub(super) fn has_step(&self, step: &str) -> bool {
         self.message
             .split_once(':')
             .is_some_and(|(action, _)| action.ends_with(step))
     }
 }
 
-/// `entries` with every finished rebase as one entry, from where it started
-/// to where it ended. A rebase first checks the upstream out and then
-/// replays the user's commits, so step by step a file the user's own commit
-/// removed comes back and is removed again, by git.
-fn collapse_rebases(entries: &[ReflogEntry]) -> Vec<ReflogEntry> {
-    let mut out: Vec<ReflogEntry> = Vec::new();
-    let mut i = 0;
-    while i < entries.len() {
-        let e = &entries[i];
-        let end = e
-            .has_step("(start)")
-            .then(|| {
-                entries[i..]
-                    .iter()
-                    .position(|e| e.has_step("(finish)") || e.has_step("(abort)"))
-            })
-            .flatten();
-        match end {
-            Some(n) => {
-                out.push(ReflogEntry {
-                    old: e.old.clone(),
-                    new: entries[i + n].new.clone(),
-                    message: entries[i + n].message.clone(),
-                });
-                i += n + 1;
-            }
-            None => {
-                out.push(e.clone());
-                i += 1;
-            }
+/// Whether `entries` tell all that happened to HEAD since the last scan: they
+/// start at the commit it recorded (`since`, a position; without one, where
+/// the reflog begins), each continues from the one before, and the last ends
+/// at `head`. HEAD moves without an entry too: `git switch --orphan`, `git
+/// reflog delete`.
+fn is_whole(since: Option<&str>, entries: &[ReflogEntry], head: Option<&str>) -> bool {
+    let mut at = match since {
+        Some(since) => since
+            .split_once('\t')
+            .and_then(|(_, line)| ReflogEntry::parse(line))
+            .map(|e| e.new),
+        None => entries
+            .first()
+            .map(|e| e.old.clone())
+            .filter(|o| is_null_oid(o)),
+    };
+    for e in entries {
+        if at.as_ref() != Some(&e.old) {
+            return false;
         }
+        at = Some(e.new.clone());
     }
-    out
+    match (at, head) {
+        (Some(at), Some(head)) => at == head,
+        (Some(at), None) => is_null_oid(&at),
+        (None, _) => false,
+    }
 }
 
 /// What the HEAD reflog says since the last scan.
@@ -326,19 +345,32 @@ fn parse_entries(bytes: &[u8]) -> Vec<ReflogEntry> {
         .collect()
 }
 
+/// A stash as young as this may still be at work: git writes its entry
+/// before it takes the files out of the working tree.
+const STASH_SETTLES: i64 = 60;
+
 /// The commits of the stashes there are now, from the stash's reflog: read
 /// on every scan, so without running git. Empty when there is none, or no
 /// file that lists them (a reftable repository): every stash then counts as
-/// made since the last scan.
+/// made since the last scan. So does one that is not at least
+/// [`STASH_SETTLES`] seconds old: it is left out.
 pub fn stash_commits(git_dir: &Path) -> HashSet<String> {
+    let now = chrono::Utc::now().timestamp();
     // A worktree shares the stash with its main checkout.
     let common = match std::fs::read_to_string(git_dir.join("commondir")) {
         Ok(text) => git_dir.join(text.trim()),
         Err(_) => git_dir.to_path_buf(),
     };
-    let log = std::fs::read(common.join("logs").join("refs").join("stash"));
-    parse_entries(&log.unwrap_or_default())
-        .into_iter()
+    let log = std::fs::read(common.join("logs").join("refs").join("stash")).unwrap_or_default();
+    String::from_utf8_lossy(&log)
+        .lines()
+        .filter(|line| {
+            // `<old> <new> <name> <<email>> <seconds> <zone>\t<message>`
+            let head = line.split('\t').next().unwrap_or_default();
+            let at = head.rsplit(' ').nth(1).and_then(|s| s.parse::<i64>().ok());
+            at.is_some_and(|at| now - at >= STASH_SETTLES)
+        })
+        .filter_map(ReflogEntry::parse)
         .map(|e| e.new)
         .collect()
 }
@@ -349,16 +381,6 @@ struct Stash {
     base: String,
     /// Its untracked files, and those it holds that `base` does not.
     took: HashSet<String>,
-}
-
-impl Stash {
-    /// Whether it was made before the entry `at` of `entries`: HEAD was at
-    /// its base by then and not again after. A base that is in none of them
-    /// answers no.
-    fn is_before(&self, entries: &[ReflogEntry], at: usize) -> bool {
-        entries[..=at].iter().any(|e| e.old == self.base)
-            && !entries[at..].iter().any(|e| e.new == self.base)
-    }
 }
 
 /// The memory id a path names, when it is a `.md` file.
@@ -590,6 +612,8 @@ pub enum Removal {
     Git,
     /// Git cannot tell. Never a delete: a delete is final on every replica.
     Unclear,
+    /// It cannot tell yet: the next scan asks again.
+    Wait,
 }
 
 /// [`judge_removals`]' answer.
@@ -603,8 +627,8 @@ pub enum Removals {
 
 /// What git left behind when an operation is under way in `git_dir`. The
 /// working tree is then between two states: files are gone that no commit
-/// and no reflog entry accounts for yet. `merge --squash` is apart
-/// ([`squash_message`]).
+/// and no reflog entry accounts for yet. One that only left a message
+/// is apart ([`waiting_message`]).
 fn operation_in_progress(git_dir: &Path) -> Option<&'static str> {
     [
         "index.lock",
@@ -619,11 +643,14 @@ fn operation_in_progress(git_dir: &Path) -> Option<&'static str> {
     .find(|name| std::fs::symlink_metadata(git_dir.join(name)).is_ok())
 }
 
-/// Whether a `merge --squash` left its message. The merge is under way only
-/// while the index holds what it staged: a `git restore` undoes it and leaves the
-/// message behind for good.
-fn squash_message(git_dir: &Path) -> bool {
-    std::fs::symlink_metadata(git_dir.join("SQUASH_MSG")).is_ok()
+/// The message a `merge --squash`, a `cherry-pick -n` or a `revert -n` left
+/// for the commit that is to follow. It is under way while the index holds
+/// what it staged. After a `git restore` the message stays, and the files it
+/// removed may be gone still, until the next commit.
+fn waiting_message(git_dir: &Path) -> Option<&'static str> {
+    ["SQUASH_MSG", "MERGE_MSG"]
+        .into_iter()
+        .find(|name| std::fs::symlink_metadata(git_dir.join(name)).is_ok())
 }
 
 /// The memory ids in one commit, `None` when the commit is not here (pruned)
@@ -727,12 +754,18 @@ pub struct Window<'a> {
 /// and gone again in the window, and only [`Removal::Committed`] says
 /// something about them. `status` is what [`memory_status`] answered.
 ///
-/// A file goes out of the working tree through git in more ways than HEAD
-/// moving, so the evidence is: the files every commit in the new reflog
-/// entries holds (a memory committed and checked away in one window is in
-/// none of its ends), the files each new stash took, HEAD as it is now (`git
-/// switch --orphan` empties the tree and writes no reflog entry), and what
-/// the index still lists.
+/// **The default is that git took the file.** An answer that sends a delete
+/// needs all of this:
+///
+/// 1. the reflog tells everything HEAD did since the last scan
+///    ([`is_whole`]), and every commit it names can be read;
+/// 2. replayed for the file ([`super::git_replay`]), it says that the user's
+///    own commit removed it, or that the file was in the working tree and
+///    git did nothing since that takes it out (then it is missing by hand);
+/// 3. no stash of the window took it;
+/// 4. no commit in this repository deletes the file, other than the user's
+///    own of (2): what a `merge --squash` or a `cherry-pick -n` stages looks
+///    like the user's work ([`deleting_commits`]).
 pub async fn judge_removals(
     probe: &GitProbe,
     co: &Checkout,
@@ -760,6 +793,7 @@ async fn judge(
         check,
         old_stashes,
     } = window;
+    let entries = &check.entries;
     let no_answer = |what: &str| format!("`git {what}` gave no answer");
     let busy = |what: &str| format!("a git operation is under way ({what} exists)");
     if let Some(what) = operation_in_progress(&co.git_dir) {
@@ -769,9 +803,9 @@ async fn judge(
     if status.conflict {
         return Err("a memory file has an unresolved conflict".into());
     }
-    let squash = squash_message(&co.git_dir);
-    if squash && status.staged {
-        return Err(busy("SQUASH_MSG"));
+    let message = waiting_message(&co.git_dir);
+    if let (Some(what), true) = (message, status.staged) {
+        return Err(busy(what));
     }
 
     // The stashes made since the last scan, each as its commit, the commit
@@ -786,19 +820,24 @@ async fn judge(
         .map(|l| l.split(' ').map(str::to_string).collect::<Vec<_>>())
         .filter(|s| !old_stashes.is_some_and(|old| old.contains(&s[0])))
         .collect();
-    let mut revs: Vec<String> = vec!["HEAD".into()];
+    let start = since
+        .and_then(|s| ReflogEntry::parse(s.split_once('\t')?.1))
+        .map(|e| e.new);
+    let mut commits: Vec<String> = entries
+        .iter()
+        .flat_map(|e| [&e.old, &e.new])
+        .chain(&start)
+        .filter(|o| !is_null_oid(o))
+        .cloned()
+        .collect();
+    commits.sort_unstable();
+    commits.dedup();
+    let mut revs = commits.clone();
+    revs.push("HEAD".into());
     revs.extend(stashes.iter().flatten().cloned());
-    for e in &check.entries {
-        revs.extend(
-            [&e.old, &e.new]
-                .into_iter()
-                .filter(|o| !is_null_oid(o))
-                .cloned(),
-        );
-    }
     revs.sort_unstable();
     revs.dedup();
-    let (mut trees, head) = trees_at(probe, co, &revs)
+    let (trees, head) = trees_at(probe, co, &revs)
         .await
         .ok_or_else(|| no_answer("cat-file"))?;
     let stashes: Vec<Stash> = stashes
@@ -820,33 +859,11 @@ async fn judge(
         })
         .collect();
     let in_head = trees.get("HEAD").cloned().flatten().unwrap_or_default();
-
-    // Where HEAD went since the last scan. A HEAD that is not where the
-    // reflog ends was moved without an entry.
-    let mut entries = collapse_rebases(&check.entries);
-    let last = entries.last().map(|e| e.new.clone()).or_else(|| {
-        let (_, line) = since?.split_once('\t')?;
-        ReflogEntry::parse(line).map(|e| e.new)
-    });
-    let known = check.moved.is_some() && (last.is_some() || head.is_some());
-    if let (true, Some(last)) = (known, last) {
-        if head.as_deref() != Some(last.as_str()) && !(head.is_none() && is_null_oid(&last)) {
-            let new = head.clone().unwrap_or_else(|| "0".repeat(last.len()));
-            for (rev, ids) in trees_at(probe, co, std::slice::from_ref(&last))
-                .await
-                .ok_or_else(|| no_answer("cat-file"))?
-                .0
-            {
-                trees.insert(rev, ids);
-            }
-            trees.insert(new.clone(), Some(in_head.clone()));
-            entries.push(ReflogEntry {
-                old: last,
-                new,
-                message: String::new(),
-            });
-        }
-    }
+    let whole = check.moved.is_some() && is_whole(since, entries, head.as_deref());
+    // HEAD's commit when nothing moved it is in no entry.
+    let was_at = |oid: &str| {
+        entries.iter().any(|e| e.old == oid || e.new == oid) || head.as_deref() == Some(oid)
+    };
     let holds = |oid: &str, id: &str| -> Option<bool> {
         if is_null_oid(oid) {
             return Some(false);
@@ -854,141 +871,150 @@ async fn judge(
         trees.get(oid)?.as_ref().map(|ids| ids.contains(id))
     };
 
+    // What git ignores and no commit holds it never takes. When a commit
+    // does hold it, git writes over it without a word, and takes it out
+    // again (`cherry-pick --abort`). The answer is about now, so it counts
+    // only when no ignore file changed.
+    let loose: Vec<&String> = ids
+        .iter()
+        .chain(absent)
+        .filter(|id| !status.tracked.contains(*id) && !in_head.contains(*id))
+        .collect();
+    let mut ignored = HashSet::new();
+    let mut same_rules = false;
+    if !loose.is_empty() && (!whole || entries.iter().any(|e| !e.is_own_commit())) {
+        ignored = ignored_ids(probe, co, &loose)
+            .await
+            .ok_or_else(|| no_answer("check-ignore"))?;
+        same_rules = one_set_of_ignore_files(probe, co, &commits)
+            .await
+            .ok_or_else(|| no_answer("cat-file"))?;
+    }
+    // With no whole reflog, nothing says what HEAD did since the last scan:
+    // any commit of any branch may have been checked away.
+    let mut history = None;
+    let mut tips = None;
+    if check.position.is_none() {
+        let known = memory_ids_in_history(probe, co).await;
+        history = Some(known.ok_or_else(|| no_answer("log"))?);
+        tips = ids_at_every_tip(probe, co).await;
+    } else if !ignored.is_empty() {
+        // Not held when git gives no answer: that would be for good where
+        // the history is too long.
+        history = memory_ids_in_history(probe, co).await;
+    }
+    let never_committed = |id: &str| history.as_ref().is_some_and(|h| !h.contains(id));
+    let empty_repository = check.position.is_none()
+        && head.is_none()
+        && history.as_ref().is_some_and(HashSet::is_empty);
+
     let mut judged: HashMap<String, Removal> = HashMap::new();
-    // Files no commit of the window and no stash holds.
-    let mut unheld: Vec<&String> = Vec::new();
-    // Files git took out after a commit of the user removed them too.
-    let mut removed_before: Vec<(&String, String)> = Vec::new();
-    'ids: for id in ids.iter().chain(absent) {
-        let by_user = committed_removal(&entries, !absent.contains(id), |oid| holds(oid, id));
-        if status.tracked.contains(id) {
-            // Still in HEAD or the index, so git did not take it, unless
-            // HEAD came to hold it by a reset that writes no files.
-            let came = entries
-                .iter()
-                .rev()
-                .find(|e| holds(&e.new, id) != Some(true) || holds(&e.old, id) != Some(true));
-            let without_files = in_head.contains(id)
-                && came.is_some_and(|e| {
-                    holds(&e.new, id) == Some(true) && !e.writes_files() && !e.is_own_commit()
-                });
-            let verdict = if without_files {
-                Removal::Unclear
-            } else if status.removal_staged.contains(id) {
-                Removal::Staged
-            } else {
-                Removal::ByHand
-            };
-            judged.insert(id.clone(), verdict);
+    // Those that say the user did it, with the commits that may.
+    let mut claims: Vec<(&String, HashSet<String>)> = Vec::new();
+    for id in ids.iter().chain(absent) {
+        let tracked = status.tracked.contains(id);
+        let by_index = if status.removal_staged.contains(id) {
+            Removal::Staged
+        } else {
+            Removal::ByHand
+        };
+        if message.is_some() && in_head.contains(id) {
+            judged.insert(id.clone(), Removal::Wait);
             continue;
         }
         // In HEAD, missing, and clean: a sparse checkout (or the user told
         // git not to look).
-        // A stash that took it wins, unless the user removed the file in a
-        // commit made after it (it was applied, and committed, before).
-        let stashed = stashes.iter().any(|s| {
-            s.took.contains(id)
-                && !by_user
-                    .as_ref()
-                    .is_some_and(|r| s.is_before(&entries, r.entry))
-        });
-        if in_head.contains(id) || stashed {
+        if in_head.contains(id) && !tracked {
             judged.insert(id.clone(), Removal::Git);
             continue;
         }
-        // The last entry that took it out of HEAD.
-        let mut gone_commit = false;
-        for e in entries.iter().rev() {
-            match (holds(&e.old, id), holds(&e.new, id)) {
-                (Some(true), Some(false)) if e.is_own_commit() => {
-                    // Without a file here the commit is no sign of what the
-                    // user wanted (a `reset --soft` onto a branch that has
-                    // the memory, then a commit).
-                    let verdict = match by_user {
-                        Some(_) => Removal::Committed,
-                        None => Removal::Unclear,
-                    };
-                    judged.insert(id.clone(), verdict);
-                    continue 'ids;
-                }
-                (Some(true), _) | (_, Some(true)) => {
-                    judged.insert(id.clone(), Removal::Git);
-                    if let Some(r) = by_user {
-                        removed_before.push((id, r.tip));
-                    }
-                    continue 'ids;
-                }
-                (None, _) | (_, None) => gone_commit = true,
-                _ => {}
-            }
-        }
-        if gone_commit {
-            judged.insert(id.clone(), Removal::Unclear);
-        } else if !absent.contains(id) {
-            unheld.push(id);
-        }
-    }
-
-    // The user committed the removal, went to a branch that has the file and
-    // came back (or merged): HEAD lacks it because of their commit.
-    let mut in_history: HashMap<String, bool> = HashMap::new();
-    for (id, tip) in removed_before {
-        let yes = match in_history.get(&tip) {
-            Some(yes) => *yes,
-            None => {
-                let args = ["merge-base", "--is-ancestor", &tip, "HEAD"];
-                let (code, _) = run_git_with(probe, co, &args, Vec::new())
-                    .await
-                    .ok_or_else(|| no_answer("merge-base"))?;
-                in_history.insert(tip, code == 0);
-                code == 0
-            }
-        };
-        if yes {
-            judged.insert(id.clone(), Removal::Committed);
-        }
-    }
-
-    // Git never held these in the window. It still removes such a file when
-    // it was staged (`reset --hard`, `checkout -f`) or stashed (and the
-    // stash dropped since), but never one it ignores.
-    let may_remove = entries
-        .iter()
-        .any(|e| e.message.starts_with("reset:") || (!e.is_own_commit() && e.old != e.new));
-    if !unheld.is_empty() && (may_remove || !known) {
-        let ignored = ignored_ids(probe, co, &unheld)
-            .await
-            .ok_or_else(|| no_answer("check-ignore"))?;
-        // With no reflog, nothing says what HEAD did since the last scan:
-        // any commit of any branch may have been checked away.
-        let history = if known {
-            HashSet::new()
-        } else {
-            memory_ids_in_history(probe, co)
-                .await
-                .ok_or_else(|| no_answer("log"))?
-        };
-        let empty_repository = !known && head.is_none() && history.is_empty();
-        for id in unheld {
-            let by_hand =
-                empty_repository || (ignored.contains(id.as_str()) && !history.contains(id));
-            let verdict = if by_hand {
+        let untouchable = same_rules && ignored.contains(id) && never_committed(id);
+        let stashed = stashes.iter().any(|s| s.took.contains(id));
+        let took = |oid: &str| stashes.iter().any(|s| s.base == oid && s.took.contains(id));
+        let story = whole
+            .then(|| {
+                let here = !absent.contains(id);
+                replay(entries, here, untouchable, |oid| holds(oid, id), took)
+            })
+            .flatten();
+        let Some(Replay {
+            mut fate,
+            commits: own,
+            held,
+        }) = story
+        else {
+            let held = commits.iter().any(|oid| holds(oid, id) == Some(true));
+            let verdict = if tracked && tips.as_ref().is_some_and(|t| t.contains(id)) && !stashed {
+                // No reflog, but every commit HEAD can have been at has the
+                // file: none was checked out that takes it away.
+                claims.push((id, HashSet::new()));
+                by_index
+            } else if tracked {
+                Removal::Unclear
+            } else if held || stashed {
+                Removal::Git
+            } else if empty_repository || untouchable {
                 Removal::ByHand
             } else {
                 Removal::Unclear
             };
             judged.insert(id.clone(), verdict);
+            continue;
+        };
+        // A stash at a commit HEAD was not seen at, or at the one it still
+        // is at with no entry since.
+        if stashes
+            .iter()
+            .any(|s| s.took.contains(id) && (entries.is_empty() || !was_at(&s.base)))
+        {
+            fate = Fate::Git;
         }
-    } else {
-        judged.extend(unheld.into_iter().map(|id| (id.clone(), Removal::ByHand)));
+        let verdict = match fate {
+            Fate::Here | Fate::Undone if tracked => Some(by_index),
+            Fate::Here => Some(Removal::ByHand),
+            Fate::User if !tracked => Some(Removal::Committed),
+            // The rebase wrote over the file only when git ignored it.
+            Fate::Replayed if !tracked && same_rules && !ignored.contains(id) => {
+                Some(Removal::Committed)
+            }
+            _ => None,
+        };
+        let verdict = match verdict {
+            Some(verdict) => {
+                // One git never held needs no more: no commit is about it.
+                if tracked || verdict == Removal::Committed {
+                    claims.push((id, own));
+                }
+                verdict
+            }
+            None if !tracked && (held || stashed) => Removal::Git,
+            None => Removal::Unclear,
+        };
+        judged.insert(id.clone(), verdict);
+    }
+
+    if !claims.is_empty() {
+        // Of the whole history: a deletion that was undone long ago can come
+        // back from a stash. Where that takes git too long, since the last
+        // scan.
+        let mut deleting = deleting_commits(probe, co, None).await;
+        if let (None, true, Some(start)) = (&deleting, whole, &start) {
+            deleting = deleting_commits(probe, co, Some(start)).await;
+        }
+        let deleting = deleting.ok_or_else(|| no_answer("log"))?;
+        for (id, own) in claims {
+            if deleting.get(id).is_some_and(|by| !by.is_subset(&own)) {
+                judged.insert(id.clone(), Removal::Unclear);
+            }
+        }
     }
 
     // Everything above read git at several moments.
     if let Some(what) = operation_in_progress(&co.git_dir) {
         return Err(busy(what));
     }
-    if !squash && squash_message(&co.git_dir) {
-        return Err(busy("SQUASH_MSG"));
+    if let (None, Some(what)) = (message, waiting_message(&co.git_dir)) {
+        return Err(busy(what));
     }
     if reflog_check(&co.git_dir, None).position != check.position {
         return Err("HEAD moved while git was asked".into());
@@ -996,59 +1022,149 @@ async fn judge(
     Ok(judged)
 }
 
-/// A removal the user committed.
-struct CommittedRemoval {
-    /// The reflog entry that is the commit.
-    entry: usize,
-    /// The tip of that work, after the user's later commits and rebases.
-    tip: String,
-}
+/// The commits that delete each memory file, of all that this repository's
+/// refs, reflogs and last fetch reach and `not` does not. A commit that
+/// deletes one file of a memory and adds another (a new title) deletes
+/// nothing. `None` when git cannot answer.
+async fn deleting_commits(
+    probe: &GitProbe,
+    co: &Checkout,
+    not: Option<&str>,
+) -> Option<HashMap<String, HashSet<String>>> {
+    let fetched = std::fs::read(co.git_dir.join("FETCH_HEAD")).unwrap_or_default();
+    let fetched = String::from_utf8_lossy(&fetched);
+    let mut args = vec![
+        "log",
+        "-z",
+        "--no-renames",
+        "--full-history",
+        "--diff-filter=AD",
+        "--name-status",
+        "--format=%x01%H %s",
+        "--ignore-missing",
+        "--exclude=refs/stash",
+        "--all",
+        "--reflog",
+    ];
+    args.extend(
+        fetched
+            .lines()
+            .filter_map(|l| l.split('\t').next())
+            .filter(|o| o.len() >= 40 && o.bytes().all(|b| b.is_ascii_hexdigit())),
+    );
+    if let Some(not) = not.filter(|s| !is_null_oid(s)) {
+        args.extend(["--not", not]);
+    }
+    args.extend(["--", co.rel]);
+    let out = run_git(probe, co, &args).await?;
+    let out = String::from_utf8_lossy(&out);
 
-/// The commit in which the user removed a file, when nothing but a checkout
-/// of another branch brought it back since. `here` says whether the file was
-/// in the working tree before the first entry, `holds` whether a commit has
-/// it. A commit removes only a file that was here: HEAD can also come to
-/// hold one by a reset that wrote no files.
-fn committed_removal(
-    entries: &[ReflogEntry],
-    mut here: bool,
-    holds: impl Fn(&str) -> Option<bool>,
-) -> Option<CommittedRemoval> {
-    let mut removal: Option<CommittedRemoval> = None;
-    let mut on_tip = false;
-    // The user removed it, and it did not come back.
-    let mut by_user = false;
-    for (entry, e) in entries.iter().enumerate() {
-        let (had, has) = (holds(&e.old)?, holds(&e.new)?);
-        match (had, has) {
-            (true, false) => {
-                by_user = e.is_own_commit() && (here || by_user);
-                here = false;
+    let mut deleting: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut fields = out.split('\0').map(|f| f.trim_start_matches('\n'));
+    let mut commit = None;
+    let (mut added, mut deleted) = (HashSet::new(), HashSet::new());
+    loop {
+        let field = fields.next();
+        let header = field.map(|f| f.strip_prefix('\x01'));
+        if !matches!(header, Some(None)) {
+            if let Some(commit) = commit.take() {
+                for id in deleted.difference(&added) {
+                    let by: &mut HashSet<String> = deleting.entry(String::clone(id)).or_default();
+                    by.insert(String::clone(&commit));
+                }
             }
-            (false, true) if e.writes_files() || e.is_own_commit() => {
-                here = true;
-                by_user = false;
+            added.clear();
+            deleted.clear();
+        }
+        match (field, header) {
+            (None, _) => return Some(deleting),
+            (_, Some(Some(header))) => {
+                // The index a stash saved, which `--reflog` reaches.
+                let (oid, subject) = header.split_once(' ').unwrap_or((header, ""));
+                commit = (!subject.starts_with("index on ")).then(|| oid.to_string());
+            }
+            (Some(status @ ("A" | "D")), _) => {
+                if let Some(id) = fields.next().and_then(memory_id_of) {
+                    match status {
+                        "A" => added.insert(id),
+                        _ => deleted.insert(id),
+                    };
+                }
             }
             _ => {}
         }
-        match (had, has) {
-            (true, false) if by_user => {
-                removal = Some(CommittedRemoval {
-                    entry,
-                    tip: e.new.clone(),
-                });
-                on_tip = true;
-            }
-            (false, true) if !e.message.starts_with("checkout:") => removal = None,
-            (false, false) if on_tip && (e.is_own_commit() || e.has_step("(finish)")) => {
-                if let Some(r) = &mut removal {
-                    r.tip = e.new.clone();
-                }
-            }
-            _ => on_tip = false,
-        }
     }
-    removal
+}
+
+/// The memory ids that HEAD, every branch, tag and remote branch, and
+/// `ORIG_HEAD` (where a reset came from) all hold.
+async fn ids_at_every_tip(probe: &GitProbe, co: &Checkout) -> Option<HashSet<String>> {
+    let refs = [
+        "for-each-ref",
+        "--format=%(objectname)",
+        "refs/heads",
+        "refs/remotes",
+        "refs/tags",
+    ];
+    let refs = run_git(probe, co, &refs).await?;
+    let mut tips: Vec<String> = String::from_utf8_lossy(&refs)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    tips.push("HEAD".into());
+    if co.git_dir.join("ORIG_HEAD").exists() {
+        tips.push("ORIG_HEAD".into());
+    }
+    let (trees, _) = trees_at(probe, co, &tips).await?;
+    let mut all: Option<HashSet<String>> = None;
+    for ids in trees.into_values() {
+        let ids = ids?;
+        all = Some(match all {
+            None => ids,
+            Some(all) => all.intersection(&ids).cloned().collect(),
+        });
+    }
+    all
+}
+
+/// Whether the `.gitignore` files that apply to the memories are the same in
+/// all of `commits`, and here as in HEAD.
+async fn one_set_of_ignore_files(
+    probe: &GitProbe,
+    co: &Checkout,
+    commits: &[String],
+) -> Option<bool> {
+    let base = std::fs::canonicalize(&co.base).ok()?;
+    let above = base.ancestors().position(|d| git_dir_at(d).is_some())?;
+    let mut dirs: Vec<String> = (1..=above).map(|n| "../".repeat(n)).collect();
+    dirs.push("./".into());
+    dirs.extend(Path::new(co.rel).ancestors().filter_map(|d| {
+        let d = d.to_str().filter(|d| !d.is_empty())?;
+        Some(format!("./{d}/"))
+    }));
+    let ask: String = commits
+        .iter()
+        .flat_map(|c| dirs.iter().map(move |d| format!("{c}:{d}.gitignore\n")))
+        .collect();
+    let (code, out) =
+        run_git_with(probe, co, &["cat-file", "--batch-check"], ask.into_bytes()).await?;
+    let out = String::from_utf8(out).ok()?;
+    let blobs: Vec<Option<&str>> = out
+        .lines()
+        .map(|l| (!l.ends_with(" missing")).then_some(l))
+        .collect();
+    if code != 0 || blobs.len() != commits.len() * dirs.len() {
+        return None;
+    }
+    let mut sets = blobs.chunks(dirs.len());
+    let first = sets.next();
+    if !sets.all(|s| Some(s) == first) {
+        return Some(false);
+    }
+    let files: Vec<String> = dirs.iter().map(|d| format!("{d}.gitignore")).collect();
+    let mut args = vec!["status", "--porcelain", "-z", "--untracked-files=all", "--"];
+    args.extend(files.iter().map(String::as_str));
+    Some(run_git(probe, co, &args).await?.is_empty())
 }
 
 /// Which of `ids` git would ignore as a file in the memories directory.
