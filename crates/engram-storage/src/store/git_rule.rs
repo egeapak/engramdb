@@ -928,13 +928,13 @@ async fn judge(
             judged.insert(id.clone(), Removal::Git);
             continue;
         }
+        let untouchable = same_rules && ignored.contains(id) && never_committed(id);
         let stashed = stashes.iter().any(|s| s.took.contains(id));
         let took = |oid: &str| stashes.iter().any(|s| s.base == oid && s.took.contains(id));
         let story = whole
             .then(|| {
-                let ignored = same_rules && ignored.contains(id) && never_committed(id);
                 let here = !absent.contains(id);
-                replay(entries, here, ignored, |oid| holds(oid, id), took)
+                replay(entries, here, untouchable, |oid| holds(oid, id), took)
             })
             .flatten();
         let Some(Replay {
@@ -953,7 +953,7 @@ async fn judge(
                 Removal::Unclear
             } else if held || stashed {
                 Removal::Git
-            } else if empty_repository || (ignored.contains(id) && never_committed(id)) {
+            } else if empty_repository || untouchable {
                 Removal::ByHand
             } else {
                 Removal::Unclear
@@ -1128,7 +1128,7 @@ async fn ids_at_every_tip(probe: &GitProbe, co: &Checkout) -> Option<HashSet<Str
 }
 
 /// Whether the `.gitignore` files that apply to the memories are the same in
-/// all of `commits`.
+/// all of `commits`, and here as in HEAD.
 async fn one_set_of_ignore_files(
     probe: &GitProbe,
     co: &Checkout,
@@ -1146,9 +1146,6 @@ async fn one_set_of_ignore_files(
         .iter()
         .flat_map(|c| dirs.iter().map(move |d| format!("{c}:{d}.gitignore\n")))
         .collect();
-    if ask.is_empty() {
-        return Some(true);
-    }
     let (code, out) =
         run_git_with(probe, co, &["cat-file", "--batch-check"], ask.into_bytes()).await?;
     let out = String::from_utf8(out).ok()?;
@@ -1161,7 +1158,13 @@ async fn one_set_of_ignore_files(
     }
     let mut sets = blobs.chunks(dirs.len());
     let first = sets.next();
-    Some(sets.all(|s| Some(s) == first))
+    if !sets.all(|s| Some(s) == first) {
+        return Some(false);
+    }
+    let files: Vec<String> = dirs.iter().map(|d| format!("{d}.gitignore")).collect();
+    let mut args = vec!["status", "--porcelain", "-z", "--untracked-files=all", "--"];
+    args.extend(files.iter().map(String::as_str));
+    Some(run_git(probe, co, &args).await?.is_empty())
 }
 
 /// Which of `ids` git would ignore as a file in the memories directory.
