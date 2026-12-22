@@ -63,6 +63,16 @@ fn audience_opt(audience: &[String]) -> Option<Vec<String>> {
     (!audience.is_empty()).then(|| audience.to_vec())
 }
 
+/// The ids in a comma-separated `--supersedes` value.
+fn supersedes_ids(value: Option<&str>) -> Vec<String> {
+    value
+        .into_iter()
+        .flat_map(|s| s.split(','))
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
 /// Parse the epistemic/validity flags shared by all three add modes.
 /// Returns (epistemic, generality, valid_from) or a validation error.
 fn parse_epistemic_flags(
@@ -154,6 +164,15 @@ pub async fn run_add(
         engramdb::ops::validate_summary(summary, summary_max_chars)?;
     }
 
+    // The same for the decay flags, in every mode: refused after an editor or
+    // interactive session, they would cost the user the text just written.
+    if let Some(floor) = params.decay_floor {
+        validate_score(floor, "decay-floor")?;
+    }
+    if let Some(strategy) = params.decay_strategy.as_deref() {
+        engramdb::ops::parse_decay_strategy(strategy)?;
+    }
+
     // Build engine for auto-embedding on create
     let engine = engine_for(store.clone(), embedding_backend, cell, policy).await;
 
@@ -218,22 +237,6 @@ async fn run_direct_mode(
         anyhow!("Summary is required. Use --summary or -s flag, or use interactive mode.")
     })?;
 
-    // Parse comma-separated supersedes
-    let supersedes = params
-        .supersedes
-        .map(|s| {
-            s.split(',')
-                .map(|id| id.trim().to_string())
-                .filter(|id| !id.is_empty())
-                .collect::<Vec<String>>()
-        })
-        .unwrap_or_default();
-
-    // Validate decay_floor if provided
-    if let Some(floor) = params.decay_floor {
-        validate_score(floor, "decay-floor")?;
-    }
-
     let (parsed_epistemic, parsed_generality, parsed_valid_from) = parse_epistemic_flags(
         params.epistemic.as_deref(),
         params.generality.as_deref(),
@@ -257,7 +260,7 @@ async fn run_direct_mode(
             details: final_details,
             visibility,
             provenance: Provenance::human(),
-            supersedes,
+            supersedes: supersedes_ids(params.supersedes.as_deref()),
             audience: audience_opt(&params.audience),
             epistemic: parsed_epistemic,
             premise: params.premise,
@@ -408,7 +411,7 @@ async fn run_interactive_mode(
             details: final_details,
             visibility,
             provenance: Provenance::human(),
-            supersedes: vec![],
+            supersedes: supersedes_ids(params.supersedes.as_deref()),
             audience: audience_opt(&params.audience),
             epistemic: parsed_epistemic,
             premise: params.premise,
@@ -416,10 +419,10 @@ async fn run_interactive_mode(
             origin_task: params.origin_task,
             generality: parsed_generality,
             valid_from: parsed_valid_from,
-            decay_strategy: None,
-            decay_half_life: None,
-            decay_ttl: None,
-            decay_floor: None,
+            decay_strategy: params.decay_strategy,
+            decay_half_life: params.decay_half_life,
+            decay_ttl: params.decay_ttl,
+            decay_floor: params.decay_floor,
             title_strategy: TitleStrategy::default(),
             embed_async: false,
         },
@@ -530,7 +533,7 @@ async fn run_editor_mode(
             details: final_details,
             visibility: parsed.visibility,
             provenance: Provenance::human(),
-            supersedes: vec![],
+            supersedes: supersedes_ids(params.supersedes.as_deref()),
             audience: audience_opt(&params.audience),
             epistemic: parsed_epistemic,
             premise: params.premise,
@@ -538,10 +541,10 @@ async fn run_editor_mode(
             origin_task: params.origin_task,
             generality: parsed_generality,
             valid_from: parsed_valid_from,
-            decay_strategy: None,
-            decay_half_life: None,
-            decay_ttl: None,
-            decay_floor: None,
+            decay_strategy: params.decay_strategy,
+            decay_half_life: params.decay_half_life,
+            decay_ttl: params.decay_ttl,
+            decay_floor: params.decay_floor,
             title_strategy: TitleStrategy::default(),
             embed_async: false,
         },
@@ -831,6 +834,69 @@ mod tests {
         assert_eq!(memory.summary, "Preset summary");
         assert_eq!(memory.content, "Preset content");
         assert_eq!(memory.visibility, Visibility::Personal);
+    }
+
+    /// The flags the prompts do not ask about are applied, not dropped.
+    #[tokio::test]
+    async fn interactive_add_applies_supersedes_and_decay() {
+        let temp_dir = TempDir::new().unwrap();
+        let registry = InMemoryRegistry::new();
+        let (store, engine) = test_store_and_engine(temp_dir.path(), &registry).await;
+        let mut old =
+            engramdb::types::Memory::new(MemoryType::Hazard, "old", "old", Provenance::human());
+        old.id = "old-1".into();
+        old.visibility = Visibility::Personal;
+        store.create(&old).await.unwrap();
+        let formatter = crate::output::OutputFormatter::new(None, false, true);
+
+        // Only prompts for fields not provided: physical, logical, tags, criticality, visibility
+        let prompter = MockPrompter::new(vec![
+            "",    // physical
+            "",    // logical
+            "",    // tags
+            "0.9", // criticality
+            "personal",
+        ]);
+
+        let params = AddParams {
+            type_str: Some("hazard".to_string()),
+            content: Some("Preset content".to_string()),
+            summary: Some("Preset summary".to_string()),
+            title: None,
+            physical: vec![],
+            logical: vec![],
+            tags: vec![],
+            criticality: None,
+            confidence: 0.8,
+            details: None,
+            visibility_str: None,
+            supersedes: Some(" old-1 ,".into()),
+            audience: vec![],
+            epistemic: None,
+            premise: None,
+            invalidated_by: vec![],
+            origin_task: None,
+            generality: None,
+            valid_from: None,
+            decay_strategy: Some("linear".into()),
+            decay_half_life: None,
+            decay_ttl: Some(90),
+            decay_floor: None,
+            interactive: true,
+            editor: false,
+            details_file: None,
+        };
+
+        run_interactive_mode(&store, params, None, &formatter, &engine, &prompter)
+            .await
+            .unwrap();
+
+        let old = store.get("old-1").await.unwrap();
+        assert!(old.is_invalidated());
+        let new = store.get(&old.superseded_by.unwrap()).await.unwrap();
+        assert_eq!(new.supersedes, ["old-1"]);
+        let decay = new.decay.expect("the decay flags are applied");
+        assert_eq!(decay.strategy, engramdb::types::DecayStrategy::Linear);
     }
 
     #[tokio::test]

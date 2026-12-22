@@ -466,3 +466,55 @@ fn update_editor_applies_every_flag_when_the_file_is_unchanged() {
     let raw = f.run(&["get", &id, "--raw"]);
     assert!(raw.contains("invalidated_at"), "{raw}");
 }
+
+/// `--supersedes` and the decay flags have no field in the template, so
+/// `add -e` applies them as given.
+#[test]
+fn add_editor_applies_supersedes_and_decay() {
+    let f = Fixture::new();
+    f.init();
+    let old = add_one(&f);
+    let editor = f.fake_editor("keep.sh", "cat \"$1\" > /dev/null\n");
+    let editor = editor_arg(&editor);
+    let add = |extra: &[&str]| {
+        let mut args = vec![
+            "add",
+            "-e",
+            "-t",
+            "convention",
+            "-s",
+            "Newer rule",
+            "-c",
+            "Text.",
+        ];
+        args.extend_from_slice(extra);
+        f.run_with_editor(&args, &editor)
+    };
+    add(&[
+        "--supersedes",
+        &old,
+        "--decay-strategy",
+        "linear",
+        "--decay-ttl",
+        "90",
+    ]);
+    let raw = f.run(&["get", &old, "--raw"]);
+    assert!(raw.contains("superseded_by"), "{raw}");
+    let dir = f.path().join(".engramdb/memories");
+    let newer = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .find(|t| t.contains("Newer rule"))
+        .expect("the memory was added");
+    assert!(newer.contains(&old), "{newer}");
+    assert!(newer.contains("linear") && newer.contains("90"), "{newer}");
+
+    // A bad value is refused before the editor opens, not after the writing.
+    let marker = f.path().join("ran.txt");
+    let ran = f.fake_editor("ran.sh", &format!("touch '{}'\n", marker.display()));
+    f.run_with_editor(
+        &["add", "-e", "--decay-strategy", "sideways"],
+        &editor_arg(&ran),
+    );
+    assert!(!marker.exists(), "the editor opened for a refused flag");
+}
