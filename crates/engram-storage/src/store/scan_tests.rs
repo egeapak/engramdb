@@ -18,6 +18,8 @@ struct Fixture {
     sync: Arc<StoreSync>,
 }
 
+mod random;
+
 async fn fixture_at(project: &Path, oplog: &Path) -> (MemoryStore, Arc<StoreSync>) {
     std::fs::create_dir_all(project).unwrap();
     let mut store = MemoryStore::init(project, &InMemoryRegistry::new())
