@@ -11,7 +11,7 @@
 use crate::project_tree::{build_render_model, RenderLine};
 use engramdb::ops::links::{Direction, EdgeState, EdgeView, LinksView};
 use engramdb::retrieval::engine::{RetrievalResult, ScoredMemory};
-use engramdb::storage::transcripts::{sanitize_for_terminal, sanitize_one_line};
+use engramdb::storage::transcripts::sanitize_one_line;
 use engramdb::storage::IndexFilterable;
 use engramdb::types::{Memory, MemoryType, ProjectListGrouping, Status};
 use owo_colors::{OwoColorize, Stream};
@@ -204,7 +204,11 @@ fn edge_state_suffix(e: &EdgeView) -> String {
 /// `Other` kind or a target id can carry terminal escapes or a newline that
 /// forges a row.
 pub(crate) fn clean(s: &str) -> std::borrow::Cow<'_, str> {
-    sanitize_one_line(s)
+    let text = clean_text(s);
+    if !text.contains(['\n', '\t']) {
+        return text;
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ").into()
 }
 
 /// [`clean`] for a list field.
@@ -216,17 +220,31 @@ fn clean_list(items: &[String]) -> String {
         .join(", ")
 }
 
-/// Stored text of several lines: escapes go, newlines and tabs stay. A CRLF
-/// file's `\r` goes too, or each of its lines would end in a replacement
-/// character.
+/// Stored text of several lines: what a terminal acts on becomes U+FFFD,
+/// newlines and tabs stay. A CRLF file's `\r` goes, or each of its lines
+/// would end in a replacement character.
+///
+/// Not `sanitize_for_terminal`, which also drops every invisible character
+/// so that a forged harness tag matches a filter. Here a person reads the
+/// text, and those characters are part of it: Persian is misspelled without
+/// its zero-width non-joiners, and an emoji sequence falls apart without its
+/// joiners, selectors and tags.
 fn clean_text(s: &str) -> std::borrow::Cow<'_, str> {
-    if s.contains("\r\n") {
-        sanitize_for_terminal(&s.replace("\r\n", "\n"))
-            .into_owned()
-            .into()
-    } else {
-        sanitize_for_terminal(s)
+    if !s.contains(is_terminal_active) {
+        return s.into();
     }
+    s.replace("\r\n", "\n")
+        .replace(is_terminal_active, "\u{fffd}")
+        .into()
+}
+
+/// Whether a terminal does something with `c` other than show it: a control
+/// character, a bidi embedding, override or isolate (they reorder the text
+/// around them; the plain marks LRM, RLM and ALM do not), or a line or
+/// paragraph separator.
+fn is_terminal_active(c: char) -> bool {
+    (c.is_control() && c != '\n' && c != '\t')
+        || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
 }
 
 /// The colour sequences this crate writes (owo-colors' and their resets).
@@ -261,6 +279,17 @@ fn terminal_safe(text: String, styled: bool) -> String {
     }
     out.push_str(&clean_text(rest));
     out
+}
+
+/// Print the error a command ended with, as `main` returning it would
+/// (`Error: ` and the cause chain): a cause can quote a config file or a
+/// memory, so it goes through the same filter as all other output.
+pub fn print_command_error(e: &anyhow::Error) {
+    write_stderr(format_args!("{}\n", command_error_text(e)));
+}
+
+fn command_error_text(e: &anyhow::Error) -> String {
+    terminal_safe(format!("Error: {e:?}"), false)
 }
 
 fn edge_pretty_line(e: &EdgeView) -> String {
@@ -2840,6 +2869,54 @@ mod tests {
         let text = cap.out.lock().unwrap().clone();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(json["summary"], HOSTILE);
+    }
+
+    /// Text in other scripts and emoji are not escapes: the filter for
+    /// harness text dropped the characters that join them.
+    #[test]
+    fn stored_text_in_any_script_is_printed_as_written() {
+        for text in [
+            // Zero-width non-joiners: "I want", "the books".
+            "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645} \u{6a9}\u{62a}\u{627}\u{628}\u{200c}\u{647}\u{627}",
+            // Hebrew with a right-to-left and a left-to-right mark.
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd}\u{200f} (C++\u{200e})",
+            // Arabic letter mark.
+            "\u{61c}1-2 \u{639}",
+            // A family, joined.
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            // Emoji and text presentation of a heart.
+            "\u{2764}\u{fe0f} \u{2764}\u{fe0e}",
+            // The flag of Scotland: a tag sequence.
+            "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+        ] {
+            assert_eq!(clean(text), text);
+            let lines = format!("{text}\n\t{text}");
+            assert_eq!(clean_text(&lines), lines);
+            assert_eq!(terminal_safe(lines.clone(), true), lines);
+            let mut memory = rich_memory();
+            memory.summary = text.to_string();
+            let (f, cap) = OutputFormatter::capturing(OutputFormat::Plain);
+            f.print_memory(&memory);
+            assert!(cap.transcript().contains(text), "{text}");
+        }
+        // What reorders or breaks lines is still marked, as is a lone CR.
+        for c in "\u{202a}\u{202e}\u{2066}\u{2069}\u{2028}\u{2029}\u{85}\u{7f}\r\0".chars() {
+            assert_eq!(clean(&format!("a{c}b")), "a\u{fffd}b", "{c:?}");
+        }
+        assert_eq!(clean("one\r\n\ttwo"), "one two");
+    }
+
+    /// `main` printed the error itself, past every filter.
+    #[test]
+    fn a_command_error_never_carries_an_escape_to_the_terminal() {
+        let e = anyhow::anyhow!("bad value {HOSTILE}\n  |").context("reading the config");
+        let text = command_error_text(&e);
+        assert!(
+            !text.contains(|c: char| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+        let plain = anyhow::anyhow!("bad value\n  |").context("reading the config");
+        assert_eq!(command_error_text(&plain), format!("Error: {plain:?}"));
     }
 
     #[test]

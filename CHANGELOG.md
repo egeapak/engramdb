@@ -49,7 +49,7 @@ Upgrade steps and the full detail:
 - Files under `.engramdb/state/` are read up to 4 MiB (session records) or 32 MiB (the harvest ledger and the stats logs), and one index rebuild reads at most 256 MiB of memory files per directory. What is over a limit is reported and kept, never replaced or dropped from the index.
 - A project store whose `.engramdb` or `.engramdb/memories` is a symlink is refused. A cloned repository could link another project's memories there, and `query` and `delete` then worked on them. A git worktree with such a link still uses the main checkout's store.
 - MCP `doctor`, `projects_info`, `reindex` and `gc` mark their payload as stored text (`trust` first) and escape it, and so do `projects_list` paths and every error message.
-- CLI output neutralizes terminal escapes in stored text (summary, content, tags, challenges, …). `get --raw` still writes the exact file when its output is not a terminal, and JSON is unchanged.
+- CLI output neutralizes terminal escapes in stored text (summary, content, tags, challenges, …) and in error messages. Text in any script and emoji sequences are printed as written. `get --raw` still writes the exact file when its output is not a terminal, and JSON is unchanged.
 - Opening a store no longer creates a file through a dangling link at `.engramdb/.gitignore` or `config.toml`, and `init --template` replaces a linked `config.toml` instead of writing to its target.
 
 ## [0.11.0] - 2026-12-21
