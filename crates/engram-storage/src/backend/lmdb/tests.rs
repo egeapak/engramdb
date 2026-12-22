@@ -862,6 +862,10 @@ fn a_short_file_whose_missing_pages_are_free_opens() {
     let len = std::fs::metadata(&data).unwrap().len();
     let (env, _) = LmdbEnv::open_writable_with(&db, &TELEMETRY, &small()).unwrap();
     assert_eq!(get(&env, "stats_events", b"kept").unwrap(), b"v");
+    // Windows extends the file in steps, so there it need not be short.
     let last = env.last_page() as u64;
-    assert!(len < (last + 1) * 4096, "not a short file: {len}, {last}");
+    assert!(
+        cfg!(windows) || len < (last + 1) * env.page_size(),
+        "not a short file: {len}, {last}"
+    );
 }

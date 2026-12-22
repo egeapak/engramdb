@@ -1408,6 +1408,18 @@ impl LmdbEnv {
         self.shared.env.info().last_page_number
     }
 
+    #[cfg(test)]
+    /// The page size of the file: 4 KiB on most machines, 16 KiB on Apple
+    /// silicon.
+    pub(crate) fn page_size(&self) -> u64 {
+        let _txn = self
+            .shared
+            .gate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        u64::from(self.shared.env.unnamed_database_stat().page_size)
+    }
+
     /// Runs `f` in a read transaction. `f` must not call [`LmdbEnv::read`] or
     /// [`LmdbEnv::write`] (module docs). A table that does not exist is `None`
     /// in [`Tables`]: read it as empty.
