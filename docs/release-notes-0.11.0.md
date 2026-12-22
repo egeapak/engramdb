@@ -179,7 +179,9 @@ write that failed is tried again on the next open. Neither stops the command.
   says so. To remove them for good, delete `lancedb/` once
   `doctor` says that everything is copied.
 - **Sync** between 0.10 and 0.11 devices and servers works as before. The
-  op log and the protocol did not change.
+  op log and the protocol did not change. But upgrade every device: a 0.10
+  device still sends a delete for a memory file that it cannot read, or that
+  git took away, and that delete reaches the 0.11 devices.
 
 ## Known limit
 
@@ -234,6 +236,10 @@ write that failed is tried again on the next open. Neither stops the command.
   warns. When git cannot tell who removed a file, the memory stays on your
   other devices. `sync status` and `doctor` name such memories, and
   `engramdb delete` with their id deletes them everywhere.
+  Some git commands remove a file and leave no trace of it, so they can still
+  send a delete: `git clean`, `git restore --source=<old commit>`, and
+  `git revert -n` followed by a commit with your own message. The full list
+  is in [docs/contributors/sync-oplog.md](./contributors/sync-oplog.md).
 - **Other sync fixes.** The first sync stamps every memory with its own edit
   time. An edit by hand in an ignored `.engramdb/` is sent after a checkout. A
   removed conversation leaves no uploaded copy on the server.

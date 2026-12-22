@@ -90,7 +90,10 @@ Upgrade steps and the full detail of the index change:
   a deleted branch) no longer deletes memories on your other devices. A
   missing file is sent as a delete only when git shows that you removed it.
   `sync status` and `doctor` name the memories that are live in sync and have
-  no file in this checkout, and `delete` accepts their ids.
+  no file in this checkout, and `delete` accepts their ids. `git clean`,
+  `git restore --source=<old commit>`, and `git revert -n` with a commit of
+  your own can still send a delete. Upgrade every device: a 0.10 device still
+  sends a delete for a file that it cannot read.
 - Sync: deleting a memory that replaced another one opens the replaced one
   again on every device, also from a branch that has neither. `doctor` names a
   memory that is open although another one supersedes it.
