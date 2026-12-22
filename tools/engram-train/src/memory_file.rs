@@ -54,6 +54,54 @@ struct HiddenMeta {
     invalidated_at: Option<String>,
 }
 
+/// What training reads of the frontmatter of a V1 file (every field in it) or
+/// of a plain note. Unlike a V2 file, any field can be missing or `null`.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct OldFrontmatter {
+    pub id: Option<String>,
+    #[serde(rename = "type")]
+    pub type_: Option<String>,
+    pub title: Option<String>,
+    pub summary: Option<String>,
+    pub project: Option<String>,
+    #[serde(deserialize_with = "crate::prepare::deserialize_string_or_vec")]
+    pub tags: Vec<String>,
+    #[serde(deserialize_with = "crate::prepare::deserialize_string_or_vec")]
+    pub logical: Vec<String>,
+    pub invalidated_at: Option<String>,
+}
+
+/// Reads the frontmatter of a file that is not V2.
+pub fn read_old_frontmatter(frontmatter: &str) -> Result<OldFrontmatter> {
+    if frontmatter.lines().any(is_conflict_marker) {
+        bail!("unresolved merge conflict in the frontmatter");
+    }
+    let is_blank = |l: &str| l.trim().is_empty() || l.trim_start().starts_with('#');
+    if frontmatter.lines().all(is_blank) {
+        return Ok(OldFrontmatter::default());
+    }
+    yaml(frontmatter).context("frontmatter")
+}
+
+/// Whether a line of the text opens the hidden block that every V2 file ends
+/// with. A file that has one and does not read as V2 is damaged, not a note.
+pub fn has_hidden_block(text: &str) -> bool {
+    text.lines()
+        .any(|l| l.trim_start().starts_with(HIDDEN_META_START))
+}
+
+/// A git merge-conflict marker line (`is_conflict_marker` in the writer's
+/// crate).
+fn is_conflict_marker(line: &str) -> bool {
+    let line = line.trim_end();
+    line == "======="
+        || ["<<<<<<<", ">>>>>>>", "|||||||"].iter().any(|m| {
+            line.strip_prefix(m)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        })
+}
+
 /// The `version:` line of a frontmatter. A V1 file has none.
 pub fn format_version(frontmatter: &str) -> Option<u32> {
     frontmatter
@@ -98,11 +146,29 @@ fn yaml<T: DeserializeOwned>(input: &str) -> Result<T> {
 
 /// The last `<!-- engramdb` block of the body. A block that is not closed or
 /// does not parse is an error, as it is for `engramdb`: it may say that the
-/// memory is no longer valid.
+/// memory is no longer valid. So is a conflict marker after the last
+/// `## Provenance` (without one, in the block): a conflict around two whole
+/// trailers would otherwise pick a side. In the text before it, `=======` is
+/// an ordinary heading underline.
 fn hidden_meta(body: &str) -> Result<HiddenMeta> {
     let lines: Vec<&str> = body.lines().collect();
-    let Some(open) = lines.iter().rposition(|l| is_hidden_start(l)) else {
-        return Ok(HiddenMeta::default());
+    let open = lines.iter().rposition(|l| is_hidden_start(l));
+    let trailer = lines
+        .iter()
+        .rposition(|l| l.trim_end() == "## Provenance")
+        .or(open)
+        .unwrap_or(lines.len());
+    if lines[trailer..].iter().any(|l| is_conflict_marker(l)) {
+        bail!("unresolved merge conflict in the engramdb metadata");
+    }
+    let Some(open) = open else {
+        // A hand-edited file can have the block inside a line; text that only
+        // mentions the marker does not parse and is no block.
+        return Ok(body
+            .split_once(HIDDEN_META_START)
+            .and_then(|(_, rest)| rest.split_once(HIDDEN_META_END))
+            .and_then(|(meta, _)| yaml(meta.trim()).ok())
+            .unwrap_or_default());
     };
     let rest = &lines[open + 1..];
     let Some(close) = rest.iter().position(|l| l.trim_end() == HIDDEN_META_END) else {

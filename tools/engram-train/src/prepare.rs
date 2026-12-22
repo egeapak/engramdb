@@ -34,7 +34,9 @@ impl Default for PrepareConfig {
 }
 
 /// Deserializes a field that may be encoded as either a single string or a list of strings.
-fn deserialize_string_or_vec<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+pub(crate) fn deserialize_string_or_vec<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -555,7 +557,7 @@ fn collect_md_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 fn parse_markdown_memory(raw: &str, root: &Path, path: &Path) -> Result<(Option<RawMemory>, bool)> {
     let mut m = RawMemory::default();
     let normalized = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
-    let (frontmatter, body) = split_frontmatter(&normalized);
+    let (frontmatter, body) = split_frontmatter(&normalized)?;
     match frontmatter.and_then(memory_file::format_version) {
         Some(memory_file::FORMAT_VERSION) => {
             let f = memory_file::read_v2(frontmatter.unwrap_or_default(), body)?;
@@ -574,8 +576,22 @@ fn parse_markdown_memory(raw: &str, root: &Path, path: &Path) -> Result<(Option<
         }
         Some(v) => bail!("memory file format {v} is not known to this version"),
         None => {
+            if memory_file::has_hidden_block(&normalized) {
+                bail!("a memory file whose frontmatter or version cannot be read");
+            }
             if let Some(fm) = frontmatter {
-                parse_frontmatter_fields(&fm.lines().collect::<Vec<_>>(), &mut m);
+                let f = memory_file::read_old_frontmatter(fm)?;
+                m = RawMemory {
+                    id: f.id.unwrap_or_default(),
+                    type_: f.type_,
+                    invalidated_at: f.invalidated_at.map(serde_json::Value::String),
+                    title: one_line(f.title),
+                    summary: one_line(f.summary),
+                    tags: f.tags,
+                    logical: f.logical,
+                    project: f.project.unwrap_or_default(),
+                    ..RawMemory::default()
+                };
             }
             let mut sections = memory_file::body_sections(body);
             if let Some(content) = sections.remove("Content").filter(|_| frontmatter.is_some()) {
@@ -599,132 +615,35 @@ fn parse_markdown_memory(raw: &str, root: &Path, path: &Path) -> Result<(Option<
     Ok(((!empty).then_some(m), has_own_id))
 }
 
-/// The frontmatter between two `---` lines, if the file starts with one, and
-/// the rest.
-fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
-    if let Some(rest) = text.strip_prefix("---\n") {
-        let mut pos = 0usize;
-        for line in rest.split_inclusive('\n') {
-            if line.trim_end_matches('\n') == "---" {
-                return (Some(&rest[..pos]), &rest[pos + line.len()..]);
-            }
-            pos += line.len();
-        }
-    }
-    (None, text)
+/// A frontmatter value on one line (it can be a YAML block).
+fn one_line(value: Option<String>) -> String {
+    let value = value.unwrap_or_default();
+    let lines = value.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines.collect::<Vec<_>>().join(" ")
 }
 
-fn parse_frontmatter_fields(lines: &[&str], m: &mut RawMemory) {
-    let mut current_list: Option<&str> = None;
-    let mut current_block: Option<(&str, Vec<String>)> = None;
-
-    let flush_block = |block: &mut Option<(&str, Vec<String>)>, m: &mut RawMemory| {
-        if let Some((key, buf)) = block.take() {
-            let joined = buf.join(" ").trim().to_string();
-            if !joined.is_empty() {
-                match key {
-                    "title" => m.title = joined,
-                    "summary" => m.summary = joined,
-                    _ => {}
-                }
+/// The frontmatter between two `---` lines, if the first line with text is
+/// one, and the rest. A frontmatter that never closes is an error.
+fn split_frontmatter(text: &str) -> Result<(Option<&str>, &str)> {
+    let mut start = None;
+    let mut pos = 0usize;
+    for line in text.split_inclusive('\n') {
+        let end = pos + line.len();
+        match start {
+            None if line.trim().is_empty() => {}
+            None if line.trim_end() == "---" => start = Some(end),
+            None => return Ok((None, text)),
+            Some(start) if line.trim_end() == "---" => {
+                return Ok((Some(&text[start..pos]), &text[end..]));
             }
+            Some(_) => {}
         }
-    };
-
-    for &line in lines {
-        let is_indented = line.starts_with(' ') || line.starts_with('\t');
-        let t = line.trim();
-
-        if let Some((_, ref mut buf)) = current_block {
-            if is_indented || t.is_empty() {
-                if !t.is_empty() {
-                    buf.push(t.to_string());
-                }
-                continue;
-            } else {
-                flush_block(&mut current_block, m);
-            }
-        }
-
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        if let Some(item) = t.strip_prefix("- ") {
-            let val = unquote(item.trim());
-            match current_list {
-                Some("tags") if !val.is_empty() => m.tags.push(val),
-                Some("logical") if !val.is_empty() => m.logical.push(val),
-                _ => {}
-            }
-            continue;
-        }
-        // Ignore nested indented keys (e.g. `metadata:\n  id: ...`) so they never overwrite top-level fields.
-        if is_indented {
-            continue;
-        }
-
-        current_list = None;
-        let Some((key, val)) = t.split_once(':') else {
-            continue;
-        };
-        let key = key.trim();
-        let val = val.trim();
-        if matches!(val, "|" | ">" | "|-" | ">-") && matches!(key, "title" | "summary") {
-            current_block = Some((key, Vec::new()));
-            continue;
-        }
-        match key {
-            "id" => m.id = unquote(val),
-            "type" => m.type_ = Some(unquote(val)),
-            "invalidated_at" if !matches!(val, "" | "null" | "~") => {
-                m.invalidated_at = Some(serde_json::Value::String(unquote(val)));
-            }
-            "title" if val != "null" => m.title = unquote(val),
-            "summary" => m.summary = unquote(val),
-            "project" => m.project = unquote(val),
-            "tags" => {
-                if val.is_empty() {
-                    current_list = Some("tags");
-                } else {
-                    m.tags.extend(parse_inline_list(val));
-                }
-            }
-            "logical" => {
-                if val.is_empty() {
-                    current_list = Some("logical");
-                } else {
-                    m.logical.extend(parse_inline_list(val));
-                }
-            }
-            _ => {}
-        }
+        pos = end;
     }
-    flush_block(&mut current_block, m);
-}
-
-fn unquote(s: &str) -> String {
-    let s = s.trim();
-    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-        s[1..s.len() - 1]
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-    } else if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
-        s[1..s.len() - 1].replace("''", "'")
-    } else {
-        s.to_string()
+    if start.is_some() {
+        bail!("the frontmatter is never closed by a `---` line");
     }
-}
-
-fn parse_inline_list(val: &str) -> Vec<String> {
-    let inner = val
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(val);
-    inner
-        .split(',')
-        .map(unquote)
-        .filter(|s| !s.is_empty())
-        .collect()
+    Ok((None, text))
 }
 
 fn format_memory_doc(m: &RawMemory) -> String {
@@ -1148,5 +1067,85 @@ mod tests {
         );
         assert_eq!(m.details.as_deref(), Some("The details."));
         assert_eq!(m.tags, ["db"]);
+    }
+
+    fn parse_text(raw: &str) -> Result<Option<RawMemory>> {
+        parse_markdown_memory(raw, Path::new("."), Path::new("note.md")).map(|(m, _)| m)
+    }
+
+    /// Files `engramdb` reads or refuses, that an earlier reader took for
+    /// plain notes: their provenance and hidden block became training text.
+    #[test]
+    fn a_memory_file_is_never_read_as_a_plain_note() {
+        let good = include_str!("../testdata/memories/invalidated.md").replace("\r\n", "\n");
+
+        for blank in ["\n", "\n  \n", "\u{feff}\n"] {
+            let m = parse_text(&format!("{blank}{good}")).unwrap().unwrap();
+            assert!(m.invalidated_at.is_some(), "{blank:?}");
+            assert_eq!(m.content, "This is the content.");
+        }
+
+        let unclosed = good.replacen("Active\n---\n", "Active\n", 1);
+        assert_ne!(unclosed, good);
+        assert!(parse_text(&unclosed).is_err(), "no closing ---");
+        // The same without a hidden block.
+        assert!(parse_text("---\nid: a\n\nThe text of a memory.\n").is_err());
+
+        for version in ["\"2\"", "'2'", "two"] {
+            let odd = good.replacen("version: 2", &format!("version: {version}"), 1);
+            assert!(parse_text(&odd).is_err(), "version: {version}");
+        }
+        let (_, no_frontmatter) = good.split_once("\n---\n").unwrap();
+        assert!(parse_text(no_frontmatter).is_err(), "no frontmatter");
+    }
+
+    /// Both sides of a conflict hold a whole trailer; the memory is invalid
+    /// on one of them.
+    #[test]
+    fn a_conflict_around_the_trailer_is_an_error() {
+        let good = include_str!("../testdata/memories/invalidated.md").replace("\r\n", "\n");
+        let (head, trailer) = good.split_at(good.find("- **Updated:**").unwrap());
+        let theirs = trailer.replace("invalidated_at: 2026-02-01T09:30:00Z\n", "");
+        assert_ne!(theirs, trailer);
+        let conflict = |head: &str| {
+            format!(
+                "{head}<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> theirs\n",
+                trailer.trim_end(),
+                theirs.trim_end()
+            )
+        };
+        assert!(parse_text(&conflict(head)).is_err());
+        // A heading underline in the text is not a conflict.
+        let text = good.replace("This is the content.", "A heading\n=======\nText.");
+        let m = parse_text(&text).unwrap().unwrap();
+        assert_eq!(m.content, "A heading\n=======\nText.");
+    }
+
+    /// The hidden block of a hand-edited file can share its line with text.
+    #[test]
+    fn an_inline_metadata_block_still_invalidates() {
+        let raw = "---\nversion: 2\nid: a\ntype: hazard\nstatus: Active\n---\n\n# Summary\n\n\
+                   ## Content\n\nText.\n\n<!-- engramdb invalidated_at: 2026-02-01T09:30:00Z -->\n";
+        assert!(parse_text(raw).unwrap().unwrap().invalidated_at.is_some());
+    }
+
+    #[test]
+    fn an_old_format_frontmatter_is_read_as_yaml() {
+        let m = parse_text(
+            "---\nid: 42\ntype: hazard\ntitle: null\nsummary: \"A \\u00e9 and\\ta tab\"\n\
+             tags: null\nlogical: [\"a, b\"]\n---\nThe text.\n",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((m.id.as_str(), m.title.as_str()), ("42", ""));
+        assert_eq!(m.summary, "A \u{e9} and\ta tab");
+        assert_eq!(m.logical, ["a, b"]);
+        assert!(m.tags.is_empty());
+        assert!(parse_text("---\n# only a comment\n---\nThe text.\n").is_ok());
+
+        let conflict =
+            "---\nid: a\ntype: hazard\n<<<<<<< HEAD\ninvalidated_at: 2026-02-01T09:30:00Z\n\
+                        =======\ninvalidated_at: null\n>>>>>>> theirs\n---\nThe text.\n";
+        assert!(parse_text(conflict).is_err());
     }
 }

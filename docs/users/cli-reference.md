@@ -1237,7 +1237,7 @@ Delegates verbatim to the optional standalone `engram-train` binary so `engramdb
 2. Sibling `engram-train` executable next to `engramdb`.
 3. `engram-train` on `PATH`.
 
-Install `engram-train` from the release assets (`engram-train-*`) or build it from source with `cargo build --release -p engram-train`. `prepare` reads the memory files of each store in place. It leaves out handoffs, memories of a type it does not know, invalidated memories, and git worktrees of a project it already reads, and prints a warning for each file it cannot read. Files it writes are readable by you only (mode 0600). Commands that change the model manifest wait for each other.
+Install `engram-train` from the release assets (`engram-train-*`) or build it from source with `cargo build --release -p engram-train`. `prepare` reads the memory files of each store in place. It leaves out handoffs, memories of a type it does not know, invalidated memories, and git worktrees of a project it already reads, and prints a warning for each file it cannot read: a damaged memory file (an unclosed frontmatter or metadata block, a merge conflict). Files it writes are readable by you only (mode 0600). Commands that change the model manifest wait for each other.
 
 Run `engramdb train --help` for the full set of training flags and `--config` options.
 
