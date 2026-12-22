@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::ingest::{create_private_dirs, write_private_file};
+use crate::ingest::{create_private_dirs, read_memory_file, write_private_file};
 use crate::memory_file;
 
 /// Configuration for `cargo xtask lora-prepare`.
@@ -471,9 +471,7 @@ fn load_memory_dirs(dirs: &[PathBuf]) -> Result<Vec<RawMemory>> {
         collect_md_files(dir, &mut files)?;
         files.sort();
         for f in files {
-            let parsed = fs::read_to_string(&f)
-                .map_err(anyhow::Error::from)
-                .and_then(|raw| parse_markdown_memory(&raw, dir, &f));
+            let parsed = read_memory_file(&f).and_then(|raw| parse_markdown_memory(&raw, dir, &f));
             match parsed {
                 Ok((Some(mut m), has_own_id)) => {
                     // A file without an id is named by its path in its store,
@@ -536,8 +534,11 @@ fn collect_md_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         let entry = entry?;
         let ft = entry.file_type()?;
         let path = entry.path();
-        // Use file_type() (does not follow symlinks) to avoid cyclic symlink recursion.
-        if ft.is_dir() {
+        // file_type() does not follow links: a clone can hold a link to any
+        // file, and a linked directory can be a cycle.
+        if ft.is_symlink() {
+            eprintln!("warning: skipping {}: it is a link", path.display());
+        } else if ft.is_dir() {
             collect_md_files(&path, out)?;
         } else if ft.is_file()
             && path
@@ -1147,5 +1148,33 @@ mod tests {
             "---\nid: a\ntype: hazard\n<<<<<<< HEAD\ninvalidated_at: 2026-02-01T09:30:00Z\n\
                         =======\ninvalidated_at: null\n>>>>>>> theirs\n---\nThe text.\n";
         assert!(parse_text(conflict).is_err());
+    }
+
+    /// A clone can hold links: a memory file is read only when it is a
+    /// regular file of a bounded size.
+    #[test]
+    fn linked_and_oversized_memory_files_are_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("memories");
+        fs::create_dir(&store).unwrap();
+        let note = "---\nid: good\n---\nThe text of a memory.\n";
+        fs::write(store.join("good.md"), note).unwrap();
+        fs::File::create(store.join("large.md"))
+            .unwrap()
+            .set_len(crate::ingest::MAX_MEMORY_FILE_BYTES + 1)
+            .unwrap();
+        #[cfg(unix)]
+        {
+            let secret = tmp.path().join("secret.md");
+            fs::write(&secret, note.replace("good", "secret")).unwrap();
+            std::os::unix::fs::symlink(&secret, store.join("link.md")).unwrap();
+            assert!(crate::ingest::read_memory_file(&store.join("link.md")).is_err());
+            assert!(crate::ingest::read_memory_file(Path::new("/dev/null")).is_err());
+        }
+        let large = crate::ingest::read_memory_file(&store.join("large.md")).unwrap_err();
+        assert!(large.to_string().contains("limit"), "{large}");
+        let found = load_memory_dirs(&[store]).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "good");
     }
 }

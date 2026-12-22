@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -168,6 +168,61 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Largest memory file read: `engram_storage::bounded_read::MAX_MEMORY_FILE_BYTES`,
+/// the most `engramdb` reads or writes. Change both.
+pub const MAX_MEMORY_FILE_BYTES: u64 = 64 << 20;
+
+/// The text of the memory file at `path`. A clone chooses what is there, so a
+/// link, anything but a regular file (`/dev/zero`, a FIFO) and a file over
+/// [`MAX_MEMORY_FILE_BYTES`] are errors.
+pub fn read_memory_file(path: &Path) -> Result<String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Opens a link itself, which is then not a regular file.
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        bail!("not a regular file");
+    }
+    let mut bytes = Vec::new();
+    // Counted while reading: the length can be wrong (a file that grows).
+    file.take(MAX_MEMORY_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MEMORY_FILE_BYTES {
+        bail!("larger than the {MAX_MEMORY_FILE_BYTES}-byte limit");
+    }
+    String::from_utf8(bytes).context("not UTF-8 text")
+}
+
+/// The memories directory of the project at `project`, or `None` with a
+/// warning when `.engramdb` or `memories` is a link (on Windows also a
+/// junction): both are committed, so a clone could name another project's
+/// memories there. The rule of `engram_storage::store::refuse_linked_store`;
+/// links above `.engramdb` are the user's own.
+fn project_memories(project: &Path) -> Option<PathBuf> {
+    let store = project.join(".engramdb");
+    let memories = store.join("memories");
+    for dir in [&store, &memories] {
+        if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            eprintln!(
+                "warning: skipping {}: it is a link, which can lead to another project's memories",
+                dir.display()
+            );
+            return None;
+        }
+    }
+    Some(memories)
+}
+
 /// Validates that a registry identifier (`project_id` or `group_id`) is a single safe path segment.
 fn is_safe_id(id: &str) -> bool {
     if id.is_empty() {
@@ -262,11 +317,9 @@ fn discover_in(reg: &Registry, data_dir: &Path, opts: &IngestOptions) -> Result<
                 );
                 continue;
             }
-            push_if_exists(
-                PathBuf::from(&entry.project_path)
-                    .join(".engramdb")
-                    .join("memories"),
-            );
+            if let Some(dir) = project_memories(Path::new(&entry.project_path)) {
+                push_if_exists(dir);
+            }
             if opts.include_personal {
                 if let Some(pd) = personal_dir(&entry.project_id) {
                     push_if_exists(pd);
@@ -278,7 +331,9 @@ fn discover_in(reg: &Registry, data_dir: &Path, opts: &IngestOptions) -> Result<
             let as_path = PathBuf::from(sel);
             let mut matched_dir = false;
             if as_path.join(".engramdb").join("memories").is_dir() {
-                push_if_exists(as_path.join(".engramdb").join("memories"));
+                if let Some(dir) = project_memories(&as_path) {
+                    push_if_exists(dir);
+                }
                 matched_dir = true;
             } else if as_path.is_dir() {
                 push_if_exists(as_path.clone());
@@ -293,11 +348,9 @@ fn discover_in(reg: &Registry, data_dir: &Path, opts: &IngestOptions) -> Result<
                         Path::new(&e.project_path).canonicalize().ok().as_ref() == Some(sc)
                     })
             }) {
-                push_if_exists(
-                    PathBuf::from(&entry.project_path)
-                        .join(".engramdb")
-                        .join("memories"),
-                );
+                if let Some(dir) = project_memories(Path::new(&entry.project_path)) {
+                    push_if_exists(dir);
+                }
                 if opts.include_personal {
                     if let Some(pd) = personal_dir(&entry.project_id) {
                         push_if_exists(pd);
@@ -446,5 +499,58 @@ mod tests {
             .map(|d| d.join(".engramdb").join("memories"))
             .collect();
         assert_eq!(found, expected);
+    }
+
+    /// A repository can commit `.engramdb` or `memories` as a link to another
+    /// project's memories.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_behind_a_linked_directory_is_not_read() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let victim = root.join("victim");
+        fs::create_dir_all(victim.join(".engramdb/memories")).unwrap();
+        let (a, b) = (root.join("a"), root.join("b"));
+        fs::create_dir(&a).unwrap();
+        symlink(victim.join(".engramdb"), a.join(".engramdb")).unwrap();
+        fs::create_dir_all(b.join(".engramdb")).unwrap();
+        symlink(
+            victim.join(".engramdb/memories"),
+            b.join(".engramdb/memories"),
+        )
+        .unwrap();
+        // A link above `.engramdb` is the user's own checkout.
+        let checkout = root.join("checkout");
+        symlink(&victim, &checkout).unwrap();
+
+        let path = |p: &Path| p.to_string_lossy().into_owned();
+        let reg = Registry {
+            projects: [&a, &b, &checkout]
+                .map(|p| RegistryEntry {
+                    project_id: p.file_name().unwrap().to_string_lossy().into_owned(),
+                    project_path: path(p),
+                    parent_project_id: None,
+                    subscriptions: Vec::new(),
+                })
+                .into(),
+            groups: Vec::new(),
+        };
+        let found = |opts: IngestOptions| discover_in(&reg, &root.join("data"), &opts).unwrap();
+        let only = [checkout.join(".engramdb").join("memories")];
+        assert_eq!(
+            found(IngestOptions {
+                all_projects: true,
+                ..IngestOptions::default()
+            }),
+            only
+        );
+        assert_eq!(
+            found(IngestOptions {
+                projects: [&a, &b, &checkout].map(|p| path(p)).into(),
+                ..IngestOptions::default()
+            }),
+            only
+        );
     }
 }
