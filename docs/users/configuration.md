@@ -191,7 +191,7 @@ mcp_session_keep_alive_secs = 1800
 max_concurrent_ingests = 2
 fan_in_max_stores = 1000
 index_row_cache = true         # keep parsed index rows in memory between queries
-vector_cache = true            # keep chunk vectors in memory (~1.5 KiB per chunk)
+vector_cache = true            # keep chunk vectors in memory (~400 bytes per chunk)
 heap_trim_interval_secs = 10   # return freed heap to the OS this often; 0 = off
 keep_all_transcripts = true
 local_daemon = false           # also bind the daemon socket

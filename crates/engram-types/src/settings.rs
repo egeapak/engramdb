@@ -440,9 +440,10 @@ settings_section! {
         /// again while the store is unchanged.
         index_row_cache: bool = true,
             env "ENGRAMDB_SERVER_INDEX_ROW_CACHE", flag Some("serve --index-row-cache");
-        /// Keep each store's chunk vectors in memory, keyed by the chunks
-        /// table's version, and run the exact vector search on them (same
-        /// results as the index's own search). Costs about 1.5 KiB per chunk.
+        /// Keep each store's chunk vectors in memory, keyed by the index's
+        /// generation, and run the exact vector search on them (same results
+        /// as the index's own search). Costs about 400 bytes per chunk (384
+        /// dimensions).
         vector_cache: bool = true,
             env "ENGRAMDB_SERVER_VECTOR_CACHE", flag Some("serve --vector-cache");
         /// Seconds between returns of freed heap memory to the OS (glibc

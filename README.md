@@ -82,7 +82,7 @@ engramdb query --mode rank --path src/db/connection.rs
 
 ## How It Works
 
-EngramDB stores memories as structured files (TOML + markdown) in `.engramdb/memories/` within your project. Each memory has:
+EngramDB stores memories as structured files (markdown with YAML frontmatter) in `.engramdb/memories/` within your project. Each memory has:
 
 - **Type** — decision, convention, hazard, context, intent, relationship, debug, preference
 - **Epistemic class** — fact, observation, or decision (defaults from the type), with a bi-temporal validity window: memories are invalidated, not deleted

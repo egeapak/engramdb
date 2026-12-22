@@ -10,7 +10,7 @@ For project `xyz` (a hypothetical 16-char ID):
 <project>/.engramdb/
   manifest.toml             # project name, description, creation time, parent link
   config.toml               # optional overrides
-  memories/                 # TOML-frontmatter markdown, one file per memory
+  memories/                 # markdown with YAML frontmatter, one file per memory
 
 <global_data_dir>/projects/xyz/
   db/                       # the index (LMDB): rows, vectors, conversations, telemetry
@@ -28,7 +28,7 @@ those fields; the first command run with 0.10 moves them into
 `index_state.toml` (no reindex) and removes them from `manifest.toml`. If a
 teammate on an older version writes them back, 0.10 ignores them.
 
-The registry lives at `<global_data_dir>/registry.toml`.
+The registry lives at `<config dir>/registry.json` (see [installation](./installation.md)).
 
 ## Project IDs
 
