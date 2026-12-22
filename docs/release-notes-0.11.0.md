@@ -167,9 +167,11 @@ write that failed is tried again on the next open. Neither stops the command.
   transcript copies of memories that only the other clone has are kept, but
   queries do not find those memories yet. So **run one command in each
   clone**, for example `engramdb doctor`: it adds that clone's memories and
-  removes none. As in 0.10, a full `engramdb reindex` keeps only the
-  memories of the clone it runs in, vectors included. Do not run it while
-  the clones hold different memories: commit and pull the memory files first.
+  removes none. As in 0.10, a full `engramdb reindex` in the registered clone
+  (the one that `engramdb projects list` shows) keeps only that clone's
+  memories, vectors included. In another clone it only adds, and says so. Do
+  not run it in the registered clone while the clones hold different
+  memories: commit and pull the memory files first.
 - **Going back to 0.10** works: `lancedb/` is as 0.10 left it. 0.10 does not
   see what 0.11 wrote to its own index: vectors of memories created with
   0.11, newly indexed conversations and new telemetry, and its memory rows
