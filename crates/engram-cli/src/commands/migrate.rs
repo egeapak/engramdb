@@ -204,10 +204,7 @@ async fn migrate_dir(
             continue;
         }
 
-        let raw = match engramdb::storage::bounded_read::read_text(
-            &path,
-            engramdb::storage::bounded_read::MAX_MEMORY_FILE_BYTES,
-        ) {
+        let raw = match engramdb::storage::bounded_read::read_memory_text(&path) {
             Ok(c) => c,
             Err(e) => {
                 errors.push(format!("{}: read error: {e}", path.display()));

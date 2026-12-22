@@ -108,25 +108,31 @@ pub async fn doctor(store: &MemoryStore) -> Result<DoctorResult> {
     let (drifted_entries, undetermined) = check_content_drift(store).await;
 
     let mut unparseable = Vec::new();
-    let probes = orphaned_files
+    let mut probed = std::collections::HashSet::new();
+    let probes = undetermined
         .iter()
+        .chain(&orphaned_files)
         .chain(drifted_entries.iter().flatten())
+        .filter(|id| probed.insert(id.as_str()))
         .take(MAX_PARSE_PROBES);
     for id in probes {
-        if let Ok(Some(bytes)) = store.read_memory_bytes(id).await {
+        let error = match store.read_memory_bytes(id).await {
+            Ok(None) => None,
             // A byte that is not UTF-8 is why such a file is not indexed.
-            let error = match std::str::from_utf8(&bytes) {
+            Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
                 Ok(text) => crate::storage::memory_file::parse_memory_file(text)
                     .err()
                     .map(|e| e.to_string()),
                 Err(e) => Some(e.to_string()),
-            };
-            if let Some(error) = error {
-                unparseable.push(UnparseableFile {
-                    id: id.clone(),
-                    error,
-                });
-            }
+            },
+            // A link in the file's place, no permission, too large.
+            Err(e) => Some(format!("cannot be read: {e}")),
+        };
+        if let Some(error) = error {
+            unparseable.push(UnparseableFile {
+                id: id.clone(),
+                error,
+            });
         }
     }
 
@@ -4141,6 +4147,20 @@ mod tests {
         assert_eq!(result.unparseable[0].id, id);
         assert!(!result.healthy);
         assert_eq!(async_fs::read_to_string(&path).await.unwrap(), conflicted);
+
+        // A link in the file's place is named with the reason, too, and is
+        // no stale entry.
+        #[cfg(unix)]
+        {
+            let real = temp_dir.path().join("real.md");
+            async_fs::write(&real, &clean).await.unwrap();
+            async_fs::remove_file(&path).await.unwrap();
+            std::os::unix::fs::symlink(&real, &path).unwrap();
+            let result = doctor(&store).await.unwrap();
+            assert!(!result.healthy && result.stale_entries.is_empty());
+            assert_eq!(result.unparseable.len(), 1, "{result:?}");
+            assert!(result.unparseable[0].error.contains("a link"));
+        }
     }
 
     #[tokio::test]

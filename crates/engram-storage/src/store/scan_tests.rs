@@ -970,6 +970,65 @@ async fn an_unreadable_file_without_an_id_holds_deletes_back() {
     f.scan_deletes(&id).await;
 }
 
+/// A memory file replaced by a link to it (a dotfile manager, or a commit in
+/// a cloned repository) does not read, and that is never a delete: not in a
+/// scan, not in a reindex, and the row, the vectors and the text of the
+/// memory on other devices stay.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_memory_file_is_unreadable_not_missing() {
+    let f = fixture().await;
+    let id = untracked(&f, "linked").await;
+    f.store
+        .upsert_chunks(&id, vec![vec![0.25f32; 384]])
+        .await
+        .unwrap();
+    let path = f.path_of(&id).await;
+    let real = f.tmp.path().join("elsewhere.md");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::rename(&path, &real).unwrap();
+    // What the link leads to must not be read, so it says something else.
+    std::fs::write(&real, text.replace("linked", "someone else's")).unwrap();
+
+    let dir = f.tmp.path().join("a directory");
+    std::fs::create_dir(&dir).unwrap();
+    for target in [&real, &dir, Path::new("nowhere"), Path::new("/dev/zero")] {
+        let _ = std::fs::remove_file(&path);
+        std::os::unix::fs::symlink(target, &path).unwrap();
+        let case = target.display();
+        for full in [false, true] {
+            let report = if full {
+                f.store.scan_external_full().await.unwrap()
+            } else {
+                f.scan().await
+            };
+            assert_eq!(report.unparseable.len(), 1, "{case}: {report:?}");
+            assert_eq!(report.unparseable[0].id.as_deref(), Some(id.as_str()));
+            assert!(report.unparseable[0].error.contains("a link"), "{report:?}");
+            assert!(report.deleted.is_empty(), "{case}: {report:?}");
+            assert!(report.replicated.is_empty(), "{case}: {report:?}");
+        }
+        let counts = f.store.reindex_counted().await.unwrap();
+        assert!(counts.unparseable[0].preserved, "{case}: {counts:?}");
+        assert!(!f.deleted_in_log(&id), "{case}");
+        assert_eq!(f.folded(&id).summary, "linked", "{case}");
+        assert!(f.store.list_ids().await.unwrap().contains(&id), "{case}");
+        assert!(f.store.has_chunks_for(&id).await.unwrap(), "{case}");
+        assert!(f.store.get(&id).await.is_err(), "{case}");
+        let edit = MemoryUpdate {
+            summary: Some("an edit".into()),
+            ..Default::default()
+        };
+        assert!(f.store.update(&id, edit).await.is_err(), "{case}");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+    }
+
+    // The file is put back: nothing changed.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, &text).unwrap();
+    assert!(f.scan().await.is_empty());
+}
+
 /// A memories directory that cannot be listed says nothing about its files.
 #[cfg(unix)]
 #[tokio::test]

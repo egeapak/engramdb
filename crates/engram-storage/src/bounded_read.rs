@@ -8,9 +8,12 @@
 //! blocking (a FIFO), requires a regular file on the *opened* handle, and
 //! stops at a size limit.
 //!
-//! A link to a regular file is still followed: a linked `config.toml` is a
-//! user's choice, and a refused memory file would drop out of the index. The
-//! per-machine files under `state/` are stricter (`state_file`).
+//! A settings file may be a link to a regular file: a linked `config.toml` is
+//! a user's choice. A memory file may not ([`read_memory`]): a repository
+//! could commit a link to any file of the user, and its text would reach the
+//! agent, the index and the sync server. A linked memory file is one that
+//! does not read, never a missing one: its row and vectors stay, no delete is
+//! sent, and `doctor` and `reindex` name it.
 
 use std::io::Read;
 use std::path::Path;
@@ -31,13 +34,27 @@ pub const MAX_SCAN_BYTES: u64 = if cfg!(test) { 8 << 20 } else { 256 << 20 };
 /// The bytes of the regular file at `path`, at most `max` of them; a larger
 /// file, or anything that is not a regular file, is an error.
 pub fn read(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    read_opened(open_regular(path, Links::Follow)?, max)
+}
+
+/// [`read`] for a memory file, up to [`MAX_MEMORY_FILE_BYTES`]: a link is an
+/// error.
+pub fn read_memory(path: &Path) -> std::io::Result<Vec<u8>> {
+    read_opened(open_regular(path, Links::Refuse)?, MAX_MEMORY_FILE_BYTES)
+}
+
+/// [`read_memory`] as UTF-8 text.
+pub fn read_memory_text(path: &Path) -> std::io::Result<String> {
+    utf8(read_memory(path)?)
+}
+
+fn read_opened((file, len): (std::fs::File, u64), max: u64) -> std::io::Result<Vec<u8>> {
     let too_large = || {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("larger than the {max}-byte limit"),
         )
     };
-    let (file, len) = open_regular(path)?;
     if len > max {
         return Err(too_large());
     }
@@ -50,22 +67,41 @@ pub fn read(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The first `len` bytes of the regular file at `path`, or all of a shorter
+/// The first `len` bytes of the memory file at `path`, or all of a shorter
 /// one.
-pub fn read_start(path: &Path, len: u64) -> std::io::Result<Vec<u8>> {
+pub fn read_memory_start(path: &Path, len: u64) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
-    open_regular(path)?.0.take(len).read_to_end(&mut out)?;
+    open_regular(path, Links::Refuse)?
+        .0
+        .take(len)
+        .read_to_end(&mut out)?;
     Ok(out)
 }
 
+/// What to do when the last component of a path is a link.
+#[derive(Clone, Copy, PartialEq)]
+enum Links {
+    Follow,
+    Refuse,
+}
+
 /// Open without blocking and require a regular file; also its length.
-fn open_regular(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
+fn open_regular(path: &Path, links: Links) -> std::io::Result<(std::fs::File, u64)> {
+    let refuse = links == Links::Refuse;
+    // For the message, and the only check off Unix.
+    if refuse && crate::state_file::is_link(&std::fs::symlink_metadata(path)?) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "it is a link, and a linked memory file is not read; replace the link with the file",
+        ));
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
+        let nofollow = if refuse { libc::O_NOFOLLOW } else { 0 };
+        options.custom_flags(libc::O_NONBLOCK | nofollow);
     }
     let file = options.open(path)?;
     let meta = file.metadata()?;
@@ -80,7 +116,11 @@ fn open_regular(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
 
 /// [`read`] as UTF-8 text.
 pub fn read_text(path: &Path, max: u64) -> std::io::Result<String> {
-    String::from_utf8(read(path, max)?).map_err(|e| {
+    utf8(read(path, max)?)
+}
+
+fn utf8(bytes: Vec<u8>) -> std::io::Result<String> {
+    String::from_utf8(bytes).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("stream did not contain valid UTF-8 ({})", e.utf8_error()),
@@ -95,12 +135,12 @@ pub async fn read_config_file(path: &Path) -> std::io::Result<String> {
 
 /// A memory file's text, off the async runtime.
 pub async fn read_memory_file(path: &Path) -> std::io::Result<String> {
-    off_runtime(path, |p| read_text(p, MAX_MEMORY_FILE_BYTES)).await
+    off_runtime(path, read_memory_text).await
 }
 
 /// A memory file's bytes, off the async runtime.
 pub async fn read_memory_file_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
-    off_runtime(path, |p| read(p, MAX_MEMORY_FILE_BYTES)).await
+    off_runtime(path, read_memory).await
 }
 
 async fn off_runtime<T: Send + 'static>(
@@ -140,7 +180,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn devices_and_fifos_are_refused_and_linked_files_are_not() {
+    fn devices_and_fifos_are_refused_and_only_settings_may_be_linked() {
         use std::os::unix::ffi::OsStrExt;
         let tmp = TempDir::new().unwrap();
         let link = tmp.path().join("config.toml");
@@ -161,6 +201,17 @@ mod tests {
         let link = tmp.path().join("linked");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert_eq!(read_text(&link, 5).unwrap(), "ok");
+        for linked in [link, tmp.path().join("dangling")] {
+            let _ = std::os::unix::fs::symlink("nowhere", &linked);
+            for err in [
+                read_memory(&linked).unwrap_err(),
+                read_memory_start(&linked, 5).unwrap_err(),
+            ] {
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+                assert!(err.to_string().contains("a link"), "{err}");
+            }
+        }
+        assert_eq!(read_memory_text(&real).unwrap(), "ok");
     }
 
     /// Files with a plain read, and what they read. None of it is a file

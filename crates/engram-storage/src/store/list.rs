@@ -248,7 +248,8 @@ impl MemoryStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Err(StorageError::NotFound(id.to_string()))
             }
-            Err(e) => Err(e.into()),
+            // Named: the reason is in the file, and the user has to find it.
+            Err(e) => Err(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())).into()),
         }
     }
 

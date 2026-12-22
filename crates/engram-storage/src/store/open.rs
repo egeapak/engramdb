@@ -16,8 +16,8 @@ use super::*;
 ///
 /// Checked by path at every project open. Declared limits: a link put there
 /// after the open is seen by the next open only (the daemon asks again
-/// before it reuses a cached store), and a single linked memory *file* is
-/// still read through its link (a delete removes the link, not its target).
+/// before it reuses a cached store). A single linked memory *file* does not
+/// stop the open: it does not read (`bounded_read`).
 pub fn refuse_linked_store(project_dir: &Path) -> Result<()> {
     for dir in [
         paths::project_dir(project_dir),
