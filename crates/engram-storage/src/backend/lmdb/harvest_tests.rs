@@ -259,7 +259,7 @@ async fn the_harvest_index_answers_like_the_rows_written() {
         .is_none());
     assert!(!db.exists(), "a missing index is not created by a probe");
     let lmdb = LmdbConversationIndex::open_at(&db, DIMS).await.unwrap();
-    assert!(LmdbConversationIndex::exists_at(&db));
+    assert!(LmdbConversationIndex::exists_at(&db).unwrap());
     assert_eq!(lmdb.dimensions(), DIMS);
 
     let mut rng = Rng(41);
@@ -447,7 +447,7 @@ async fn a_width_change_is_refused_until_the_index_is_dropped() {
     assert_eq!(existing.stored_model().await.unwrap(), None);
     // Dropped: absent to a probe, and a stale handle cannot write a row or
     // a model with no width behind it.
-    assert!(!LmdbConversationIndex::exists_at(&db));
+    assert!(!LmdbConversationIndex::exists_at(&db).unwrap());
     assert!(LmdbConversationIndex::open_existing_at(&db)
         .await
         .unwrap()

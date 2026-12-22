@@ -51,6 +51,9 @@ Upgrade steps and the full detail:
 - An index file that was cut short (an interrupted copy or restore) is an
   error that names the file, not a crash with `SIGBUS`. One such store no
   longer stops the network server. A damaged file's error names it too.
+- `sync backup` fails when a conversation index does not read. It left the
+  curated summaries out without a word. A machine-wide harvest search names
+  such a project as skipped.
 
 ## [0.11.0] - 2026-12-21
 
