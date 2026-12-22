@@ -710,8 +710,10 @@ fn ledger_rm_force_removes_entry_and_archive() {
 
 /// After the upgrade from 0.10 the conversation is also in `lancedb/`, which
 /// this version never writes: `ledger rm` says so instead of implying that
-/// the text is gone (LI-5).
+/// the text is gone (LI-5). On the LanceDB backend that folder is the index
+/// itself, so there the row is deleted and nothing is said.
 #[test]
+#[cfg(feature = "store-lmdb")]
 fn ledger_rm_names_the_lancedb_copy_it_cannot_delete() {
     let c = build_corpus();
     init_with_worktree(&c);
