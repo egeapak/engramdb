@@ -16,6 +16,16 @@ on:
 permissions:
   contents: read
 
+# One release at a time, never cancelled once it runs: a second tag waits
+# until the first is published, image included, so two runs never move the
+# "latest" names at the same time (`release_channels.py` decides which run
+# may). GitHub keeps only ONE waiting run per group: a third tag pushed while
+# one runs and one waits cancels the waiting one. Start that one again from
+# the Actions page. Dry runs do not wait for anything.
+concurrency:
+  group: ${{ github.ref_type == 'tag' && 'release' || format('release-dry-run-{0}', github.run_id) }}
+  cancel-in-progress: false
+
 # Every action in this repository's workflows is pinned to a full commit SHA,
 # with the released version in a trailing comment. A tag such as `@v2` can be
 # moved to different code by whoever controls the action's repository; a SHA
@@ -830,13 +840,19 @@ jobs:
     # Only for a tag: a workflow_dispatch dry run stops after the builds.
     if: github.ref_type == 'tag'
     # The only job with a write token: it creates the release and uploads the
-    # archives. It checks out nothing and builds nothing. `id-token` and
-    # `attestations` are what signing the build provenance needs.
+    # archives. It builds nothing, and checks out only this repository's own
+    # CI scripts. `id-token` and `attestations` are what signing the build
+    # provenance needs.
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: 'engram*'
@@ -855,14 +871,29 @@ jobs:
             engram-train-*.tar.gz
             engram-train-*.zip
 
+      - name: Is this the newest version?
+        # Asked here, not once for the whole run: "Re-run failed jobs" may
+        # come after a newer version was published.
+        id: channels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')
+          python3 .github/scripts/release_channels.py "$GITHUB_REF_NAME" <<< "$published" \
+            | tee -a "$GITHUB_OUTPUT"
+
       - name: Create GitHub release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           # A tag with a pre-release suffix (v0.11.0-rc.1) is a pre-release:
           # it must not become the repository's "Latest" release, which
-          # `gh release download`, Scoop's checkver and users follow. Same
-          # rule as docker-publish's `latest=auto`.
+          # `gh release download`, Scoop's checkver and users follow.
           prerelease: ${{ contains(github.ref_name, '-') }}
+          # Nor may a version older than one already published. Without this
+          # line GitHub makes the release published last the Latest one.
+          make_latest: ${{ steps.channels.outputs.latest }}
           generate_release_notes: true
           body: |
             **Release notes, with the upgrade steps:**
@@ -886,7 +917,8 @@ jobs:
 
   # Push the image to ghcr.io/<owner>/engramdb, only for a tag and only after
   # the release exists, so a failed release publishes no image. `latest`
-  # moves only for a version without a pre-release suffix (flavor latest=auto).
+  # and `<major>.<minor>` move only when no higher version is published
+  # (release_channels.py), and never for a pre-release.
   # A new package on ghcr.io is private until it is made public once in its
   # package settings.
   # Pushes the OCI layout the `docker` job built and checked, unchanged:
@@ -904,20 +936,39 @@ jobs:
       contents: read
       packages: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: docker-image-oci
           path: ${{ runner.temp }}
+
+      - name: Is this the newest version?
+        # Asked here, not once for the whole run: "Re-run failed jobs" may
+        # come after a newer version was published.
+        id: channels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')
+          python3 .github/scripts/release_channels.py "$GITHUB_REF_NAME" <<< "$published" \
+            | tee -a "$GITHUB_OUTPUT"
 
       - name: Image name and tags
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository_owner }}/engramdb
-          flavor: latest=auto
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.channels.outputs.minor }}
+            type=raw,value=latest,enable=${{ steps.channels.outputs.latest }}
 
       - name: Push the checked image
         env:
