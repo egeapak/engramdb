@@ -402,6 +402,8 @@ impl MemoryStore {
         // half-restored checkout): no file in it was removed by itself, so
         // its memories are written back too, unless git accounts for them.
         let shared_dir_gone = !shared_dir.try_exists()?;
+        // Memories whose shared file git took away before.
+        let mut absent: HashSet<String> = HashSet::new();
         for id in fold.live.keys() {
             if found.contains_key(id) || unparseable_ids.contains(id) || still_pending.contains(id)
             {
@@ -413,7 +415,10 @@ impl MemoryStore {
                 continue;
             }
             if matches!(sync.baseline(id)?, Some(Baseline::Absent)) {
-                continue; // git removed it earlier; still no tombstone
+                // git removed it earlier; still no tombstone, unless the
+                // user has been where the file is and removed it there.
+                absent.insert(id.clone());
+                continue;
             }
             if new_owner || (shared_dir_gone && fold.live[id]) {
                 unwritten.push(id.clone());
@@ -457,6 +462,8 @@ impl MemoryStore {
 
         // 3. The git rule, for committed shared files of a project store.
         let mut skip: HashSet<String> = owner_baselined.iter().cloned().collect();
+        // Whether git answered for every missing file.
+        let mut judged_all = true;
         if let Some(co) = &checkout {
             // Read again: what moved HEAD just before or during the listing
             // may be why a file changed or is gone.
@@ -485,8 +492,20 @@ impl MemoryStore {
                     missing.push(id.clone());
                 }
             }
+            if new_owner || unidentified || since.is_none() || check.entries.is_empty() {
+                absent.clear();
+            }
+            if !absent.is_empty() {
+                absent = sync.with_fold(|cache| {
+                    Ok(std::mem::take(&mut absent)
+                        .into_iter()
+                        .filter(|id| crate::oplog::convert::materialize(cache.state(), id).is_ok())
+                        .collect())
+                })?;
+            }
             let moved_changes = moved == Some(true) && !shared_changes.is_empty();
-            let status = if moved_changes || !missing.is_empty() {
+            let judge = !missing.is_empty() || !absent.is_empty();
+            let status = if moved_changes || judge {
                 git_rule::memory_status(git, co).await
             } else {
                 None
@@ -513,23 +532,28 @@ impl MemoryStore {
                     co.git_dir.display()
                 );
             }
-            if !missing.is_empty() {
-                let judged = git_rule::judge_removals(
-                    git,
-                    co,
-                    since.as_deref(),
-                    &check,
-                    sync.known_stashes()?.as_ref(),
-                    status.as_ref(),
-                    &missing,
-                )
-                .await;
+            if judge {
+                let old_stashes = sync.known_stashes()?;
+                let window = git_rule::Window {
+                    since: since.as_deref(),
+                    check: &check,
+                    old_stashes: old_stashes.as_ref(),
+                };
+                let judged =
+                    git_rule::judge_removals(git, co, window, status.as_ref(), &missing, &absent)
+                        .await;
                 match judged {
                     Removals::Judged(judged) => {
                         // Not even git knows what became of these: a delete
                         // would be final everywhere, so none is sent.
                         let mut unclear: Vec<&str> = Vec::new();
                         for (id, verdict) in &judged {
+                            if absent.contains(id) {
+                                if *verdict == Removal::Committed {
+                                    removed.push(id.clone());
+                                }
+                                continue;
+                            }
                             match verdict {
                                 Removal::Git => {
                                     skip.insert(id.clone());
@@ -567,7 +591,15 @@ impl MemoryStore {
                     Removals::Hold(why) => {
                         // A new owner's first scan sends no delete anyway; it
                         // writes what it lacks.
-                        if !new_owner {
+                        judged_all = new_owner;
+                        if !new_owner && missing.is_empty() {
+                            // Gone for longer, most likely on another branch.
+                            tracing::debug!(
+                                "{}: {why}; the next scan looks again for memories you \
+                                 deleted on another branch",
+                                self.project_dir.display()
+                            );
+                        } else if !new_owner {
                             report.held.extend(missing);
                             report.held.sort();
                             removed.retain(|id| !report.held.contains(id));
@@ -632,13 +664,14 @@ impl MemoryStore {
         // Only now that every removal of git's is recorded: a scan that
         // stops before it must find the same reflog entries again, or it
         // would read those removals as the user's.
-        if let (Some(stashes), true) = (&stashes_before, report.held.is_empty()) {
+        let judged_all = judged_all && report.held.is_empty();
+        if let (Some(stashes), true) = (&stashes_before, judged_all) {
             if sync.known_stashes()?.as_ref() != Some(stashes) {
                 sync.set_known_stashes(stashes)?;
             }
         }
         if let Some(position) = log_before.and_then(|log| log.position()) {
-            if report.held.is_empty() {
+            if judged_all {
                 sync.set_reflog_position(&position)?;
             }
             sync.set_edit_reflog_position(&position)?;
