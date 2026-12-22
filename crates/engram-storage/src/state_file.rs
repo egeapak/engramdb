@@ -1067,10 +1067,12 @@ pub(crate) mod link_tests {
         std::os::unix::fs::symlink(target, link).unwrap();
         #[cfg(windows)]
         {
+            // `mklink` reads a `/` in a path as a switch.
+            let native = |p: &Path| p.components().collect::<std::path::PathBuf>();
             let out = std::process::Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
+                .arg(native(link))
+                .arg(native(target))
                 .output()
                 .unwrap();
             assert!(out.status.success(), "mklink /J: {out:?}");

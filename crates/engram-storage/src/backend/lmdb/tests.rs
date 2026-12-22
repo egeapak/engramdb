@@ -824,7 +824,9 @@ fn a_file_cut_short_is_refused_before_its_map_is_read() {
             ] {
                 let text = format!("{err:#}");
                 assert!(text.contains("cut short"), "{text}");
-                assert!(text.contains(&data.display().to_string()), "{text}");
+                // The resolved path: Windows temp folders have a short name.
+                let named = data.canonicalize().unwrap();
+                assert!(text.contains(&named.display().to_string()), "{text}");
                 // Only a derived file's error offers the rebuild.
                 assert_eq!(err.is_index_damaged(), reindex, "{text}");
                 assert_eq!(text.contains("Run `engramdb reindex`"), reindex, "{text}");
