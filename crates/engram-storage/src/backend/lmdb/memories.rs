@@ -179,6 +179,8 @@ pub(super) fn key_str(key: &[u8]) -> heed::Result<&str> {
 pub(crate) struct LmdbIndex {
     env: LmdbEnv,
     dimensions: usize,
+    /// 0.11's import record, as this writable open read it.
+    import_stamp: Option<Arc<str>>,
     rebuild_needed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -261,13 +263,19 @@ impl LmdbIndex {
                 Ok(())
             })?;
         }
-        let rebuild_needed = env.read("lmdb rebuild pending", |txn, t| match t.meta() {
-            Some(meta) => Ok(meta.get(txn, REBUILD_PENDING_KEY)?.is_some()),
-            None => Ok(false),
-        })?;
+        let (rebuild_needed, import_stamp) =
+            env.read("lmdb rebuild pending", |txn, t| match t.meta() {
+                Some(meta) => Ok((
+                    meta.get(txn, REBUILD_PENDING_KEY)?.is_some(),
+                    meta.get(txn, LANCE_IMPORT_KEY)?
+                        .map(|b| Arc::from(String::from_utf8_lossy(b))),
+                )),
+                None => Ok((false, None)),
+            })?;
         Ok(LmdbIndex {
             env,
             dimensions,
+            import_stamp,
             rebuild_needed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(rebuild_needed)),
         })
     }
@@ -288,6 +296,7 @@ impl LmdbIndex {
                     Ok(LmdbIndex {
                         env,
                         dimensions,
+                        import_stamp: None,
                         rebuild_needed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                             pending,
                         )),
@@ -349,6 +358,29 @@ impl LmdbIndex {
             )
         })
         .await
+    }
+
+    /// [`Self::lance_import_stamp`] as this writable open read it.
+    pub(crate) fn import_stamp_at_open(&self) -> Option<&str> {
+        self.import_stamp.as_deref()
+    }
+
+    /// Makes a new, empty index under `db_dir` that owes a rebuild from the
+    /// files and holds `stamp` as 0.11's import record.
+    pub(crate) fn create_owing_rebuild(db_dir: &Path, stamp: Option<&str>) -> Result<()> {
+        let options = super::env::EnvOptions {
+            owes_rebuild_if_created: true,
+            ..super::env::EnvOptions::default()
+        };
+        let (env, _) = LmdbEnv::open_writable_with(db_dir, &INDEX, &options)?;
+        if let Some(stamp) = stamp {
+            env.write("lance import stamp", |txn, t| {
+                Dbs::need(t)?
+                    .meta
+                    .put(txn, LANCE_IMPORT_KEY, stamp.as_bytes())
+            })?;
+        }
+        Ok(())
     }
 
     /// Whether [`LEGACY_REEMBED_KEY`] is set.

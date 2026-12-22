@@ -5,7 +5,7 @@ use crate::output::{errln, outln, short_id, OutputFormatter};
 use crate::prompter::Prompter;
 use anyhow::Result;
 use engramdb::ops::{
-    doctor, doctor_environment, validate_models, CheckStatus, DoctorSection,
+    doctor, doctor_environment, validate_models, CheckStatus, DoctorSection, EnvironmentCheck,
     EnvironmentDoctorResult,
 };
 use std::io::IsTerminal;
@@ -155,15 +155,23 @@ async fn run_environment_check(
     prompter: &dyn Prompter,
     formatter: &OutputFormatter,
 ) -> Result<()> {
-    let store = super::open_store(dir, global).await.ok();
+    let (store, open_error) = match super::open_store(dir, global).await {
+        Ok(store) => (Some(store), None),
+        Err(e @ engramdb::storage::StorageError::Index { .. }) => (None, Some(e)),
+        // No store here, which "Store initialized" and "Registry" report.
+        Err(_) => (None, None),
+    };
     let check_dir = store
         .as_ref()
         .map(|s| s.project_dir.clone())
         .unwrap_or_else(|| dir.to_path_buf());
     let daemon_check = engramdb::daemon::check_daemon().await;
     let supported_hooks = crate::supported_hook_subcommands();
-    let result =
+    let mut result =
         doctor_environment(&check_dir, store.as_ref(), daemon_check, &supported_hooks).await;
+    if let Some(e) = &open_error {
+        report_unopened_store(&mut result, e);
+    }
     // Under `--fix` in JSON mode the POST-fix report is the one document this
     // command emits, so the pre-fix one is held back rather than printed and
     // then contradicted.
@@ -312,6 +320,34 @@ async fn run_environment_check(
         anyhow::bail!("environment check found failing checks");
     }
     Ok(())
+}
+
+/// Adds the index error that kept the store from opening to the report. Its checks that
+/// need no store pass without it, so the report read as healthy.
+fn report_unopened_store(
+    result: &mut EnvironmentDoctorResult,
+    error: &engramdb::storage::StorageError,
+) {
+    let Some(project) = result.sections.first_mut() else {
+        return;
+    };
+    // `doctor --fix` runs `reindex` for a failed "Store health".
+    let name = if error.is_index_damaged() {
+        "Store health"
+    } else {
+        "Store open"
+    };
+    project.checks.push(EnvironmentCheck {
+        name: name.to_string(),
+        passed: false,
+        message: format!("the store does not open: {error:#}"),
+        suggestion: error
+            .is_index_damaged()
+            .then(|| "Run `engramdb reindex` to build the index again".to_string()),
+        details: vec![],
+        status: None,
+    });
+    result.all_passed = false;
 }
 
 /// Human commentary that must not land on stdout in JSON mode.

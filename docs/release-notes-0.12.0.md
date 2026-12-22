@@ -103,6 +103,14 @@ then reports the folder as not copied and never deletes it.
   the first time a command opens it. Run a command in each clone once after
   the upgrade, before `engramdb reindex` in either.
 - **An interrupted `reindex`** leaves the old index whole.
+- **A damaged index file** is an error that names the file, not a crash.
+  `engramdb reindex` or `doctor --fix` moves it aside and builds a new index
+  from the memory files. `doctor` reported such a store as healthy before. The
+  conversations and usage counts are in other files, which no repair touches.
+- **`sync backup` fails** when a conversation index does not read, instead of
+  leaving its summaries out without a word.
+- **More open files.** The server, the daemon and the dashboard raise their
+  limit of open files at start, and the systemd unit sets `LimitNOFILE`.
 - **No fragment check.** `[maintenance] compaction_fragment_threshold` and
   `compaction_min_interval_secs` are still accepted in a config file but do
   nothing. The check they configured looked for LanceDB fragments; LMDB has

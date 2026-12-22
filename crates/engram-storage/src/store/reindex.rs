@@ -95,6 +95,7 @@ impl MemoryStore {
             columns_missing,
         ) {
             self.settle_checkout(&state).await;
+            self.copy_import_stamp(&state).await;
             return Ok(());
         }
 
@@ -169,6 +170,7 @@ impl MemoryStore {
         // regenerated the stems with this binary's normalizer. The newer
         // binary then rebuilds once, and this one does not rebuild back.
         state.normalizer = Some(engram_types::NORMALIZER_STAMP.to_string());
+        state.lance_import = self.index.import_stamp_at_open().map(str::to_owned);
         crate::index_state::save(&path, &state).await?;
         // Only now: a rebuild cut short before the stamp is still owed.
         self.index
@@ -188,6 +190,69 @@ impl MemoryStore {
             }
         }
         Ok(())
+    }
+
+    /// Keeps [`crate::index_state::IndexState::lance_import`] equal to the
+    /// index's own record. That one going away means `db/` was deleted, the
+    /// conversations and telemetry 0.11 imported with it, so the copy must
+    /// not outlive it. Best effort, warned.
+    async fn copy_import_stamp(&self, state: &crate::index_state::IndexState) {
+        let stamp = self.index.import_stamp_at_open();
+        if state.lance_import.as_deref() == stamp {
+            return;
+        }
+        let saved = async {
+            let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+            let (path, mut state) = self.index_state_for_update().await?;
+            state.lance_import = stamp.map(str::to_owned);
+            crate::index_state::save(&path, &state).await
+        };
+        if let Err(e) = saved.await {
+            tracing::warn!("could not copy the LanceDB import record: {e}");
+        }
+    }
+
+    /// Moves a damaged index file aside (LM-2) and leaves a new, empty index
+    /// that owes a rebuild, which the next writable open does from the
+    /// memory files. `err` is the error that found the damage
+    /// ([`StorageError::is_index_damaged`]). Returns where the old file is;
+    /// `None` when `err` is not such an error or the file was replaced since.
+    ///
+    /// Only the derived index (`db/index/`): rows, relations and vectors.
+    /// The conversations and telemetry beside it are never touched, and 0.11's
+    /// record that it imported them is put back, because it is still true.
+    /// The caller drops every handle on the store first; any other process
+    /// that has the index open makes this refuse.
+    pub async fn rebuild_damaged_index(
+        project_id: &str,
+        err: &(dyn std::error::Error + Send + Sync + 'static),
+    ) -> Result<Option<PathBuf>> {
+        let Some(found) = crate::error::find_damaged_index(err) else {
+            return Ok(None);
+        };
+        let store_dir = paths::store_data_dir(project_id)?;
+        let db_dir = crate::backend::index_dir(&store_dir.join("lancedb"));
+        let _lock = write_lock::acquire_write_lock(project_id).await?;
+        // A canonical path: it names the store the error is about.
+        let theirs = found.file.parent().and_then(Path::parent);
+        if theirs != std::fs::canonicalize(&db_dir).ok().as_deref() {
+            return Ok(None);
+        }
+        let stamp = crate::index_state::load(&store_dir.join(paths::INDEX_STATE_FILE))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|state| state.lance_import);
+        tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>> {
+            let aside = crate::backend::lmdb::env::set_damaged_aside(&found)?;
+            if aside.is_some() {
+                MemoryIndex::create_owing_rebuild(&db_dir, stamp.as_deref())
+                    .map_err(StorageError::index("index repair"))?;
+            }
+            Ok(aside)
+        })
+        .await
+        .map_err(|e| StorageError::Validation(format!("index repair: {e}")))?
     }
 
     pub async fn reindex(&self) -> Result<usize> {
@@ -562,3 +627,7 @@ pub(super) fn needs_rebuild(
         None => true,
     }
 }
+
+#[cfg(test)]
+#[path = "damage_tests.rs"]
+mod damage_tests;

@@ -164,6 +164,9 @@ pub(crate) struct DamagedEnv {
     env: &'static str,
     pub(crate) class: EnvClass,
     cause: String,
+    /// Which file it was ([`folder_identity`]): another process may have
+    /// replaced it since.
+    identity: Option<String>,
 }
 
 impl DamagedEnv {
@@ -210,6 +213,7 @@ fn env_error(
             env: spec.dir,
             class: spec.class,
             cause: err.to_string(),
+            identity: folder_identity(dir),
         });
     }
     #[cfg(unix)]
@@ -1053,6 +1057,93 @@ fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
             }
             Err(err) => return Err(err),
         }
+    }
+}
+
+/// Moves the damaged file out of the environment folder's way, as
+/// [`DAMAGED_FILE`] beside it (one from an earlier repair is replaced), so
+/// that the next writable open makes a new one. `Ok(None)` when the file is
+/// no longer the one that was found damaged. Only for a derived
+/// environment, and only while nobody has it open: refused otherwise. The
+/// two locks are [`compact_alone`]'s.
+pub(crate) fn set_damaged_aside(found: &FoundDamaged) -> Result<Option<PathBuf>> {
+    let held = |by: &str| {
+        StorageError::index("index repair")(anyhow::anyhow!(
+            "{} is damaged and {by} still has it open. Run `engramdb daemon stop`, close the \
+             agent sessions, the dashboard and the server that use it, then run `engramdb \
+             reindex` again",
+            found.file.display()
+        ))
+    };
+    let Some(key) = found.file.parent() else {
+        return Ok(None);
+    };
+    let deadline = std::time::Instant::now() + CLOSE_WAIT;
+    let _registry = loop {
+        let map = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let open = map.get(key).is_some_and(|w| w.strong_count() > 0);
+        let closing = heed::env_closing_event(key);
+        if !open && closing.is_none() {
+            break map;
+        }
+        drop(map);
+        if std::time::Instant::now() > deadline {
+            return Err(held("this process"));
+        }
+        match closing {
+            Some(closing) if !open => {
+                closing.wait_timeout(CLOSE_WAIT);
+            }
+            _ => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(key.join(OPEN_LOCK))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Err(held("another engramdb process")),
+        Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+    }
+    if lmdb_lock_held_elsewhere(key)? {
+        return Err(held("another process"));
+    }
+    if folder_identity(key) != found.identity {
+        return Ok(None);
+    }
+    // First: a new file restarts LMDB's transaction ids, which an old
+    // reader table would contradict. On Windows this fails while any
+    // process has the environment open.
+    if let Err(err) = std::fs::remove_file(key.join("lock.mdb")) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(err.into());
+        }
+    }
+    let aside = key.join(DAMAGED_FILE);
+    rename_retrying(&found.file, &aside)?;
+    let _ = std::fs::remove_file(key.join(COMPACT_WANTED));
+    Ok(Some(aside))
+}
+
+/// The name a damaged file is kept under.
+const DAMAGED_FILE: &str = "data.mdb.damaged";
+
+/// The damaged derived file an error named.
+#[derive(Debug, Clone)]
+pub(crate) struct FoundDamaged {
+    pub(crate) file: PathBuf,
+    identity: Option<String>,
+}
+
+impl DamagedEnv {
+    /// What a repair needs; `None` for a kept environment.
+    pub(crate) fn repairable(&self) -> Option<FoundDamaged> {
+        (self.class == EnvClass::Derived).then(|| FoundDamaged {
+            file: self.file.clone(),
+            identity: self.identity.clone(),
+        })
     }
 }
 

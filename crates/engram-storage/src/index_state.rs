@@ -66,6 +66,12 @@ pub struct IndexState {
     /// files (`store::checkouts`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub checkouts: BTreeMap<String, bool>,
+    /// A copy of the record 0.11 left in the index that it imported
+    /// `lancedb/`, so that the rebuild of a damaged index can put it back
+    /// ([`crate::MemoryStore::rebuild_damaged_index`]). The index's own
+    /// record decides: this one follows it at every writable open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lance_import: Option<String>,
     /// Keys this binary does not know (a newer binary's), kept verbatim so
     /// a load-modify-save here does not erase them.
     #[serde(flatten)]
@@ -82,6 +88,7 @@ impl IndexState {
             embedding: None,
             stats: ManifestStats::default(),
             checkouts: BTreeMap::new(),
+            lance_import: None,
             extra: toml::Table::new(),
         }
     }
@@ -97,6 +104,7 @@ impl IndexState {
             embedding: None,
             stats: ManifestStats::default(),
             checkouts: BTreeMap::new(),
+            lance_import: None,
             extra: toml::Table::new(),
         }
     }
@@ -116,6 +124,7 @@ impl IndexState {
             embedding: m.legacy_embedding.clone(),
             stats: m.legacy_stats.clone().unwrap_or_default(),
             checkouts: BTreeMap::new(),
+            lance_import: None,
             extra: toml::Table::new(),
         })
     }
