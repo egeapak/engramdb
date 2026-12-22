@@ -47,6 +47,10 @@ Upgrade steps and the full detail of the index change:
 
 ### Fixed
 
+- A git worktree whose `.engramdb` or `.engramdb/memories` is a symlink is
+  left alone. A link to the main checkout's own store was taken for a stray
+  store, and moving it into the main checkout deleted the main checkout's
+  memories.
 - A store upgraded from 0.9 straight to 0.11 keeps the record of the model
   that made its vectors.
 - `harvest ledger rm` says when the conversation can still be read in the

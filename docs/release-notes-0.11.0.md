@@ -48,6 +48,10 @@ breaking changes and what you can notice.
   larger stats log is moved aside as `too_large.*`. An index rebuild reads at
   most 256 MiB of memory files per directory, smallest first; `reindex` lists
   the files it left out, and their index rows and vectors are kept.
+- **Linked worktree stores.** A git worktree whose `.engramdb` or
+  `.engramdb/memories` is a symlink is left alone and uses the main checkout's
+  store. Before, a link to that store was taken for a stray store of the
+  worktree, and any command run there deleted the main checkout's memories.
 
 ## Breaking
 

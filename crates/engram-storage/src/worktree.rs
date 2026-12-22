@@ -384,6 +384,17 @@ pub async fn consolidate_worktree_into_main(worktree_dir: &Path, main_dir: &Path
     .await
 }
 
+/// Whether the `.engramdb` of a worktree, or its `memories`, is a link (on
+/// Windows also a junction).
+fn store_is_linked(worktree_dir: &Path) -> bool {
+    [
+        paths::project_dir(worktree_dir),
+        paths::memories_dir(worktree_dir),
+    ]
+    .iter()
+    .any(|dir| std::fs::symlink_metadata(dir).is_ok_and(|m| crate::state_file::is_link(&m)))
+}
+
 /// [`consolidate_worktree_into_main`] with the git question injectable.
 pub(crate) async fn consolidate_with<F, Fut>(
     worktree_dir: &Path,
@@ -408,6 +419,12 @@ where
 
     let verdict = if std::fs::symlink_metadata(&wt_engramdb).is_err() {
         WorktreeStore::Absent
+    } else if store_is_linked(worktree_dir) {
+        // A linked `.engramdb` or `memories` (to the main checkout's own
+        // store, say) is not a stray store of this worktree: consolidating
+        // it would move, then delete, the files of whatever it leads to.
+        // Left alone like a checkout; routing to main does not need it.
+        WorktreeStore::Tracked
     } else {
         // The signature is read BEFORE git is asked: an index that changes in
         // between leaves a memo for a state that is already gone, which the
@@ -745,6 +762,44 @@ mod tests {
         assert_eq!(summaries.len(), 1);
         let migrated = main_store.get(&mem_id).await.unwrap();
         assert_eq!(migrated.summary, "Strand in worktree");
+    }
+
+    /// SEC-F4: a worktree's `.engramdb` (or its `memories`) linked to the
+    /// main checkout's own is not a stray store. Consolidating it deleted
+    /// main's memories.
+    #[tokio::test]
+    async fn a_worktree_store_linked_to_main_is_left_alone() {
+        use crate::state_file::link_tests::{link_dir, tree};
+        for memories_only in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let (main, wt) = make_fake_worktree(tmp.path());
+            let registry = InMemoryRegistry::new();
+            let main_store = MemoryStore::init(&main, &registry).await.unwrap();
+            let mem = Memory::new(MemoryType::Decision, "Kept", "Kept", Provenance::human());
+            main_store.create(&mem).await.unwrap();
+            let link = if memories_only {
+                fs::create_dir(paths::project_dir(&wt)).unwrap();
+                paths::memories_dir(&wt)
+            } else {
+                paths::project_dir(&wt)
+            };
+            let target = if memories_only {
+                paths::memories_dir(&main)
+            } else {
+                paths::project_dir(&main)
+            };
+            link_dir(&target, &link);
+            let before = tree(&paths::memories_dir(&main));
+
+            let resolved = resolve_untracked(&wt, &registry).await.unwrap();
+            assert_eq!(
+                resolved.canonicalize().unwrap(),
+                main.canonicalize().unwrap()
+            );
+            assert_eq!(tree(&paths::memories_dir(&main)), before);
+            assert!(link.symlink_metadata().is_ok(), "the link stays");
+            main_store.get(&mem.id).await.unwrap();
+        }
     }
 
     #[tokio::test]
