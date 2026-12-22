@@ -7,8 +7,20 @@ use std::path::Path;
 
 use serde_json::Value;
 
-/// Whether the engramdb plugin is installed **for `project`** (`None` = for
-/// every project of the user), and not switched off there.
+/// The engramdb plugin, as Claude Code sees it from one project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginState {
+    /// Installed for the project and not switched off there.
+    Serves,
+    /// Installed for the project, and switched off by a setting.
+    Disabled,
+    /// Installed, but only for other projects.
+    ElsewhereOnly,
+    NotInstalled,
+}
+
+/// The state of the engramdb plugin **for `project`** (`None` = for every
+/// project of the user).
 ///
 /// `claude_home` is Claude Code's config directory
 /// ([`crate::storage::transcripts::claude_home`]). An entry of
@@ -17,23 +29,37 @@ use serde_json::Value;
 /// at `projectPath`. An entry without a scope (the first version of that
 /// file) covers all. `enabledPlugins: {"<id>": false}` in the settings that
 /// apply (project-local, then project, then user) switches a plugin off.
-pub fn plugin_serves(claude_home: &Path, project: Option<&Path>) -> bool {
-    let Some(data) = read_json(&claude_home.join("plugins").join("installed_plugins.json")) else {
-        return false;
-    };
-    let Some(plugins) = data.get("plugins").and_then(Value::as_object) else {
-        return false;
-    };
-    plugins
-        .iter()
+pub fn plugin_state(claude_home: &Path, project: Option<&Path>) -> PluginState {
+    let data = read_json(&claude_home.join("plugins").join("installed_plugins.json"));
+    let mut state = PluginState::NotInstalled;
+    let plugins = data
+        .as_ref()
+        .and_then(|d| d.get("plugins"))
+        .and_then(Value::as_object);
+    for (id, entry) in plugins
+        .into_iter()
+        .flatten()
         .filter(|(id, _)| id.starts_with("engramdb@") || id.starts_with("engram@"))
-        .any(|(id, entry)| {
-            let covers = match entry {
-                Value::Array(installs) => installs.iter().any(|i| covers(i, project)),
-                one => covers(one, project),
-            };
-            covers && enabled(claude_home, project, id)
-        })
+    {
+        let installs = match entry {
+            Value::Array(installs) => installs.as_slice(),
+            one => std::slice::from_ref(one),
+        };
+        if installs.iter().any(|i| covers(i, project)) {
+            if enabled(claude_home, project, id) {
+                return PluginState::Serves;
+            }
+            state = PluginState::Disabled;
+        } else if !installs.is_empty() && state == PluginState::NotInstalled {
+            state = PluginState::ElsewhereOnly;
+        }
+    }
+    state
+}
+
+/// Whether [`plugin_state`] is [`PluginState::Serves`].
+pub fn plugin_serves(claude_home: &Path, project: Option<&Path>) -> bool {
+    plugin_state(claude_home, project) == PluginState::Serves
 }
 
 fn covers(install: &Value, project: Option<&Path>) -> bool {
@@ -108,6 +134,7 @@ mod tests {
             assert!(plugin_serves(&home, Some(&a.join("../a"))), "canonical");
             assert!(!plugin_serves(&home, Some(&b)));
             assert!(!plugin_serves(&home, None), "not for every project");
+            assert_eq!(plugin_state(&home, Some(&b)), PluginState::ElsewhereOnly);
         }
     }
 
@@ -132,7 +159,7 @@ mod tests {
         install(&home, json!([{"scope": "user"}]));
         let setting = |on: bool| json!({"enabledPlugins": {"engram@engramdb": on}});
         write(&home.join("settings.json"), &setting(false));
-        assert!(!plugin_serves(&home, Some(&p)));
+        assert_eq!(plugin_state(&home, Some(&p)), PluginState::Disabled);
         // The project's own settings win over the user's.
         write(&p.join(".claude/settings.json"), &setting(true));
         assert!(plugin_serves(&home, Some(&p)));

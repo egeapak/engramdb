@@ -1,5 +1,6 @@
 //! Store health check operation.
 
+use super::claude_code::PluginState;
 use crate::storage::MemoryStore;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -897,15 +898,16 @@ async fn check_binary_on_path() -> EnvironmentCheck {
     }
 }
 
-/// Whether the Claude Code plugin serves the project at `dir`.
+/// The Claude Code plugin's state for the project at `dir`.
 ///
 /// Shared by [`check_claude_plugin`] and the `.mcp.json` check: the plugin
 /// registers the MCP server itself, so a project it serves is correctly
 /// configured without an `.mcp.json` and warning about that is noise. The
 /// same answer `setup` acts on ([`super::claude_code::plugin_serves`]).
-fn claude_plugin_installed(dir: &Path) -> bool {
-    crate::storage::transcripts::claude_home()
-        .is_ok_and(|home| super::claude_code::plugin_serves(&home, Some(dir)))
+fn claude_plugin(dir: &Path) -> PluginState {
+    crate::storage::transcripts::claude_home().map_or(PluginState::NotInstalled, |home| {
+        super::claude_code::plugin_state(&home, Some(dir))
+    })
 }
 
 /// How to install the plugin, as README.md and docs/users/claude-code.md give
@@ -913,25 +915,31 @@ fn claude_plugin_installed(dir: &Path) -> bool {
 /// the plugin in it `engram`.
 const PLUGIN_INSTALL_HINT: &str = "Install in Claude Code with `/plugin marketplace add egeapak/engramdb`, then `/plugin install engram@engramdb`";
 
-/// Check if the Claude Code plugin is installed.
+/// Check if the Claude Code plugin serves this project.
 fn check_claude_plugin(dir: &Path) -> EnvironmentCheck {
-    let found = claude_plugin_installed(dir);
+    plugin_check(claude_plugin(dir))
+}
 
+fn plugin_check(state: PluginState) -> EnvironmentCheck {
+    let (message, suggestion) = match state {
+        PluginState::Serves => ("installed", None),
+        PluginState::Disabled => (
+            "installed, but disabled for this project",
+            Some("Enable it with `/plugin` in Claude Code, or run `engramdb setup`"),
+        ),
+        PluginState::ElsewhereOnly => (
+            "installed for another project only",
+            Some("Install it for this project or for your user with `/plugin` in Claude Code, or run `engramdb setup`"),
+        ),
+        PluginState::NotInstalled => ("not found", Some(PLUGIN_INSTALL_HINT)),
+    };
     EnvironmentCheck {
         name: "Claude Code plugin".to_string(),
         passed: true,
-        message: if found {
-            "installed".to_string()
-        } else {
-            "not found".to_string()
-        },
-        suggestion: if found {
-            None
-        } else {
-            Some(PLUGIN_INSTALL_HINT.to_string())
-        },
+        message: message.to_string(),
+        suggestion: suggestion.map(str::to_string),
         details: vec![],
-        status: if found { None } else { Some(CheckStatus::Warn) },
+        status: (state != PluginState::Serves).then_some(CheckStatus::Warn),
     }
 }
 
@@ -3179,7 +3187,7 @@ async fn check_chunk_orphans(store: &MemoryStore) -> EnvironmentCheck {
 
 /// Deep validation of `.mcp.json` — parses JSON and checks structure.
 fn check_mcp_config_deep(dir: &Path) -> EnvironmentCheck {
-    check_mcp_config_deep_with(dir, claude_plugin_installed(dir))
+    check_mcp_config_deep_with(dir, claude_plugin(dir) == PluginState::Serves)
 }
 
 /// [`check_mcp_config_deep`] with plugin presence injected, so tests are not
@@ -5488,6 +5496,25 @@ mod tests {
         assert!(result.message.contains("configured"));
     }
 
+    /// "not found" is only said of a plugin that is not there.
+    #[test]
+    fn the_plugin_check_says_what_is_wrong() {
+        let said = |state| {
+            let c = plugin_check(state);
+            (c.message, c.suggestion.unwrap_or_default(), c.status)
+        };
+        assert_eq!(
+            said(PluginState::Serves),
+            ("installed".to_string(), String::new(), None)
+        );
+        let (message, suggestion, _) = said(PluginState::Disabled);
+        assert!(message.contains("disabled"), "{message}");
+        assert!(suggestion.starts_with("Enable it"), "{suggestion}");
+        let (message, _, _) = said(PluginState::ElsewhereOnly);
+        assert!(message.contains("another project"), "{message}");
+        assert_eq!(said(PluginState::NotInstalled).0, "not found");
+    }
+
     /// A committed file that quotes a personal memory in a challenge is a
     /// leak, also in a store with no edges.
     #[tokio::test]
@@ -5534,11 +5561,11 @@ mod tests {
         let result = check_claude_plugin(Path::new("."));
         assert_eq!(result.name, "Claude Code plugin");
         assert!(result.passed);
-        // When not found, status should be Warn; when found, None
-        if result.message == "not found" {
-            assert_eq!(result.status, Some(CheckStatus::Warn));
-        } else {
+        // Whatever is installed on this machine: Warn unless it serves here.
+        if result.message == "installed" {
             assert_eq!(result.status, None);
+        } else {
+            assert_eq!(result.status, Some(CheckStatus::Warn));
         }
     }
 
