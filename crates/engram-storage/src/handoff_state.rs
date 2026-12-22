@@ -48,7 +48,9 @@
 //!   and no `ended` line is written for it.
 
 use crate::error::Result;
-use crate::state_file::{append_state_file, read_state_file, write_state_file};
+use crate::state_file::{
+    append_state_file, prune_state_dir, read_state_file, remove_state_file, write_state_file,
+};
 use crate::transcripts::is_valid_session_id;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -195,10 +197,8 @@ pub fn clear(project_dir: &Path, session_id: &str) -> Result<()> {
     let Some(path) = record_path(project_dir, session_id) else {
         return Ok(());
     };
-    match std::fs::remove_file(&path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
-    }
+    remove_state_file(&path)?;
+    Ok(())
 }
 
 fn usable_id(id: &str) -> bool {
@@ -229,7 +229,7 @@ pub fn take_carry(project_dir: &Path) -> Vec<String> {
         Ok(Some(text)) => text,
         _ => return Vec::new(),
     };
-    let _ = std::fs::remove_file(&path);
+    let _ = remove_state_file(&path);
     let mut words = text.split_whitespace();
     let Some(at) = words.next().and_then(|w| w.parse::<u64>().ok()) else {
         return Vec::new();
@@ -429,32 +429,15 @@ pub fn compact_ended(project_dir: &Path) -> bool {
 /// carry-over is left alone (it expires on read). Returns how many files
 /// were removed.
 pub fn prune_stale(project_dir: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(state_dir(project_dir)) else {
-        return 0;
-    };
-    let now = SystemTime::now();
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let keep = if name == CARRY_FILE || name == DRAFT_LOCK_FILE || name == IMPORTED_FILE {
-            continue;
+    prune_state_dir(&state_dir(project_dir), |name| {
+        if name == CARRY_FILE || name == DRAFT_LOCK_FILE || name == IMPORTED_FILE {
+            None
         } else if name == ENDED_FILE {
-            ENDED_KEEP
+            Some(ENDED_KEEP)
         } else {
-            PRUNE_AFTER
-        };
-        let stale = entry
-            .metadata()
-            .ok()
-            .filter(|m| m.is_file())
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| now.duration_since(t).ok())
-            .is_some_and(|age| age > keep);
-        if stale && std::fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
+            Some(PRUNE_AFTER)
         }
-    }
-    removed
+    })
 }
 
 #[cfg(test)]

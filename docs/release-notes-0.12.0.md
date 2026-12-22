@@ -103,6 +103,10 @@ then reports the folder as not copied and never deletes it.
   `query` and daemon-served hook. LMDB's own compaction (`optimize`, run by
   the maintenance pass) is unchanged.
 
+## Security fixes
+
+- **Linked state folders.** A cloned repository could commit `.engramdb/state/bash_retry` (or `hook_seen`, `handoff`, `state` itself) as a symlink to any directory; the SessionEnd hook then deleted the files older than two days in it. Nothing under `.engramdb/state/` is reached through a link any more: the hooks warn and leave it alone. Remove the link to get session records back.
+
 ## For contributors
 
 - Building no longer needs `protoc`. CI checks that no crate depends on

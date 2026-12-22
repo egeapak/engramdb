@@ -41,6 +41,10 @@ Upgrade steps and the full detail:
   the store for writing on every command, an MCP `query` and every
   daemon-served hook.
 
+### Security
+
+- Hooks no longer read, write or delete anything through a symlink at `.engramdb`, `.engramdb/state` or a folder in it. SessionEnd deleted files older than two days in whatever directory a cloned repository linked there.
+
 ## [0.11.0] - 2026-12-21
 
 Upgrade steps and the full detail of the index change:

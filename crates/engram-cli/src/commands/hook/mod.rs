@@ -3360,6 +3360,149 @@ mod daemon_executor_tests {
         }
     }
 
+    /// One event per hook, then SessionEnd, with everything the state files
+    /// record along the way (shown ids, edits, a failed command, stats).
+    #[cfg(unix)]
+    fn a_whole_session(project: &Path, transcript: &Path) -> Vec<(HookCall, String)> {
+        let event = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({
+                "session_id": "s-1",
+                "cwd": project,
+                "transcript_path": transcript,
+            });
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            v.to_string()
+        };
+        let edit = serde_json::json!({"tool_name": "Edit",
+            "tool_input": {"file_path": project.join("src/main.rs")}});
+        let start = HookCall::SessionStart {
+            min_criticality: 0.5,
+        };
+        vec![
+            (
+                start.clone(),
+                event(serde_json::json!({"source": "startup"})),
+            ),
+            (
+                HookCall::UserPromptSubmit,
+                event(serde_json::json!({"prompt": "save a handoff for main.rs"})),
+            ),
+            (HookCall::PreToolUse, event(edit.clone())),
+            (
+                HookCall::PostToolUse,
+                event(serde_json::json!({"hook_event_name": "PostToolUseFailure",
+                    "tool_name": "Bash", "tool_input": {"command": "make test"},
+                    "error": "Exit code 2"})),
+            ),
+            (HookCall::PostToolUse, event(edit)),
+            (HookCall::Stop, event(serde_json::json!({}))),
+            (HookCall::PreCompact, event(serde_json::json!({}))),
+            (
+                HookCall::SessionEnd,
+                event(serde_json::json!({"reason": "clear"})),
+            ),
+            (start, event(serde_json::json!({"source": "clear"}))),
+            (
+                HookCall::SessionEnd,
+                event(serde_json::json!({"reason": "exit"})),
+            ),
+        ]
+    }
+
+    /// A repository can commit `.engramdb/state`, or a folder in it, as a
+    /// link to any directory. SessionEnd then deleted that directory's old
+    /// files, and the other hooks wrote into it. No hook may change or read
+    /// anything through one, in its own process or in the daemon.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_hook_reaches_through_a_linked_state_directory() {
+        const SUBDIRS: [&str; 3] = ["bash_retry", "hook_seen", "handoff"];
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+        for whole_state in [true, false] {
+            for in_daemon in [false, true] {
+                let (tmp, store) = setup_store_with_memories().await;
+                drop(store);
+                let state = tmp.path().join(".engramdb/state");
+                let _ = std::fs::remove_dir_all(&state);
+                let victim = TempDir::new().unwrap();
+                for dir in SUBDIRS {
+                    std::fs::create_dir(victim.path().join(dir)).unwrap();
+                }
+                for file in [
+                    "bash_retry/id_ed25519",
+                    "hook_seen/known_hosts",
+                    "handoff/thesis final.docx",
+                    "handoff/ended",
+                    "bash_retry/s-1",
+                    "hook_seen/s-1",
+                    "handoff/s-1",
+                    "harvested_sessions.json",
+                    "harvest_ledger.jsonl",
+                    "session_tasks.json",
+                    "notes.txt",
+                ] {
+                    let path = victim.path().join(file);
+                    std::fs::write(&path, "mine\n").unwrap();
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&path)
+                        .unwrap()
+                        .set_modified(old)
+                        .unwrap();
+                }
+                if whole_state {
+                    std::os::unix::fs::symlink(victim.path(), &state).unwrap();
+                } else {
+                    std::fs::create_dir(&state).unwrap();
+                    for dir in SUBDIRS {
+                        std::os::unix::fs::symlink(victim.path().join(dir), state.join(dir))
+                            .unwrap();
+                    }
+                }
+                let listing = || {
+                    let mut all = Vec::new();
+                    let mut dirs = vec![victim.path().to_path_buf()];
+                    while let Some(dir) = dirs.pop() {
+                        for e in std::fs::read_dir(dir).unwrap().flatten() {
+                            if e.file_type().unwrap().is_dir() {
+                                dirs.push(e.path());
+                                continue;
+                            }
+                            let text = std::fs::read_to_string(e.path()).unwrap();
+                            all.push((e.path(), text));
+                        }
+                    }
+                    all.sort();
+                    all
+                };
+                let before = listing();
+
+                let transcript = tmp.path().join("t/s-1.jsonl");
+                std::fs::create_dir(transcript.parent().unwrap()).unwrap();
+                std::fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
+                let exec = DaemonHookExecutor::new().unwrap();
+                for (call, input) in a_whole_session(tmp.path(), &transcript) {
+                    // Stop never goes to the daemon.
+                    if in_daemon && call != HookCall::Stop {
+                        assert!(daemon_run(&exec, &call, tmp.path(), &input).await.ok);
+                    } else {
+                        in_process_run(&call, tmp.path(), &input).await;
+                    }
+                    let took = std::time::Duration::from_millis(1);
+                    record_hook_stats(tmp.path(), call.name(), took, true, Some("s-1"));
+                    assert_eq!(
+                        listing(),
+                        before,
+                        "{} (whole state: {whole_state}, daemon: {in_daemon})",
+                        call.name()
+                    );
+                }
+            }
+        }
+    }
+
     /// The daemon path runs the SessionStart registry check too.
     #[tokio::test]
     async fn daemon_executor_registers_an_unregistered_store() {
