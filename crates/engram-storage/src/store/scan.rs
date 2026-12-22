@@ -9,8 +9,11 @@
 //!    index row records (every EngramDB write stamps the row from the bytes
 //!    it wrote), or when the fold does not know its id yet (the store's
 //!    memories from before sync was on). A live memory of the fold with no
-//!    file is a **candidate delete**. An unparseable file (a merge conflict)
-//!    is reported and produces nothing, and its id is never a delete.
+//!    file is a **candidate delete**. A file that does not parse (a merge
+//!    conflict) or cannot be read (a permission, an I/O error, a byte that is
+//!    not UTF-8) is reported and produces nothing, and its id is never a
+//!    delete; when such a file does not even say whose it is, the scan sends
+//!    no delete at all.
 //! 3. A candidate in the committed shared directory of a git checkout goes
 //!    through the git rule ([`super::git_rule`]): when git made it, it is
 //!    **skipped**: no ops, the file becomes the memory's git baseline
@@ -102,15 +105,16 @@ pub struct ScanReport {
     pub git_skipped: Vec<String>,
     /// Memories whose file was removed and a `delete` sent.
     pub deleted: Vec<String>,
-    /// Memories whose file is gone and git could not say why yet (no
-    /// answer, or an operation under way): nothing was decided, the next
-    /// scan looks again.
+    /// Memories whose file is gone for a reason not known yet (git gave no
+    /// answer or is in the middle of an operation, or a file that may be
+    /// theirs cannot be read): nothing was decided, the next scan looks
+    /// again.
     pub held: Vec<String>,
     /// Live memories of the op log that this binary cannot materialize (a
     /// newer binary's memory): no op is sent for them, neither a delete for
     /// a missing file nor an edit from a stale one.
     pub unmaterializable: Vec<String>,
-    /// Files that did not parse: nothing was produced for them.
+    /// Files that did not parse or could not be read: nothing was produced for them.
     pub unparseable: Vec<UnparseableMemoryFile>,
     /// Memories whose index row changed, as their file now reads, for the
     /// caller to embed.
@@ -235,11 +239,11 @@ impl MemoryStore {
         let shared_dir = paths::memories_dir(&self.project_dir);
         let personal_dir = paths::personal_memories_dir(&self.project_id)?;
         let mut found: HashMap<String, Found> = HashMap::new();
+        // A file that cannot be read and whose name holds no known id.
+        let mut unidentified = false;
         for (dir, shared) in [(&shared_dir, true), (&personal_dir, false)] {
-            if !dir.exists() {
-                continue;
-            }
             let scanned = self.scan_dir(dir).await?;
+            unidentified |= scanned.unidentified;
             report.unparseable.extend(scanned.unparseable);
             for (id, memory, digest) in scanned.owned {
                 let keep = match found.get(&id) {
@@ -268,10 +272,13 @@ impl MemoryStore {
                 }
             }
         }
+        // The name counts too: an id that is not a UUID is recovered only
+        // while the index holds it.
         let unparseable_ids: HashSet<String> = report
             .unparseable
             .iter()
-            .filter_map(|u| u.id.clone())
+            .flat_map(|u| [u.id.clone(), stem_id(&u.path).map(str::to_string)])
+            .flatten()
             .collect();
 
         // 2. Candidates.
@@ -387,7 +394,7 @@ impl MemoryStore {
         // The whole shared directory is gone (a `git clean`, a wiped or
         // half-restored checkout): no file in it was removed by itself, so
         // its memories are written back too, unless git accounts for them.
-        let shared_dir_gone = !shared_dir.exists();
+        let shared_dir_gone = !shared_dir.try_exists()?;
         for id in fold.live.keys() {
             if found.contains_key(id) || unparseable_ids.contains(id) || still_pending.contains(id)
             {
@@ -431,6 +438,15 @@ impl MemoryStore {
         report.unmaterializable = unreadable.into_iter().collect();
         report.unmaterializable.sort();
         removed.sort();
+        if unidentified && !removed.is_empty() {
+            tracing::warn!(
+                "{}: {} memories have no file, but a file here cannot be read and may be \
+                 one of theirs (see the warning above); no delete is sent",
+                self.project_dir.display(),
+                removed.len()
+            );
+            report.held = std::mem::take(&mut removed);
+        }
 
         // 3. The git rule, for committed shared files of a project store.
         let mut skip: HashSet<String> = owner_baselined.iter().cloned().collect();
@@ -535,9 +551,8 @@ impl MemoryStore {
                         // A new owner's first scan sends no delete anyway; it
                         // writes what it lacks.
                         if !new_owner {
-                            report.held = missing;
+                            report.held.extend(missing);
                             report.held.sort();
-                            reflog_end = None;
                             removed.retain(|id| !report.held.contains(id));
                             unwritten.retain(|id| !report.held.contains(id));
                             tracing::warn!(
@@ -600,7 +615,7 @@ impl MemoryStore {
         // Only now that every removal of git's is recorded: a scan that
         // stops before it must find the same reflog entries again, or it
         // would read those removals as the user's.
-        if let Some(position) = &reflog_end {
+        if let (Some(position), true) = (&reflog_end, report.held.is_empty()) {
             sync.set_reflog_position(position)?;
         }
 
