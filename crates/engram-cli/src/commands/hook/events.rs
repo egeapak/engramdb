@@ -1068,6 +1068,9 @@ pub(super) async fn process_user_prompt_submit_in(
     Ok(Some(json))
 }
 
+/// Most warnings one edit prints; the rest are counted.
+pub(super) const MAX_WATCH_WARNINGS: usize = 5;
+
 /// Core PostToolUse logic (§8.5.2): after a file mutation, match the edited
 /// path against the `watch_paths` index column, restricted to currently-valid
 /// memories (this hook bypasses the query path, so it applies the §2.4
@@ -1152,22 +1155,22 @@ pub(super) async fn process_post_tool_use_in(
         return Ok(None);
     }
 
-    // Load ONLY the matched memories (rare, bounded) for their summaries.
-    let matched = store.get_batch(&matched_ids).await.unwrap_or_default();
-    let warnings: Vec<String> = matched
-        .iter()
-        .map(|(id, m)| {
-            format!(
-                "⚠ this edit may invalidate memory {} ('{}') — verify it or update/invalidate it",
-                crate::output::short_id(id),
-                m.summary
-            )
-        })
-        .collect();
-    if warnings.is_empty() {
+    // Load only the memories that are shown, for their summaries: a store
+    // can hold any number of memories that watch `**`.
+    let shown = &matched_ids[..matched_ids.len().min(MAX_WATCH_WARNINGS)];
+    let matched = store.get_batch(shown).await.unwrap_or_default();
+    if matched.is_empty() {
         return Ok(None);
     }
-    let context = format!("[EngramDB]\n{}", warnings.join("\n"));
+    let mut lines = vec!["[EngramDB]".to_string(), PREVIEW_TRUST_NOTE.to_string()];
+    lines.extend(matched.iter().map(|(_, m)| watch_warning(m)));
+    let more = matched_ids.len() - shown.len();
+    if more > 0 {
+        lines.push(format!(
+            "({more} more memories watch this path — use query with it to find them)"
+        ));
+    }
+    let context = lines.join("\n");
     let json = build_hook_response("PostToolUse", &context)?;
     Ok(Some(json))
 }
