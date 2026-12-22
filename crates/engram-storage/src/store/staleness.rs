@@ -151,7 +151,7 @@ impl MemoryStore {
                 break;
             }
             spent = spent.saturating_add(stat.len);
-            match async_fs::read(&stat.path).await {
+            match crate::bounded_read::read_memory_file_bytes(&stat.path).await {
                 Ok(bytes) => {
                     if crate::digest::FileDigest::of(&bytes).sha256 != recorded {
                         findings.changed.insert(row.memory_id.clone());

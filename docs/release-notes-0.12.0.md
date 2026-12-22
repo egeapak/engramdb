@@ -107,6 +107,7 @@ then reports the folder as not copied and never deletes it.
 
 - **Linked state folders.** A cloned repository could commit `.engramdb/state/bash_retry` (or `hook_seen`, `handoff`, `state` itself) as a symlink to any directory; the SessionEnd hook then deleted the files older than two days in it. Nothing under `.engramdb/state/` is reached through a link any more: the hooks warn and leave it alone. Remove the link to get session records back.
 - **Edit warnings.** The "this edit may invalidate memory" hook text put a memory's summary into the agent's context as it was written, so a committed memory could imitate a harness instruction. It is now escaped, cut to one line of 200 characters, marked as stored data, and limited to five memories per edit.
+- **Links to devices.** `.engramdb/config.toml` or a memory file linked to `/dev/zero` made a hook, or the daemon serving it, read until memory ran out. These files must now be regular files of at most 1 MiB (settings) or 64 MiB (a memory). A link to a regular file is still followed.
 
 ## For contributors
 

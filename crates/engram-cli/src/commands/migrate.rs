@@ -201,7 +201,10 @@ async fn migrate_dir(
             continue;
         }
 
-        let raw = match std::fs::read_to_string(&path) {
+        let raw = match engramdb::storage::bounded_read::read_text(
+            &path,
+            engramdb::storage::bounded_read::MAX_MEMORY_FILE_BYTES,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 errors.push(format!("{}: read error: {e}", path.display()));

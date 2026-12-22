@@ -15,6 +15,7 @@ pub(crate) mod backend;
 pub const INDEX_BACKEND: &str = "lmdb";
 pub mod backup_tables;
 pub mod bash_retry;
+pub mod bounded_read;
 pub mod config;
 pub mod digest;
 pub mod error;

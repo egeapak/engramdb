@@ -284,7 +284,7 @@ impl MemoryStore {
         let mut digests = HashMap::new();
         let mut unreadable = Vec::new();
         for (id, stat) in merge_cross_dir(shared, personal).await.by_id {
-            match async_fs::read(&stat.path).await {
+            match crate::bounded_read::read_memory_file_bytes(&stat.path).await {
                 Ok(bytes) => {
                     digests.insert(id, FileDigest::of(&bytes));
                 }
@@ -324,7 +324,10 @@ impl MemoryStore {
                 paths = with_mtime.into_iter().map(|(_, p)| p).collect();
             }
             if let Some(path) = paths.first() {
-                return async_fs::read(path).await.map(Some).map_err(Into::into);
+                return crate::bounded_read::read_memory_file_bytes(path)
+                    .await
+                    .map(Some)
+                    .map_err(Into::into);
             }
         }
         Ok(None)

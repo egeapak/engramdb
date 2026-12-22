@@ -129,7 +129,7 @@ impl MemoryStore {
                 // data-integrity problem. Drop it (as before, so one bad file
                 // doesn't fail a whole batch) but `warn!` rather than swallow it
                 // silently, matching `reindex_dir`'s handling (finding #15).
-                match async_fs::read_to_string(&path).await {
+                match crate::bounded_read::read_memory_file(&path).await {
                     Ok(content) => Some((id_str, path, content)),
                     Err(e) => {
                         tracing::warn!(
@@ -180,7 +180,7 @@ impl MemoryStore {
     /// condition — `get` relies on it to fall through to the personal dir —
     /// not an opaque I/O failure.
     async fn read_found_file(path: &Path, id: &str) -> Result<Memory> {
-        match async_fs::read_to_string(path).await {
+        match crate::bounded_read::read_memory_file(path).await {
             Ok(content) => memory_file::parse_memory_file_from(&content, path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Err(StorageError::NotFound(id.to_string()))

@@ -303,7 +303,8 @@ impl MemoryStore {
             'next: for a in applied {
                 for dir in &dirs {
                     for path in listings.find(dir, &a.id).await? {
-                        let Ok(bytes) = async_fs::read(&path).await else {
+                        let Ok(bytes) = crate::bounded_read::read_memory_file_bytes(&path).await
+                        else {
                             continue;
                         };
                         let digest = crate::digest::FileDigest::of(&bytes);

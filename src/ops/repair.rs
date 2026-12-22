@@ -475,7 +475,7 @@ async fn copy_personal(old_ids: &[String], new_id: &str) -> Result<(usize, usize
                     // in two files, which the next run resolves the same way.
                     // The caller holds the live id's write lock.
                     let target = to.join(&file_name);
-                    let content = async_fs::read_to_string(&path).await?;
+                    let content = crate::storage::bounded_read::read_memory_file(&path).await?;
                     crate::storage::store::atomic_write(&target, &content).await?;
                     if let Some(old) = replaces {
                         if old != target {
@@ -514,7 +514,9 @@ async fn memory_files(dir: &Path) -> Vec<(String, PathBuf)> {
 /// nothing is deleted, "leave it alone" is genuinely safe here — it is reported
 /// via `personal_skipped` so the user knows an old directory still holds data.
 async fn plan_file(source: &Path, target_dir: &Path) -> Option<FileAction> {
-    let content = async_fs::read_to_string(source).await.ok()?;
+    let content = crate::storage::bounded_read::read_memory_file(source)
+        .await
+        .ok()?;
     let memory = memory_file::parse_memory_file(&content).ok()?;
 
     for (name, path) in memory_files(target_dir).await {
@@ -522,7 +524,7 @@ async fn plan_file(source: &Path, target_dir: &Path) -> Option<FileAction> {
         if memory_file::extract_id_from_stem(&stem) != memory.id {
             continue;
         }
-        let existing = async_fs::read_to_string(&path)
+        let existing = crate::storage::bounded_read::read_memory_file(&path)
             .await
             .ok()
             .and_then(|c| memory_file::parse_memory_file(&c).ok());

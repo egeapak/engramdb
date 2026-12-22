@@ -106,7 +106,7 @@ pub async fn load_config(config_path: &Path) -> Result<EngramConfig> {
         return Ok(EngramConfig::default());
     }
 
-    let content = tokio::fs::read_to_string(config_path).await?;
+    let content = crate::bounded_read::read_config_file(config_path).await?;
     let config: EngramConfig = toml::from_str(&content)?;
     warn_legacy_daemon_keys(config_path, &config);
     warn_legacy_security_keys(config_path, &config);
@@ -653,6 +653,22 @@ fn emitted() -> &'static Mutex<Vec<String>> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// A clone can hold any of these paths as a link to a device. A plain
+    /// read ran until memory was exhausted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_settings_file_linked_to_a_device_is_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
+        for error in [
+            load_config(&path).await.unwrap_err(),
+            crate::manifest::load_manifest(&path).await.unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("not a regular file"), "{error}");
+        }
+    }
 
     #[tokio::test]
     async fn test_load_config_returns_defaults_when_missing() {

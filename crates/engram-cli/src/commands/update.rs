@@ -102,7 +102,9 @@ pub async fn run_update(
         // `$EDITOR` is pointed at the memory file itself, so whatever it writes
         // becomes the memory — the bytes the index row and the vectors were
         // derived from. Snapshot them to tell a real edit from a no-op quit.
-        let before = tokio::fs::read(&memory_file_path).await.ok();
+        let before = engramdb::storage::bounded_read::read_memory_file_bytes(&memory_file_path)
+            .await
+            .ok();
 
         let status = std::process::Command::new(editor_cmd)
             .args(editor_args)
@@ -116,7 +118,9 @@ pub async fn run_update(
 
         formatter.print_success(&format!("Edited memory {} with {}", params.id, editor_cmd));
 
-        let after = tokio::fs::read(&memory_file_path).await.ok();
+        let after = engramdb::storage::bounded_read::read_memory_file_bytes(&memory_file_path)
+            .await
+            .ok();
         let file_changed = after != before;
 
         // The file parser keeps a type it does not know (a newer binary's),
