@@ -864,3 +864,482 @@ async fn a_shared_handoff_hides_personal_successors_only() {
         "personal kept, deleted removed"
     );
 }
+
+/// A second shared memory, created through the store and not committed.
+async fn untracked(f: &Fixture, summary: &str) -> String {
+    let m = memory(summary);
+    f.store.create(&m).await.unwrap();
+    assert!(f.scan().await.is_empty());
+    m.id
+}
+
+impl Fixture {
+    async fn is_on_disk(&self, id: &str) -> bool {
+        let dir = paths::memories_dir(&self.project());
+        find_memory_files(&dir, id)
+            .await
+            .is_ok_and(|found| !found.is_empty())
+    }
+
+    fn deleted_in_log(&self, id: &str) -> bool {
+        self.sync.log().fold().unwrap().deleted.contains_key(id)
+    }
+
+    /// One scan that finds `id` gone and sends no delete for it.
+    async fn scan_keeps(&self, id: &str) {
+        assert!(!self.is_on_disk(id).await, "the file is still there");
+        let before = self.ops().len();
+        let report = self.scan().await;
+        assert!(report.deleted.is_empty(), "{report:?}");
+        assert_eq!(self.ops().len(), before, "{report:?}");
+        assert_eq!(report.git_skipped, vec![id.to_string()], "{report:?}");
+        assert!(!self.deleted_in_log(id));
+        // Nor on a later scan, which has no new reflog entry to go by.
+        assert!(self.scan().await.is_empty());
+        assert!(!self.deleted_in_log(id));
+    }
+
+    async fn scan_deletes(&self, id: &str) {
+        assert!(!self.is_on_disk(id).await, "the file is still there");
+        let report = self.scan().await;
+        assert_eq!(report.deleted, vec![id.to_string()], "{report:?}");
+        assert!(self.deleted_in_log(id));
+    }
+
+    /// Put a file under `.git`, as an operation git is in the middle of does.
+    fn git_file(&self, name: &str) -> PathBuf {
+        self.project().join(".git").join(name)
+    }
+}
+
+/// SY-1: a memory committed on a branch and checked away before the next
+/// scan is in neither commit HEAD was at when a scan ran.
+#[tokio::test]
+async fn a_commit_and_a_checkout_between_two_scans_send_no_delete() {
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    let id = untracked(&f, "only on feature").await;
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "add"]);
+    f.git(&["checkout", "-q", "main"]);
+    f.scan_keeps(&id).await;
+    // Back on the branch the memory is live, with no op.
+    let before = f.ops().len();
+    f.git(&["checkout", "-q", "feature"]);
+    f.scan().await;
+    assert_eq!(f.ops().len(), before);
+    assert_eq!(f.store.get(&id).await.unwrap().summary, "only on feature");
+}
+
+/// The same with a detached HEAD, and with the branch deleted right after.
+#[tokio::test]
+async fn a_commit_checked_away_to_a_detached_head_or_with_its_branch_deleted_sends_no_delete() {
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "--detach"]);
+    let id = untracked(&f, "on a detached head").await;
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "detached"]);
+    f.git(&["checkout", "-q", "HEAD~1"]);
+    f.scan_keeps(&id).await;
+
+    f.git(&["checkout", "-q", "main"]);
+    f.git(&["checkout", "-q", "-b", "short"]);
+    let id = untracked(&f, "on a short-lived branch").await;
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "short"]);
+    f.git(&["checkout", "-q", "main"]);
+    f.git(&["branch", "-q", "-D", "short"]);
+    f.scan_keeps(&id).await;
+}
+
+/// A commit undone in the same window: a hard reset, and an amend after it.
+#[tokio::test]
+async fn a_commit_reset_away_sends_no_delete() {
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    let id = untracked(&f, "reset away").await;
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "add"]);
+    f.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    f.git(&["commit", "-q", "--amend", "--allow-empty", "-m", "again"]);
+    f.scan_keeps(&id).await;
+}
+
+/// A staged memory a hard reset removed was never in any commit: git cannot
+/// say it was the user who deleted it.
+#[tokio::test]
+async fn a_staged_file_lost_to_a_hard_reset_sends_no_delete() {
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    let id = untracked(&f, "staged only").await;
+    f.git(&["add", "-A"]);
+    f.git(&["reset", "-q", "--hard"]);
+    f.scan_keeps(&id).await;
+}
+
+#[tokio::test]
+async fn a_stash_sends_no_delete_and_a_pop_brings_the_memory_back() {
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    // Untracked (`-u`), staged, and with a path, which writes no HEAD
+    // reflog entry.
+    for (name, stage, stash) in [
+        ("untracked", false, &["stash", "-q", "-u"][..]),
+        ("staged", true, &["stash", "-q"][..]),
+        (
+            "a path",
+            false,
+            &["stash", "push", "-q", "-u", "--", ".engramdb/memories"][..],
+        ),
+    ] {
+        let id = untracked(&f, name).await;
+        if stage {
+            f.git(&["add", "-A"]);
+        }
+        f.git(stash);
+        f.scan_keeps(&id).await;
+        f.git(&["stash", "pop", "-q"]);
+        let before = f.ops().len();
+        let report = f.scan().await;
+        assert!(report.deleted.is_empty(), "{name}: {report:?}");
+        assert_eq!(f.ops().len(), before, "{name}: {report:?}");
+        assert_eq!(f.store.get(&id).await.unwrap().summary, name);
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-q", "-m", name]);
+        assert!(f.scan().await.is_empty());
+    }
+}
+
+/// A stash that is there for another reason does not hide a deletion: it
+/// holds every tracked file, but took only what HEAD did not have.
+#[tokio::test]
+async fn a_deletion_is_sent_while_an_old_stash_exists() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    std::fs::write(f.project().join("README"), "x").unwrap();
+    f.git(&["add", "README"]);
+    f.git(&["stash", "-q"]);
+    std::fs::remove_file(f.path_of(&id).await).unwrap();
+    f.scan_deletes(&id).await;
+}
+
+/// `git switch --orphan` empties the working tree and writes no reflog
+/// entry.
+#[tokio::test]
+async fn an_orphan_branch_sends_no_deletes() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.git(&["switch", "-q", "--orphan", "empty"]);
+    f.scan_keeps(&id).await;
+    f.git(&["switch", "-q", "main"]);
+    f.scan().await;
+    assert!(f.is_on_disk(&id).await);
+    assert!(!f.deleted_in_log(&id));
+}
+
+#[tokio::test]
+async fn a_sparse_checkout_sends_no_deletes() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.git(&[
+        "sparse-checkout",
+        "set",
+        "--no-cone",
+        "/*",
+        "!/.engramdb/memories/",
+    ]);
+    f.scan_keeps(&id).await;
+}
+
+/// SY-5: with no answer from git nothing is decided, and the next scan sees
+/// the same reflog entries again. The program that is slow (or fails) only
+/// does so for one command.
+#[cfg(unix)]
+#[tokio::test]
+async fn no_delete_is_sent_while_git_does_not_answer() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    let wrapper = |name: &str, command: &str, action: &str| {
+        let path = f.tmp.path().join(name);
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in *\" {command} \"*) {action};; esac\nexec git \"$@\"\n"
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        GitProbe {
+            program: path,
+            timeout: std::time::Duration::from_millis(800),
+        }
+    };
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    let id = untracked(&f, "only on feature").await;
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "add"]);
+    assert!(f.scan().await.is_empty());
+    f.git(&["checkout", "-q", "main"]);
+    let before = f.ops().len();
+    for probe in [
+        wrapper("slow-status", "status", "exec sleep 30"),
+        wrapper("no-status", "status", "exit 128"),
+        wrapper("no-objects", "cat-file", "exit 128"),
+        wrapper("no-stash", "stash", "exit 128"),
+        GitProbe {
+            program: f.tmp.path().join("no-such-git"),
+            ..GitProbe::default()
+        },
+    ] {
+        let report = f.store.scan_external_with(&probe).await.unwrap();
+        assert_eq!(report.held, vec![id.clone()], "{report:?}");
+        assert!(report.deleted.is_empty(), "{report:?}");
+        assert_eq!(f.ops().len(), before);
+    }
+    f.scan_keeps(&id).await;
+}
+
+/// A file deleted by hand while git does not answer is sent once it does.
+#[tokio::test]
+async fn a_deletion_held_back_is_sent_when_git_answers() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    std::fs::remove_file(f.path_of(&id).await).unwrap();
+    let missing = GitProbe {
+        program: f.tmp.path().join("no-such-git"),
+        ..GitProbe::default()
+    };
+    let report = f.store.scan_external_with(&missing).await.unwrap();
+    assert_eq!(report.held, vec![id.clone()], "{report:?}");
+    assert!(!f.deleted_in_log(&id));
+    f.scan_deletes(&id).await;
+}
+
+/// A merge that is not committed yet has already removed the files, with no
+/// reflog entry; so has a checkout that still holds the index lock.
+#[tokio::test]
+async fn a_git_operation_under_way_holds_deletes_back() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    f.git(&["rm", "-q", "-r", ".engramdb/memories"]);
+    f.git(&["commit", "-q", "-m", "drop"]);
+    f.git(&["checkout", "-q", "main"]);
+    f.scan().await;
+    assert!(f.is_on_disk(&id).await);
+    assert!(!f.deleted_in_log(&id));
+
+    f.git(&["merge", "-q", "--no-commit", "--no-ff", "feature"]);
+    let report = f.scan().await;
+    assert_eq!(report.held, vec![id.clone()], "{report:?}");
+    assert!(!f.is_on_disk(&id).await, "written back into the merge");
+    f.git(&["commit", "-q", "-m", "merge"]);
+
+    std::fs::write(f.git_file("index.lock"), "").unwrap();
+    let report = f.scan().await;
+    assert_eq!(report.held, vec![id.clone()], "{report:?}");
+    std::fs::remove_file(f.git_file("index.lock")).unwrap();
+    f.scan_keeps(&id).await;
+}
+
+/// No reflog (`core.logAllRefUpdates = false`, a reftable repository):
+/// nothing says that HEAD moved, so only what git still lists as deleted is.
+#[tokio::test]
+async fn without_a_reflog_only_a_clear_deletion_is_sent() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.git(&["config", "core.logAllRefUpdates", "false"]);
+    std::fs::remove_dir_all(f.git_file("logs")).unwrap();
+    f.scan().await;
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    let gone = untracked(&f, "only on feature").await;
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "add"]);
+    f.git(&["checkout", "-q", "main"]);
+    assert!(!f.git_file("logs/HEAD").exists());
+    f.scan_keeps(&gone).await;
+
+    std::fs::remove_file(f.path_of(&id).await).unwrap();
+    f.scan_deletes(&id).await;
+}
+
+/// The reflog expired and its commits pruned between two scans.
+#[tokio::test]
+async fn a_pruned_reflog_sends_no_delete() {
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    let id = untracked(&f, "only on feature").await;
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "add"]);
+    f.git(&["checkout", "-q", "main"]);
+    f.git(&["branch", "-q", "-D", "feature"]);
+    f.git(&[
+        "reflog",
+        "expire",
+        "--expire=now",
+        "--expire-unreachable=now",
+        "--all",
+    ]);
+    f.git(&["gc", "-q", "--prune=now"]);
+    let report = f.scan().await;
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert!(!f.deleted_in_log(&id));
+    assert!(f.scan().await.deleted.is_empty());
+}
+
+/// The user's own deletions, in every order with git's commands: each one
+/// replicates.
+#[tokio::test]
+async fn a_deletion_by_the_user_replicates_whatever_git_did_around_it() {
+    // By hand, after a checkout to a branch that has the file.
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    f.git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+    f.git(&["checkout", "-q", "main"]);
+    std::fs::remove_file(f.path_of(&id).await).unwrap();
+    f.scan_deletes(&id).await;
+
+    // `git rm` and a commit.
+    let (f, id) = committed().await.unwrap();
+    f.git(&["rm", "-q", "-r", ".engramdb/memories"]);
+    f.git(&["commit", "-q", "-m", "drop"]);
+    std::fs::create_dir_all(paths::memories_dir(&f.project())).unwrap();
+    f.scan_deletes(&id).await;
+
+    // The same, with the last file gone git removes the directory too.
+    let (f, id) = committed().await.unwrap();
+    f.git(&["rm", "-q", "-r", ".engramdb/memories"]);
+    f.git(&["commit", "-q", "-m", "drop"]);
+    assert!(!paths::memories_dir(&f.project()).exists());
+    f.scan_deletes(&id).await;
+
+    // Committed on a branch, then away and back, and merged.
+    let (f, id) = committed().await.unwrap();
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    f.git(&["rm", "-q", "-r", ".engramdb/memories"]);
+    f.git(&["commit", "-q", "-m", "drop"]);
+    f.git(&["checkout", "-q", "main"]);
+    f.git(&["merge", "-q", "--no-ff", "-m", "merge", "feature"]);
+    f.scan_deletes(&id).await;
+}
+
+/// `git rm`, a commit, and a `git pull --rebase` that replays it: step by
+/// step it is the rebase that removes the file.
+#[tokio::test]
+async fn a_committed_deletion_replayed_by_a_rebase_replicates() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    let other = f.tmp.path().join("other");
+    git_in(
+        f.tmp.path(),
+        &["clone", "-q", f.project().to_str().unwrap(), "other"],
+    );
+    std::fs::write(other.join("README"), "x").unwrap();
+    git_in(&other, &["add", "README"]);
+    git_in(&other, &["commit", "-q", "-m", "upstream"]);
+    f.git(&["rm", "-q", "-r", ".engramdb/memories"]);
+    f.git(&["commit", "-q", "-m", "drop"]);
+    f.git(&["pull", "-q", "--rebase", other.to_str().unwrap(), "main"]);
+    f.scan_deletes(&id).await;
+}
+
+/// The user committed a removal, changed their mind (a reset brought the
+/// file back) and went to a branch without it: not a deletion.
+#[tokio::test]
+async fn a_committed_deletion_that_was_undone_sends_no_delete() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "-b", "without"]);
+    f.git(&["rm", "-q", "-r", ".engramdb/memories"]);
+    f.git(&["commit", "-q", "-m", "drop"]);
+    f.git(&["checkout", "-q", "main"]);
+    // A fresh position: from here on the file is there.
+    f.scan().await;
+    f.git(&["rm", "-q", "-r", ".engramdb/memories"]);
+    f.git(&["commit", "-q", "-m", "drop on main"]);
+    f.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    f.git(&["checkout", "-q", "without"]);
+    f.scan_keeps(&id).await;
+}
+
+/// With `.engramdb/` ignored git never touches the files, so a hand
+/// deletion replicates however HEAD moved; a stash of ignored files does
+/// take them.
+#[tokio::test]
+async fn a_deletion_in_an_ignored_directory_replicates() {
+    if !have_git() {
+        return;
+    }
+    let f = fixture().await;
+    std::fs::write(f.project().join(".gitignore"), ".engramdb/\n").unwrap();
+    f.git(&["init", "-q"]);
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "init"]);
+    let id = untracked(&f, "ignored").await;
+    let stashed = untracked(&f, "ignored and stashed").await;
+    let keep = untracked(&f, "a third").await;
+    f.git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+    f.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    std::fs::remove_file(f.path_of(&id).await).unwrap();
+    f.scan_deletes(&id).await;
+
+    let path = f.path_of(&stashed).await;
+    let path = path.strip_prefix(f.project()).unwrap().to_owned();
+    f.git(&["stash", "push", "-q", "-a", "--", path.to_str().unwrap()]);
+    f.scan_keeps(&stashed).await;
+    assert!(f.is_on_disk(&keep).await);
+}
+
+/// `.engramdb` as a repository of its own (a submodule, a nested clone).
+#[tokio::test]
+async fn a_nested_repository_is_the_one_asked() {
+    if !have_git() {
+        return;
+    }
+    let f = fixture().await;
+    f.git(&["init", "-q"]);
+    f.git(&["commit", "-q", "--allow-empty", "-m", "outer"]);
+    let nested = f.project().join(".engramdb");
+    git_in(&nested, &["init", "-q"]);
+    git_in(&nested, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    git_in(&nested, &["checkout", "-q", "-b", "feature"]);
+    let id = untracked(&f, "in the nested repository").await;
+    git_in(&nested, &["add", "memories"]);
+    git_in(&nested, &["commit", "-q", "-m", "add"]);
+    git_in(&nested, &["checkout", "-q", "main"]);
+    f.scan_keeps(&id).await;
+}
+
+/// The shared directory as a whole is gone: no memory in it was deleted by
+/// itself, so all are written back.
+#[tokio::test]
+async fn a_shared_directory_that_is_gone_is_written_back() {
+    let f = fixture().await;
+    let id = untracked(&f, "kept").await;
+    std::fs::remove_dir_all(paths::memories_dir(&f.project())).unwrap();
+    let report = f.scan().await;
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert!(f.is_on_disk(&id).await);
+    assert!(!f.deleted_in_log(&id));
+    // One file removed from a directory that is there is a deletion.
+    std::fs::remove_file(f.path_of(&id).await).unwrap();
+    f.scan_deletes(&id).await;
+}

@@ -36,6 +36,11 @@
 //! - A local write can still leave the fold ahead of its file (a crash
 //!   between the op append and the file write); the scan sees an unchanged
 //!   row and file and does not repair that.
+//! - A missing shared file in a git checkout is a delete only when git shows
+//!   that the user removed it ([`git_rule::judge_removals`]). When git gives
+//!   no answer the scan sends none, warns, and keeps the reflog position for
+//!   the next scan; when git answers but cannot tell (HEAD moved and the file
+//!   was never committed), the memory stays live everywhere and absent here.
 //! - "HEAD moved" is per store and per scan window: a user edit committed in
 //!   the same window as a checkout, and clean afterwards, is skipped with
 //!   the checkout's changes (the rule as the plan states it).
@@ -84,7 +89,7 @@
 //! whose file was removed by hand before it (the safe direction: a delete
 //! is final on every replica, a restored file can be deleted again).
 
-use super::git_rule::{self, GitProbe};
+use super::git_rule::{self, GitProbe, Removal, Removals};
 use super::sync::{Applied, Baseline, OwnerMode};
 use super::*;
 
@@ -97,6 +102,10 @@ pub struct ScanReport {
     pub git_skipped: Vec<String>,
     /// Memories whose file was removed and a `delete` sent.
     pub deleted: Vec<String>,
+    /// Memories whose file is gone and git could not say why yet (no
+    /// answer, or an operation under way): nothing was decided, the next
+    /// scan looks again.
+    pub held: Vec<String>,
     /// Live memories of the op log that this binary cannot materialize (a
     /// newer binary's memory): no op is sent for them, neither a delete for
     /// a missing file nor an edit from a stale one.
@@ -164,8 +173,8 @@ impl MemoryStore {
         let still_pending = self.materialize_pending_locked().await?;
         let in_git =
             self.project_id != paths::GLOBAL_PROJECT_ID && !paths::is_group_id(&self.project_id);
-        let git_dir = if in_git {
-            git_rule::git_dir_for(&self.project_dir)
+        let checkout = if in_git {
+            git_rule::Checkout::find(&self.project_dir)
         } else {
             None
         };
@@ -175,7 +184,7 @@ impl MemoryStore {
         let mode = {
             let s = sync.clone();
             let dir = self.project_dir.clone();
-            let git_dir = git_dir.clone();
+            let checkout = checkout.clone();
             tokio::task::spawn_blocking(move || -> Result<OwnerMode> {
                 let mut mode = s.owner_mode(&dir)?;
                 // The checkout the log last scanned, but a HEAD reflog that
@@ -185,9 +194,9 @@ impl MemoryStore {
                 // git state describes, so missing and older files must not
                 // become deletes and reverts on every replica.
                 if mode == OwnerMode::Settled {
-                    if let Some(git_dir) = &git_dir {
+                    if let Some(co) = &checkout {
                         let since = s.reflog_position()?;
-                        let check = git_rule::reflog_check(git_dir, since.as_deref());
+                        let check = git_rule::reflog_check(&co.git_dir, since.as_deref());
                         if since.is_some() && check.position.is_some() && check.moved.is_none() {
                             tracing::warn!(
                                 "{}: the HEAD reflog does not continue from the last scan \
@@ -317,7 +326,7 @@ impl MemoryStore {
         // overwritten; a modified or untracked one is a local edit. Outside
         // git, or when git cannot answer, the usual rules apply (an edit).
         let mut owner_baselined: Vec<String> = Vec::new();
-        if take_over && git_dir.is_some() {
+        if let (true, Some(co)) = (take_over, &checkout) {
             let differing: Vec<String> = sync.with_fold(|cache| {
                 let mut out = Vec::new();
                 for id in &changed {
@@ -332,9 +341,12 @@ impl MemoryStore {
                 Ok(out)
             })?;
             if !differing.is_empty() {
-                match git_rule::unclean_memory_ids(git, &self.project_dir).await {
-                    Some(unclean) => owner_baselined
-                        .extend(differing.into_iter().filter(|id| !unclean.contains(id))),
+                match git_rule::memory_status(git, co).await {
+                    Some(status) => owner_baselined.extend(
+                        differing
+                            .into_iter()
+                            .filter(|id| !status.unclean.contains(id)),
+                    ),
                     None => tracing::warn!(
                         "{}: git cannot say which of {} memory files that differ from the \
                          op log are git's; they are sent as local edits",
@@ -372,6 +384,10 @@ impl MemoryStore {
         // memory is a removal like any other. Declared: that first scan
         // brings back a memory deleted while the log was not attached.
         let mut unwritten: Vec<String> = Vec::new();
+        // The whole shared directory is gone (a `git clean`, a wiped or
+        // half-restored checkout): no file in it was removed by itself, so
+        // its memories are written back too, unless git accounts for them.
+        let shared_dir_gone = !shared_dir.exists();
         for id in fold.live.keys() {
             if found.contains_key(id) || unparseable_ids.contains(id) || still_pending.contains(id)
             {
@@ -385,7 +401,7 @@ impl MemoryStore {
             if matches!(sync.baseline(id)?, Some(Baseline::Absent)) {
                 continue; // git removed it earlier; still no tombstone
             }
-            if new_owner {
+            if new_owner || (shared_dir_gone && fold.live[id]) {
                 unwritten.push(id.clone());
                 continue;
             }
@@ -418,62 +434,121 @@ impl MemoryStore {
 
         // 3. The git rule, for committed shared files of a project store.
         let mut skip: HashSet<String> = owner_baselined.iter().cloned().collect();
-        if let Some(git_dir) = &git_dir {
+        let mut reflog_end: Option<String> = None;
+        if let Some(co) = &checkout {
             let since = sync.reflog_position()?;
-            let check = git_rule::reflog_check(git_dir, since.as_deref());
+            let check = git_rule::reflog_check(&co.git_dir, since.as_deref());
+            reflog_end = check.position.clone();
             let shared_changes: Vec<&String> = changed
                 .iter()
                 .filter(|id| found.get(*id).is_some_and(|f| f.shared) && !skip.contains(*id))
                 .collect();
-            // A missing file the new owner would write back is git's too when
-            // a checkout removed it: it stays absent (no untracked file is
+            // A missing file that would be written back is git's too when a
+            // checkout removed it: it stays absent (no untracked file is
             // written into the branch).
-            let shared_removals: Vec<&String> = removed
-                .iter()
-                .chain(unwritten.iter())
-                .filter(|id| fold.live.get(*id).copied().unwrap_or(false))
-                .collect();
-            let any = !shared_changes.is_empty() || !shared_removals.is_empty();
-            if check.moved == Some(true) && any {
-                match git_rule::unclean_memory_ids(git, &self.project_dir).await {
-                    Some(unclean) => {
+            let mut missing: Vec<String> = Vec::new();
+            for id in removed.iter().chain(unwritten.iter()) {
+                // Shared in the fold, or a branch's shared version of a
+                // memory the fold holds as personal.
+                let shared = fold.live.get(id).copied().unwrap_or(false)
+                    || matches!(sync.baseline(id)?, Some(Baseline::File(m))
+                        if m.visibility == Visibility::Shared);
+                if shared {
+                    missing.push(id.clone());
+                }
+            }
+            let moved_changes = check.moved == Some(true) && !shared_changes.is_empty();
+            let status = if moved_changes || !missing.is_empty() {
+                git_rule::memory_status(git, co).await
+            } else {
+                None
+            };
+            if moved_changes {
+                match &status {
+                    Some(status) => {
                         for id in shared_changes {
-                            if !unclean.contains(id) {
+                            if !status.unclean.contains(id) {
                                 skip.insert(id.clone());
                             }
                         }
-                        // A removal is git's only when git tracked the
-                        // file before the move: a checkout never removes
-                        // a file git does not track, so a file deleted by
-                        // hand that was never committed is a real delete.
-                        let tracked = match (&check.prev_head, shared_removals.is_empty()) {
-                            (Some(rev), false) => {
-                                git_rule::memory_ids_at(git, &self.project_dir, rev).await
-                            }
-                            _ => None,
-                        };
-                        if let Some(tracked) = tracked {
-                            for id in shared_removals {
-                                if tracked.contains(id) && !unclean.contains(id) {
-                                    skip.insert(id.clone());
-                                }
-                            }
-                        }
                     }
-                    None => tracing::debug!(
-                        "git status failed in {}; changes replicate",
+                    None => tracing::warn!(
+                        "{}: `git status` gave no answer; memory files that changed \
+                         since the last scan are sent as local edits",
                         self.project_dir.display()
                     ),
                 }
-            } else if check.moved.is_none() && any {
+            } else if check.moved.is_none() && !shared_changes.is_empty() {
                 tracing::debug!(
                     "the HEAD reflog under {} cannot be read from the last scan's \
                      position; changes replicate",
-                    git_dir.display()
+                    co.git_dir.display()
                 );
             }
-            if let Some(position) = &check.position {
-                sync.set_reflog_position(position)?;
+            if !missing.is_empty() {
+                let judged = git_rule::judge_removals(
+                    git,
+                    co,
+                    since.as_deref(),
+                    &check,
+                    status.as_ref(),
+                    &missing,
+                )
+                .await;
+                match judged {
+                    Removals::Judged(judged) => {
+                        // Not even git knows what became of these: a delete
+                        // would be final everywhere, so none is sent.
+                        let mut unclear: Vec<&str> = Vec::new();
+                        for (id, verdict) in &judged {
+                            match verdict {
+                                Removal::Git => {
+                                    skip.insert(id.clone());
+                                }
+                                Removal::Unclear if removed.contains(id) => {
+                                    unclear.push(id);
+                                    skip.insert(id.clone());
+                                }
+                                // Written back, whoever removed it.
+                                Removal::Unclear => {}
+                                Removal::Committed if !new_owner && unwritten.contains(id) => {
+                                    unwritten.retain(|u| u != id);
+                                    removed.push(id.clone());
+                                }
+                                Removal::Committed | Removal::ByHand => {}
+                            }
+                        }
+                        if !unclear.is_empty() {
+                            unclear.sort_unstable();
+                            tracing::warn!(
+                                "{}: git cannot tell whether these memory files were deleted \
+                                 or taken away by git (HEAD moved since the last scan); they \
+                                 are kept on every other device, no delete is sent: {}",
+                                self.project_dir.display(),
+                                unclear.join(", ")
+                            );
+                        }
+                    }
+                    // No delete now, and the position stays: the next scan
+                    // reads the same reflog entries again.
+                    Removals::Hold(why) => {
+                        // A new owner's first scan sends no delete anyway; it
+                        // writes what it lacks.
+                        if !new_owner {
+                            report.held = missing;
+                            report.held.sort();
+                            reflog_end = None;
+                            removed.retain(|id| !report.held.contains(id));
+                            unwritten.retain(|id| !report.held.contains(id));
+                            tracing::warn!(
+                                "{}: {} memory files are gone, but {why}; no delete is sent, \
+                                 the next scan looks again",
+                                self.project_dir.display(),
+                                report.held.len()
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -483,14 +558,14 @@ impl MemoryStore {
         // is git's business in this working tree: it stays absent, never
         // written back as an untracked file. One never committed anywhere
         // (written on another machine or the hosted copy) is written.
-        if take_over && git_dir.is_some() {
+        if let (true, Some(co)) = (take_over, &checkout) {
             let missing: Vec<String> = unwritten
                 .iter()
                 .filter(|id| fold.live.get(*id).copied().unwrap_or(false) && !skip.contains(*id))
                 .cloned()
                 .collect();
             if !missing.is_empty() {
-                match git_rule::memory_ids_in_history(git, &self.project_dir).await {
+                match git_rule::memory_ids_in_history(git, co).await {
                     Some(known) => {
                         skip.extend(missing.into_iter().filter(|id| known.contains(id)));
                     }
@@ -521,6 +596,12 @@ impl MemoryStore {
             sync.set_baseline(id, &Baseline::Absent)?;
             gone_rows.push(id.clone());
             report.git_skipped.push(id.clone());
+        }
+        // Only now that every removal of git's is recorded: a scan that
+        // stops before it must find the same reflog entries again, or it
+        // would read those removals as the user's.
+        if let Some(position) = &reflog_end {
+            sync.set_reflog_position(position)?;
         }
 
         // 4b. Replicated changes.
@@ -568,11 +649,30 @@ impl MemoryStore {
             }
             applied.extend(recorded.neighbours);
         }
-        let deletes: Vec<String> = removed
+        let mut deletes: Vec<String> = removed
             .iter()
             .filter(|id| !skip.contains(*id))
             .cloned()
             .collect();
+        // The files were listed before everything above. One that is back
+        // (an editor that saves through a rename, a checkout) is not gone.
+        if !deletes.is_empty() {
+            let mut back: HashSet<String> = HashSet::new();
+            for dir in [&shared_dir, &personal_dir] {
+                let mut entries = match async_fs::read_dir(dir).await {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                while let Some(entry) = entries.next_entry().await? {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|e| e == "md") {
+                        back.extend(stem_id(&path).map(str::to_string));
+                    }
+                }
+            }
+            deletes.retain(|id| !back.contains(id));
+        }
         if !deletes.is_empty() {
             let neighbours = {
                 let sync = sync.clone();

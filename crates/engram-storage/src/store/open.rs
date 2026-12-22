@@ -21,6 +21,18 @@ impl MemoryStore {
         let project_id = project_id::compute_project_id(dir);
         let _lock = write_lock::acquire_write_lock(&project_id).await?;
 
+        // A `.engramdb/` made again where the op log last scanned one (a
+        // `git clean -fdx`, a deleted folder): the memories it lacks were
+        // not deleted one by one, so the next scan must not send them as
+        // deletes. Marked before the directory exists: an `init` cut short
+        // must not leave an unmarked one.
+        if !engramdb_dir.try_exists()? {
+            let (id, checkout) = (project_id.clone(), dir.to_path_buf());
+            tokio::task::spawn_blocking(move || sync::checkout_made_again(&id, &checkout))
+                .await
+                .map_err(|e| StorageError::Validation(format!("op log: {e}")))??;
+        }
+
         // Create directory structure (create_dir_all is idempotent)
         async_fs::create_dir_all(&engramdb_dir).await?;
         async_fs::create_dir_all(paths::memories_dir(dir)).await?;
