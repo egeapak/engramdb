@@ -240,19 +240,13 @@ impl World {
         let before = self.on_disk();
         let mut by_user = HashSet::new();
         let (id, path) = self.files[self.rng.below(self.files.len())].clone();
-        let busy = [
-            "MERGE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-            "rebase-merge",
-        ]
-        .into_iter()
-        .find(|name| self.f.git_file(name).exists());
+        let busy = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "rebase-merge"]
+            .into_iter()
+            .find(|name| self.f.git_file(name).exists());
         if let (Some(busy), false) = (busy, self.rng.one_in(3)) {
             let cmd = match busy {
                 "MERGE_HEAD" => "merge",
                 "CHERRY_PICK_HEAD" => "cherry-pick",
-                "REVERT_HEAD" => "revert",
                 _ => "rebase",
             };
             // It stopped with the upstream's files here, and ends where the
@@ -264,17 +258,9 @@ impl World {
                 0 => {
                     self.git(&[cmd, "--abort"]);
                 }
-                // A revert that is concluded with other words than git's is
-                // the user's own commit (declared).
                 1 => {
                     self.git(&["add", "-A"]);
-                    let words = ["-m", "resolved"];
-                    let words = if cmd == "revert" {
-                        &["--no-edit"]
-                    } else {
-                        &words[..]
-                    };
-                    self.git(&[&["commit", "-q"], words].concat());
+                    self.git(&["commit", "-q", "-m", "resolved"]);
                 }
                 _ => {
                     self.git(&["add", "-A"]);
@@ -393,7 +379,21 @@ impl World {
                 self.git(&["cherry-pick", how, to]);
             }
             29 => {
-                self.git(&["revert", "--no-edit", back]);
+                // One that stops is concluded here, with git's message: a
+                // commit in other words makes it the user's (declared).
+                if !self.git(&["revert", "--no-edit", back])
+                    && self.f.git_file("REVERT_HEAD").exists()
+                {
+                    if self.rng.one_in(2) {
+                        self.scan().await;
+                    }
+                    if self.rng.one_in(3) {
+                        self.git(&["revert", "--abort"]);
+                    } else {
+                        self.git(&["add", "-A"]);
+                        self.git(&["commit", "-q", "--no-edit"]);
+                    }
+                }
             }
             30..=32 => {
                 let how = self.rng.pick(&["--soft", "--mixed", "--hard"]);
