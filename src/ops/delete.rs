@@ -1,5 +1,6 @@
 //! Delete memory operation.
 
+use crate::storage::store::DeleteTarget;
 use crate::storage::MemoryStore;
 use anyhow::Result;
 
@@ -18,16 +19,17 @@ pub async fn delete_memory(
     // `unlink` do, or they stay invalidated (hidden from every default
     // query) naming a memory that no longer exists, and gc purges them once
     // `invalidated_retention_days` pass.
-    let deleted = store.get(id).await.ok();
-    let full = match &deleted {
-        Some(m) => Some(m.id.clone()),
-        None if recording => store.resolve_id(id).await.ok(),
-        None => None,
+    let target = store.resolve_for_delete(id).await?;
+    let full = target.id().to_string();
+    let memory = match target {
+        DeleteTarget::Here(full) => store.get(&full).await.ok(),
+        // Live in sync, with no file here (a checkout took it away).
+        DeleteTarget::Absent { memory, .. } => memory.map(|m| *m),
     };
-    store.delete(id).await?;
-    if let (Some(memory), Some(full)) = (&deleted, &full) {
+    store.delete(&full).await?;
+    if let Some(memory) = &memory {
         for target in &memory.supersedes {
-            match super::links::release_superseded(store, full, target).await {
+            match super::links::release_superseded(store, &full, target).await {
                 Ok(_) => {}
                 // A target that is already gone has nothing to reopen.
                 Err(e) if store.get(target).await.is_err() => {
@@ -40,7 +42,7 @@ pub async fn delete_memory(
             }
         }
     }
-    if let Some(full) = full.filter(|_| recording) {
+    if recording {
         super::usage::record_resolved(
             store,
             &full,

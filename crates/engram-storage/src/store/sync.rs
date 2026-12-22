@@ -409,6 +409,41 @@ impl StoreSync {
         Ok(None)
     }
 
+    /// The memories git took out of the checkout ([`Baseline::Absent`]) that
+    /// are still live, by id, as of the last scan.
+    pub fn absent_memories(&self) -> Result<Vec<AbsentMemory>> {
+        let entries = match std::fs::read_dir(self.log.dir().join("git_baseline")) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut ids = BTreeSet::new();
+        for entry in entries {
+            let name = entry?.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".absent")) else {
+                continue;
+            };
+            if matches!(self.baseline(id)?, Some(Baseline::Absent)) {
+                ids.insert(id.to_string());
+            }
+        }
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_fold(|cache| {
+            let state = cache.state();
+            let live: std::collections::HashSet<&String> = state.live().map(|(id, _)| id).collect();
+            Ok(ids
+                .into_iter()
+                .filter(|id| live.contains(id))
+                .map(|id| AbsentMemory {
+                    summary: convert::materialize(state, &id).ok().map(|m| m.summary),
+                    id,
+                })
+                .collect())
+        })
+    }
+
     /// Record a memory's git baseline.
     pub fn set_baseline(&self, id: &str, baseline: &Baseline) -> Result<()> {
         let (Some(file), Some(absent)) = (
@@ -1024,6 +1059,16 @@ pub enum Baseline {
     /// Git removed the file (a checkout to a branch without it): no
     /// tombstone was sent.
     Absent,
+}
+
+/// A memory that is live in sync and has no file in this checkout
+/// ([`StoreSync::absent_memories`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AbsentMemory {
+    pub id: String,
+    /// `None` when this binary cannot read the memory (a newer binary's).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 fn remove_if_present(path: &Path) -> Result<()> {

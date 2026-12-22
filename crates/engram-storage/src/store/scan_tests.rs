@@ -2324,3 +2324,98 @@ async fn a_very_long_fetch_head_does_not_stop_the_answer() {
     f.git(&["rm", "-q", f.path_of(&id).await.to_str().unwrap()]);
     f.scan_deletes(&id).await;
 }
+
+/// A memory a checkout took away has no file and no index row: it is named,
+/// and a delete reaches it.
+#[tokio::test]
+async fn a_memory_with_no_file_here_is_named_and_can_be_deleted() {
+    let Some((f, base)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    let id = untracked(&f, "only on feature").await;
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "add"]);
+    assert!(f.store.absent_memories().await.unwrap().is_empty());
+    f.git(&["checkout", "-q", "main"]);
+    f.scan_keeps(&id).await;
+    let absent = f.store.absent_memories().await.unwrap();
+    assert_eq!(absent.len(), 1, "{absent:?}");
+    assert_eq!(absent[0].id, id);
+    assert_eq!(absent[0].summary.as_deref(), Some("only on feature"));
+
+    // Back on the branch it is not absent, also before a scan.
+    f.git(&["checkout", "-q", "feature"]);
+    assert!(f.store.absent_memories().await.unwrap().is_empty());
+    f.git(&["checkout", "-q", "main"]);
+
+    f.store.delete(&id[..id.len() - 1]).await.unwrap();
+    assert!(f.deleted_in_log(&id));
+    assert!(f.store.absent_memories().await.unwrap().is_empty());
+    assert!(f.is_on_disk(&base).await && !f.deleted_in_log(&base));
+    assert!(matches!(
+        f.store.delete(&id).await,
+        Err(StorageError::NotFound(_))
+    ));
+    // The branch's file is not a new memory.
+    f.git(&["checkout", "-q", "feature"]);
+    let before = f.ops().len();
+    f.scan().await;
+    assert_eq!(f.ops().len(), before);
+}
+
+/// A removal the scan holds back still has its index row, and no file.
+#[tokio::test]
+async fn a_held_memory_can_be_deleted() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.git(&["rm", "-q", f.path_of(&id).await.to_str().unwrap()]);
+    let no_git = GitProbe {
+        program: "no-such-git".into(),
+        ..GitProbe::default()
+    };
+    let report = f.store.scan_external_with(&no_git).await.unwrap();
+    assert_eq!(report.held, vec![id.clone()]);
+    f.store.delete(&id).await.unwrap();
+    assert!(f.deleted_in_log(&id));
+    assert!(f.store.resolve_id(&id).await.is_err());
+    assert!(f.scan().await.is_empty());
+}
+
+/// One memory here and one absent share a prefix. A full id names its own
+/// memory only, and a prefix of both names neither.
+#[tokio::test]
+async fn a_delete_never_takes_a_neighbour_of_an_absent_memory() {
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    let mut here = memory("here");
+    here.id = "note-12".into();
+    f.store.create(&here).await.unwrap();
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "here"]);
+    f.scan().await;
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    let mut gone = memory("gone");
+    gone.id = "note-1".into();
+    f.store.create(&gone).await.unwrap();
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "gone"]);
+    f.git(&["checkout", "-q", "main"]);
+    f.scan().await;
+
+    assert!(matches!(
+        f.store.delete("note").await,
+        Err(StorageError::AmbiguousId { matches: 2, .. })
+    ));
+    f.store.delete("note-1").await.unwrap();
+    assert!(f.deleted_in_log("note-1"));
+    assert!(!f.deleted_in_log("note-12"));
+    assert!(f.is_on_disk("note-12").await);
+    // An empty id is a prefix of the only memory left.
+    assert!(matches!(
+        f.store.delete("").await,
+        Err(StorageError::Validation(_))
+    ));
+}
