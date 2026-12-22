@@ -187,6 +187,29 @@ pub fn load_registry() -> Result<Registry> {
     serde_json::from_str(&raw).with_context(|| format!("parse {}", p.display()))
 }
 
+/// Whether `dir` is a linked git worktree: its `.git` file names a directory
+/// in the `worktrees/` of a repository, and git's record there names `dir`
+/// back. The checks of `engram_storage::project_id::detect_worktree`.
+fn is_linked_worktree(dir: &Path) -> bool {
+    let read = |p: PathBuf| fs::read_to_string(p).ok();
+    let git_entry = dir.join(".git");
+    let resolve = || -> Option<bool> {
+        // A main checkout has a directory here, which cannot be read as text.
+        let pointer = read(git_entry.clone())?;
+        let gitdir = pointer.lines().next()?.trim().strip_prefix("gitdir:")?;
+        let gitdir = dir.join(gitdir.trim()).canonicalize().ok()?;
+        let common = read(gitdir.join("commondir"))?;
+        let common = gitdir.join(common.trim()).canonicalize().ok()?;
+        let back = read(gitdir.join("gitdir"))?;
+        let back = gitdir.join(back.trim()).canonicalize().ok()?;
+        Some(
+            gitdir.parent() == Some(common.join("worktrees").as_path())
+                && back == git_entry.canonicalize().ok()?,
+        )
+    };
+    resolve().unwrap_or(false)
+}
+
 /// Options controlling which local EngramDB memory stores are ingested.
 #[derive(Debug, Clone, Default)]
 pub struct IngestOptions {
@@ -197,11 +220,13 @@ pub struct IngestOptions {
 }
 
 /// Discovers memory directories (`.engramdb/memories`, optional personal/group stores)
-/// from `registry.json` and/or explicit `--project` arguments, skipping worktree children
+/// from `registry.json` and/or explicit `--project` arguments, skipping git worktrees
 /// so memories are never double-counted.
 pub fn discover_memory_dirs(opts: &IngestOptions) -> Result<Vec<PathBuf>> {
-    let reg = load_registry()?;
-    let data_dir = global_data_dir()?;
+    discover_in(&load_registry()?, &global_data_dir()?, opts)
+}
+
+fn discover_in(reg: &Registry, data_dir: &Path, opts: &IngestOptions) -> Result<Vec<PathBuf>> {
     let mut dirs_out = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
@@ -226,8 +251,15 @@ pub fn discover_memory_dirs(opts: &IngestOptions) -> Result<Vec<PathBuf>> {
 
     if opts.all_projects || opts.projects.is_empty() {
         for entry in &reg.projects {
-            // Skip git worktree children — they route to their parent project.
-            if entry.parent_project_id.is_some() {
+            // A git worktree's memories are its main checkout's. A sub-project
+            // linked under a parent has its own.
+            if entry.parent_project_id.is_some()
+                && is_linked_worktree(Path::new(&entry.project_path))
+            {
+                println!(
+                    "Skipping git worktree {} (its memories are the main checkout's)",
+                    entry.project_path
+                );
                 continue;
             }
             push_if_exists(
@@ -363,5 +395,56 @@ mod tests {
         assert_eq!(kept.len(), 1, "{err}");
         assert_eq!(fs::read(kept[0].path()).unwrap(), b"weights");
         assert!(err.contains(kept[0].file_name().to_str().unwrap()), "{err}");
+    }
+
+    /// A linked sub-project has its own memories; only a git worktree shares
+    /// its parent's.
+    #[test]
+    fn a_linked_sub_project_is_read_and_a_worktree_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let project = |name: &str| {
+            let dir = root.join(name);
+            fs::create_dir_all(dir.join(".engramdb/memories")).unwrap();
+            dir
+        };
+        let (main, sub, worktree) = (project("main"), project("sub"), project("worktree"));
+        // A submodule-like `.git` file with no back-link is not a worktree.
+        let pointer = project("pointer");
+        // The files `git worktree add` writes.
+        let gitdir = main.join(".git/worktrees/worktree");
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+        let git_file = worktree.join(".git");
+        fs::write(gitdir.join("gitdir"), format!("{}\n", git_file.display())).unwrap();
+        for dir in [&worktree, &pointer] {
+            fs::write(dir.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        }
+
+        let entry = |id: &str, dir: &Path, parent: Option<&str>| RegistryEntry {
+            project_id: id.to_string(),
+            project_path: dir.to_string_lossy().into_owned(),
+            parent_project_id: parent.map(str::to_string),
+            subscriptions: Vec::new(),
+        };
+        let reg = Registry {
+            projects: vec![
+                entry("main", &main, None),
+                entry("sub", &sub, Some("main")),
+                entry("worktree", &worktree, Some("main")),
+                entry("pointer", &pointer, Some("main")),
+            ],
+            groups: Vec::new(),
+        };
+        let opts = IngestOptions {
+            all_projects: true,
+            ..IngestOptions::default()
+        };
+        let found = discover_in(&reg, &root.join("data"), &opts).unwrap();
+        let expected: Vec<_> = [&main, &sub, &pointer]
+            .iter()
+            .map(|d| d.join(".engramdb").join("memories"))
+            .collect();
+        assert_eq!(found, expected);
     }
 }
