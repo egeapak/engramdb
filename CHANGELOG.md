@@ -41,6 +41,11 @@ Upgrade steps and the full detail:
   the store for writing on every command, an MCP `query` and every
   daemon-served hook.
 
+### Fixed
+
+- `update -e` never opens an editor's backup (`.md~`, `.bak`) instead of the
+  memory.
+
 ## [0.11.0] - 2026-12-21
 
 Upgrade steps and the full detail of the index change:
