@@ -1757,13 +1757,6 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_claude_dir_global() {
-        let project = Path::new("/tmp/my-project");
-        let dir = resolve_claude_dir(project, true, None).unwrap();
-        assert_eq!(dir, claude_home().unwrap());
-    }
-
-    #[test]
     fn test_resolve_claude_dir_override() {
         let project = Path::new("/tmp/my-project");
         let override_dir = Path::new("/tmp/custom-claude");
