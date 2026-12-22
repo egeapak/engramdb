@@ -1071,6 +1071,9 @@ pub(super) async fn process_user_prompt_submit_in(
 /// Most warnings one edit prints; the rest are counted.
 pub(super) const MAX_WATCH_WARNINGS: usize = 5;
 
+/// Most memory files one step of that search loads.
+const MAX_WATCH_BATCH: usize = 40;
+
 /// Core PostToolUse logic (§8.5.2): after a file mutation, match the edited
 /// path against the `watch_paths` index column, restricted to currently-valid
 /// memories (this hook bypasses the query path, so it applies the §2.4
@@ -1155,20 +1158,32 @@ pub(super) async fn process_post_tool_use_in(
         return Ok(None);
     }
 
-    // Load only the memories that are shown, for their summaries: a store
-    // can hold any number of memories that watch `**`.
-    let shown = &matched_ids[..matched_ids.len().min(MAX_WATCH_WARNINGS)];
-    let matched = store.get_batch(shown).await.unwrap_or_default();
+    // Load files, for the summaries, only until enough are found: a store
+    // can hold any number of memories that watch `**`. A row can outlive its
+    // file, so the batches go on past ids that load nothing. They grow
+    // because each one lists the memory directories.
+    let mut matched = Vec::new();
+    let mut rest = matched_ids.as_slice();
+    let mut batch = MAX_WATCH_WARNINGS;
+    while matched.len() < MAX_WATCH_WARNINGS && !rest.is_empty() {
+        let (ids, later) = rest.split_at(batch.min(rest.len()));
+        matched.extend(store.get_batch(ids).await.unwrap_or_default());
+        rest = later;
+        batch = (batch * 2).min(MAX_WATCH_BATCH);
+    }
     if matched.is_empty() {
         return Ok(None);
     }
     let mut lines = vec!["[EngramDB]".to_string(), PREVIEW_TRUST_NOTE.to_string()];
-    lines.extend(matched.iter().map(|(_, m)| watch_warning(m)));
-    let more = matched_ids.len() - shown.len();
-    if more > 0 {
-        lines.push(format!(
-            "({more} more memories watch this path — use query with it to find them)"
-        ));
+    let shown = matched.len().min(MAX_WATCH_WARNINGS);
+    lines.extend(matched[..shown].iter().map(|(_, m)| watch_warning(m)));
+    let others: Vec<&str> = matched[shown..]
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .chain(rest.iter().copied())
+        .collect();
+    if !others.is_empty() {
+        lines.push(more_watchers(&others));
     }
     let context = lines.join("\n");
     let json = build_hook_response("PostToolUse", &context)?;

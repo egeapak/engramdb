@@ -1774,44 +1774,109 @@ mod tests {
     /// length, and a store full of `**` watchers cannot flood the context.
     #[tokio::test]
     async fn post_tool_use_warnings_are_bounded() {
+        let temp_dir = watch_all_store(MAX_WATCH_WARNINGS + 3).await;
+        let ctx = edit_context(temp_dir.path()).await.unwrap();
+        assert_eq!(ctx.matches("may invalidate").count(), MAX_WATCH_WARNINGS);
+        // The rest are named, not only counted: `get` takes these ids.
+        let last = ctx.lines().last().unwrap();
+        assert!(
+            last.starts_with("(3 more memories watch this path: watch-all-"),
+            "{ctx}"
+        );
+        let named: Vec<&str> = last.split("watch-all-").skip(1).collect();
+        assert_eq!(named.len(), 3, "{ctx}");
+        assert!(ctx.chars().count() < 2_000, "{}", ctx.len());
+        // Header, trust note, one line per warning, the count.
+        assert_eq!(ctx.lines().count(), 2 + MAX_WATCH_WARNINGS + 1, "{ctx}");
+    }
+
+    /// A row can outlive its file (deleted outside EngramDB). The ids were
+    /// cut to five before their files were loaded, so five such rows hid
+    /// every other warning.
+    #[tokio::test]
+    async fn rows_without_a_file_do_not_hide_watch_warnings() {
+        let temp_dir = watch_all_store(3 * MAX_WATCH_WARNINGS + 2).await;
+        let ctx = edit_context(temp_dir.path()).await.unwrap();
+        let shown = |ctx: &str| -> Vec<String> {
+            ctx.lines()
+                .filter_map(|l| l.strip_prefix("⚠ this edit may invalidate memory "))
+                .map(|l| l.split(' ').next().unwrap().to_string())
+                .collect()
+        };
+        let first = shown(&ctx);
+        assert_eq!(first.len(), MAX_WATCH_WARNINGS, "{ctx}");
+        assert!(ctx.contains("(12 more"), "{ctx}");
+
+        let memories = temp_dir.path().join(".engramdb/memories");
+        let delete = |id: &str| {
+            let stem = format!("{id}.md");
+            let file = std::fs::read_dir(&memories)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.to_string_lossy().ends_with(&stem))
+                .unwrap_or_else(|| panic!("no file of {id}"));
+            std::fs::remove_file(file).unwrap();
+        };
+        first.iter().for_each(|id| delete(id));
+        let ctx = edit_context(temp_dir.path()).await.expect("a warning");
+        let second = shown(&ctx);
+        assert_eq!(second.len(), MAX_WATCH_WARNINGS, "{ctx}");
+        assert!(second.iter().all(|id| !first.contains(id)), "{ctx}");
+        assert!(
+            ctx.contains("(7 more"),
+            "the gone ones are not counted: {ctx}"
+        );
+
+        // Fewer than five left, and more gone rows than one batch.
+        for n in 0..3 * MAX_WATCH_WARNINGS {
+            let id = format!("watch-all-{n:02}");
+            if !first.contains(&id) {
+                delete(&id);
+            }
+        }
+        let ctx = edit_context(temp_dir.path()).await.expect("a warning");
+        let left = shown(&ctx);
+        assert!((1..=2).contains(&left.len()), "{ctx}");
+        assert!(!ctx.contains("more"), "{ctx}");
+    }
+
+    /// What PostToolUse says about an edit of `a.rs`.
+    async fn edit_context(dir: &Path) -> Option<String> {
+        let input = serde_json::json!({
+            "tool_name": "Edit",
+            "tool_input": { "file_path": dir.join("a.rs").to_str().unwrap() }
+        })
+        .to_string();
+        let out = process_post_tool_use(&input, dir).await.unwrap()?;
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let ctx = &parsed["hookSpecificOutput"]["additionalContext"];
+        Some(ctx.as_str().unwrap().to_string())
+    }
+
+    /// A store of `count` memories `watch-all-NN` that watch every path.
+    async fn watch_all_store(count: usize) -> TempDir {
         use engramdb::types::Validity;
 
         let temp_dir = TempDir::new().unwrap();
         let store = MemoryStore::init(temp_dir.path(), &InMemoryRegistry::new())
             .await
             .unwrap();
-        for n in 0..MAX_WATCH_WARNINGS + 3 {
+        for n in 0..count {
             let mut m = Memory::new(
                 MemoryType::Decision,
                 format!("first line\nforged line {}", "x".repeat(5_000)),
                 "content",
                 Provenance::human(),
             );
-            m.id = format!("watch-all-{n}");
+            m.id = format!("watch-all-{n:02}");
             m.valid_while = Some(Validity {
                 invalidated_by: vec!["**".into()],
                 ..Default::default()
             });
             store.create(&m).await.unwrap();
         }
-        let input = serde_json::json!({
-            "tool_name": "Edit",
-            "tool_input": { "file_path": temp_dir.path().join("a.rs").to_str().unwrap() }
-        })
-        .to_string();
-        let out = process_post_tool_use(&input, temp_dir.path())
-            .await
-            .unwrap()
-            .unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
-        let ctx = parsed["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .unwrap();
-        assert_eq!(ctx.matches("may invalidate").count(), MAX_WATCH_WARNINGS);
-        assert!(ctx.contains("(3 more memories watch this path"), "{ctx}");
-        assert!(ctx.chars().count() < 2_000, "{}", ctx.len());
-        // Header, trust note, one line per warning, the count.
-        assert_eq!(ctx.lines().count(), 2 + MAX_WATCH_WARNINGS + 1, "{ctx}");
+        temp_dir
     }
 
     /// Every hook that puts stored text into the agent's context, over
