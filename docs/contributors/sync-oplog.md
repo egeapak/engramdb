@@ -276,8 +276,17 @@ the history is too long to search in 2 s.
 
 The test `random_git_work_sends_no_delete_the_user_did_not_ask_for`
 (`store/scan_tests/random.rs`) runs random sequences of git commands and scans
-against a model of who removed each file; run more seeds after any change here
-(`ENGRAMDB_GIT_SEEDS=0..1000`).
+against a model of who removed each file. The suite runs four fixed seeds. After
+any change here run some thousands of others (about one a second each; several
+ranges can run at once), and turn a sequence that fails into a named test. The
+empty config file is there because the repository's own ends a test after five
+minutes:
+
+```bash
+ENGRAMDB_GIT_SEEDS=0..5000 cargo nextest run -p engram-storage --all-features \
+    --no-capture --config-file /dev/null \
+    -E 'test(random_git_work)'
+```
 
 A memory the fold has never seen (a teammate's memory on a branch) that
 git brought is skipped like any other; on later scans it is not a

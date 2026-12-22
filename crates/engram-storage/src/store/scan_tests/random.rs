@@ -15,8 +15,9 @@
 //! at the end:
 //!
 //! ```bash
-//! ENGRAMDB_GIT_SEEDS=0..500 cargo nextest run -p engram-storage \
-//!     --all-features --no-capture -E 'test(random_git_work)'
+//! ENGRAMDB_GIT_SEEDS=0..5000 cargo nextest run -p engram-storage \
+//!     --all-features --no-capture --config-file /dev/null \
+//!     -E 'test(random_git_work)'
 //! ```
 
 use super::*;
