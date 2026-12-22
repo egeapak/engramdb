@@ -321,7 +321,10 @@ ops never reached the log names files the fold does not change, and a hand
 edit in them survives.
 
 Declared: a memory with a git baseline is not rewritten by this repair (its
-file is the branch's version); a file edited by hand before the repair of
+file is the branch's version). When a received change to it could not be
+written, its baseline stays the file's old content (the new one is saved
+after the file), so the fold is ahead of the file until the memory's next
+change and no later write reverts it. A file edited by hand before the repair of
 an interrupted **re-bootstrap or rewind** has no edit base, so its edit is
 diffed against the new state, and fields it left as they were revert what
 the re-bootstrap brought for that memory.

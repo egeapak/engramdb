@@ -1474,3 +1474,47 @@ async fn an_edit_in_an_ignored_directory_replicates_after_a_checkout() {
         assert_eq!(f.folded(&id).summary, "edited by hand", "{case}");
     }
 }
+
+/// A received change whose file write fails must leave the git baseline as
+/// the file is: the next local write then sends only its own change, not the
+/// old value of the field the remote changed (SY-8).
+#[tokio::test]
+async fn a_failed_write_of_a_baselined_file_does_not_undo_the_remote_change() {
+    use super::apply::test_fail_writes;
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    f.edit(&id, |m| m.summary = "summary B".into()).await;
+    f.scan().await;
+    f.git(&["commit", "-q", "-am", "edit"]);
+    f.git(&["checkout", "-q", "main"]);
+    assert_eq!(f.scan().await.git_skipped, vec![id.clone()]);
+
+    let tmp = TempDir::new().unwrap();
+    let (other, other_sync) =
+        fixture_at(&tmp.path().join("project"), &tmp.path().join("oplog")).await;
+    other.apply_remote(&f.ops()).await.unwrap();
+    let ops = || other_sync.log().read_family(Family::Memory).unwrap().ops;
+    let seen = ops().len();
+    let confidence = |v: f64| MemoryUpdate {
+        confidence: Some(v),
+        ..Default::default()
+    };
+    other.update(&id, confidence(0.25)).await.unwrap();
+
+    test_fail_writes::fail(&id);
+    f.store.apply_remote(&ops()[seen..]).await.unwrap();
+    test_fail_writes::heal(&id);
+    assert_eq!(f.folded(&id).confidence, 0.25);
+
+    let local = MemoryUpdate {
+        criticality: Some(0.9),
+        ..Default::default()
+    };
+    f.store.update(&id, local).await.unwrap();
+    let folded = f.folded(&id);
+    assert_eq!(folded.criticality, 0.9);
+    assert_eq!(folded.confidence, 0.25, "the remote change was undone");
+    assert_eq!(folded.summary, "summary B");
+}
