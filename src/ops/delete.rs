@@ -66,9 +66,18 @@ pub(super) async fn delete_memory_unrecorded(store: &MemoryStore, id: &str) -> R
             (targets, heir)
         }
     };
-    store.delete(&full).await?;
+    let mut named = Vec::with_capacity(targets.len());
     for target in &targets {
-        match super::links::release_from_deleted(store, &full, target, &heir).await {
+        named.push(
+            store
+                .get(target)
+                .await
+                .is_ok_and(|t| t.superseded_by.as_deref() == Some(full.as_str())),
+        );
+    }
+    store.delete(&full).await?;
+    for (target, named) in targets.iter().zip(named) {
+        match super::links::release_from_deleted(store, &full, target, &heir, named).await {
             Ok(_) => {}
             // A target that is already gone has nothing to reopen.
             Err(e) if store.get(target).await.is_err() => {

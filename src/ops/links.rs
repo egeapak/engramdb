@@ -1265,22 +1265,31 @@ pub(crate) async fn release_superseded(
     source_id: &str,
     target_id: &str,
 ) -> Result<bool> {
-    release_from_deleted(store, source_id, target_id, &Heir::Reopen).await
+    release_from_deleted(store, source_id, target_id, &Heir::Reopen, false).await
 }
 
 /// [`release_superseded`] for a `source_id` that was deleted: when no other
 /// memory lists the target, `heir` ([`heir_of`], read before the delete)
 /// decides instead of always reopening it.
+///
+/// `named` says that the target's `superseded_by` named `source_id` before
+/// the delete. With sync on the delete itself takes that name out of the
+/// target's file, which stays closed, so it cannot be read afterwards.
 pub(crate) async fn release_from_deleted(
     store: &MemoryStore,
     source_id: &str,
     target_id: &str,
     heir: &Heir,
+    named: bool,
 ) -> Result<bool> {
+    let names_source = |t: &Memory| match t.superseded_by.as_deref() {
+        Some(by) => by == source_id,
+        None => named && t.is_invalidated(),
+    };
     // Nothing to release (and no write, which a target this binary may not
     // rewrite would refuse) unless the target names this source.
     let target = match store.get(target_id).await {
-        Ok(t) if t.superseded_by.as_deref() == Some(source_id) => t,
+        Ok(t) if names_source(&t) => t,
         _ => return Ok(false),
     };
     let heir = match other_superseder(store, target_id, Some(source_id)).await? {
@@ -1311,7 +1320,7 @@ pub(crate) async fn release_from_deleted(
     let mut reopened = false;
     store
         .update_with(target_id, |m| {
-            if m.superseded_by.as_deref() == Some(source_id) {
+            if names_source(m) {
                 m.superseded_by = match &heir {
                     Heir::Successor { id, .. } => Some(id.clone()),
                     Heir::StayClosed => None,
