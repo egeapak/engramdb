@@ -70,7 +70,7 @@ async fn migrate_dir(
         if path.extension().and_then(|s| s.to_str()) != Some("md") {
             continue;
         }
-        let Ok(content) = async_fs::read_to_string(&path).await else {
+        let Ok(content) = crate::bounded_read::read_memory_file(&path).await else {
             left_behind += 1;
             continue;
         };

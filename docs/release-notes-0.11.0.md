@@ -37,6 +37,10 @@ breaking changes and what you can notice.
   memory could imitate a harness instruction. It is now escaped, cut to one
   line of 200 characters, marked as stored data, and limited to five memories
   per edit.
+- **Links to devices.** `.engramdb/config.toml` or a memory file linked to
+  `/dev/zero` made a hook, or the daemon serving it, read until memory ran
+  out. These files must now be regular files of at most 1 MiB (settings) or 64
+  MiB (a memory). A link to a regular file is still followed.
 
 ## Breaking
 

@@ -21,6 +21,7 @@ pub const INDEX_BACKEND: &str = if cfg!(feature = "store-lmdb") {
 };
 pub mod backup_tables;
 pub mod bash_retry;
+pub mod bounded_read;
 pub mod config;
 pub mod digest;
 pub mod error;

@@ -374,7 +374,7 @@ impl MemoryStore {
         use futures_util::{stream, StreamExt};
         let read: Vec<(PathBuf, std::time::SystemTime, String)> = stream::iter(md_paths)
             .map(|path| async move {
-                match async_fs::read_to_string(&path).await {
+                match crate::bounded_read::read_memory_file(&path).await {
                     Ok(content) => {
                         let mtime = file_mtime(&path).await;
                         Some((path, mtime, content))
@@ -1035,7 +1035,7 @@ fn cross_dir_rule(
 /// `file_digests` and `reindex` all go through the rule, so they agree.
 async fn cross_dir_winner(shared: &Path, personal: &Path) -> CrossDirWinner {
     async fn updated_at(path: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
-        let content = async_fs::read_to_string(path).await.ok()?;
+        let content = crate::bounded_read::read_memory_file(path).await.ok()?;
         Some(
             memory_file::parse_memory_file_from(&content, path)
                 .ok()?

@@ -1556,7 +1556,10 @@ fn collect_hooks_from(hooks: &serde_json::Value, source: &str, out: &mut Vec<Con
 
 /// Read a JSON file and harvest its top-level `hooks` object, if any.
 fn collect_hooks_from_file(path: &Path, source: &str, out: &mut Vec<ConfiguredHook>) {
-    let Ok(contents) = std::fs::read_to_string(path) else {
+    let Ok(contents) = crate::storage::bounded_read::read_text(
+        path,
+        crate::storage::bounded_read::MAX_CONFIG_BYTES,
+    ) else {
         return;
     };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&contents) else {
@@ -3288,7 +3291,10 @@ fn check_mcp_config_deep(dir: &Path) -> EnvironmentCheck {
 /// Claude Code plugin installed.
 fn check_mcp_config_deep_with(dir: &Path, plugin_installed: bool) -> EnvironmentCheck {
     let mcp_path = dir.join(".mcp.json");
-    let content = match std::fs::read_to_string(&mcp_path) {
+    let content = match crate::storage::bounded_read::read_text(
+        &mcp_path,
+        crate::storage::bounded_read::MAX_CONFIG_BYTES,
+    ) {
         Ok(c) => c,
         Err(_) => {
             // Advisory: a missing project `.mcp.json` just means the user
@@ -3721,7 +3727,10 @@ fn check_project_gitignore(dir: &Path) -> EnvironmentCheck {
         };
     }
 
-    let content = match std::fs::read_to_string(&gitignore_path) {
+    let content = match crate::storage::bounded_read::read_text(
+        &gitignore_path,
+        crate::storage::bounded_read::MAX_CONFIG_BYTES,
+    ) {
         Ok(c) => c,
         Err(_) => {
             return EnvironmentCheck {

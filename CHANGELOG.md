@@ -16,6 +16,10 @@ Upgrade steps and the full detail of the index change:
   older than two days in whatever directory a cloned repository linked there.
 - The PostToolUse warning shows a memory's summary defanged, on one line of at
   most 200 characters, under a trust note, and names at most five memories.
+- `config.toml`, `manifest.toml` and memory files are read only when they are
+  regular files, up to 1 MiB (settings) or 64 MiB (memories). A link to
+  `/dev/zero` in a cloned repository made every hook read until memory ran
+  out.
 
 ### Breaking
 

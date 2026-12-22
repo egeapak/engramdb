@@ -324,7 +324,7 @@ impl Default for Manifest {
 
 /// Load manifest from manifest.toml
 pub async fn load_manifest(path: &Path) -> Result<Manifest> {
-    let content = tokio::fs::read_to_string(path).await?;
+    let content = crate::bounded_read::read_config_file(path).await?;
     let manifest: Manifest = toml::from_str(&content)?;
     Ok(manifest)
 }

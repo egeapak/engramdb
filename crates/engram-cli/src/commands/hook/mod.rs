@@ -3762,6 +3762,41 @@ mod daemon_executor_tests {
         }
     }
 
+    /// A clone can hold `config.toml` as a link to `/dev/zero`: every hook
+    /// read it until memory ran out, and a daemon that served the hook took
+    /// every session's models with it. The config reads as absent now, and
+    /// the hook works.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hooks_do_not_read_a_config_linked_to_a_device() {
+        let (tmp, _store) = setup_store_with_memories().await;
+        let config = tmp.path().join(".engramdb/config.toml");
+        let _ = std::fs::remove_file(&config);
+        std::os::unix::fs::symlink("/dev/zero", &config).unwrap();
+        // The same link as a memory file, which every listing meets.
+        std::os::unix::fs::symlink("/dev/zero", tmp.path().join(".engramdb/memories/zero.md"))
+            .unwrap();
+        let file = tmp.path().join("src/main.rs");
+        let start = HookCall::SessionStart {
+            min_criticality: 0.5,
+        };
+        for (call, input) in [
+            (HookCall::PreToolUse, read_event(&file, "z1")),
+            (start, "{\"session_id\":\"z2\"}".to_string()),
+        ] {
+            let out = in_process_run(&call, tmp.path(), &input).await;
+            assert!(out.is_some(), "{} printed nothing", call.name());
+        }
+        let exec = DaemonHookExecutor::new().unwrap();
+        let input = read_event(&file, "z3");
+        let run = daemon_run(&exec, &HookCall::PreToolUse, tmp.path(), &input).await;
+        assert!(run.ok && run.stdout.is_some());
+
+        let store = MemoryStore::open(tmp.path()).await.unwrap();
+        store.reindex().await.unwrap();
+        assert_eq!(store.list_for_filtering().await.unwrap().len(), 2);
+    }
+
     /// The daemon path runs the SessionStart registry check too.
     #[tokio::test]
     async fn daemon_executor_registers_an_unregistered_store() {
