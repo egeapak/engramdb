@@ -480,6 +480,11 @@ impl MemoryStore {
                 Some(sync) => sync.baseline(&a.id)?,
                 None => None,
             };
+            // Saved once the file holds it: a baseline the file never had
+            // would make the next local write send the file's old values as
+            // an edit. Without it the file lacks this change until the next
+            // one to the memory, and nothing is reverted.
+            let mut new_baseline: Option<Baseline> = None;
             let memory = match (a.memory, baseline) {
                 // A git-baselined file (§6.7) keeps the branch's content:
                 // only the fields this change touched are patched in, and
@@ -487,9 +492,7 @@ impl MemoryStore {
                 (Some(after), Some(Baseline::File(_))) => match self.get(&a.id).await {
                     Ok(current) => {
                         let patched = rebase_edit(a.before.as_ref(), &after, &current)?;
-                        if let Some(sync) = &sync {
-                            sync.set_baseline(&a.id, &Baseline::File(Box::new(patched.clone())))?;
-                        }
+                        new_baseline = Some(Baseline::File(Box::new(patched.clone())));
                         Some(patched)
                     }
                     Err(StorageError::NotFound(_)) => {
@@ -544,6 +547,9 @@ impl MemoryStore {
                     };
                     match written {
                         Ok(digest) => {
+                            if let (Some(sync), Some(b)) = (&sync, &new_baseline) {
+                                sync.set_baseline(&a.id, b)?;
+                            }
                             digests.insert(a.id.clone(), digest);
                             out.written.push(memory);
                         }
