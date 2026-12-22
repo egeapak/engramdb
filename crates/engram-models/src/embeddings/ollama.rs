@@ -112,7 +112,11 @@ const DEFAULT_PORT: u16 = 11434;
 /// (`https://ollama.example.com`). An address that means "every interface"
 /// (what a server listens on, `0.0.0.0`) becomes loopback, because a client
 /// cannot connect to it on every system. No trailing slash.
-fn base_url_from_host(raw: &str) -> String {
+///
+/// The second value is a warning when the port is not one and the default is
+/// used. It never quotes the value: in a URL with a `/` in its password, what
+/// stands after the `:` is a part of the password.
+fn base_url_from_host(raw: &str) -> (String, Option<String>) {
     let raw = raw.trim().trim_matches(['"', '\'']).trim();
     let (scheme, rest) = match raw.split_once("://") {
         Some((scheme, rest)) => (Some(scheme), rest),
@@ -135,10 +139,18 @@ fn base_url_from_host(raw: &str) -> String {
     // (`[::1]:11434`, or a bare `::1`).
     let bare_v6 = authority.parse::<std::net::Ipv6Addr>().is_ok();
     let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) if !bare_v6 && !port.contains(']') => {
-            (host, port.parse().unwrap_or(default_port))
-        }
-        _ => (authority, default_port),
+        Some((host, port)) if !bare_v6 && !port.contains(']') => (host, port),
+        _ => (authority, ""),
+    };
+    let (port, warning) = match port.parse::<u16>() {
+        Ok(port) => (port, None),
+        Err(_) if port.is_empty() => (default_port, None),
+        Err(_) => (
+            default_port,
+            Some(format!(
+                "the port in OLLAMA_HOST is not a number from 0 to 65535; using {default_port}"
+            )),
+        ),
     };
     let host = match host.trim_start_matches('[').trim_end_matches(']') {
         "" | "0.0.0.0" => "127.0.0.1".to_string(),
@@ -148,7 +160,7 @@ fn base_url_from_host(raw: &str) -> String {
     };
     let scheme = scheme.unwrap_or("http");
     let path = path.trim_end_matches('/');
-    format!("{scheme}://{userinfo}{host}:{port}{path}")
+    (format!("{scheme}://{userinfo}{host}:{port}{path}"), warning)
 }
 
 impl OllamaProvider {
@@ -161,7 +173,16 @@ impl OllamaProvider {
         let base_url = std::env::var("OLLAMA_HOST")
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .map_or_else(|| DEFAULT_BASE_URL.to_string(), |v| base_url_from_host(&v));
+            .map_or_else(
+                || DEFAULT_BASE_URL.to_string(),
+                |v| {
+                    let (url, warning) = base_url_from_host(&v);
+                    if let Some(warning) = warning {
+                        tracing::warn!("{warning}");
+                    }
+                    url
+                },
+            );
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -403,16 +424,42 @@ mod tests {
                 "https://me:pw@example.com:443/ollama",
             ),
         ] {
-            assert_eq!(base_url_from_host(value), url, "OLLAMA_HOST={value}");
+            assert_eq!(
+                base_url_from_host(value),
+                (url.to_string(), None),
+                "OLLAMA_HOST={value}"
+            );
             assert!(reqwest::Url::parse(url).is_ok(), "{url}");
         }
+    }
+
+    #[test]
+    fn an_invalid_port_is_reported_without_quoting_it() {
+        for (value, url) in [
+            ("gpu-box:abc", "http://gpu-box:11434"),
+            ("gpu-box:70000", "http://gpu-box:11434"),
+            ("https://me:pw@gpu-box:x", "https://me:pw@gpu-box:443"),
+            (
+                "http://me:secret/rest@gpu-box:1",
+                "http://me:80/rest@gpu-box:1",
+            ),
+        ] {
+            let (got, warning) = base_url_from_host(value);
+            assert_eq!(got, url);
+            let warning = warning.unwrap_or_else(|| panic!("no warning for {value}"));
+            assert!(warning.contains("OLLAMA_HOST"), "{warning}");
+            for part in ["abc", "70000", "me", "pw", "secret"] {
+                assert!(!warning.contains(part), "{part} in {warning}");
+            }
+        }
+        assert_eq!(base_url_from_host("gpu-box:").1, None);
     }
 
     #[tokio::test]
     async fn an_unreachable_server_is_named_without_its_password() {
         let provider = OllamaProvider {
             client: reqwest::Client::new(),
-            base_url: base_url_from_host("http://me:pw@127.0.0.1:1"),
+            base_url: base_url_from_host("http://me:pw@127.0.0.1:1").0,
             spec: ALL_MINILM,
         };
         let err = provider.embed("text").await.unwrap_err();
