@@ -232,7 +232,8 @@ write that failed is tried again on the next open. Neither stops the command.
   followed by a checkout, a reset, a stash or a rebase could delete the memory
   on every device. When git gives no answer, no delete is sent and the command
   warns. When git cannot tell who removed a file, the memory stays on your
-  other devices: delete it with `engramdb delete` on one that still has it.
+  other devices. `sync status` and `doctor` name such memories, and
+  `engramdb delete` with their id deletes them everywhere.
 - **Other sync fixes.** The first sync stamps every memory with its own edit
   time. An edit by hand in an ignored `.engramdb/` is sent after a checkout. A
   removed conversation leaves no uploaded copy on the server.
