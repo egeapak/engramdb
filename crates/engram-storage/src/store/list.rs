@@ -2,6 +2,26 @@
 
 use super::*;
 
+/// Where [`MemoryStore::get_first`] stops reading, whatever the files hold
+/// (the last one may pass it).
+const MAX_FIRST_BYTES: usize = 64 * 1024 * 1024;
+
+/// The file of `id` from the two scans: when both have one, the same winner
+/// `get` and the index pick.
+async fn pick_file<'a>(
+    shared: &'a HashMap<String, PathBuf>,
+    personal: &'a HashMap<String, PathBuf>,
+    id: &str,
+) -> Option<&'a PathBuf> {
+    match (shared.get(id), personal.get(id)) {
+        (Some(s), Some(p)) => Some(match cross_dir_winner(s, p).await {
+            CrossDirWinner::Shared => s,
+            CrossDirWinner::Personal => p,
+        }),
+        (found, None) | (None, found) => found,
+    }
+}
+
 impl MemoryStore {
     /// Get a memory by ID (supports prefix matching).
     ///
@@ -112,16 +132,9 @@ impl MemoryStore {
         let mut to_read: Vec<(String, PathBuf)> = Vec::with_capacity(ids.len());
         for id in ids {
             let id_str = id.as_ref();
-            let path = match (shared_map.get(id_str), personal_map.get(id_str)) {
-                // In both directories: the same winner `get` and the index pick.
-                (Some(s), Some(p)) => match cross_dir_winner(s, p).await {
-                    CrossDirWinner::Shared => s,
-                    CrossDirWinner::Personal => p,
-                },
-                (Some(path), None) | (None, Some(path)) => path,
-                (None, None) => continue,
-            };
-            to_read.push((id_str.to_owned(), path.clone()));
+            if let Some(path) = pick_file(&shared_map, &personal_map, id_str).await {
+                to_read.push((id_str.to_owned(), path.clone()));
+            }
         }
         let read: Vec<(String, PathBuf, String)> = stream::iter(to_read)
             .map(|(id_str, path)| async move {
@@ -150,6 +163,56 @@ impl MemoryStore {
             .collect();
 
         Ok(parse_batch(read))
+    }
+
+    /// The first `want` of `ids` that load, and the ids that have a file but
+    /// were not read, both in the order of `ids`.
+    ///
+    /// For a hook, which must stay cheap whatever a store holds: the two
+    /// directories are listed once, an id with no file costs nothing, and at
+    /// most `max_reads` files or about [`MAX_FIRST_BYTES`] are read, however
+    /// many of them do not parse. A file that was read and does not load is
+    /// in neither list (a warning names it).
+    pub async fn get_first<S: AsRef<str>>(
+        &self,
+        ids: &[S],
+        want: usize,
+        max_reads: usize,
+    ) -> Result<(Vec<(String, Memory)>, Vec<String>)> {
+        let mut loaded = Vec::new();
+        let mut rest = Vec::new();
+        if ids.is_empty() {
+            return Ok((loaded, rest));
+        }
+        let dirs = [
+            paths::memories_dir(&self.project_dir),
+            paths::personal_memories_dir(&self.project_id)?,
+        ];
+        let wanted: HashSet<String> = ids.iter().map(|id| id.as_ref().to_owned()).collect();
+        let [shared, personal] = scan_dirs_to_maps(dirs, wanted).await;
+
+        let (mut reads, mut bytes) = (0, 0);
+        for id in ids.iter().map(AsRef::as_ref) {
+            if !shared.contains_key(id) && !personal.contains_key(id) {
+                continue;
+            }
+            if loaded.len() >= want || reads >= max_reads || bytes >= MAX_FIRST_BYTES {
+                rest.push(id.to_owned());
+                continue;
+            }
+            let Some(path) = pick_file(&shared, &personal, id).await else {
+                continue;
+            };
+            reads += 1;
+            match crate::bounded_read::read_memory_file(path).await {
+                Ok(content) => {
+                    bytes += content.len();
+                    loaded.extend(parse_batch(vec![(id.to_owned(), path.clone(), content)]));
+                }
+                Err(e) => tracing::warn!("skipping {id} ({}): {e}", path.display()),
+            }
+        }
+        Ok((loaded, rest))
     }
 
     /// Check which of the given IDs have `.md` files on disk.

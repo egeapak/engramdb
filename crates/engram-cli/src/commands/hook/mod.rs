@@ -1841,6 +1841,22 @@ mod tests {
         assert!(!ctx.contains("more"), "{ctx}");
     }
 
+    /// Files that do not parse must not make one edit read them all; the
+    /// memories that were not looked at are still named.
+    #[tokio::test]
+    async fn unparseable_watchers_are_read_up_to_a_limit() {
+        let temp_dir = watch_all_store(MAX_WATCH_READS + 3).await;
+        for entry in std::fs::read_dir(temp_dir.path().join(".engramdb/memories")).unwrap() {
+            std::fs::write(entry.unwrap().path(), "not a memory").unwrap();
+        }
+        let ctx = edit_context(temp_dir.path()).await.expect("a line");
+        assert!(!ctx.contains("may invalidate"), "{ctx}");
+        assert!(
+            ctx.contains("(3 more memories watch this path: watch-all-"),
+            "{ctx}"
+        );
+    }
+
     /// What PostToolUse says about an edit of `a.rs`.
     async fn edit_context(dir: &Path) -> Option<String> {
         let input = serde_json::json!({
