@@ -440,7 +440,11 @@ impl World {
                     self.git(&["checkout", "-q", to, "--", MEMORIES]);
                 }
                 0 => {
-                    self.git(&["branch", "-q", "-D", to]);
+                    // What HEAD was not at leaves no trace when it goes with
+                    // its branch, so not `team` before it is merged
+                    // (declared).
+                    let how = if to == "team" { "-d" } else { "-D" };
+                    self.git(&["branch", "-q", how, to]);
                     self.git(&["branch", "team", "main"]);
                 }
                 1 => {

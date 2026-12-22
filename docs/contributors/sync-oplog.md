@@ -198,7 +198,7 @@ missing shared file, whether HEAD moved or not, and gets one of six answers:
 | By hand | The same, and HEAD or the index still lists it; or git never held it. | sends the delete |
 | Git | A commit HEAD was at held it, and a checkout, reset, rebase, merge, cherry-pick, `git revert` (a revert is git's work, also when the user commits it with git's message), … left it behind; a stash made since the last scan took it (`stash`, `stash -u`, `stash -a`, with or without a path); HEAD holds it and `git status` calls it clean (a sparse checkout). | records it absent, no op |
 | Unclear | Everything else: see below. | records it absent, no op, warns with the ids |
-| Wait | HEAD lists the file and a `SQUASH_MSG` is there: a `merge --squash` may have removed it, also when it was unstaged since. The next commit removes the message. | holds the file, see below |
+| Wait | HEAD lists the file and a `SQUASH_MSG` or `MERGE_MSG` is there: a `merge --squash`, `cherry-pick -n` or `revert -n` may have removed it, also when it was unstaged since. The next commit removes the message. | holds the file, see below |
 
 The reflog entries since the last scan are replayed for each file
 (`store/git_replay.rs`), from "in the working tree" (or "gone", for one git
@@ -222,9 +222,9 @@ sees both.
 When git gives **no answer** (missing, over the 2 s timeout, an error), a
 memory file has a conflict, or **an operation is under way** (`index.lock`,
 `MERGE_HEAD`, `rebase-merge`, `rebase-apply`, `CHERRY_PICK_HEAD`,
-`REVERT_HEAD`, `sequencer`, or `SQUASH_MSG` while the index differs from HEAD
+`REVERT_HEAD`, `sequencer`, or `SQUASH_MSG` / `MERGE_MSG` while the index differs from HEAD
 for a memory file: files are gone that no reflog
-entry accounts for yet), nothing is decided (after a finished squash that is so
+entry accounts for yet), nothing is decided (once that is unstaged it is so
 for the "Wait" files only): the files are in
 `ScanReport::held`, the scan warns, and `git_reflog` is **not**
 recorded, so the next scan sees the same entries. The position is recorded
@@ -268,7 +268,7 @@ staged and never committed, lost to `checkout -f` without a branch or
 `git restore --staged --worktree` (git keeps no trace); a file taken by
 `stash -u -- <path>` when that stash was dropped again; `git clean`; a
 `revert -n` or `git restore --source`, and a conflicted `revert`, that the user
-commits in their own words; a `merge --squash` of a branch that is gone from
+commits in their own words; a `merge --squash` or `cherry-pick -n` of a branch that is gone from
 every ref, reflog and `FETCH_HEAD` when the message is not git's; an entry
 deleted from the reflog whose neighbours fit together (`--rewrite` makes them);
 someone's old deletion that comes back from a stash and is committed, where

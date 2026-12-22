@@ -627,8 +627,8 @@ pub enum Removals {
 
 /// What git left behind when an operation is under way in `git_dir`. The
 /// working tree is then between two states: files are gone that no commit
-/// and no reflog entry accounts for yet. `merge --squash` is apart
-/// ([`squash_message`]).
+/// and no reflog entry accounts for yet. One that only left a message
+/// is apart ([`waiting_message`]).
 fn operation_in_progress(git_dir: &Path) -> Option<&'static str> {
     [
         "index.lock",
@@ -643,11 +643,14 @@ fn operation_in_progress(git_dir: &Path) -> Option<&'static str> {
     .find(|name| std::fs::symlink_metadata(git_dir.join(name)).is_ok())
 }
 
-/// Whether a `merge --squash` left its message. The merge is under way while
-/// the index holds what it staged. After a `git restore` the message stays,
-/// and the files the merge removed may be gone still, until the next commit.
-fn squash_message(git_dir: &Path) -> bool {
-    std::fs::symlink_metadata(git_dir.join("SQUASH_MSG")).is_ok()
+/// The message a `merge --squash`, a `cherry-pick -n` or a `revert -n` left
+/// for the commit that is to follow. It is under way while the index holds
+/// what it staged. After a `git restore` the message stays, and the files it
+/// removed may be gone still, until the next commit.
+fn waiting_message(git_dir: &Path) -> Option<&'static str> {
+    ["SQUASH_MSG", "MERGE_MSG"]
+        .into_iter()
+        .find(|name| std::fs::symlink_metadata(git_dir.join(name)).is_ok())
 }
 
 /// The memory ids in one commit, `None` when the commit is not here (pruned)
@@ -800,9 +803,9 @@ async fn judge(
     if status.conflict {
         return Err("a memory file has an unresolved conflict".into());
     }
-    let squash = squash_message(&co.git_dir);
-    if squash && status.staged {
-        return Err(busy("SQUASH_MSG"));
+    let message = waiting_message(&co.git_dir);
+    if let (Some(what), true) = (message, status.staged) {
+        return Err(busy(what));
     }
 
     // The stashes made since the last scan, each as its commit, the commit
@@ -915,7 +918,7 @@ async fn judge(
         } else {
             Removal::ByHand
         };
-        if squash && in_head.contains(id) {
+        if message.is_some() && in_head.contains(id) {
             judged.insert(id.clone(), Removal::Wait);
             continue;
         }
@@ -1010,8 +1013,8 @@ async fn judge(
     if let Some(what) = operation_in_progress(&co.git_dir) {
         return Err(busy(what));
     }
-    if !squash && squash_message(&co.git_dir) {
-        return Err(busy("SQUASH_MSG"));
+    if let (None, Some(what)) = (message, waiting_message(&co.git_dir)) {
+        return Err(busy(what));
     }
     if reflog_check(&co.git_dir, None).position != check.position {
         return Err("HEAD moved while git was asked".into());

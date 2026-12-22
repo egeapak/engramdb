@@ -584,8 +584,8 @@ impl MemoryStore {
                             removed.retain(|id| !wait.contains(id));
                             unwritten.retain(|id| !wait.contains(id));
                             tracing::warn!(
-                                "{}: these memory files are gone, but a `git merge --squash` \
-                                 may have removed them; no delete is sent before the next \
+                                "{}: these memory files are gone, but a `git merge --squash`, \
+                                 `cherry-pick -n` or `revert -n` may have removed them; no delete is sent before the next \
                                  commit: {}",
                                 self.project_dir.display(),
                                 wait.join(", ")
