@@ -48,6 +48,9 @@ Upgrade steps and the full detail:
 - A memory file saved as "UTF-8 with BOM" is read like any other.
 - A linked sub-project's harvest ledger is not lost when moving its entries
   to the root project fails part-way.
+- An index file that was cut short (an interrupted copy or restore) is an
+  error that names the file, not a crash with `SIGBUS`. One such store no
+  longer stops the network server. A damaged file's error names it too.
 
 ## [0.11.0] - 2026-12-21
 

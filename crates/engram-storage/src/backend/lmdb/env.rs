@@ -151,6 +151,69 @@ pub(crate) enum LayoutError {
     Unreadable { env: &'static str },
 }
 
+/// An environment whose file is damaged (a bad block, a partial copy, a disk
+/// that lies about flushes). Carried as the source of a
+/// [`StorageError::Index`]; [`StorageError::is_index_damaged`] finds one of a
+/// derived environment, which `reindex` moves aside and builds again
+/// (LM-2). A kept one is never touched: only the user can say that its rows
+/// may go.
+#[derive(Debug, thiserror::Error)]
+#[error("{} is damaged ({cause}). {}", file.display(), self.remedy())]
+pub(crate) struct DamagedEnv {
+    file: PathBuf,
+    env: &'static str,
+    pub(crate) class: EnvClass,
+    cause: String,
+}
+
+impl DamagedEnv {
+    fn remedy(&self) -> &'static str {
+        match (self.class, self.env) {
+            (EnvClass::Derived, _) => {
+                "It holds only what the memory files hold, and the vectors made from them. Run \
+                 `engramdb reindex` in the project (`engramdb reindex --global` for the global \
+                 store): it moves the file aside and builds the index again"
+            }
+            (EnvClass::Kept, "conversations") => {
+                "It holds the curated conversation summaries, which are nowhere else, so \
+                 engramdb leaves it alone. Restore it from a backup, or move the file away and \
+                 run `engramdb reindex --archive-only`: that indexes the stored transcripts \
+                 again, without the summaries"
+            }
+            (EnvClass::Kept, _) => {
+                "It holds usage counts and hook and tool statistics, which are nowhere else, so \
+                 engramdb leaves it alone. Restore it from a backup, or move the file away to \
+                 start them again from zero"
+            }
+        }
+    }
+}
+
+/// The [`StorageError`] of a failed LMDB call on the environment at `dir`:
+/// damage names the file and the way out.
+fn env_error(
+    op: &'static str,
+    spec: &'static EnvSpec,
+    dir: &Path,
+    err: heed::Error,
+) -> StorageError {
+    let damaged = match &err {
+        // Not `VersionMismatch`: that can be a newer LMDB's good file.
+        heed::Error::Mdb(MdbError::Invalid | MdbError::Corrupted | MdbError::PageNotFound) => true,
+        heed::Error::Decoding(source) => source.is::<super::file_length::CutShort>(),
+        _ => false,
+    };
+    if damaged {
+        return StorageError::index(op)(DamagedEnv {
+            file: dir.join("data.mdb"),
+            env: spec.dir,
+            class: spec.class,
+            cause: err.to_string(),
+        });
+    }
+    StorageError::index(op)(err)
+}
+
 #[cfg(test)]
 /// The [`LayoutError`] behind a failed open, if that is why it failed.
 pub(crate) fn layout_error(err: &StorageError) -> Option<&LayoutError> {
@@ -414,6 +477,7 @@ impl Shared {
         op: &'static str,
         mut attempt: impl FnMut(&heed::Env<WithoutTls>) -> Attempt<R>,
     ) -> Result<R> {
+        let failed = |err: heed::Error| env_error(op, self.spec, &self.key, err);
         let mut growths = 0;
         let mut adoptions = 0;
         let mut cleared = false;
@@ -424,18 +488,18 @@ impl Shared {
             };
             let err = match result {
                 Ok(Ok(value)) => return Ok(value),
-                Ok(Err(Halt::Fail(err))) => return Err(StorageError::index(op)(err)),
+                Ok(Err(Halt::Fail(err))) => return Err(failed(err)),
                 Ok(Err(Halt::Layout(err))) => return Err(StorageError::index(op)(err)),
                 Err(err) => err,
             };
             match err {
                 heed::Error::Mdb(MdbError::MapFull) if growths < MAX_GROWTHS => {
                     growths += 1;
-                    self.grow().map_err(StorageError::index(op))?;
+                    self.grow().map_err(failed)?;
                 }
                 heed::Error::Mdb(MdbError::MapResized) if adoptions < 3 => {
                     adoptions += 1;
-                    self.adopt_map_size().map_err(StorageError::index(op))?;
+                    self.adopt_map_size().map_err(failed)?;
                 }
                 heed::Error::Mdb(MdbError::ReadersFull) if !cleared => {
                     cleared = true;
@@ -443,7 +507,7 @@ impl Shared {
                         .clear_stale_readers()
                         .map_err(StorageError::index(op))?;
                 }
-                err => return Err(StorageError::index(op)(err)),
+                err => return Err(failed(err)),
             }
         }
     }
@@ -743,6 +807,14 @@ fn open_env(path: &Path, options: &EnvOptions) -> heed::Result<heed::Env<Without
         // SAFETY: as above.
         unsafe { env.resize(options.map_size)? };
     }
+    // Only the meta pages have been read so far, and the open refuses a file
+    // without them. No transaction may read the map of a file that lacks
+    // pages it uses. (Both calls below read the meta page alone.)
+    super::file_length::check(
+        &path.join("data.mdb"),
+        env.info().last_page_number as u64,
+        u64::from(env.unnamed_database_stat().page_size),
+    )?;
     Ok(env)
 }
 
@@ -857,7 +929,7 @@ fn acquire(
                     None => std::thread::sleep(Duration::from_millis(5)),
                 }
             }
-            Err(err) => return Err(StorageError::index("lmdb open")(err)),
+            Err(err) => return Err(env_error("lmdb open", spec, &key, err)),
         }
     }
 }

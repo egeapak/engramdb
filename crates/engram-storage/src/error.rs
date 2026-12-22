@@ -83,6 +83,14 @@ impl StorageError {
         false
     }
 
+    /// Whether this error is a damaged index file that holds only derived
+    /// data: [`crate::MemoryStore::rebuild_damaged_index`] moves it aside and
+    /// makes a new one. A damaged file of data kept nowhere else (the
+    /// conversation index, telemetry) is not one of these.
+    pub fn is_index_damaged(&self) -> bool {
+        damaged_index_in(self)
+    }
+
     /// `map_err` adapter for an index operation:
     /// `.map_err(StorageError::index("upsert"))`.
     ///
@@ -97,6 +105,19 @@ impl StorageError {
             source: e.into(),
         }
     }
+}
+
+/// [`StorageError::is_index_damaged`] for any error that may carry one.
+pub fn damaged_index_in(err: &(dyn std::error::Error + 'static)) -> bool {
+    use crate::backend::lmdb::{env::DamagedEnv, spec::EnvClass};
+    let mut next = Some(err);
+    while let Some(err) = next {
+        if let Some(damaged) = err.downcast_ref::<DamagedEnv>() {
+            return damaged.class == EnvClass::Derived;
+        }
+        next = err.source();
+    }
+    false
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
