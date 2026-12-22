@@ -988,10 +988,14 @@ async fn judge(
     }
 
     if !claims.is_empty() {
-        let start = start.as_deref().filter(|_| whole);
-        let deleting = deleting_commits(probe, co, start)
-            .await
-            .ok_or_else(|| no_answer("log"))?;
+        // Of the whole history: a deletion that was undone long ago can come
+        // back from a stash. Where that takes git too long, since the last
+        // scan.
+        let mut deleting = deleting_commits(probe, co, None).await;
+        if let (None, true, Some(start)) = (&deleting, whole, &start) {
+            deleting = deleting_commits(probe, co, Some(start)).await;
+        }
+        let deleting = deleting.ok_or_else(|| no_answer("log"))?;
         for (id, own) in claims {
             if deleting.get(id).is_some_and(|by| !by.is_subset(&own)) {
                 judged.insert(id.clone(), Removal::Unclear);
@@ -1013,13 +1017,13 @@ async fn judge(
 }
 
 /// The commits that delete each memory file, of all that this repository's
-/// refs, reflogs and last fetch reach and `start` does not. A commit that
+/// refs, reflogs and last fetch reach and `not` does not. A commit that
 /// deletes one file of a memory and adds another (a new title) deletes
 /// nothing. `None` when git cannot answer.
 async fn deleting_commits(
     probe: &GitProbe,
     co: &Checkout,
-    start: Option<&str>,
+    not: Option<&str>,
 ) -> Option<HashMap<String, HashSet<String>>> {
     let fetched = std::fs::read(co.git_dir.join("FETCH_HEAD")).unwrap_or_default();
     let fetched = String::from_utf8_lossy(&fetched);
@@ -1042,8 +1046,8 @@ async fn deleting_commits(
             .filter_map(|l| l.split('\t').next())
             .filter(|o| o.len() >= 40 && o.bytes().all(|b| b.is_ascii_hexdigit())),
     );
-    if let Some(start) = start.filter(|s| !is_null_oid(s)) {
-        args.extend(["--not", start]);
+    if let Some(not) = not.filter(|s| !is_null_oid(s)) {
+        args.extend(["--not", not]);
     }
     args.extend(["--", co.rel]);
     let out = run_git(probe, co, &args).await?;
