@@ -326,6 +326,41 @@ fn parse_entries(bytes: &[u8]) -> Vec<ReflogEntry> {
         .collect()
 }
 
+/// The commits of the stashes there are now, from the stash's reflog: read
+/// on every scan, so without running git. Empty when there is none, or no
+/// file that lists them (a reftable repository): every stash then counts as
+/// made since the last scan.
+pub fn stash_commits(git_dir: &Path) -> HashSet<String> {
+    // A worktree shares the stash with its main checkout.
+    let common = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(text) => git_dir.join(text.trim()),
+        Err(_) => git_dir.to_path_buf(),
+    };
+    let log = std::fs::read(common.join("logs").join("refs").join("stash"));
+    parse_entries(&log.unwrap_or_default())
+        .into_iter()
+        .map(|e| e.new)
+        .collect()
+}
+
+/// One stash made since the last scan: what it took out of the working tree.
+struct Stash {
+    /// The commit HEAD was at.
+    base: String,
+    /// Its untracked files, and those it holds that `base` does not.
+    took: HashSet<String>,
+}
+
+impl Stash {
+    /// Whether it was made before the entry `at` of `entries`: HEAD was at
+    /// its base by then and not again after. A base that is in none of them
+    /// answers no.
+    fn is_before(&self, entries: &[ReflogEntry], at: usize) -> bool {
+        entries[..=at].iter().any(|e| e.old == self.base)
+            && !entries[at..].iter().any(|e| e.new == self.base)
+    }
+}
+
 /// The memory id a path names, when it is a `.md` file.
 fn memory_id_of(path: &str) -> Option<String> {
     let stem = Path::new(path).file_name()?.to_str()?.strip_suffix(".md")?;
@@ -647,13 +682,14 @@ async fn list_trees(
 
 /// Judge the shared memory files `ids`, which the op log holds live and
 /// which are gone from the working tree. `since` is the position the last
-/// scan recorded, `check` the reflog read from it, `status` what
-/// [`memory_status`] answered.
+/// scan recorded, `check` the reflog read from it, `old_stashes` the stashes
+/// there were then (`None`: not recorded), `status` what [`memory_status`]
+/// answered.
 ///
 /// A file goes out of the working tree through git in more ways than HEAD
 /// moving, so the evidence is: the files every commit in the new reflog
 /// entries holds (a memory committed and checked away in one window is in
-/// none of its ends), the files each stash took, HEAD as it is now (`git
+/// none of its ends), the files each new stash took, HEAD as it is now (`git
 /// switch --orphan` empties the tree and writes no reflog entry), and what
 /// the index still lists.
 pub async fn judge_removals(
@@ -661,10 +697,11 @@ pub async fn judge_removals(
     co: &Checkout,
     since: Option<&str>,
     check: &ReflogCheck,
+    old_stashes: Option<&HashSet<String>>,
     status: Option<&Status>,
     ids: &[String],
 ) -> Removals {
-    match judge(probe, co, since, check, status, ids).await {
+    match judge(probe, co, since, check, old_stashes, status, ids).await {
         Ok(judged) => Removals::Judged(judged),
         Err(why) => Removals::Hold(why),
     }
@@ -675,6 +712,7 @@ async fn judge(
     co: &Checkout,
     since: Option<&str>,
     check: &ReflogCheck,
+    old_stashes: Option<&HashSet<String>>,
     status: Option<&Status>,
     ids: &[String],
 ) -> Result<HashMap<String, Removal>, String> {
@@ -688,19 +726,20 @@ async fn judge(
         return Err("a memory file has an unresolved conflict".into());
     }
 
-    // The files each stash took out of the working tree: its untracked
-    // files (the third parent), and those it holds that HEAD did not.
-    let stashes = run_git(probe, co, &["stash", "list", "--format=%H"])
+    // The stashes made since the last scan, each as its commit, the commit
+    // HEAD was at, the index and (`-u`) the untracked files. An older one
+    // may hold a file too (`stash apply` keeps it), but the file was in the
+    // working tree after it.
+    let stashes = run_git(probe, co, &["stash", "list", "--format=%H %P"])
         .await
         .ok_or_else(|| no_answer("stash list"))?;
-    let stashes: Vec<String> = String::from_utf8_lossy(&stashes)
+    let stashes: Vec<Vec<String>> = String::from_utf8_lossy(&stashes)
         .lines()
-        .map(str::to_string)
+        .map(|l| l.split(' ').map(str::to_string).collect::<Vec<_>>())
+        .filter(|s| !old_stashes.is_some_and(|old| old.contains(&s[0])))
         .collect();
     let mut revs: Vec<String> = vec!["HEAD".into()];
-    for s in &stashes {
-        revs.extend(["", "^1", "^2", "^3"].map(|p| format!("{s}{p}")));
-    }
+    revs.extend(stashes.iter().flatten().cloned());
     for e in &check.entries {
         revs.extend(
             [&e.old, &e.new]
@@ -714,15 +753,24 @@ async fn judge(
     let (mut trees, head) = trees_at(probe, co, &revs)
         .await
         .ok_or_else(|| no_answer("cat-file"))?;
-    let mut stashed: HashSet<String> = HashSet::new();
-    for s in &stashes {
-        let ids_at = |p: &str| trees.get(&format!("{s}{p}")).cloned().flatten();
-        let base = ids_at("^1").unwrap_or_default();
-        for p in ["", "^2"] {
-            stashed.extend(ids_at(p).unwrap_or_default().difference(&base).cloned());
-        }
-        stashed.extend(ids_at("^3").unwrap_or_default());
-    }
+    let stashes: Vec<Stash> = stashes
+        .iter()
+        .map(|s| {
+            let ids_at = |i: usize| {
+                let ids = s.get(i).and_then(|oid| trees.get(oid)).cloned();
+                ids.flatten().unwrap_or_default()
+            };
+            let base = ids_at(1);
+            let tracked = [ids_at(0), ids_at(2)].into_iter().flatten();
+            Stash {
+                base: s.get(1).cloned().unwrap_or_default(),
+                took: tracked
+                    .filter(|id| !base.contains(id))
+                    .chain(ids_at(3))
+                    .collect(),
+            }
+        })
+        .collect();
     let in_head = trees.get("HEAD").cloned().flatten().unwrap_or_default();
 
     // Where HEAD went since the last scan. A HEAD that is not where the
@@ -764,6 +812,7 @@ async fn judge(
     // Files git took out after a commit of the user removed them too.
     let mut removed_before: Vec<(&String, String)> = Vec::new();
     'ids: for id in ids {
+        let by_user = committed_removal(&entries, |oid| holds(oid, id));
         if status.tracked.contains(id) {
             // Still in HEAD or the index, so git did not take it, unless
             // HEAD came to hold it by a reset that writes no files.
@@ -785,7 +834,15 @@ async fn judge(
         }
         // In HEAD, missing, and clean: a sparse checkout (or the user told
         // git not to look).
-        if in_head.contains(id) || stashed.contains(id) {
+        // A stash that took it wins, unless the user removed the file in a
+        // commit made after it (it was applied, and committed, before).
+        let stashed = stashes.iter().any(|s| {
+            s.took.contains(id)
+                && !by_user
+                    .as_ref()
+                    .is_some_and(|r| s.is_before(&entries, r.entry))
+        });
+        if in_head.contains(id) || stashed {
             judged.insert(id.clone(), Removal::Git);
             continue;
         }
@@ -799,9 +856,8 @@ async fn judge(
                 }
                 (Some(true), _) | (_, Some(true)) => {
                     judged.insert(id.clone(), Removal::Git);
-                    let at = |oid: &str| holds(oid, id);
-                    if let Some(tip) = committed_removal(&entries, at) {
-                        removed_before.push((id, tip));
+                    if let Some(r) = by_user {
+                        removed_before.push((id, r.tip));
                     }
                     continue 'ids;
                 }
@@ -880,30 +936,42 @@ async fn judge(
     Ok(judged)
 }
 
+/// A removal the user committed.
+struct CommittedRemoval {
+    /// The reflog entry that is the commit.
+    entry: usize,
+    /// The tip of that work, after the user's later commits and rebases.
+    tip: String,
+}
+
 /// The commit in which the user removed a file, when nothing but a checkout
-/// of another branch brought it back since: the tip of that work, after the
-/// user's later commits and rebases. `holds` says whether a commit has the
-/// file.
+/// of another branch brought it back since. `holds` says whether a commit
+/// has the file.
 fn committed_removal(
     entries: &[ReflogEntry],
     holds: impl Fn(&str) -> Option<bool>,
-) -> Option<String> {
-    let mut tip: Option<String> = None;
+) -> Option<CommittedRemoval> {
+    let mut removal: Option<CommittedRemoval> = None;
     let mut on_tip = false;
-    for e in entries {
+    for (entry, e) in entries.iter().enumerate() {
         match (holds(&e.old)?, holds(&e.new)?) {
             (true, false) if e.is_own_commit() => {
-                tip = Some(e.new.clone());
+                removal = Some(CommittedRemoval {
+                    entry,
+                    tip: e.new.clone(),
+                });
                 on_tip = true;
             }
-            (false, true) if !e.message.starts_with("checkout:") => tip = None,
+            (false, true) if !e.message.starts_with("checkout:") => removal = None,
             (false, false) if on_tip && (e.is_own_commit() || e.has_step("(finish)")) => {
-                tip = Some(e.new.clone());
+                if let Some(r) = &mut removal {
+                    r.tip = e.new.clone();
+                }
             }
             _ => on_tip = false,
         }
     }
-    tip
+    removal
 }
 
 /// Which of `ids` git would ignore as a file in the memories directory.

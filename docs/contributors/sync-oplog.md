@@ -195,7 +195,7 @@ not, and gets one of four answers:
 |---|---|---|
 | Committed | The last thing that took the file out of HEAD since the last scan is the user's own `commit`. A finished rebase counts as one step, so a deletion a `pull --rebase` replays is still the user's; so does a checkout away and back, or a merge, when HEAD contains that commit. | sends the delete |
 | By hand | HEAD or the index still lists the file; or git never held it and did nothing since the last scan that removes such a file (HEAD stayed on the same content, or git ignores the path). | sends the delete |
-| Git | A commit named in the new reflog entries (old or new end) held it and a checkout, reset, rebase, merge, … left it behind; a stash took it (`stash`, `stash -u`, `stash -a`, with or without a path); HEAD holds it and `git status` calls it clean (a sparse checkout); HEAD is not where the reflog ends (`git switch --orphan` writes no entry). | records it absent, no op |
+| Git | A commit named in the new reflog entries (old or new end) held it and a checkout, reset, rebase, merge, … left it behind; a stash made since the last scan took it (`stash`, `stash -u`, `stash -a`, with or without a path; the stashes there were are in `oplog/git_stashes`), unless a commit of the user after that stash removed it; HEAD holds it and `git status` calls it clean (a sparse checkout); HEAD is not where the reflog ends (`git switch --orphan` writes no entry). | records it absent, no op |
 | Unclear | Git never held it, but a `reset` or a move to another commit happened (a staged file lost to `reset --hard` or `checkout -f`, a stash dropped since); a commit of the window was pruned; there is no reflog and the file is not in HEAD or the index. | records it absent, no op, warns with the ids |
 
 When git gives **no answer** (missing, over the 2 s timeout, an error), a
@@ -218,7 +218,9 @@ from the fold. An `init` that makes `.engramdb/` again in the checkout the log
 last scanned marks the log like a restore does (`sync::checkout_made_again`),
 so its first scan is a take-over.
 
-Declared: an unclear memory is gone here and live everywhere else; a change
+Declared: a file stashed, brought back with `stash apply` and then deleted by
+hand, all between two scans, looks like one the stash took: no delete is sent.
+An unclear memory is gone here and live everywhere else; a change
 to it on another device writes it back, and deleting it for good is done
 there. A deletion committed and then moved around in the same window in a
 way that brought the file back other than by a checkout counts as undone. A

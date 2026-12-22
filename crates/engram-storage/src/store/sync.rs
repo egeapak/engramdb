@@ -498,6 +498,7 @@ impl StoreSync {
             }
         }
         remove_if_present(&self.log.dir().join("git_reflog.edits"))?;
+        remove_if_present(&self.log.dir().join("git_stashes"))?;
         remove_if_present(&self.log.dir().join("git_reflog"))
     }
 
@@ -526,6 +527,20 @@ impl StoreSync {
     /// Record where the HEAD reflog ends, for the next scan.
     pub fn set_reflog_position(&self, position: &str) -> Result<()> {
         state_file::write_state_file(&self.log.dir().join("git_reflog"), position)
+    }
+
+    /// The stashes there were at the scan [`Self::reflog_position`] names,
+    /// by commit. `None` before the first scan of a binary that records them.
+    pub fn known_stashes(&self) -> Result<Option<std::collections::HashSet<String>>> {
+        let text = state_file::read_state_file(&self.log.dir().join("git_stashes"))?;
+        Ok(text.map(|t| t.lines().map(str::to_string).collect()))
+    }
+
+    pub fn set_known_stashes(&self, stashes: &std::collections::HashSet<String>) -> Result<()> {
+        let mut lines: Vec<&str> = stashes.iter().map(String::as_str).collect();
+        lines.sort_unstable();
+        let path = self.log.dir().join("git_stashes");
+        state_file::write_state_file(&path, &lines.join("\n"))
     }
 
     /// Where the HEAD reflog ended at the last scan, also one that held
