@@ -222,7 +222,8 @@ secret out of any repository.
 
 - `GET /healthz` answers 200 while the process runs. `GET /readyz` answers 503
   until every store was opened (and migrated, after an upgrade) at start, then
-  200.
+  200. Its `failed` list names the stores that did not open; check that it is
+  empty after an upgrade.
 - The log goes to stderr. `RUST_LOG=info` adds the startup and maintenance
   lines. Memory text is never logged.
 - To upgrade, replace the binary (or pull the new image) and restart. The
@@ -232,6 +233,13 @@ secret out of any repository.
   receives a change in a newer format keeps it and passes it on unchanged.
 - Stopping takes a second or two. Every step is bounded: requests get 15 s,
   each background task 15 s, embeddings that are still running 10 s.
+
+**Open files.** An open store takes 4 file descriptors (8 with its usage
+statistics), and a query over every store opens them all for 30 seconds. The
+server raises its own soft limit to the hard limit when it starts. The
+systemd unit sets both to 65536. By hand or in a container, a hard limit
+(`ulimit -Hn`) of 8 times the number of stores and some spare is enough; over
+it, a query names the stores it could not open in `stores_unreadable`.
 
 ## Back up
 

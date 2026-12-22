@@ -130,13 +130,19 @@ write that failed is tried again on the next open. Neither stops the command.
 
 ## Known limit
 
-- **A network server with more than about 250 stores needs a higher limit on
-  open files.** Each open store takes 4 file descriptors, 8 when it has
-  telemetry (which halves the number of stores), and a systemd service gets
-  1,024 by default. Over the limit, queries leave stores out and name them in
-  `stores_unreadable`. Set `LimitNOFILE=65536` in the service unit, or
-  `ulimit -n 65536` in the shell that starts `serve --listen`. macOS allows
-  only 256 by default, which is enough for about 60 stores.
+- **A network server with many stores needs a high limit on open files.**
+  Each open store takes 4 file descriptors, 8 when it has telemetry, and the
+  copy from LanceDB opens more. `serve --listen`, the daemon and the dashboard
+  raise their soft limit to the hard one at start, and the systemd unit sets
+  `LimitNOFILE=65536`. If you wrote the unit yourself, or a container or shell
+  has a low hard limit (`ulimit -Hn`), raise it **before the first start of
+  0.11**: 8 times the number of stores and some spare. `/readyz` answers 200
+  also when some stores did not open, so read its `failed` list after that
+  start: it must be empty. If it is not, raise the limit and restart; the
+  start opens and copies those stores again. A table that could not be read is
+  tried again an hour later, or at once by `engramdb reindex` (see
+  `engramdb doctor`). Over the limit, a query names the stores it left out in
+  `stores_unreadable`.
 
 ## Other changes you may notice
 

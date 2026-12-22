@@ -69,6 +69,45 @@ pub fn release_idle_caches() -> usize {
         + store::sync::release_idle_folds(row_cache::IDLE)
 }
 
+/// Raises this process's soft limit of open files to its hard limit. An
+/// open index takes four descriptors, and a process that serves every store
+/// on the machine keeps many open at once: the usual soft limits (1024 for a
+/// systemd service, 256 on macOS) are enough for about 250 and 60 stores
+/// (LM-1). For the server, the daemon and the dashboard, at their start.
+/// Best effort: a refusal leaves the limit as it is.
+pub fn raise_open_file_limit() {
+    #[cfg(unix)]
+    {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` is a valid `rlimit` the call fills in.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+            return;
+        }
+        // macOS reports an unlimited hard limit and refuses a soft one over
+        // `OPEN_MAX`.
+        let wanted = if cfg!(target_vendor = "apple") {
+            limit.rlim_max.min(10_240)
+        } else {
+            limit.rlim_max
+        };
+        if limit.rlim_cur >= wanted {
+            return;
+        }
+        let from = limit.rlim_cur;
+        limit.rlim_cur = wanted;
+        // SAFETY: `limit` is a valid `rlimit` the call only reads.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            tracing::warn!(
+                "could not raise the open file limit from {from} to {wanted}: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
 /// Drops every index handle this process keeps for later use (on LMDB,
 /// the writable telemetry handles kept per store). Nothing is lost: each is
 /// opened again on its next use. For a caller about to delete a data
@@ -149,4 +188,29 @@ fn serde_json_maps_keep_insertion_order() {
          dependency in the root Cargo.toml must enable it \
          (see `cargo tree -e features -i serde_json`)"
     );
+}
+
+/// LM-1. nextest runs this test in its own process, so the lowered limit
+/// reaches no other test.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn the_open_file_limit_is_raised_to_the_hard_one() {
+    let get = || {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: a valid `rlimit` to fill in.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        limit
+    };
+    let mut low = get();
+    low.rlim_cur = 256.min(low.rlim_max);
+    // SAFETY: a valid `rlimit` to read.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
+    raise_open_file_limit();
+    assert_eq!(get().rlim_cur, low.rlim_max);
 }

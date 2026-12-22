@@ -34,6 +34,7 @@ pub async fn run_dashboard(
     params: DashboardParams,
     formatter: &OutputFormatter,
 ) -> Result<()> {
+    engramdb::storage::raise_open_file_limit();
     let settings = resolve_dashboard_config(&params.flags).await?;
     if !engram_dashboard::is_loopback(settings.bind) {
         formatter.print_warning(&format!(

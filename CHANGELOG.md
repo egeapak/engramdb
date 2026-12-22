@@ -63,6 +63,10 @@ Upgrade steps and the full detail of the index change:
 - `harvest ledger rm` says when the conversation can still be read in the
   `lancedb/` folder of 0.10, which no command changes.
 
+- `serve --listen`, the daemon and the dashboard raise their limit of open
+  files, and the systemd unit sets `LimitNOFILE`. A server with many stores
+  could not open, or not copy, the rest.
+
 ### Changed
 
 - Reads are faster and use less memory: a daemon starts at about 10 MiB
