@@ -1518,3 +1518,88 @@ async fn a_failed_write_of_a_baselined_file_does_not_undo_the_remote_change() {
     assert_eq!(folded.confidence, 0.25, "the remote change was undone");
     assert_eq!(folded.summary, "summary B");
 }
+
+/// A checkout between the listing of the files and the reads of git after it
+/// is news to the next scan, for a file it removed and one it changed.
+#[tokio::test]
+async fn a_checkout_during_a_scan_is_seen_by_the_next_one() {
+    use super::scan::test_after_listing;
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    let only = untracked(&f, "only on feature").await;
+    f.edit(&id, |m| m.summary = "summary B".into()).await;
+    f.scan().await;
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "work"]);
+    assert!(f.scan().await.is_empty());
+    let before = f.ops().len();
+
+    let project = f.project();
+    test_after_listing::set(move || git_in(&project, &["checkout", "-q", "main"]));
+    let during = f.scan().await;
+    assert!(during.deleted.is_empty(), "{during:?}");
+    assert!(!f.is_on_disk(&only).await, "the checkout ran");
+    let mut skipped = f.scan().await.git_skipped;
+    skipped.sort();
+    let mut both = vec![id.clone(), only.clone()];
+    both.sort();
+    assert_eq!(skipped, both);
+    assert_eq!(f.ops().len(), before, "a checkout produced ops");
+    assert!(!f.deleted_in_log(&only));
+    assert_eq!(f.folded(&id).summary, "summary B");
+}
+
+/// While a delete waits for git, the user's own committed edits still count
+/// as theirs, though a checkout is in the entries the delete waits with.
+#[tokio::test]
+async fn an_edit_committed_while_a_delete_is_held_replicates() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    let gone = untracked(&f, "deleted by hand").await;
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "two"]);
+    f.scan().await;
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    std::fs::remove_file(f.path_of(&gone).await).unwrap();
+    let lock = f.git_file("CHERRY_PICK_HEAD");
+    std::fs::write(&lock, "").unwrap();
+    assert_eq!(f.scan().await.held, vec![gone.clone()]);
+
+    f.edit(&id, |m| m.summary = "mine".into()).await;
+    std::fs::remove_file(&lock).unwrap();
+    let path = f.path_of(&id).await;
+    f.git(&["commit", "-q", "-m", "edit", "--", path.to_str().unwrap()]);
+    std::fs::write(&lock, "").unwrap();
+    let report = f.scan().await;
+    assert_eq!(report.held, vec![gone.clone()], "{report:?}");
+    assert_eq!(report.replicated, vec![id.clone()], "{report:?}");
+    assert_eq!(f.folded(&id).summary, "mine");
+
+    std::fs::remove_file(&lock).unwrap();
+    f.scan_deletes(&gone).await;
+}
+
+/// A log whose state an older binary wrote has one position for both.
+#[tokio::test]
+async fn a_single_reflog_position_of_an_older_binary_still_reads() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    let edits = f.sync.log().dir().join("git_reflog.edits");
+    std::fs::remove_file(&edits).unwrap();
+    f.edit(&id, |m| m.summary = "mine".into()).await;
+    f.git(&["commit", "-q", "-am", "edit"]);
+    assert_eq!(f.scan().await.replicated, vec![id.clone()]);
+
+    // The older binary runs again after this one and moves only its own.
+    let old = std::fs::read_to_string(&edits).unwrap();
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    assert!(f.scan().await.is_empty());
+    std::fs::write(&edits, old).unwrap();
+    f.edit(&id, |m| m.summary = "mine again".into()).await;
+    f.git(&["commit", "-q", "-am", "edit again"]);
+    assert_eq!(f.scan().await.replicated, vec![id.clone()]);
+}
