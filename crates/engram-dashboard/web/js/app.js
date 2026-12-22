@@ -2,7 +2,7 @@
 // routes themselves: route.js).
 
 import { $, $$, h, mount } from './dom.js';
-import { api, takeToken, setCsrf } from './api.js';
+import { api, hasToken, takeToken, setCsrf } from './api.js';
 import { renderOverview } from './views/overview.js';
 import { renderMemories } from './views/memories.js';
 import { renderDetail } from './views/detail.js';
@@ -71,7 +71,8 @@ export { href };
 /**
  * Fetch the project catalog again (on failure keep the copy we have): the
  * one fetched at boot goes stale when a drive is mounted or a project is
- * registered while the page is open.
+ * registered while the page is open, and with every write (its counts and
+ * last write times).
  */
 async function refreshCatalog() {
   try {
@@ -228,6 +229,14 @@ async function route() {
 
 async function boot() {
   takeToken();
+  // A restarted dashboard has the same address, so its new sign-in URL
+  // opened in this tab changes only the fragment and loads nothing. Start
+  // over with it, also from a page that failed to sign in.
+  window.addEventListener('hashchange', (ev) => {
+    if (!hasToken()) return;
+    ev.stopImmediatePropagation();
+    location.reload();
+  });
   onStyleChange(() => applyTheme(null));
   useStyle(null);
   applyTheme(storedTheme());

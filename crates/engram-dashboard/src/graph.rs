@@ -235,6 +235,10 @@ struct Counts {
     edges: usize,
     proposed: usize,
     proposed_contradictions: usize,
+    /// The same over every memory the status filters admit, drawn or not
+    /// (before `top_scope=` and the limit), dangling and cross-store
+    /// relations included, which `scope_edges` cannot count.
+    all_proposed_contradictions: usize,
     /// Same-store edges whose target is gone (all of them, drawn or not).
     dangling: usize,
     /// Edges into another store.
@@ -678,6 +682,19 @@ pub(crate) async fn project_graph(
             tally,
         })
         .collect();
+    let all_proposed_contradictions = graph
+        .edges
+        .iter()
+        .chain(graph.dangling_edges.iter())
+        .filter(|e| {
+            e.kind == LinkKind::Contradicts
+                && e.status == LinkStatus::Proposed
+                && top_of.contains_key(e.src.as_str())
+                && (e.dst_store.is_some()
+                    || top_of.contains_key(e.dst.as_str())
+                    || !rows.contains_key(e.dst.as_str()))
+        })
+        .count();
     // Memories the filters admit.
     let admitted: Vec<&IndexFilterable> = graph
         .nodes
@@ -714,6 +731,7 @@ pub(crate) async fn project_graph(
             counts: Counts {
                 dangling: graph.dangling,
                 external: graph.external,
+                all_proposed_contradictions,
                 ..Counts::default()
             },
         };
@@ -817,6 +835,7 @@ pub(crate) async fn project_graph(
     let mut counts = Counts {
         dangling: graph.dangling,
         external: graph.external,
+        all_proposed_contradictions,
         ..Counts::default()
     };
     let mut drawable: Vec<&GraphEdge> = graph

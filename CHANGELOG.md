@@ -45,6 +45,13 @@ Upgrade steps and the full detail:
 - `sync restore` no longer rewinds or reindexes a checkout that has its own
   `.engramdb/`. `--rewrite-checkouts` does, for a machine that replaces the
   old one.
+- Deleting the middle of a supersession chain hands what it replaced to its
+  successor; deleting an invalidated memory with no successor reopens nothing.
+- An update whose embedding fails is saved with a warning, not an error.
+- `serve` over stdio finishes embeddings on SIGTERM and Ctrl-C before it exits,
+  with code 143 or 130; a second signal exits at once.
+- `add -e` and `add -i` keep the text in a private file when the memory is
+  refused, and check every flag before they ask for anything.
 
 ### Fixed
 
@@ -101,6 +108,36 @@ Upgrade steps and the full detail:
   them; commands that change the model manifest wait for each other.
 - `OLLAMA_HOST` works in every form Ollama accepts (`host`, `host:port`,
   `0.0.0.0`, a URL with a path), and messages never show its password.
+- `resolve` and `review` delete and update like `delete` and `update`: a
+  delete reopens what the memory superseded, an update embeds the new text.
+- A change that could name a personal memory in a committed file is refused
+  while a memory file it has to check cannot be read. It was allowed.
+- A blank memory or session id is refused; it matched the only memory of a
+  store, and `delete` deleted it.
+- An MCP update no longer brings back a contradiction a reviewer settled, nor
+  repeats a challenge.
+- Neither a visibility change nor a background contradiction check writes a
+  challenge that quotes a personal memory into a committed file; `doctor`
+  reports one that got there by hand or by sync.
+- `doctor` says when the plugin is disabled, or installed for another project
+  only, instead of "not found".
+- `delete` removes a memory whose file does not parse, as the MCP tool does.
+- Opening a store while another process creates it waits for it instead of
+  failing with "No such file or directory".
+- MCP `get` and `update` answer a blank id with `VALIDATION_ERROR`.
+- `update -e` applies every flag when the file did not change, `add -e` and
+  `add -i` apply `--supersedes` and the decay flags, and
+  `update --invalidate` needs no embedding model.
+- `doctor` no longer reports the socket of a stopped daemon as a failure.
+- `setup` and `doctor` honour `CLAUDE_CONFIG_DIR`, and a plugin installed for
+  another project no longer stops `setup` from writing the hooks.
+- `get --raw` and `get --path` find a memory whose title was edited by hand,
+  and `memory://context/{path}` accepts an escaped path.
+- Dashboard: underscores and asterisks in names and globs are kept, a new
+  sign-in URL works in an open tab and the sign-in messages say how to get
+  one, a project whose id changed is read from its new index, an index that
+  must be rebuilt is described as such, "Last write" is current, and the
+  graph's contradiction banner gives the store's total.
 
 ### Security
 

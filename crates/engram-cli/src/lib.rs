@@ -1110,6 +1110,9 @@ pub async fn run(cli: Cli) -> Result<()> {
                 stale_after_days,
                 &formatter,
                 &prompter,
+                backend,
+                &daemon_cell,
+                daemon_policy,
             )
             .await
         }

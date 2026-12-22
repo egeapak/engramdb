@@ -27,7 +27,7 @@ beside the memory's own `links` list (its outbound links as stored).
 | `duplicates` | symmetric | The two say the same thing. |
 | `supports` | `src → dst` | `src` is evidence for `dst`. |
 | `derived_from` | `src → dst` | `src` was derived from `dst`. |
-| `supersedes` | `src → dst` | `src` replaces `dst`. Same as `add --supersedes`: `dst`'s validity window closes. `unlink` reopens it, unless another memory also supersedes `dst` (that one then becomes its successor). A supersession has no review status — it is never proposed or rejected; to reject one, `unlink` it. |
+| `supersedes` | `src → dst` | `src` replaces `dst`. Same as `add --supersedes`: `dst`'s validity window closes. `unlink` reopens it, unless another memory also supersedes `dst` (that one then becomes its successor). Deleting `src` while it is current does the same; deleting one that was itself replaced hands `dst` to its replacement, and deleting an invalidated one with no replacement leaves `dst` closed. A supersession has no review status — it is never proposed or rejected; to reject one, `unlink` it. |
 | `continues` | `src → dst` | Handoff `src` continues the earlier handoff `dst`. Only `handoff save` records one, from the handoff's predecessors; `link` and `unlink` refuse it, and it has no review status. A predecessor that was deleted is not reported as dangling. |
 | `learned` | `src → dst` | The session that wrote handoff `src` learned memory `dst`. `src` must be a handoff. |
 
@@ -86,10 +86,11 @@ either way, or reject.
 
 ## Automatic proposals
 
-When a memory is created (and when an MCP `update` re-embeds it), EngramDB
-compares it with its nearest neighbours by embedding and may *propose* links.
-Nothing it proposes is trusted until someone reviews it: a proposed link
-changes no score and no retrieval result, even with the
+When a memory is created (and when an MCP `update` or `resolve` changes its
+summary or content), EngramDB compares it with its nearest neighbours by
+embedding and may *propose* links. Nothing it proposes is trusted until
+someone reviews it: a proposed link changes no score and no retrieval result,
+even with the
 [retrieval settings](#links-in-retrieval-opt-in) on.
 
 - **Contradictions** — when `[nli].enabled` is on, the same NLI check that
@@ -127,7 +128,8 @@ The proposers follow the same rules as `link`, plus three of their own:
   same moment can each see the other's slot as free, so a memory can end up
   one or two proposals over the cap; nothing is lost, the cap is a soft
   limit.
-- **They never run in a hook.** Only `add`/`create` (and MCP `update`) do
+- **They never run in a hook.** Only `add`/`create` (and an MCP `update`
+  or `resolve` that changes the summary or the content) do
   this work, never the per-prompt or per-tool-call hooks.
 
 A shared memory still never names a personal one: a proposal between them is
@@ -223,8 +225,13 @@ a memory you cannot see is dropped too. Hooks never expand.
   personal memory either way (each file names the other), including through
   `--winner` and `add --supersedes`. Changing a memory's visibility is refused
   when it would break the rule: personal → shared while its links name a
-  personal memory, shared → personal while a shared file names it. Group and
-  global stores are not in a repository, so the rule does not apply there.
+  personal memory or one of its challenges quotes one, shared → personal while
+  a shared file names it. A challenge that names a memory since deleted also
+  refuses personal → shared, because what that memory was can no longer be
+  checked: settle the challenge first (`engramdb review`). An edit by hand, or
+  a merge of two synced devices, can still break the rule; `engramdb doctor`
+  reports it. Group and global stores are not in a repository, so the rule
+  does not apply there.
 - **Other stores.** `--store global`, `--store group:<name>` or `--store
   <project-id>` points a link at a memory in another store. Give the full id;
   if that store cannot be opened on this machine the link is still recorded
@@ -233,6 +240,10 @@ a memory you cannot see is dropped too. Hooks never expand.
   default, listed by `links --all`, and reported by `engramdb doctor` (Memory
   edges, a warning). Nothing prunes them automatically — a memory deleted on
   one branch can come back with a checkout.
+- **Deleting what superseded a memory reopens it in a second write.** Two
+  deletes in one chain at the same moment, or a crash between the writes, can
+  leave a memory closed. Nothing is lost: `engramdb update <id>
+  --clear-invalidated` reopens it.
 - **Invalidated memories keep their links**, hidden by default. A link into a
   superseded memory names its successor.
 - **Links are not challenges.** Resolving a challenge with *keep* (the MCP `resolve`

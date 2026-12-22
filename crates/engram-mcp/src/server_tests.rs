@@ -8989,6 +8989,28 @@ async fn the_startup_reembed_creates_no_store() {
     assert!(!group.exists(), "the check created a group store");
 }
 
+/// The flush task ends, and so writes what it holds, although a call or an
+/// ingest the shutdown did not wait for still has a handle to the collector.
+#[tokio::test]
+async fn shutdown_flushes_the_stats_although_a_handle_is_left() {
+    let stats = engramdb::telemetry::StatsCollector::new(Default::default());
+    let mut rx = stats.take_receiver().unwrap();
+    let in_flight = stats.clone();
+    in_flight.record_tool_call("p1", "create", 1.0, true, None);
+    let (written, flushed) = tokio::sync::oneshot::channel();
+    let flush = tokio::spawn(async move {
+        let mut rows = 0;
+        while rx.recv().await.is_some() {
+            rows += 1;
+        }
+        let _ = written.send(rows);
+    });
+    finish_session(tokio::spawn(async {}), &[], stats, Some(flush)).await;
+    let mut flushed = flushed;
+    assert_eq!(flushed.try_recv(), Ok(1), "the flush task did not end");
+    drop(in_flight);
+}
+
 /// A background task still running when the session ends (the startup
 /// re-embed of a large store) is aborted at the drain bound, and the
 /// shutdown sequence still returns.
@@ -9025,4 +9047,133 @@ async fn shutdown_aborts_a_background_task_at_the_drain_bound() {
         dropped.load(std::sync::atomic::Ordering::SeqCst),
         "the task was not aborted"
     );
+}
+
+/// A blank id names nothing. As a prefix it matched the store's only memory,
+/// so `delete` with an empty `id` deleted it.
+#[tokio::test]
+async fn a_blank_id_is_refused_by_every_write() {
+    let (_dir, server) = setup().await;
+    let id = create_and_get_id(&server, "decision", "The only one", "Content").await;
+    let blank = " ".to_string();
+    let deleted = server
+        .memory_delete(Parameters(DeleteInput {
+            id: String::new(),
+            project: None,
+        }))
+        .await;
+    assert_eq!(parse_err(&deleted)["error"]["code"], "VALIDATION_ERROR");
+    let got = server
+        .memory_get(Parameters(GetInput {
+            id: blank.clone(),
+            project: None,
+        }))
+        .await;
+    assert_eq!(parse_err(&got)["error"]["code"], "VALIDATION_ERROR");
+    let update: UpdateInput =
+        serde_json::from_value(serde_json::json!({ "id": blank, "summary": "Changed" })).unwrap();
+    let updated = server.memory_update(Parameters(update)).await;
+    assert_eq!(parse_err(&updated)["error"]["code"], "VALIDATION_ERROR");
+    for action in ["delete", "keep", "update", "invalidate"] {
+        let resolved = server
+            .memory_resolve(Parameters(ResolveInput {
+                superseded_by: None,
+                id: blank.clone(),
+                action: action.to_string(),
+                updated_content: None,
+                updated_summary: None,
+                project: None,
+            }))
+            .await;
+        assert_eq!(
+            parse_err(&resolved)["error"]["code"],
+            "VALIDATION_ERROR",
+            "{action}"
+        );
+    }
+    let mut clearing = mark_input("", None);
+    clearing.clear = Some(true);
+    let cleared = server.harvest_mark(Parameters(clearing)).await;
+    assert_eq!(parse_err(&cleared)["error"]["code"], "VALIDATION_ERROR");
+    let got = server
+        .memory_get(Parameters(GetInput { id, project: None }))
+        .await;
+    let got = parse_ok(&got);
+    assert_eq!(got["status"], "active");
+    assert_eq!(got["summary"], "The only one");
+}
+
+/// A value `resolve` refuses is the caller's error, never "not found".
+#[tokio::test]
+async fn a_refused_resolve_value_is_a_validation_error() {
+    let (_dir, server) = setup().await;
+    let id = create_and_get_id(&server, "decision", "A memory", "Content").await;
+    let too_long = server
+        .memory_resolve(Parameters(ResolveInput {
+            superseded_by: None,
+            id,
+            action: "update".into(),
+            updated_content: None,
+            updated_summary: Some("x".repeat(100_000)),
+            project: None,
+        }))
+        .await;
+    assert_eq!(parse_err(&too_long)["error"]["code"], "VALIDATION_ERROR");
+}
+
+/// A client that expands `memory://context/{path}` escapes the slashes.
+#[tokio::test]
+async fn the_context_resource_decodes_its_path() {
+    let (dir, server) = setup().await;
+    let mut m = engramdb::types::Memory::new(
+        engramdb::types::MemoryType::Decision,
+        "About the file",
+        "Content",
+        Provenance::human(),
+    );
+    m.physical = vec!["src/a b/main.rs".into()];
+    MemoryStore::init(dir.path(), &InMemoryRegistry::new())
+        .await
+        .unwrap()
+        .create(&m)
+        .await
+        .unwrap();
+    let (client, server_handle) = duplex_serve(server).await;
+    let result = client
+        .peer()
+        .read_resource(ReadResourceRequestParams::new(
+            "memory://context/src%2Fa%20b%2Fmain.rs",
+        ))
+        .await
+        .unwrap();
+    let text = match &result.contents[0] {
+        ResourceContents::TextResourceContents { text, .. } => text.clone(),
+        other => panic!("expected text contents, got {other:?}"),
+    };
+    assert!(text.contains("About the file"), "{text}");
+    client.cancel().await.ok();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
+}
+
+/// One listener hears a signal that arrives while nobody waits on it: a
+/// listener per wait lost the second one of two in a row.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_signal_between_two_waits_is_heard() {
+    let send = |signal: &str| {
+        let status = std::process::Command::new("kill")
+            .args([signal, &std::process::id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    let limit = std::time::Duration::from_secs(20);
+    let mut signals = super::ShutdownSignals::listen();
+    send("-TERM");
+    let first = tokio::time::timeout(limit, signals.recv()).await.unwrap();
+    assert_eq!(first, 143);
+    send("-INT");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let second = tokio::time::timeout(limit, signals.recv()).await.unwrap();
+    assert_eq!(second, 130);
 }

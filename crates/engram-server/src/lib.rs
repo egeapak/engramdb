@@ -523,15 +523,15 @@ impl Server {
         let ct = self.cancel.clone();
         {
             let ct = ct.clone();
+            let mut signals = engram_mcp::server::ShutdownSignals::listen();
             tokio::spawn(async move {
-                engram_mcp::server::shutdown_signal().await;
+                signals.recv().await;
                 tracing::info!("EngramDB: shutting down (a second Ctrl-C stops at once)");
                 ct.cancel();
                 // The handlers replaced the default action of the signal, so
                 // a second one must still be able to stop a shutdown that
                 // hangs.
-                engram_mcp::server::shutdown_signal().await;
-                std::process::exit(130);
+                std::process::exit(signals.recv().await);
             });
         }
         on_ready();
@@ -612,11 +612,11 @@ impl Server {
                  have no vectors yet — run `engramdb reindex --embeddings-only`"
             );
         }
-        // Dropping the collector closes its channel, so the flush task
-        // drains and exits. Bounded: a request's server that outlives the
-        // listeners keeps a clone, and the channel would never close.
+        // Closing the collector's channel lets the flush task drain and
+        // exit, also when a request's server that outlives the listeners
+        // keeps a clone. Bounded, in case a write hangs.
         drop(self.router);
-        drop(self.stats);
+        self.stats.close();
         if let Some(h) = self.flush {
             let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
         }

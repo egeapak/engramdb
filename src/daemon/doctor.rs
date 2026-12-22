@@ -90,13 +90,18 @@ pub async fn check_daemon() -> EnvironmentCheck {
     // (`transport::connect`'s peer check), so it reads as "not running" to
     // `query_status`. It is not self-correcting: a spawn cannot bind a path
     // someone else holds.
-    let peer_refused = match &status {
+    let connect_error = match &status {
         Ok(Some(_)) => None,
-        _ => match super::transport::connect(&socket).await {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Some(e),
-            _ => None,
-        },
+        _ => super::transport::connect(&socket).await.err(),
     };
+    // A socket that refuses the connection has no listener: what every
+    // stopped daemon leaves behind, and what the next one takes over
+    // (`transport::bind_or_yield`).
+    let left_behind = connect_error
+        .as_ref()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+        && is_socket(&socket);
+    let peer_refused = connect_error.filter(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
 
     match status {
         _ if peer_refused.is_some() => EnvironmentCheck {
@@ -129,12 +134,13 @@ pub async fn check_daemon() -> EnvironmentCheck {
                 status: Some(CheckStatus::Info),
             }
         }
-        // Nothing answered. Whether that is normal depends entirely on
-        // whether the socket path is occupied: an absent path means no daemon
-        // has been needed yet, which is fine and self-correcting. A path that
-        // *exists* while nothing answers means the next spawn will hit the
-        // same obstruction this one did — it is not self-correcting, and
-        // reporting it as "auto-spawned on the next MCP run" is simply wrong.
+        // Nothing answered. Whether that is normal depends on what is at the
+        // socket path. Nothing there (no daemon has been needed yet), or a
+        // socket no process listens on (the last daemon stopped), is fine and
+        // self-correcting. Anything else at the path — a file, or a daemon
+        // that accepts and never replies — is not: the next spawn hits the
+        // same obstruction this one did, and reporting it as "auto-spawned on
+        // the next MCP run" would be wrong.
         _ if folder_problem.is_some() => EnvironmentCheck {
             name: "Embedding daemon".to_string(),
             passed: false,
@@ -151,7 +157,7 @@ pub async fn check_daemon() -> EnvironmentCheck {
             details,
             status: Some(CheckStatus::Fail),
         },
-        _ if socket.exists() => EnvironmentCheck {
+        _ if socket.exists() && !left_behind => EnvironmentCheck {
             name: "Embedding daemon".to_string(),
             passed: false,
             message: "socket exists but no daemon answers — every spawn will keep failing"
@@ -174,6 +180,18 @@ pub async fn check_daemon() -> EnvironmentCheck {
             status: Some(CheckStatus::Info),
         },
     }
+}
+
+#[cfg(unix)]
+fn is_socket(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(path).is_ok_and(|m| m.file_type().is_socket())
+}
+
+/// A named pipe vanishes with its daemon and leaves nothing behind.
+#[cfg(not(unix))]
+fn is_socket(_path: &std::path::Path) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -219,6 +237,47 @@ mod tests {
             check.suggestion.is_some_and(|s| s.contains("restart")),
             "a failing daemon check must say how to recover"
         );
+    }
+
+    /// A daemon that stopped leaves its socket file behind, and the next one
+    /// takes it over: that is "not running", not a failure.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_socket_left_by_a_stopped_daemon_is_not_a_failure() {
+        let sock_dir = crate::daemon::private_tempdir();
+        let socket = sock_dir.path().join("d.sock");
+        drop(
+            crate::daemon::transport::bind_or_yield(&socket)
+                .await
+                .unwrap()
+                .expect("bound"),
+        );
+        assert!(socket.exists(), "the socket file stays behind");
+        global_with_socket(&socket, true);
+
+        let check = check_daemon().await;
+
+        assert!(check.passed, "got: {}", check.message);
+        assert_eq!(check.status, Some(CheckStatus::Info));
+        assert!(check.message.contains("not running"), "{}", check.message);
+    }
+
+    /// A daemon that accepts and never replies is wedged, and still fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_listener_that_never_replies_is_a_failure() {
+        let sock_dir = crate::daemon::private_tempdir();
+        let socket = sock_dir.path().join("d.sock");
+        let _listener = crate::daemon::transport::bind_or_yield(&socket)
+            .await
+            .unwrap()
+            .expect("bound");
+        global_with_socket(&socket, true);
+
+        let check = check_daemon().await;
+
+        assert!(!check.passed, "got: {}", check.message);
+        assert_eq!(check.status, Some(CheckStatus::Fail));
     }
 
     /// A socket served by another user is refused by every client, so doctor

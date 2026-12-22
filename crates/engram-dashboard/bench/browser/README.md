@@ -124,7 +124,8 @@ relation pinned from the table is centred and the pointer there hits it;
 a display filter moves no memory; a zoom gesture settles; a 16 px
 narrower window (a scrollbar) keeps a zoomed and panned view's centre and
 scale, and a view at Fit re-fits (`resize_view`); a light / dark switch
-repaints the canvas; no console error or CSP violation; and the canvas
+repaints the canvas; a contradiction banner that counts fewer than the
+store holds names the total; no console error or CSP violation; and the canvas
 lists the same memories, with the same words, as the SVG surface.
 
 ## `pages.mjs`: the other pages
@@ -144,8 +145,9 @@ use, "and N more"), its chart says its days are UTC; the Memories table
 pages past a NaN criticality and keeps a type filter the status hides;
 Health lists the merge-conflicted file; *Show in graph* selects its memory
 on either side of the overview threshold; a malformed link says it is not
-valid; a project that was unavailable comes back with *Try again*. With
-writes: a review refresh returns focus to its heading and does not run
+valid; a project that was unavailable comes back with *Try again*; a page whose
+dashboard was restarted says so, and the new link opened in the same tab
+signs in. With writes: a review moves the Overview's last write; a review refresh returns focus to its heading and does not run
 after the user left, and a relation reviewed in another page ends as
 *Already reviewed elsewhere*. Every page: no console or page error. The
 write checks consume proposed relations, so generate `sfault` again before

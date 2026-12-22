@@ -1,0 +1,12 @@
+---
+source: crates/engram-cli/tests/cli/snapshot/editor.rs
+expression: out
+---
+$ engramdb --no-maintenance --dir [PROJECT] add -e --supersedes [UUID]
+exit: 1
+--- stdout ---
+--- stderr ---
+Error: The memory was not saved; your text is kept in [ADD_TEMPLATE]
+
+Caused by:
+    refusing: personal memory the new memory cannot supersede shared memory [UUID] — the shared memory's committed file would record `superseded_by = the new memory`, leaking a personal id into the repository

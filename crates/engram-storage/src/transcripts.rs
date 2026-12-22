@@ -74,15 +74,32 @@ pub const MAX_RECORD_BYTES: usize = 4 * 1_048_576;
 /// or a non-default install still resolves correctly, then falls back to
 /// `~/.claude`.
 pub fn claude_home() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("CLAUDE_CONFIG_DIR") {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
-        }
+    match claude_config_dir() {
+        Some(dir) => Ok(dir),
+        None => Ok(home_dir()?.join(".claude")),
     }
+}
+
+/// Claude Code's user-scope `.claude.json` (the MCP servers live there). It is
+/// inside `CLAUDE_CONFIG_DIR` when that is set, and otherwise beside
+/// `~/.claude`, not in it.
+pub fn claude_user_json() -> Result<PathBuf> {
+    let dir = match claude_config_dir() {
+        Some(dir) => dir,
+        None => home_dir()?,
+    };
+    Ok(dir.join(".claude.json"))
+}
+
+fn claude_config_dir() -> Option<PathBuf> {
+    let value = std::env::var("CLAUDE_CONFIG_DIR").ok()?;
+    let dir = value.trim();
+    (!dir.is_empty()).then(|| PathBuf::from(dir))
+}
+
+fn home_dir() -> Result<PathBuf> {
     dirs::home_dir()
         .ok_or_else(|| StorageError::Validation("Could not determine home directory".to_string()))
-        .map(|p| p.join(".claude"))
 }
 
 /// Directory holding one subdirectory of transcripts per project.

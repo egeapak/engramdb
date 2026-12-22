@@ -69,7 +69,7 @@ Positional argument: content. Alternatively `-c, --content <text>`, or `-i, --in
 | `--decay-ttl <secs>` | TTL for any strategy. |
 | `--decay-floor <0..1>` | Minimum decay factor. |
 | `-i, --interactive` | Launch interactive prompts. |
-| `-e, --editor` | Open `$EDITOR` for the content. |
+| `-e, --editor` | Open `$EDITOR` for the content. When the memory is refused, the text is kept in a private file and the error names it (also with `-i`). |
 | `--global` | Write to the global cross-project store instead of this project. |
 | `--group <name>` | Write to a named group store instead of this project. Not with `--global`. See [`groups`](#groups--memory-shared-by-a-set-of-projects). |
 | `--audience <id,id,…>` | With `--group` or `--global` only: show the memory only to the listed project ids or group ids. See [`groups`](#groups--memory-shared-by-a-set-of-projects). |
@@ -619,7 +619,7 @@ engramdb setup [--global] [--no-plugin] [--dry-run]
 | `--no-plugin` | Global only. Does not try the plugin; writes the hooks and the MCP entry directly. |
 | `--dry-run` | Prints what would change, and writes nothing. |
 
-When the plugin is already installed, `setup` writes only the plugin's permission entries, `ENGRAM.md` and `CLAUDE.md`. `setup` does not create a store; run `engramdb init` for that. Details: [claude-code.md](./claude-code.md#option-b-engramdb-setup-no-plugin).
+When the plugin is already installed and enabled for this scope, `setup` writes only the plugin's permission entries, `ENGRAM.md` and `CLAUDE.md`. `setup` does not create a store; run `engramdb init` for that. Details: [claude-code.md](./claude-code.md#option-b-engramdb-setup-no-plugin).
 
 ## `hook` — Claude Code hook handlers
 

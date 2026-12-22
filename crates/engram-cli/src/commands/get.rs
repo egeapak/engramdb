@@ -2,10 +2,8 @@
 
 use super::staleness_config;
 use crate::output::{outln, OutputFormatter};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use engramdb::ops::get_memory;
-use engramdb::storage::{memory_file, paths};
-use engramdb::types::Visibility;
 use std::path::Path;
 
 /// Retrieve and display a single memory by ID.
@@ -45,27 +43,18 @@ pub async fn run_get(
     // *store's* project directory — which differs from the `dir` parameter
     // under `--global` (the global store, not the cwd project). Using `dir`
     // here resolved a nonexistent path for global Shared memories (finding #2).
-    let memory_file_path = || -> Result<std::path::PathBuf> {
-        let filename = memory_file::memory_filename(&memory);
-        Ok(match memory.visibility {
-            Visibility::Shared => paths::memories_dir(&store.project_dir).join(&filename),
-            Visibility::Personal => {
-                paths::personal_memories_dir(&store.project_id)?.join(&filename)
-            }
-        })
-    };
-
-    // Handle --path flag: print file path and exit
-    if path_only {
-        outln!(formatter, "{}", memory_file_path()?.display());
-        return Ok(());
-    }
-
-    // Handle --raw flag: read and print raw markdown file
-    if raw {
-        let content =
-            engramdb::storage::bounded_read::read_memory_file(&memory_file_path()?).await?;
-        formatter.print_file_verbatim(&content);
+    // Looked up by id, never built from the title: a hand edit changes the
+    // title and leaves the file its old name until the next write.
+    if path_only || raw {
+        let file = super::memory_file(&store, &memory.id, memory.visibility)
+            .await?
+            .with_context(|| format!("no file found for memory {}", memory.id))?;
+        if path_only {
+            outln!(formatter, "{}", file.display());
+        } else {
+            let content = engramdb::storage::bounded_read::read_memory_file(&file).await?;
+            formatter.print_file_verbatim(&content);
+        }
         return Ok(());
     }
 

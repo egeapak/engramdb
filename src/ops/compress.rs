@@ -294,37 +294,11 @@ pub async fn compress_apply(
     //   the REMAINING sources are still checked, and a partial-failure error
     //   listing the un-invalidated IDs (and the new memory's ID) is returned
     //   so the user can re-run. The summary memory remains valid either way.
-    let mut skipped_sources = Vec::new();
-    let mut failed_sources: Vec<String> = Vec::new();
-    // One batched read rather than a `get` (full directory scan) per source.
-    //
-    // `get_batch` drops unreadable files with a warning, so "absent from the
-    // map" alone cannot distinguish a source that was concurrently deleted
-    // (benign — skip) from one whose file is corrupt or unreadable (a real
-    // failure the caller must be told about so it can re-run). The per-id loop
-    // this replaced drew that line via `Err(NotFound)` vs `Err(other)`.
-    // `batch_exists` restores it in one extra directory scan: a source with no
-    // file on disk is gone, one whose file is present but did not load is a
-    // failure.
-    let verify_refs: Vec<&str> = source_ids.iter().map(String::as_str).collect();
-    let on_disk = store
-        .batch_exists(&verify_refs)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to re-check source IDs: {}", e))?;
-    let verified: std::collections::HashMap<String, crate::types::Memory> =
-        store.get_batch(&verify_refs).await?.into_iter().collect();
-    for id in &source_ids {
-        match verified.get(id) {
-            None if !on_disk.contains(id.as_str()) => skipped_sources.push(id.clone()),
-            // File present but did not load — corrupt, unreadable, or replaced
-            // by something that is not a memory file.
-            None => failed_sources.push(format!("{} (unreadable)", id)),
-            // Invalidated — by this compress or an earlier writer; either
-            // way the window is closed.
-            Some(m) if m.is_invalidated() => {}
-            Some(_) => failed_sources.push(format!("{} (still active)", id)),
-        }
-    }
+    let Verified {
+        memories: verified,
+        skipped: skipped_sources,
+        failed: failed_sources,
+    } = verify_closed(store, &source_ids).await?;
 
     // "Closed by this compress": invalidated *and* superseded by the new
     // summary. A source another memory had already superseded is not a
@@ -363,16 +337,7 @@ pub async fn compress_apply(
     super::links::carry_links_onto(store, &result.id, &closed).await;
 
     if !failed_sources.is_empty() {
-        bail!(
-            "Compressed memory {} was created, but {} source memor{} could not be invalidated: {}. \
-             Re-run compress, or invalidate the listed memories yourself (CLI: \
-             `engramdb update <id> --invalidate`; MCP: `resolve` with `action: \"invalidate\"`); \
-             the compressed memory is valid and supersedes them.",
-            result.id,
-            failed_sources.len(),
-            if failed_sources.len() == 1 { "y" } else { "ies" },
-            failed_sources.join(", ")
-        );
+        bail!(not_all_closed(&result.id, &failed_sources));
     }
 
     Ok(CompressApplyResult {
@@ -380,6 +345,67 @@ pub async fn compress_apply(
         superseded_count,
         skipped_sources,
     })
+}
+
+/// The sources of a compress, read again after the summary closed them.
+struct Verified {
+    memories: std::collections::HashMap<String, crate::types::Memory>,
+    /// No file any more: deleted meanwhile.
+    skipped: Vec<String>,
+    /// Still active or unreadable, each with the reason.
+    failed: Vec<String>,
+}
+
+async fn verify_closed(store: &MemoryStore, source_ids: &[String]) -> Result<Verified> {
+    let mut skipped = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    // One batched read rather than a `get` (full directory scan) per source.
+    //
+    // `get_batch` drops unreadable files with a warning, so "absent from the
+    // map" alone cannot distinguish a source that was concurrently deleted
+    // (benign — skip) from one whose file is corrupt or unreadable (a real
+    // failure the caller must be told about so it can re-run). The per-id loop
+    // this replaced drew that line via `Err(NotFound)` vs `Err(other)`.
+    // `batch_exists` restores it in one extra directory scan: a source with no
+    // file on disk is gone, one whose file is present but did not load is a
+    // failure.
+    let verify_refs: Vec<&str> = source_ids.iter().map(String::as_str).collect();
+    let on_disk = store
+        .batch_exists(&verify_refs)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to re-check source IDs: {}", e))?;
+    let memories: std::collections::HashMap<String, crate::types::Memory> =
+        store.get_batch(&verify_refs).await?.into_iter().collect();
+    for id in source_ids {
+        match memories.get(id) {
+            None if !on_disk.contains(id.as_str()) => skipped.push(id.clone()),
+            // File present but did not load — corrupt, unreadable, or replaced
+            // by something that is not a memory file.
+            None => failed.push(format!("{} (unreadable)", id)),
+            // Invalidated — by this compress or an earlier writer; either
+            // way the window is closed.
+            Some(m) if m.is_invalidated() => {}
+            Some(_) => failed.push(format!("{} (still active)", id)),
+        }
+    }
+    Ok(Verified {
+        memories,
+        skipped,
+        failed,
+    })
+}
+
+fn not_all_closed(summary_id: &str, failed: &[String]) -> String {
+    format!(
+        "Compressed memory {summary_id} was created, but {} source memor{} could not be \
+         invalidated: {}. \
+         Re-run compress, or invalidate the listed memories yourself (CLI: \
+         `engramdb update <id> --invalidate`; MCP: `resolve` with `action: \"invalidate\"`); \
+         the compressed memory is valid and supersedes them.",
+        failed.len(),
+        if failed.len() == 1 { "y" } else { "ies" },
+        failed.join(", ")
+    )
 }
 
 #[cfg(test)]
@@ -1022,41 +1048,64 @@ mod tests {
         }
     }
 
-    /// A REAL invalidation error (I/O) must not abort the sweep mid-way:
-    /// the remaining sources are still processed, and the returned error
-    /// lists the still-active IDs plus the (valid) new memory's ID.
-    ///
-    /// Failure injection: the first source's `.md` file is replaced by a
-    /// directory of the same name — reading/rewriting it fails with a
-    /// genuine I/O error rather than NotFound, and it works regardless of
-    /// the user the tests run as (unlike chmod tricks, which root ignores).
+    /// A source that broke or came back after the checks (another process;
+    /// `compress_apply` refuses one that was unreadable before) is reported,
+    /// one that is gone is not a failure, and every source is looked at.
     #[tokio::test]
-    async fn test_compress_apply_continues_past_real_invalidate_failure() {
+    async fn sources_that_did_not_close_are_reported() {
         let (temp, store) = setup_store().await;
+        let broken = add_memory(&store, MemoryType::Debug, "broken", 0.1, vec![]).await;
+        let active = add_memory(&store, MemoryType::Debug, "active", 0.1, vec![]).await;
+        let closed = add_memory(&store, MemoryType::Debug, "closed", 0.1, vec![]).await;
+        store
+            .invalidate_with(&closed, None, chrono::Utc::now())
+            .await
+            .unwrap();
+        // A directory at its path: an I/O error, for root too.
+        let dir = temp.path().join(".engramdb/memories");
+        let file = crate::storage::paths::find_memory_in_dir(&dir, &broken)
+            .await
+            .unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
 
-        let broken_id = add_memory(&store, MemoryType::Debug, "undeletable", 0.1, vec![]).await;
-        let ok_id = add_memory(&store, MemoryType::Debug, "deletable", 0.1, vec![]).await;
+        let ids = [&broken, &"gone".to_string(), &active, &closed].map(Clone::clone);
+        let v = verify_closed(&store, &ids).await.unwrap();
+        assert_eq!(v.skipped, ["gone"]);
+        assert_eq!(
+            v.failed,
+            [
+                format!("{broken} (unreadable)"),
+                format!("{active} (still active)")
+            ]
+        );
+        assert!(v.memories.contains_key(&closed));
+        // The remedy must name commands that exist on both front ends
+        // (the CLI has no `resolve` command; MCP has no `update --invalidate`).
+        let msg = not_all_closed("new", &v.failed);
+        assert!(msg.contains(&broken) && msg.contains("2 source memories could not"));
+        assert!(
+            msg.contains("engramdb update <id> --invalidate") && !msg.contains("resolve --"),
+            "{msg}"
+        );
+    }
 
-        // Replace broken's file with a same-named directory.
-        let memories_dir = temp.path().join(".engramdb").join("memories");
-        for entry in std::fs::read_dir(&memories_dir).unwrap() {
-            let path = entry.unwrap().path();
-            let is_broken = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|n| n.contains(&broken_id))
-                .unwrap_or(false);
-            if is_broken {
-                std::fs::remove_file(&path).unwrap();
-                std::fs::create_dir(&path).unwrap();
-            }
-        }
-
-        // broken first, ok second: proves the loop continues past the failure.
+    /// The summary's file would name the source. When the source cannot be
+    /// read, whether it is personal is not known, so nothing is written.
+    #[tokio::test]
+    async fn compress_apply_refuses_an_unreadable_source() {
+        let (temp, store) = setup_store().await;
+        let broken = add_memory(&store, MemoryType::Debug, "broken", 0.1, vec![]).await;
+        let ok = add_memory(&store, MemoryType::Debug, "fine", 0.1, vec![]).await;
+        let dir = temp.path().join(".engramdb/memories");
+        let file = crate::storage::paths::find_memory_in_dir(&dir, &broken)
+            .await
+            .unwrap();
+        std::fs::write(&file, "<<<<<<< HEAD\n").unwrap();
         let err = compress_apply(
             &store,
             CompressApplyParams {
-                source_ids: vec![broken_id.clone(), ok_id.clone()],
+                source_ids: vec![broken.clone(), ok.clone()],
                 summary: "Summary".to_string(),
                 content: "Content".to_string(),
                 scope: None,
@@ -1067,43 +1116,14 @@ mod tests {
             crate::ops::Surface::Cli,
         )
         .await
-        .unwrap_err();
-
-        let msg = err.to_string();
+        .unwrap_err()
+        .to_string();
         assert!(
-            msg.contains("could not be invalidated"),
-            "partial failure must be reported: {}",
-            msg
+            err.contains(&broken) && err.contains("cannot be read"),
+            "{err}"
         );
-        // The remedy must name commands that exist on both front ends
-        // (the CLI has no `resolve` command; MCP has no `update --invalidate`).
-        assert!(
-            msg.contains("engramdb update <id> --invalidate") && !msg.contains("resolve --"),
-            "remedy must name real commands: {}",
-            msg
-        );
-        assert!(
-            msg.contains(&broken_id),
-            "error must list the still-active id: {}",
-            msg
-        );
-        assert!(
-            !msg.contains(&ok_id),
-            "successfully invalidated source must not be listed as failed: {}",
-            msg
-        );
-
-        // The later source was still processed and invalidated.
-        assert!(store.get(&ok_id).await.unwrap().invalidated_at.is_some());
-
-        // The summary memory was created and remains valid.
-        let entries = store.list_filterable().await.unwrap();
-        assert!(
-            entries
-                .iter()
-                .any(|e| e.summary == "Summary" && e.type_ == MemoryType::Context),
-            "summary memory must exist despite the partial deletion failure"
-        );
+        assert!(!store.get(&ok).await.unwrap().is_invalidated());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no summary");
     }
 
     #[tokio::test]

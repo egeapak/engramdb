@@ -53,6 +53,82 @@ pub struct UpdateParams {
     pub editor: bool,
 }
 
+impl UpdateParams {
+    /// Whether any field of the memory was asked to change: everything but
+    /// the id, the editor and the invalidation, which is a write of its own.
+    ///
+    /// Destructured without `..`, so a new flag fails to compile here until
+    /// it is counted.
+    fn changes_a_field(&self) -> bool {
+        let Self {
+            id: _,
+            type_,
+            content,
+            summary,
+            title,
+            physical,
+            logical,
+            tags,
+            tags_add,
+            tags_remove,
+            criticality,
+            confidence,
+            details,
+            details_file,
+            visibility,
+            status,
+            supersedes,
+            audience,
+            clear_audience,
+            epistemic,
+            premise,
+            invalidated_by,
+            origin_task,
+            generality,
+            valid_from,
+            clear_validity,
+            clear_invalidated,
+            invalidate: _,
+            superseded_by: _,
+            decay_strategy,
+            decay_half_life,
+            decay_ttl,
+            decay_floor,
+            editor: _,
+        } = self;
+        type_.is_some()
+            || content.is_some()
+            || summary.is_some()
+            || title.is_some()
+            || !physical.is_empty()
+            || !logical.is_empty()
+            || !tags.is_empty()
+            || tags_add.is_some()
+            || tags_remove.is_some()
+            || criticality.is_some()
+            || confidence.is_some()
+            || details.is_some()
+            || details_file.is_some()
+            || visibility.is_some()
+            || status.is_some()
+            || supersedes.is_some()
+            || !audience.is_empty()
+            || *clear_audience
+            || epistemic.is_some()
+            || premise.is_some()
+            || !invalidated_by.is_empty()
+            || origin_task.is_some()
+            || generality.is_some()
+            || valid_from.is_some()
+            || *clear_validity
+            || *clear_invalidated
+            || decay_strategy.is_some()
+            || decay_half_life.is_some()
+            || decay_ttl.is_some()
+            || decay_floor.is_some()
+    }
+}
+
 /// Update an existing memory.
 ///
 /// Only the fields provided in params will be updated; others remain unchanged.
@@ -85,6 +161,9 @@ pub async fn run_update(
     } else {
         dir.to_path_buf()
     };
+
+    let changes_a_field = params.changes_a_field();
+    let mut file_changed = false;
 
     // Handle editor flag first if present
     if params.editor {
@@ -154,7 +233,7 @@ pub async fn run_update(
         let after = engramdb::storage::bounded_read::read_memory_file_bytes(&memory_file_path)
             .await
             .ok();
-        let file_changed = after != before;
+        file_changed = after != before;
 
         // The file parser keeps a type it does not know (a newer binary's),
         // so a typo such as `type = "hazrd"` would parse. A hand edit is user
@@ -211,28 +290,7 @@ pub async fn run_update(
         // The all-`None` `MemoryUpdate` this produces changes no field; the
         // work is the re-read and re-derive, and `updated_at` is bumped
         // because the memory genuinely changed.
-        if !file_changed
-            && params.type_.is_none()
-            && params.content.is_none()
-            && params.summary.is_none()
-            && params.title.is_none()
-            && params.physical.is_empty()
-            && params.logical.is_empty()
-            && params.tags.is_empty()
-            && params.tags_add.is_none()
-            && params.tags_remove.is_none()
-            && params.criticality.is_none()
-            && params.confidence.is_none()
-            && params.details.is_none()
-            && params.details_file.is_none()
-            && params.visibility.is_none()
-            && params.status.is_none()
-            && params.supersedes.is_none()
-            && params.decay_strategy.is_none()
-            && params.decay_half_life.is_none()
-            && params.decay_ttl.is_none()
-            && params.decay_floor.is_none()
-        {
+        if !file_changed && !changes_a_field && !params.invalidate {
             return Ok(());
         }
     }
@@ -242,6 +300,12 @@ pub async fn run_update(
     } else {
         super::open_store(dir, global).await?
     };
+
+    // A bare `--invalidate` changes no text: it loads no model, and must not
+    // depend on one.
+    if params.invalidate && !changes_a_field && !file_changed {
+        return invalidate(&store, params.id, params.superseded_by, formatter).await;
+    }
 
     // Build engine for auto-embedding on update. `MemoryStore` is `Clone` —
     // a second `open` here paid a redundant config load + index handle.
@@ -389,28 +453,7 @@ pub async fn run_update(
     // (§2.4 writer 2, via ops::resolve): the memory WAS true but no longer
     // is. History stays on disk, queryable via --include-invalidated.
     if params.invalidate {
-        engramdb::ops::resolve_memory(
-            &store,
-            engramdb::ops::ResolveParams {
-                id: params.id.clone(),
-                action: engramdb::ops::ResolveAction::Invalidate,
-                updated_content: None,
-                updated_summary: None,
-                superseded_by: params.superseded_by.clone(),
-            },
-            engramdb::ops::Surface::Cli,
-        )
-        .await?;
-        formatter.print_success(&format!(
-            "Invalidated memory {} (window closed{})",
-            params.id,
-            params
-                .superseded_by
-                .as_deref()
-                .map(|s| format!(", superseded by {s}"))
-                .unwrap_or_default()
-        ));
-        return Ok(());
+        return invalidate(&store, params.id, params.superseded_by, formatter).await;
     }
 
     formatter.print_success(&format!("Updated memory {}", params.id));
@@ -431,6 +474,37 @@ async fn put_back(path: &std::path::Path, original: &[u8]) -> Result<()> {
         Ok(())
     })
     .await?
+}
+
+async fn invalidate(
+    store: &MemoryStore,
+    id: String,
+    superseded_by: Option<String>,
+    formatter: &OutputFormatter,
+) -> Result<()> {
+    let message = format!(
+        "Invalidated memory {id} (window closed{})",
+        superseded_by
+            .as_deref()
+            .map(|s| format!(", superseded by {s}"))
+            .unwrap_or_default()
+    );
+    engramdb::ops::resolve_memory(
+        store,
+        engramdb::ops::ResolveParams {
+            id,
+            action: engramdb::ops::ResolveAction::Invalidate,
+            updated_content: None,
+            updated_summary: None,
+            superseded_by,
+            embed_async: false,
+        },
+        None,
+        engramdb::ops::Surface::Cli,
+    )
+    .await?;
+    formatter.print_success(&message);
+    Ok(())
 }
 
 #[cfg(test)]

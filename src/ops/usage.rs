@@ -667,7 +667,9 @@ pub(crate) mod tests {
                 updated_content: None,
                 updated_summary: None,
                 superseded_by: None,
+                embed_async: false,
             },
+            None,
             Surface::Mcp,
         )
         .await
@@ -683,7 +685,9 @@ pub(crate) mod tests {
                 updated_content: None,
                 updated_summary: None,
                 superseded_by: Some(a.clone()),
+                embed_async: false,
             },
+            None,
             Surface::Cli,
         )
         .await
@@ -784,7 +788,9 @@ pub(crate) mod tests {
                 updated_content: None,
                 updated_summary: None,
                 superseded_by: None,
+                embed_async: false,
             },
+            None,
             Surface::Cli,
         )
         .await

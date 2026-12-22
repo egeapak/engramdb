@@ -1,5 +1,7 @@
 //! Resolve challenged or needs-review memories.
 
+use super::UpdateParams;
+use crate::retrieval::engine::RetrievalEngine;
 use crate::storage::MemoryStore;
 use crate::types::{MemoryUpdate, Status};
 use anyhow::Result;
@@ -25,6 +27,9 @@ pub struct ResolveParams {
     /// For `Invalidate`: optional id of the memory that superseded this one
     /// (the ADR-style reverse link). `None` = closed without a successor.
     pub superseded_by: Option<String>,
+    /// For `Update`: re-embed in the background (see
+    /// [`UpdateParams::embed_async`]).
+    pub embed_async: bool,
 }
 
 /// Result of a resolve operation.
@@ -36,14 +41,17 @@ pub struct ResolveResult {
 /// Resolve a challenged or needs-review memory.
 ///
 /// - Keep: Set status to Active, clear challenges, set verified_at to now
-/// - Update: Same as keep, plus update content/summary
-/// - Delete: Remove the memory entirely
+/// - Update: Same as keep, plus update content/summary through the ordinary
+///   update, which re-embeds the memory with `engine`
+/// - Delete: Remove the memory entirely, through the ordinary delete, which
+///   settles what it superseded
 ///
 /// Records a `resolved` usage event from `surface` (`related_id` = the
 /// successor of an invalidation), plus `deleted` for the delete action.
 pub async fn resolve_memory(
     store: &MemoryStore,
     params: ResolveParams,
+    engine: Option<&RetrievalEngine>,
     surface: super::usage::Surface,
 ) -> Result<ResolveResult> {
     use super::usage::UsageKind;
@@ -55,7 +63,7 @@ pub async fn resolve_memory(
     };
     let related = params.superseded_by.clone();
     let deleting = matches!(params.action, ResolveAction::Delete);
-    let result = resolve_memory_unrecorded(store, params).await?;
+    let result = resolve_memory_unrecorded(store, params, engine).await?;
     if let Some(full) = full {
         super::usage::record_resolved(
             store,
@@ -74,6 +82,7 @@ pub async fn resolve_memory(
 async fn resolve_memory_unrecorded(
     store: &MemoryStore,
     params: ResolveParams,
+    engine: Option<&RetrievalEngine>,
 ) -> Result<ResolveResult> {
     match params.action {
         ResolveAction::Keep => {
@@ -90,29 +99,22 @@ async fn resolve_memory_unrecorded(
             })
         }
         ResolveAction::Update => {
-            // Same summary contract as create/update — resolve must not be a
-            // back door for empty/oversized/multi-line summaries. resolve has
-            // no engine to carry config, so read `[content].summary_max_chars`
-            // fresh from the store's config (matches the per-op config reads
-            // elsewhere); falls back to the default when absent.
-            if let Some(summary) = params.updated_summary.as_deref() {
-                let config_path =
-                    crate::storage::paths::project_dir(&store.project_dir).join("config.toml");
-                let summary_max_chars =
-                    crate::storage::config::load_config_or_default(&config_path)
-                        .await
-                        .content
-                        .summary_max_chars;
-                super::validate_summary(summary, summary_max_chars)?;
-            }
-            // Atomic update: set content/summary, status, clear challenges, set verified_at
-            let mut update = MemoryUpdate::new();
-            update.content = params.updated_content;
-            update.summary = params.updated_summary;
-            update.status = Some(Status::Active);
-            update.challenges = Some(vec![]);
-            update.verified_at = Some(Utc::now());
-            store.update(&params.id, update).await?;
+            // The ordinary update, so its rules (summary, handoff text) and
+            // its re-embed apply here too. One write: the text, the status
+            // and the cleared challenges land together.
+            super::update::update_and_settle(
+                store,
+                &params.id,
+                UpdateParams {
+                    content: params.updated_content,
+                    summary: params.updated_summary,
+                    status: Some(Status::Active),
+                    embed_async: params.embed_async,
+                    ..Default::default()
+                },
+                engine,
+            )
+            .await?;
 
             Ok(ResolveResult {
                 resolved: true,
@@ -120,7 +122,7 @@ async fn resolve_memory_unrecorded(
             })
         }
         ResolveAction::Delete => {
-            store.delete(&params.id).await?;
+            super::delete::delete_memory_unrecorded(store, &params.id).await?;
             Ok(ResolveResult {
                 resolved: true,
                 action: "delete".to_string(),
@@ -194,7 +196,9 @@ mod tests {
                     updated_content: None,
                     updated_summary: None,
                     superseded_by: Some(succ),
+                    embed_async: false,
                 },
+                None,
                 crate::ops::Surface::Cli,
             )
             .await
@@ -236,7 +240,9 @@ mod tests {
                 updated_content: None,
                 updated_summary: None,
                 superseded_by: None,
+                embed_async: false,
             },
+            None,
             crate::ops::Surface::Cli,
         )
         .await
@@ -280,7 +286,9 @@ mod tests {
                 updated_content: Some("Updated content".to_string()),
                 updated_summary: Some("Updated summary".to_string()),
                 superseded_by: None,
+                embed_async: false,
             },
+            None,
             crate::ops::Surface::Cli,
         )
         .await
@@ -324,7 +332,9 @@ mod tests {
                 updated_content: None,
                 updated_summary: None,
                 superseded_by: None,
+                embed_async: false,
             },
+            None,
             crate::ops::Surface::Cli,
         )
         .await
@@ -363,7 +373,9 @@ mod tests {
                 updated_content: None,
                 updated_summary: None,
                 superseded_by: None,
+                embed_async: false,
             },
+            None,
             crate::ops::Surface::Cli,
         )
         .await
@@ -402,7 +414,9 @@ mod tests {
                 updated_content: Some("New content only".to_string()),
                 updated_summary: None,
                 superseded_by: None,
+                embed_async: false,
             },
+            None,
             crate::ops::Surface::Cli,
         )
         .await
@@ -439,7 +453,9 @@ mod tests {
                 updated_content: None,
                 updated_summary: Some("New summary only".to_string()),
                 superseded_by: None,
+                embed_async: false,
             },
+            None,
             crate::ops::Surface::Cli,
         )
         .await
@@ -478,7 +494,9 @@ mod tests {
                 updated_content: None,
                 updated_summary: None,
                 superseded_by: None,
+                embed_async: false,
             },
+            None,
             crate::ops::Surface::Cli,
         )
         .await
@@ -519,7 +537,9 @@ mod tests {
                 updated_content: None,
                 updated_summary: None,
                 superseded_by: None,
+                embed_async: false,
             },
+            None,
             crate::ops::Surface::Cli,
         )
         .await
@@ -550,7 +570,9 @@ mod tests {
                 updated_content: None,
                 updated_summary: None,
                 superseded_by: None,
+                embed_async: false,
             },
+            None,
             crate::ops::Surface::Cli,
         )
         .await;
@@ -572,7 +594,9 @@ mod tests {
                 updated_content: Some("New content".to_string()),
                 updated_summary: Some("New summary".to_string()),
                 superseded_by: None,
+                embed_async: false,
             },
+            None,
             crate::ops::Surface::Cli,
         )
         .await;
@@ -612,10 +636,12 @@ mod tests {
             updated_content: None,
             updated_summary: None,
             superseded_by: Some(by.to_string()),
+            embed_async: false,
         };
         let err = resolve_memory(
             &store,
             invalidate(&shared, &personal),
+            None,
             crate::ops::Surface::Cli,
         )
         .await
@@ -632,6 +658,7 @@ mod tests {
         resolve_memory(
             &store,
             invalidate(&shared, &successor[..24]),
+            None,
             crate::ops::Surface::Cli,
         )
         .await
@@ -639,5 +666,74 @@ mod tests {
         let m = store.get(&shared).await.unwrap();
         assert!(m.is_invalidated());
         assert_eq!(m.superseded_by.as_deref(), Some(successor.as_str()));
+    }
+
+    fn update_params(id: &str, content: Option<&str>, summary: Option<&str>) -> ResolveParams {
+        ResolveParams {
+            id: id.into(),
+            action: ResolveAction::Update,
+            updated_content: content.map(Into::into),
+            updated_summary: summary.map(Into::into),
+            superseded_by: None,
+            embed_async: false,
+        }
+    }
+
+    /// A corrected memory is embedded from its new text: with the old
+    /// vectors, a semantic search keeps finding it by what was wrong.
+    #[tokio::test]
+    async fn resolving_with_update_re_embeds_the_memory() {
+        let tmp = TempDir::new().unwrap();
+        let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        let engine = RetrievalEngine::new(store.clone(), Default::default())
+            .with_embedding_provider(std::sync::Arc::new(
+                crate::ops::provider_cache::test_support::Embedding384,
+            ));
+        let mut m = Memory::new(MemoryType::Decision, "old", "old text", Provenance::human());
+        m.id = "m-1".into();
+        store.create(&m).await.unwrap();
+        engine.embed_memory(&m).await.unwrap();
+        let before = store.embed_digests().await.unwrap()["m-1"].clone();
+        assert!(before.is_some());
+
+        resolve_memory(
+            &store,
+            update_params("m-1", Some("new text"), None),
+            Some(&engine),
+            crate::ops::Surface::Cli,
+        )
+        .await
+        .unwrap();
+        let after = store.embed_digests().await.unwrap()["m-1"].clone();
+        assert!(after.is_some());
+        assert_ne!(after, before, "the vectors are the old text's");
+    }
+
+    /// The rules of the ordinary update hold: a summary with a line break is
+    /// refused, and nothing is written.
+    #[tokio::test]
+    async fn resolving_with_update_validates_like_an_update() {
+        let tmp = TempDir::new().unwrap();
+        let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        let mut m = Memory::new(MemoryType::Decision, "old", "text", Provenance::human());
+        m.id = "m-1".into();
+        m.status = Status::Challenged;
+        m.add_challenge(Challenge::new("wrong"));
+        store.create(&m).await.unwrap();
+        assert!(resolve_memory(
+            &store,
+            update_params("m-1", None, Some("two\nlines")),
+            None,
+            crate::ops::Surface::Cli,
+        )
+        .await
+        .is_err());
+        let m = store.get("m-1").await.unwrap();
+        assert_eq!(m.summary, "old");
+        assert_eq!(m.challenges.len(), 1);
     }
 }

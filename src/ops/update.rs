@@ -13,6 +13,7 @@ use chrono::{DateTime, Utc};
 /// Parameters for updating a memory.
 ///
 /// All fields are optional; only provided fields will be updated.
+#[derive(Default)]
 pub struct UpdateParams {
     pub type_: Option<MemoryType>,
     pub content: Option<String>,
@@ -76,9 +77,21 @@ pub async fn update_memory(
     engine: Option<&RetrievalEngine>,
     surface: super::usage::Surface,
 ) -> Result<bool> {
-    let updated = update_memory_unrecorded(store, id, params, engine).await?;
+    let updated = update_memory_unrecorded(store, id, params, engine, false).await?;
     super::usage::record_write(store, id, super::usage::UsageKind::Updated, surface, None).await;
     Ok(updated)
+}
+
+/// [`update_memory`] for `resolve`: in the same write it clears the challenges
+/// and marks the memory verified now. Records no usage event; `resolve`
+/// records its own.
+pub(super) async fn update_and_settle(
+    store: &MemoryStore,
+    id: &str,
+    params: UpdateParams,
+    engine: Option<&RetrievalEngine>,
+) -> Result<bool> {
+    update_memory_unrecorded(store, id, params, engine, true).await
 }
 
 async fn update_memory_unrecorded(
@@ -86,6 +99,7 @@ async fn update_memory_unrecorded(
     id: &str,
     mut params: UpdateParams,
     engine: Option<&RetrievalEngine>,
+    settle: bool,
 ) -> Result<bool> {
     // Validate score fields in the shared core so every front-end path is
     // covered (mirrors create_memory — see finding #3 there): a new caller
@@ -104,9 +118,17 @@ async fn update_memory_unrecorded(
     // rejects (and that downstream single-line rendering relies on). Use the
     // same configurable `[content].summary_max_chars` bound as create.
     if let Some(summary) = params.summary.as_deref() {
-        let summary_max_chars = engine
-            .map(RetrievalEngine::summary_max_chars)
-            .unwrap_or(crate::types::DEFAULT_SUMMARY_MAX_CHARS);
+        let summary_max_chars = match engine {
+            Some(engine) => engine.summary_max_chars(),
+            None => {
+                let config_path =
+                    crate::storage::paths::project_dir(&store.project_dir).join("config.toml");
+                crate::storage::config::load_config_or_default(&config_path)
+                    .await
+                    .content
+                    .summary_max_chars
+            }
+        };
         super::validate_summary(summary, summary_max_chars)?;
     }
 
@@ -225,11 +247,10 @@ async fn update_memory_unrecorded(
                         .map(|r| r.id.as_str())
                         .filter(|r| *r != current.id)
                         .collect();
-                    store
-                        .get_batch(&ids)
+                    super::links::load_named(store, &ids)
                         .await?
-                        .iter()
-                        .any(|(_, h)| h.predecessors.contains(&current.id))
+                        .values()
+                        .any(|h| h.predecessors.contains(&current.id))
                 }
         } else {
             false
@@ -285,9 +306,27 @@ async fn update_memory_unrecorded(
     // can be released after the write (finding 14).
     let mut previous_supersedes: Vec<String> = Vec::new();
     let previous_slot = &mut previous_supersedes;
-    let saved = store
-        .update_with(id, move |memory| {
+    // The claim the memory made before: only a new one can contradict
+    // something new.
+    let mut previous_claim = (String::new(), String::new());
+    let claim_slot = &mut previous_claim;
+    let to = params.visibility;
+    let mut refused: Option<anyhow::Error> = None;
+    let refusal = &mut refused;
+    let check = |current: crate::types::Memory| async move {
+        let Some(to) = to else { return Ok(()) };
+        if let Err(e) = super::links::check_visibility_change(store, &current, to).await {
+            let text = format!("{e:#}");
+            // Kept typed: a refusal is the caller's error, not the store's.
+            *refusal = Some(e);
+            anyhow::bail!(text);
+        }
+        Ok(())
+    };
+    let written = store
+        .update_checked(id, check, move |memory| {
             *previous_slot = memory.supersedes.clone();
+            *claim_slot = (memory.summary.clone(), memory.content.clone());
             // Apply direct field updates
             let mut update = MemoryUpdate::new();
             update.type_ = params.type_;
@@ -314,6 +353,10 @@ async fn update_memory_unrecorded(
             update.epistemic = params.epistemic;
             update.valid_from = params.valid_from;
             update.clear_invalidated = params.clear_invalidated;
+            if settle {
+                update.challenges = Some(vec![]);
+                update.verified_at = Some(Utc::now());
+            }
 
             // Validity edits: merge the provided fields into the existing
             // condition (or a fresh default), then let `apply_to`'s
@@ -416,7 +459,11 @@ async fn update_memory_unrecorded(
 
             Ok(())
         })
-        .await?;
+        .await;
+    let saved = match (refused, written) {
+        (Some(e), _) => return Err(e),
+        (None, written) => written?,
+    };
 
     // Supersession via update closes windows exactly like create (§2.4
     // writer 1). Ids already invalidated (e.g. listed on a previous update)
@@ -443,22 +490,36 @@ async fn update_memory_unrecorded(
     // Re-embed the updated memory if an engine with embeddings is available.
     //
     // - `embed_async = true`  (MCP path): spawn embed + NLI contradiction
-    //                                     detection in the background. An edit
-    //                                     can introduce a new contradiction
-    //                                     against existing memories, so the
-    //                                     async path opportunistically writes
-    //                                     challenges. Vector search may briefly
-    //                                     not reflect the edit until the task
-    //                                     finishes.
+    //                                     detection in the background. A new
+    //                                     summary or content can introduce a
+    //                                     new contradiction against existing
+    //                                     memories, so the async path
+    //                                     opportunistically writes challenges
+    //                                     then. An edit of anything else (a
+    //                                     tag) only re-embeds. Vector search
+    //                                     may briefly not reflect the edit
+    //                                     until the task finishes.
     // - `embed_async = false` (CLI / tests): re-embed inline; no NLI pass
     //                                        (preserves the pre-flag behavior).
+    //                                        A provider that does not answer is
+    //                                        a warning, as in `create`: the
+    //                                        update itself is already saved.
     if let Some(engine) = engine {
         if engine.embeddings_available() {
             if embed_async {
-                let follow_up = super::link_proposals::follow_up(engine.config().links.clone());
-                let _ = engine.spawn_ingest(saved, Some(follow_up));
-            } else {
-                engine.embed_memory(&saved).await?;
+                if (&saved.summary, &saved.content) == (&previous_claim.0, &previous_claim.1) {
+                    let _ = engine.spawn_embed(saved);
+                } else {
+                    let follow_up = super::link_proposals::follow_up(engine.config().links.clone());
+                    let _ = engine.spawn_ingest(saved, Some(follow_up));
+                }
+            } else if let Err(e) = engine.embed_memory(&saved).await {
+                tracing::warn!(
+                    memory_id = %saved.id,
+                    "memory updated but embedding failed (semantic search still \
+                     matches its old text until `engramdb reindex \
+                     --embeddings-only`): {e}"
+                );
             }
         }
     }
@@ -485,6 +546,157 @@ pub(crate) mod tests {
         let mut m = Memory::new(MemoryType::Decision, id, "content", Provenance::human());
         m.id = id.to_string();
         store.create(&m).await.unwrap();
+    }
+
+    /// An unreachable embedding server: every call fails.
+    struct Unreachable;
+
+    #[async_trait::async_trait]
+    impl crate::embeddings::EmbeddingProvider for Unreachable {
+        async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            anyhow::bail!("connection refused")
+        }
+        async fn embed_batch(&self, _texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+            anyhow::bail!("connection refused")
+        }
+        fn dimensions(&self) -> usize {
+            384
+        }
+        fn max_tokens(&self) -> usize {
+            256
+        }
+        fn model_id(&self) -> String {
+            "test/unreachable".into()
+        }
+    }
+
+    /// The memory is written before it is embedded, so a provider that does
+    /// not answer cannot make the update a failure (nor lose its event).
+    #[tokio::test]
+    async fn an_update_succeeds_when_the_embedding_provider_does_not_answer() {
+        let (_temp, store) = setup_test_store().await;
+        let id = create_test_memory(&store).await;
+        let engine = RetrievalEngine::new(store.clone(), Default::default())
+            .with_embedding_provider(std::sync::Arc::new(Unreachable));
+        let mut p = empty_update_params();
+        p.content = Some("changed".into());
+        update_memory(&store, &id, p, Some(&engine), crate::ops::Surface::Cli)
+            .await
+            .unwrap();
+        assert_eq!(store.get(&id).await.unwrap().content, "changed");
+    }
+
+    /// Every pair contradicts, and all texts embed alike.
+    struct AlwaysContradicts(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl crate::nli::NliProvider for AlwaysContradicts {
+        async fn classify(&self, _p: &str, _h: &str) -> anyhow::Result<crate::nli::NliResult> {
+            Ok(crate::nli::NliResult::from_probs(0.0, 0.0, 1.0))
+        }
+        async fn classify_batch(
+            &self,
+            pairs: &[(&str, &str)],
+        ) -> anyhow::Result<Vec<crate::nli::NliResult>> {
+            self.0
+                .fetch_add(pairs.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(pairs
+                .iter()
+                .map(|_| crate::nli::NliResult::from_probs(0.0, 0.0, 1.0))
+                .collect())
+        }
+    }
+
+    /// Only a new claim can contradict something new: an edit of the tags
+    /// looks for no contradiction, an edit of the content does.
+    #[tokio::test]
+    async fn an_update_that_keeps_the_text_looks_for_no_contradiction() {
+        let (_temp, store) = setup_test_store().await;
+        create_memory_with_id(&store, "other").await;
+        create_memory_with_id(&store, "edited").await;
+        let mut config = crate::types::EngramConfig::default();
+        config.nli.enabled = true;
+        let nli = std::sync::Arc::new(AlwaysContradicts(Default::default()));
+        let engine = RetrievalEngine::new(store.clone(), config)
+            .with_embedding_provider(std::sync::Arc::new(
+                crate::ops::provider_cache::test_support::Embedding384,
+            ))
+            .with_nli_provider(nli.clone());
+        for id in ["other", "edited"] {
+            engine
+                .embed_memory(&store.get(id).await.unwrap())
+                .await
+                .unwrap();
+        }
+        let compared = || nli.0.load(std::sync::atomic::Ordering::SeqCst);
+
+        let mut p = empty_update_params();
+        p.tags_add = Some(vec!["t".into()]);
+        p.embed_async = true;
+        update_memory(&store, "edited", p, Some(&engine), crate::ops::Surface::Mcp)
+            .await
+            .unwrap();
+        crate::retrieval::drain_ingests(std::time::Duration::from_secs(20)).await;
+        assert_eq!(compared(), 0, "a tag claims nothing");
+
+        let mut p = empty_update_params();
+        p.content = Some("a new claim".into());
+        p.embed_async = true;
+        update_memory(&store, "edited", p, Some(&engine), crate::ops::Surface::Mcp)
+            .await
+            .unwrap();
+        crate::retrieval::drain_ingests(std::time::Duration::from_secs(20)).await;
+        assert!(compared() > 0, "the control: a new claim is compared");
+    }
+
+    /// A challenge that quotes a personal memory never reaches a committed
+    /// file through a visibility change, from either side.
+    #[tokio::test]
+    async fn a_visibility_change_never_commits_a_quoted_personal_memory() {
+        let (_temp, store) = setup_test_store().await;
+        for id in ["quoted-1", "holder-1"] {
+            let mut m = Memory::new(MemoryType::Decision, id, "content", Provenance::human());
+            m.id = id.into();
+            m.visibility = Visibility::Personal;
+            store.create(&m).await.unwrap();
+        }
+        let evidence = "NLI contradiction (0.90) with memory quoted-1: \"secret\"";
+        crate::ops::challenge_memory(&store, "holder-1", evidence, None, crate::ops::Surface::Cli)
+            .await
+            .unwrap();
+        let set = |v: Visibility| {
+            let mut p = empty_update_params();
+            p.visibility = Some(v);
+            p
+        };
+        let cli = crate::ops::Surface::Cli;
+        let err = update_memory(&store, "holder-1", set(Visibility::Shared), None, cli)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("quoted-1"), "{err:#}");
+        assert_eq!(
+            store.get("holder-1").await.unwrap().visibility,
+            Visibility::Personal
+        );
+
+        // Both shared: nothing to hide. Then the quoted one cannot go back.
+        update_memory(&store, "quoted-1", set(Visibility::Shared), None, cli)
+            .await
+            .unwrap();
+        update_memory(&store, "holder-1", set(Visibility::Shared), None, cli)
+            .await
+            .unwrap();
+        let err = update_memory(&store, "quoted-1", set(Visibility::Personal), None, cli)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("holder-1"), "{err:#}");
+        // The check under the lock sees a challenge written after the first
+        // checks passed.
+        let quoted = store.get("quoted-1").await.unwrap();
+        let err = crate::ops::links::check_visibility_change(&store, &quoted, Visibility::Personal)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("holder-1"), "{err:#}");
     }
 
     #[tokio::test]

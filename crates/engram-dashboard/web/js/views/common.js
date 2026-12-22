@@ -73,6 +73,16 @@ export function alertBanner(lead, text, why, action) {
   );
 }
 
+/**
+ * Why a store needs an upgrade. An index can owe a rebuild while its version
+ * is current (one that was lost, or whose rebuild was cut short).
+ */
+export function schemaWords(schema) {
+  return schema.stored === schema.current
+    ? "This store's index must be rebuilt. "
+    : `This store's schema (${schema.stored || 'unknown'}) is behind this binary's (${schema.current}). `;
+}
+
 export function schemaNote(schema, staleness) {
   const notes = [];
   if (schema && schema.needs_migration) {
@@ -80,8 +90,8 @@ export function schemaNote(schema, staleness) {
       h(
         'div',
         { class: 'note warn' },
-        `This store's schema (${schema.stored || 'unknown'}) is behind this binary's (${schema.current}). `,
-        'The dashboard only reads, so it does not migrate; run any engramdb command in the project to upgrade it. ',
+        schemaWords(schema),
+        'The dashboard only reads, so it does not do that; run any engramdb command in the project. ',
         'Some figures may be missing until then.',
       ),
     );

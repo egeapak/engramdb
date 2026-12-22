@@ -111,3 +111,25 @@ pub(crate) async fn open_store(
     };
     MemoryStore::open_target(&target, OpenMode::ReadWrite).await
 }
+
+/// The file of memory `id` (a full id), looked for in `first`'s directory
+/// and then in the other one.
+pub(crate) async fn memory_file(
+    store: &engramdb::storage::MemoryStore,
+    id: &str,
+    first: engramdb::types::Visibility,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    use engramdb::storage::paths;
+    let shared = paths::memories_dir(&store.project_dir);
+    let personal = paths::personal_memories_dir(&store.project_id)?;
+    let dirs = match first {
+        engramdb::types::Visibility::Shared => [shared, personal],
+        engramdb::types::Visibility::Personal => [personal, shared],
+    };
+    for dir in &dirs {
+        if let Some(file) = paths::find_memory_in_dir(dir, id).await {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
+}

@@ -116,12 +116,12 @@ impl MemoryStore {
             }
             let mut m = self.get(id).await?;
             if m.id == memory.id {
-                return Err(StorageError::Validation(format!(
+                return Err(StorageError::Refused(format!(
                     "memory {id} cannot be created and updated in one write"
                 )));
             }
             old_visibility.push(m.visibility);
-            f(&mut m).map_err(|e| StorageError::Validation(format!("{:#}", e)))?;
+            f(&mut m).map_err(StorageError::from_caller)?;
             m.mark_updated();
             posts.push(m);
         }
@@ -420,6 +420,22 @@ impl MemoryStore {
     where
         F: FnOnce(&mut Memory) -> anyhow::Result<()>,
     {
+        self.update_checked(id, |_| async { Ok(()) }, f).await
+    }
+
+    /// [`Self::update_with`] that first runs `check` on the memory, under the
+    /// same lock. For a rule about *other* memories (a committed file must
+    /// not quote a personal one): what `check` reads from the store cannot
+    /// change before the write, since every local write takes this lock.
+    ///
+    /// An error from `check` writes nothing. `check` may only read: the lock
+    /// is not reentrant, so a write in it waits for itself.
+    pub async fn update_checked<C, Fut, F>(&self, id: &str, check: C, f: F) -> Result<Memory>
+    where
+        C: FnOnce(Memory) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+        F: FnOnce(&mut Memory) -> anyhow::Result<()>,
+    {
         let _lock = self.lock_for_local_write().await?;
 
         // Re-read inside the lock so `f` sees the latest persisted state.
@@ -427,7 +443,11 @@ impl MemoryStore {
         refuse_unknown_type(&memory)?;
         let old_visibility = memory.visibility;
 
-        f(&mut memory).map_err(|e| StorageError::Validation(format!("{:#}", e)))?;
+        check(memory.clone())
+            .await
+            .map_err(StorageError::from_caller)?;
+
+        f(&mut memory).map_err(StorageError::from_caller)?;
         memory.mark_updated();
 
         self.write_updated_locked(id, &memory, old_visibility).await
@@ -1072,7 +1092,7 @@ fn refuse_unknown_type(memory: &Memory) -> Result<()> {
     if memory.type_.is_known() {
         return Ok(());
     }
-    Err(StorageError::Validation(format!(
+    Err(StorageError::Refused(format!(
         "memory {} has type {}, which this version of EngramDB does not know; \
          update it with a newer version",
         memory.id,

@@ -438,7 +438,8 @@ The dashboard is a web server on your machine, so it is locked down:
   machine's `127.0.0.1`, whatever its port. The page's own files (its HTML,
   CSS and scripts) are served without the token, since they hold nothing
   of yours. To open the dashboard in another browser or tab, start it
-  with `--no-open` and use the printed sign-in URL.
+  with `--no-open` and use the printed sign-in URL. After a restart, the new
+  URL also works in a tab that is already open.
 - The browser is opened through a private file only you can read, so the
   token never appears in a process list. The token reaches your terminal
   only with `--no-open` (or when no browser could be launched, as a

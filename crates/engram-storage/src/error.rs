@@ -43,6 +43,16 @@ pub enum StorageError {
     #[error("Validation error: {0}")]
     Validation(String),
 
+    /// A write refused because of what the caller asked for (a memory of a
+    /// type this binary does not know, an edit's own check). Apart from
+    /// [`StorageError::Validation`], which storage's own files can cause too.
+    #[error("Validation error: {0}")]
+    Refused(String),
+
+    /// The id to look up was empty or blank ([`StorageError::refuse_blank_id`]).
+    #[error("the {what} id is empty; give an id or the start of one")]
+    BlankId { what: &'static str },
+
     /// An id prefix matched more than one memory.
     #[error("Ambiguous ID prefix '{prefix}': matches {matches} memories")]
     AmbiguousId { prefix: String, matches: usize },
@@ -89,6 +99,27 @@ impl StorageError {
     /// conversation index, telemetry) is not one of these.
     pub fn is_index_damaged(&self) -> bool {
         damaged_index_in(self)
+    }
+
+    /// The error of a caller's check or edit that failed: a storage failure
+    /// in it stays what it is, anything else is a refusal.
+    pub(crate) fn from_caller(e: anyhow::Error) -> Self {
+        e.downcast::<StorageError>()
+            .unwrap_or_else(|e| StorageError::Refused(format!("{e:#}")))
+    }
+
+    /// Refuse an empty or blank id before it is looked up by prefix.
+    ///
+    /// Every id lookup accepts a prefix, and the empty string is a prefix of
+    /// every id: in a store with one memory, an unset shell variable would
+    /// name that memory, and `delete ""` would remove it. Every lookup that
+    /// takes an id from a caller goes through this (memories, sessions).
+    /// `what` names the kind of id in the message.
+    pub fn refuse_blank_id(what: &'static str, id: &str) -> Result<()> {
+        if id.trim().is_empty() {
+            return Err(StorageError::BlankId { what });
+        }
+        Ok(())
     }
 
     /// `map_err` adapter for an index operation:

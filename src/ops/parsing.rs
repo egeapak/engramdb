@@ -146,7 +146,7 @@ pub const MAX_DECAY_SECS: u64 = 1_000 * 365 * 86_400;
 ///
 /// Refuses anything above [`MAX_DECAY_SECS`] instead of letting
 /// `Duration::seconds` panic (and `u64::MAX as i64` wrap to `-1`).
-pub(crate) fn decay_seconds(field: &str, secs: u64) -> Result<chrono::Duration> {
+pub fn decay_seconds(field: &str, secs: u64) -> Result<chrono::Duration> {
     let too_big = || {
         anyhow::anyhow!(
             "{field} must be at most {MAX_DECAY_SECS} seconds (1000 years); omit it for no expiry"

@@ -1080,6 +1080,82 @@ async fn stores_are_cached_and_a_stale_schema_is_reported_not_fixed() {
     assert_eq!(m.schema_version, "0.1.0", "the dashboard never migrates");
 }
 
+/// An index can owe a rebuild while its version is current (it was lost, or
+/// its rebuild was cut short): the reason names the rebuild, not a version
+/// that is "older" than itself, and the project list says so too.
+#[tokio::test]
+async fn an_index_that_owes_a_rebuild_says_so_not_that_its_version_is_old() {
+    let fx = fixture().await;
+    let current = engramdb::storage::manifest::CURRENT_SCHEMA_VERSION;
+    engramdb::storage::test_support::downgrade_dropping(&fx.dir, &[], current).await;
+    let app = app(Some(fx.current.clone()));
+    let (s, v) = get_json(&app, &format!("/api/projects/{}/memories", fx.id)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "schema_behind");
+    let said = v["error"]["message"].as_str().unwrap();
+    assert!(said.contains("index must be rebuilt"), "{said}");
+    assert!(!said.contains("older than"), "{said}");
+    assert!(said.contains("engramdb reindex"), "{said}");
+
+    let (_, v) = get_json(&app, "/api/projects").await;
+    let schema = &find(&v, &fx.id)["schema"];
+    assert_eq!(schema["needs_migration"], true, "{schema}");
+    assert_eq!(schema["stored"], current, "{schema}");
+}
+
+/// The project list asks an open store, but not one opened under an id its
+/// project no longer has: that one speaks for an index left behind.
+#[tokio::test]
+async fn the_project_list_does_not_ask_a_store_opened_under_an_old_id() {
+    let fx = fixture().await;
+    let state = AppState::new(security(), None, false, Some(fx.current.clone()));
+    let app = crate::router(state.clone());
+    let uri = format!("/api/projects/{}/memories", fx.id);
+    let (s, v) = get_json(&app, &uri).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(state.stores.open_count().await, 1);
+    std::fs::create_dir_all(fx.dir.join(".git")).unwrap();
+    std::fs::write(
+        fx.dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://example.com/acme/moved.git\n",
+    )
+    .unwrap();
+    std::fs::write(fx.dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let store = MemoryStore::open(&fx.dir).await.unwrap();
+    store.reindex().await.unwrap();
+    let (s, v) = get_json(&app, "/api/projects").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(state.stores.open_count().await, 0, "the old handle is gone");
+}
+
+/// A project's id follows its git remote, and its index with it: a dashboard
+/// that had the store open shows the new index, not the one left behind.
+#[tokio::test]
+async fn a_project_whose_id_changed_is_opened_again() {
+    let fx = fixture().await;
+    let app = app(Some(fx.current.clone()));
+    let uri = format!("/api/projects/{}/memories", fx.id);
+    let (s, v) = get_json(&app, &uri).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    std::fs::create_dir_all(fx.dir.join(".git")).unwrap();
+    std::fs::write(
+        fx.dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://example.com/acme/moved.git\n",
+    )
+    .unwrap();
+    std::fs::write(fx.dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let store = MemoryStore::open(&fx.dir).await.unwrap();
+    assert_ne!(store.project_id, fx.id, "the remote names the project");
+    store.reindex().await.unwrap();
+    let new = memory(MemoryType::Decision, "Added under the new id", &[], &[]);
+    store.create(&new).await.unwrap();
+
+    let (s, v) = get_json(&app, &uri).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v.to_string().contains("Added under the new id"), "{v}");
+}
+
 /// ST-2 review: a store with a table but no index state (a stripped
 /// committed manifest, nothing seeded on this machine yet) reads as an
 /// unknown schema, not as behind: no 409 `schema_behind`, nothing created.
@@ -2743,6 +2819,46 @@ async fn a_store_without_an_edges_table_still_has_a_graph() {
     )
     .await;
     assert_eq!(v["shown_nodes"], 5);
+}
+
+/// The banner's total counts what the graph can draw: a proposed
+/// contradiction whose other end was deleted or lives in another store too,
+/// in an opened scope and in the totals-only answer alike.
+#[tokio::test]
+async fn the_total_of_contradictions_counts_dangling_and_cross_store_ones() {
+    let ef = edge_fixture().await;
+    let fx = &ef.fx;
+    let store = MemoryStore::open(&fx.dir).await.unwrap();
+    let gone = memory(MemoryType::Context, "Deleted later too", &[], &[]);
+    store.create(&gone).await.unwrap();
+    for (dst, dst_store) in [
+        (gone.id.clone(), None),
+        ("far-1".to_string(), Some("aaaabbbbccccdddd".to_string())),
+    ] {
+        store
+            .update_with(&fx.ids[3], |m| {
+                let mut link =
+                    engramdb::types::Link::new(&dst, LinkKind::Contradicts, LinkOrigin::Nli);
+                link.store = dst_store;
+                link.status = LinkStatus::Proposed;
+                m.links.push(link);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    store.delete(&gone.id).await.unwrap();
+    let app = app(Some(fx.current.clone()));
+    for query in ["", "?limit=1", "?top_scope=storage", "?summary_over=1"] {
+        let uri = format!("/api/projects/{}/graph{query}", fx.id);
+        let (s, v) = get_json(&app, &uri).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let all = &v["counts"]["all_proposed_contradictions"];
+        assert_eq!(all, 3, "{query}: {}", v["counts"]);
+        if query.is_empty() {
+            assert_eq!(v["counts"]["proposed_contradictions"], 3);
+        }
+    }
 }
 
 #[tokio::test]

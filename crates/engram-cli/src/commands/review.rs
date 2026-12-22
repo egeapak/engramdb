@@ -3,8 +3,11 @@
 use crate::output::{outln, OutputFormatter};
 use crate::prompter::Prompter;
 use anyhow::Result;
+use engramdb::daemon::{DaemonCell, DaemonPolicy};
 use engramdb::ops::{self, parse_memory_type, review_memories, ReviewParams};
+use engramdb::types::EmbeddingBackend;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Run interactive review of challenged/needs-review memories.
 ///
@@ -19,6 +22,8 @@ use std::path::Path;
 /// * `stale_after_days` - Recency trigger: also surface active memories not
 ///   updated in more than N days. `None` reviews only flagged memories.
 /// * `formatter` - Output formatter for success/error messages
+/// * `embedding_backend`, `cell`, `policy` - where an "Update" gets the model
+///   that re-embeds the corrected memory
 #[allow(clippy::too_many_arguments)]
 pub async fn run_review(
     dir: &Path,
@@ -30,6 +35,9 @@ pub async fn run_review(
     stale_after_days: Option<u64>,
     formatter: &OutputFormatter,
     prompter: &dyn Prompter,
+    embedding_backend: Option<EmbeddingBackend>,
+    cell: &Arc<DaemonCell>,
+    policy: DaemonPolicy,
 ) -> Result<()> {
     let store = super::open_store(dir, global).await?;
 
@@ -53,6 +61,7 @@ pub async fn run_review(
 
     formatter.print_message(&format!("{} memories need review:\n", memories.len()));
 
+    let mut engine = None;
     for memory in &memories {
         outln!(
             formatter,
@@ -104,7 +113,9 @@ pub async fn run_review(
                         updated_content: None,
                         updated_summary: None,
                         superseded_by: None,
+                        embed_async: false,
                     },
+                    None,
                     engramdb::ops::Surface::Cli,
                 )
                 .await?;
@@ -117,6 +128,15 @@ pub async fn run_review(
                 let new_summary = prompter.text("New summary (enter to keep):", None)?;
                 let new_content = prompter.text("New content (enter to keep):", None)?;
 
+                // The models load on the first update of the session: every
+                // other answer needs none.
+                let engine = match &engine {
+                    Some(engine) => engine,
+                    None => engine.insert(
+                        crate::engine::engine_for(store.clone(), embedding_backend, cell, policy)
+                            .await,
+                    ),
+                };
                 ops::resolve_memory(
                     &store,
                     ops::ResolveParams {
@@ -133,7 +153,9 @@ pub async fn run_review(
                             Some(new_summary)
                         },
                         superseded_by: None,
+                        embed_async: false,
                     },
+                    Some(engine),
                     engramdb::ops::Surface::Cli,
                 )
                 .await?;
@@ -157,7 +179,9 @@ pub async fn run_review(
                         } else {
                             Some(successor)
                         },
+                        embed_async: false,
                     },
+                    None,
                     engramdb::ops::Surface::Cli,
                 )
                 .await?;
@@ -175,7 +199,9 @@ pub async fn run_review(
                         updated_content: None,
                         updated_summary: None,
                         superseded_by: None,
+                        embed_async: false,
                     },
+                    None,
                     engramdb::ops::Surface::Cli,
                 )
                 .await?;
@@ -207,12 +233,23 @@ mod tests {
     use engramdb::types::{Challenge, Memory, MemoryType, Provenance, Status};
     use tempfile::TempDir;
 
+    /// Turn the models off for the project at `dir`: an "Update" builds an
+    /// engine, which would otherwise load a real one.
+    fn without_models(dir: &std::path::Path) {
+        std::fs::write(
+            dir.join(".engramdb").join("config.toml"),
+            "[embeddings]\nprovider = \"none\"\n[title]\nstrategy = \"keyword\"\n",
+        )
+        .unwrap();
+    }
+
     /// Helper to create a store with a challenged memory ready for review.
     async fn setup_review_store(
         dir: &std::path::Path,
         registry: &dyn RegistryBackend,
     ) -> (MemoryStore, String) {
         let store = MemoryStore::init(dir, registry).await.unwrap();
+        without_models(dir);
         let mut memory = Memory::new(
             MemoryType::Decision,
             "Test memory",
@@ -245,6 +282,9 @@ mod tests {
             None,
             &formatter,
             &prompter,
+            None,
+            &Arc::new(DaemonCell::new()),
+            DaemonPolicy::InProcess,
         )
         .await
         .unwrap();
@@ -274,6 +314,9 @@ mod tests {
             None,
             &formatter,
             &prompter,
+            None,
+            &Arc::new(DaemonCell::new()),
+            DaemonPolicy::InProcess,
         )
         .await
         .unwrap();
@@ -303,6 +346,9 @@ mod tests {
             None,
             &formatter,
             &prompter,
+            None,
+            &Arc::new(DaemonCell::new()),
+            DaemonPolicy::InProcess,
         )
         .await
         .unwrap();
@@ -354,6 +400,9 @@ mod tests {
             None,
             &formatter,
             &prompter,
+            None,
+            &Arc::new(DaemonCell::new()),
+            DaemonPolicy::InProcess,
         )
         .await
         .unwrap();
@@ -385,6 +434,9 @@ mod tests {
             None,
             &formatter,
             &prompter,
+            None,
+            &Arc::new(DaemonCell::new()),
+            DaemonPolicy::InProcess,
         )
         .await;
 
@@ -470,6 +522,9 @@ mod tests {
             None,
             &formatter,
             &prompter,
+            None,
+            &Arc::new(DaemonCell::new()),
+            DaemonPolicy::InProcess,
         )
         .await
         .unwrap();
@@ -483,6 +538,7 @@ mod tests {
     async fn snap_review_update() {
         let p = TempProject::new();
         let store = p.init_store().await;
+        without_models(p.path());
         seed_challenged(
             &store,
             MemoryType::Convention,
@@ -512,6 +568,9 @@ mod tests {
             None,
             &formatter,
             &prompter,
+            None,
+            &Arc::new(DaemonCell::new()),
+            DaemonPolicy::InProcess,
         )
         .await
         .unwrap();
@@ -549,6 +608,9 @@ mod tests {
             None,
             &formatter,
             &prompter,
+            None,
+            &Arc::new(DaemonCell::new()),
+            DaemonPolicy::InProcess,
         )
         .await
         .unwrap();
@@ -601,6 +663,9 @@ mod tests {
             None,
             &formatter,
             &prompter,
+            None,
+            &Arc::new(DaemonCell::new()),
+            DaemonPolicy::InProcess,
         )
         .await
         .unwrap();
@@ -650,6 +715,9 @@ mod tests {
             None,
             &formatter,
             &prompter,
+            None,
+            &Arc::new(DaemonCell::new()),
+            DaemonPolicy::InProcess,
         )
         .await
         .unwrap();
@@ -681,6 +749,9 @@ mod tests {
             None,
             &formatter,
             &prompter,
+            None,
+            &Arc::new(DaemonCell::new()),
+            DaemonPolicy::InProcess,
         )
         .await
         .unwrap();

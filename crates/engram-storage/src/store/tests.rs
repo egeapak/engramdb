@@ -5916,3 +5916,58 @@ async fn a_stale_group_store_migrates_on_open() {
     assert_eq!(store.get("group-stale").await.unwrap().id, "group-stale");
     assert!(has_embedding_flag(&store, "group-stale").await);
 }
+
+/// A blank id is a prefix of every id, so in a store with one memory it used
+/// to name that memory: `delete ""` deleted it.
+#[tokio::test]
+async fn a_blank_id_never_names_the_only_memory() {
+    let tmp = TempDir::new().unwrap();
+    let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+        .await
+        .unwrap();
+    let memory = create_test_memory("abcd1234-5678-90ab-cdef-1234567890ab", Visibility::Shared);
+    store.create(&memory).await.unwrap();
+    for blank in ["", "  ", "\t"] {
+        let refused = |r: Result<()>, what: &str| match r {
+            Err(StorageError::BlankId { what: "memory" }) => {}
+            other => panic!("{what} with {blank:?}: {other:?}"),
+        };
+        refused(store.resolve_id(blank).await.map(|_| ()), "resolve_id");
+        refused(store.get(blank).await.map(|_| ()), "get");
+        refused(store.delete(blank).await.map(|_| ()), "delete");
+        refused(
+            store
+                .update(blank, engram_types::MemoryUpdate::new())
+                .await
+                .map(|_| ()),
+            "update",
+        );
+        refused(
+            store.update_with(blank, |_| Ok(())).await.map(|_| ()),
+            "update_with",
+        );
+    }
+    assert!(store.get(&memory.id).await.is_ok());
+}
+
+/// An open that arrives while another one is creating the store (its
+/// directory is there, its manifest is not) waits for it instead of failing.
+#[tokio::test]
+async fn an_open_during_the_creation_of_the_store_waits_for_it() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let engramdb_dir = paths::project_dir(&dir);
+    let id = project_id::compute_project_id(&dir);
+    let creating = write_lock::acquire_write_lock(&id).await.unwrap();
+    std::fs::create_dir_all(paths::memories_dir(&dir)).unwrap();
+    let open = tokio::spawn(async move { MemoryStore::open(&dir).await.map(|_| ()) });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    manifest::save_manifest(
+        &engramdb_dir.join("manifest.toml"),
+        &manifest::Manifest::default(),
+    )
+    .await
+    .unwrap();
+    drop(creating);
+    open.await.unwrap().unwrap();
+}

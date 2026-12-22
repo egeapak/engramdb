@@ -5,6 +5,7 @@
 //! results — no CLI formatting or MCP serialization happens here.
 
 pub mod challenge;
+pub mod claude_code;
 pub mod compress;
 pub mod config;
 pub mod create;
@@ -90,9 +91,9 @@ pub use maintenance::{
     maintenance_status, maintenance_would_run, MaintenanceReport, MaintenanceStatus,
 };
 pub use parsing::{
-    parse_decay_strategy, parse_detail_level, parse_detail_level_or_default, parse_epistemic,
-    parse_epistemic_filter, parse_generality, parse_memory_type, parse_situation, parse_status,
-    parse_type_filter, parse_visibility, validate_score,
+    decay_seconds, parse_decay_strategy, parse_detail_level, parse_detail_level_or_default,
+    parse_epistemic, parse_epistemic_filter, parse_generality, parse_memory_type, parse_situation,
+    parse_status, parse_type_filter, parse_visibility, validate_score,
 };
 pub use provider_cache::{provider_cache_key, ProviderCache};
 pub use query::{

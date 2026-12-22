@@ -37,7 +37,7 @@ function card(p, ctx) {
             p.subscribers && p.subscribers.length ? h('span', null, h('b', null, fmt(p.subscribers.length)), 'subscribers') : null,
           )
         : h('div', { class: p.kind === 'project' ? 'why' : ['why', 'empty'] }, p.unavailable_reason || 'unavailable'),
-      h('div', { class: 'pid mono' }, `${shortId(p.id)}${p.last_write_at ? ' · last write ' + ago(p.last_write_at) : ''}${p.schema && p.schema.needs_migration ? ' · schema ' + (p.schema.stored || '?') + ' (behind)' : ''}`),
+      h('div', { class: 'pid mono' }, `${shortId(p.id)}${p.last_write_at ? ' · last write ' + ago(p.last_write_at) : ''}${p.schema && p.schema.needs_migration ? (p.schema.stored === p.schema.current ? ' · index must be rebuilt' : ' · schema ' + (p.schema.stored || '?') + ' (behind)') : ''}`),
     ),
   );
 }

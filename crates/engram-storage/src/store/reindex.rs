@@ -19,6 +19,12 @@ pub(super) enum Pass {
     Adopt,
 }
 
+/// The error that says `path` does not exist; `None` for anything else.
+async fn missing(path: &Path) -> Option<std::io::Error> {
+    let e = async_fs::metadata(path).await.err()?;
+    (e.kind() == std::io::ErrorKind::NotFound).then_some(e)
+}
+
 impl MemoryStore {
     /// Rebuild the metadata index from memory files on disk.
     ///
@@ -64,8 +70,12 @@ impl MemoryStore {
         // the open fails, as it did when the stamps were read from that file
         // (an unparseable one, a merge conflict, no longer blocks the store).
         let manifest_path = paths::project_dir(&self.project_dir).join("manifest.toml");
-        if let Err(e) = async_fs::metadata(&manifest_path).await {
-            if e.kind() == std::io::ErrorKind::NotFound {
+        if missing(&manifest_path).await.is_some() {
+            // Or not finished yet: another open is creating the store (the
+            // global and group stores are created on first use) and holds the
+            // write lock until it is whole. Look again when it is done.
+            drop(write_lock::acquire_write_lock(&self.project_id).await?);
+            if let Some(e) = missing(&manifest_path).await {
                 return Err(StorageError::Io(e));
             }
         }

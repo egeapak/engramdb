@@ -27,9 +27,14 @@ function forgetToken() {
   }
 }
 
+const TOKEN_HASH = /^#token=([0-9A-Za-z]+)$/;
+
+/** Whether the address carries a `#token=…` nobody took yet. */
+export const hasToken = () => TOKEN_HASH.test(location.hash);
+
 /** Move a `#token=…` fragment into storage and out of the URL. Call first. */
 export function takeToken() {
-  const m = /^#token=([0-9A-Za-z]+)$/.exec(location.hash);
+  const m = TOKEN_HASH.exec(location.hash);
   if (!m) return;
   memoryToken = m[1];
   try {
@@ -82,7 +87,7 @@ async function request(method, url, body) {
     if (res.status === 401) {
       // A token from an earlier run (same port, same tab) is useless now.
       forgetToken();
-      throw new ApiError(401, 'unauthorized', 'This tab has no valid dashboard token. Open the URL `engramdb dashboard` printed — each run has a new token, and it is kept per tab.');
+      throw new ApiError(401, 'unauthorized', 'This tab has no valid dashboard token: each run has a new one, and it is kept per tab. Run `engramdb dashboard` again, or run it with `--no-open` and open the sign-in URL it prints.');
     }
     throw new ApiError(res.status, err ? err.code : 'http', err ? err.message : `HTTP ${res.status}`);
   }

@@ -152,6 +152,62 @@ fn add_editor_removes_the_draft_when_the_editor_fails() {
     );
 }
 
+/// Run `add -e` with an editor that saves `text`; the draft's path and
+/// what `add` printed.
+fn add_with_draft(f: &Fixture, args: &[&str], text: &str) -> (PathBuf, String) {
+    let marker = f.path().join("draft-path.txt");
+    let filled = f.path().join("filled.txt");
+    std::fs::write(&filled, text).unwrap();
+    let editor = f.fake_editor(
+        "marking-editor.sh",
+        &format!(
+            "printf '%s' \"$1\" > '{}'\ncat '{}' > \"$1\"\n",
+            marker.display(),
+            filled.display()
+        ),
+    );
+    let out = f.run_with_editor(args, &editor_arg(&editor));
+    let draft = std::fs::read_to_string(&marker).expect("the editor ran");
+    (PathBuf::from(draft), out)
+}
+
+/// Text written in the editor survives a refusal that only its header could
+/// cause: the draft stays, still private, and the error says where.
+#[test]
+fn add_editor_keeps_the_draft_when_the_memory_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new();
+    f.init();
+    let shared = add_one(&f);
+    let text = "# Type: hazard\n# Summary: Replaces it\n# Visibility: personal\n\nLong text.\n";
+    let (draft, out) = add_with_draft(&f, &["add", "-e", "--supersedes", &shared], text);
+    insta::assert_snapshot!("add_editor_refused_keeps_the_draft", out);
+    assert_eq!(std::fs::read_to_string(&draft).unwrap(), text);
+    let mode = std::fs::metadata(&draft).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    std::fs::remove_file(&draft).unwrap();
+}
+
+/// A flag no edit can repair is refused before the editor opens.
+#[test]
+fn add_refuses_bad_flags_before_the_editor_opens() {
+    let f = Fixture::new();
+    f.init();
+    let marker = f.path().join("ran");
+    let editor = f.fake_editor("marker.sh", &format!("touch '{}'\n", marker.display()));
+    for flags in [
+        ["--decay-ttl", "99999999999999"],
+        ["--decay-half-life", "99999999999999"],
+        ["--epistemic", "nonsense"],
+        ["--generality", "nonsense"],
+        ["--valid-from", "yesterday"],
+        ["--visibility", "nonsense"],
+    ] {
+        let out = f.run_with_editor(&["add", "-e", flags[0], flags[1]], &editor_arg(&editor));
+        assert!(!marker.exists(), "{flags:?} opened the editor: {out}");
+    }
+}
+
 /// The whole happy path: template written, editor fills it in, memory created.
 #[test]
 fn add_editor_saves_a_filled_in_template() {
@@ -232,19 +288,24 @@ fn add_editor_flags_prefill_template() {
 fn add_editor_missing_required_field_fails() {
     let f = Fixture::new();
     f.init();
-    let editor = saving_editor(
-        &f,
-        "drop-summary.sh",
-        "\
+    let text = "\
 # Type: convention
 # Title: no summary at all
 
-The summary line was deleted rather than filled in.",
-    );
-    insta::assert_snapshot!(
-        "add_editor_missing_required_field",
-        f.run_with_editor(&["add", "-e"], &editor_arg(&editor))
-    );
+The summary line was deleted rather than filled in.";
+    let (draft, out) = add_with_draft(&f, &["add", "-e"], text);
+    insta::assert_snapshot!("add_editor_missing_required_field", out);
+    std::fs::remove_file(&draft).unwrap();
+}
+
+/// Emptying the file is how an editor user aborts: nothing is kept.
+#[test]
+fn add_editor_keeps_no_emptied_draft() {
+    let f = Fixture::new();
+    f.init();
+    let (draft, out) = add_with_draft(&f, &["add", "-e"], "\n");
+    assert!(out.contains("Summary is required"), "{out}");
+    assert!(!draft.exists(), "{out}");
 }
 
 /// Quitting the editor with a failure abandons the add.
@@ -314,10 +375,10 @@ fn add_editor_launch_failure() {
 /// restamped from the edited bytes and the memory is current the moment the
 /// editor exits.
 ///
-/// The exit code is 1 here for the reason every other tier-2 `update` case
-/// ends that way: the fall-through re-embeds, and no embedding provider
-/// resolves in this fixture. That is the *proof* the fall-through happened —
-/// an early return could not reach the re-embed at all.
+/// The second "Updated memory" line is the *proof* the fall-through happened:
+/// an early return prints only the "Edited memory" one. (The re-embed fails
+/// against this fixture's unreachable Ollama; that is a warning, and the
+/// fixture turns logs off.)
 #[test]
 fn update_editor_success() {
     let f = Fixture::new();
@@ -342,9 +403,8 @@ fn update_editor_success() {
 /// Quitting without saving must stay free — no store open, no re-embed, no
 /// `updated_at` bump, no rewrite of a file the user did not change. That is
 /// what the before/after byte comparison buys, and without it every `-e` that
-/// opened and closed a file would cost a full re-embed. The proof is the exit
-/// code: `0` here, where the editing case is `1` because it reaches the
-/// re-embed.
+/// opened and closed a file would cost a full re-embed. The proof is the
+/// output: no "Updated memory" line, which the editing case ends with.
 #[test]
 fn update_editor_no_op_quit_returns_early() {
     let f = Fixture::new();
@@ -388,9 +448,8 @@ fn update_editor_nonzero_exit_fails() {
 /// The early return in `run_update` is guarded on *every* other update field
 /// being absent, so a single `--tags` keeps the flow going. The proof is in
 /// the transcript: after the "Edited memory" success the command carries on
-/// into the store, where re-embedding fails against an unreachable Ollama and
-/// takes the exit code to 1 — the same ending every other tier-2 `update` case
-/// has, and an ending unreachable from the early-return branch. The follow-up
+/// into the store and ends with "Updated memory", which the early-return
+/// branch never prints. The follow-up
 /// `get` then shows both halves landing: the editor's line *and* the new tag.
 #[test]
 fn update_editor_with_tags_continues_to_update() {
@@ -484,6 +543,37 @@ fn update_editor_refuses_a_linked_memory() {
     assert_eq!(std::fs::read(&target).unwrap(), before);
 }
 
+/// Deleting a memory whose file is a link removes the link and the index
+/// row, never what the link leads to.
+#[test]
+fn delete_of_a_linked_memory_removes_only_the_link() {
+    let f = Fixture::new();
+    f.init();
+    let id = add_one(&f);
+    let memories = f.path().join(".engramdb/memories");
+    let file = std::fs::read_dir(&memories)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "md"))
+        .unwrap();
+    let elsewhere = tempfile::TempDir::new().unwrap();
+    let target = elsewhere.path().join("kept.md");
+    std::fs::rename(&file, &target).unwrap();
+    let before = std::fs::read(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &file).unwrap();
+
+    let out = f.run(&["delete", &id, "--force"]);
+    assert!(out.contains("Deleted memory"), "{out}");
+    assert!(
+        std::fs::symlink_metadata(&file).is_err(),
+        "the link is gone"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), before);
+    let out = f.run(&["get", &id]);
+    assert!(out.contains("not found"), "{out}");
+}
+
 /// An editor may leave a link at the path. The refused edit is undone by
 /// replacing it; writing the old text would have gone into its target. A
 /// valid edit is refused as well: a linked memory file is not read.
@@ -513,4 +603,105 @@ fn update_editor_never_restores_through_a_link() {
         let get = f.run(&["get", &id]);
         assert!(get.contains("convention"), "{get}");
     }
+}
+
+/// Flags given beside an editor that changed nothing are still applied: a
+/// flag missing from the "anything to do?" check was dropped with exit 0.
+#[test]
+fn update_editor_applies_every_flag_when_the_file_is_unchanged() {
+    let f = Fixture::new();
+    f.init();
+    let id = add_one(&f);
+    let editor = f.fake_editor("look-only.sh", "cat \"$1\" > /dev/null\n");
+    let editor = editor_arg(&editor);
+    f.run_with_editor(&["update", &id, "-e", "--premise", "imports stay"], &editor);
+    let raw = f.run(&["get", &id, "--raw"]);
+    assert!(raw.contains("imports stay"), "{raw}");
+    let out = f.run_with_editor(&["update", &id, "-e", "--invalidate"], &editor);
+    assert!(out.contains("Invalidated memory"), "{out}");
+    let raw = f.run(&["get", &id, "--raw"]);
+    assert!(raw.contains("invalidated_at"), "{raw}");
+}
+
+/// `--supersedes` and the decay flags have no field in the template, so
+/// `add -e` applies them as given.
+#[test]
+fn add_editor_applies_supersedes_and_decay() {
+    let f = Fixture::new();
+    f.init();
+    let old = add_one(&f);
+    let editor = f.fake_editor("keep.sh", "cat \"$1\" > /dev/null\n");
+    let editor = editor_arg(&editor);
+    let add = |extra: &[&str]| {
+        let mut args = vec![
+            "add",
+            "-e",
+            "-t",
+            "convention",
+            "-s",
+            "Newer rule",
+            "-c",
+            "Text.",
+        ];
+        args.extend_from_slice(extra);
+        f.run_with_editor(&args, &editor)
+    };
+    add(&[
+        "--supersedes",
+        &old,
+        "--decay-strategy",
+        "linear",
+        "--decay-ttl",
+        "90",
+    ]);
+    let raw = f.run(&["get", &old, "--raw"]);
+    assert!(raw.contains("superseded_by"), "{raw}");
+    let dir = f.path().join(".engramdb/memories");
+    let newer = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .find(|t| t.contains("Newer rule"))
+        .expect("the memory was added");
+    assert!(newer.contains(&old), "{newer}");
+    assert!(newer.contains("linear") && newer.contains("90"), "{newer}");
+
+    // A bad value is refused before the editor opens, not after the writing.
+    let marker = f.path().join("ran.txt");
+    let ran = f.fake_editor("ran.sh", &format!("touch '{}'\n", marker.display()));
+    f.run_with_editor(
+        &["add", "-e", "--decay-strategy", "sideways"],
+        &editor_arg(&ran),
+    );
+    assert!(!marker.exists(), "the editor opened for a refused flag");
+}
+
+/// A hand edit of the title leaves the file its old name until the next
+/// write; `--raw` and `--path` find it all the same.
+#[test]
+fn get_raw_and_path_find_a_file_whose_title_was_edited() {
+    let f = Fixture::new();
+    f.init();
+    let id = add_one(&f);
+    let dir = f.path().join(".engramdb/memories");
+    let file = std::fs::read_dir(dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let title = text
+        .lines()
+        .find(|l| l.starts_with("title"))
+        .expect("the file has a title line")
+        .to_string();
+    let edited = format!("{}Another name", &title[..title.find(':').unwrap() + 2]);
+    std::fs::write(&file, text.replacen(&title, &edited, 1)).unwrap();
+    let raw = f.run(&["get", &id, "--raw"]);
+    assert!(
+        raw.contains("Another name") && raw.contains("exit: 0"),
+        "{raw}"
+    );
+    let path = f.run(&["get", &id, "--path"]);
+    assert!(path.contains("exit: 0") && path.contains(".md"), "{path}");
 }
