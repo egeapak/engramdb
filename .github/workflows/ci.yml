@@ -811,12 +811,13 @@ jobs:
   # LanceDB, opens it as a store that skipped 0.11: rows rebuilt from the
   # files, one warning naming the loss, `doctor` reporting it, and
   # `reindex --embeddings-only` bringing semantic search back; 0.10.0 still
-  # reads its untouched `lancedb/` afterwards. The test is `upgrade::` in
+  # reads its untouched `lancedb/` afterwards. The tests are `upgrade::` in
   # engram-cli's tier 2, ignored without `ENGRAMDB_UPGRADE_FROM`.
-  # Not covered yet: the upgrade from 0.11 (an imported store, its
-  # `lance_import` stamp and a deletable `lancedb/`). It needs a published
-  # 0.11.0 binary, so it is added once v0.11.0 is tagged; the unit tests in
-  # `legacy_lance` and `ops::maintenance` cover the same states meanwhile.
+  # The second test is the recommended way, 0.10.0 -> 0.11.0 -> this build,
+  # and expects nothing to be lost. It needs the published 0.11.0 binary
+  # (`ENGRAMDB_UPGRADE_VIA`): until v0.11.0 is released the job says so in a
+  # notice and leaves that test out; from then on it runs without a change
+  # here.
   upgrade:
     name: Upgrade from 0.10.0
     runs-on: ubuntu-latest
@@ -824,6 +825,7 @@ jobs:
     env:
       ENGRAMDB_TEST_REQUIRE_MODELS: "1"
       UPGRADE_FROM_TAG: v0.10.0
+      UPGRADE_VIA_TAG: v0.11.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -855,24 +857,39 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/old"
-          cd "$RUNNER_TEMP/old"
-          asset=engramdb-x86_64-unknown-linux-gnu.tar.gz
-          gh release download "$UPGRADE_FROM_TAG" -R "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256"
-          sha256sum -c "$asset.sha256"
-          tar xzf "$asset"
-          ./engramdb --version
-          echo "ENGRAMDB_UPGRADE_FROM=$RUNNER_TEMP/old/engramdb" >> "$GITHUB_ENV"
+          # download <tag> <variable the tests read>
+          download() {
+            local dir="$RUNNER_TEMP/release-$1" asset=engramdb-x86_64-unknown-linux-gnu.tar.gz
+            mkdir -p "$dir"
+            gh release download "$1" -R "$GITHUB_REPOSITORY" -D "$dir" -p "$asset" -p "$asset.sha256"
+            (cd "$dir" && sha256sum -c "$asset.sha256" && tar xzf "$asset" && ./engramdb --version)
+            echo "$2=$dir/engramdb" >> "$GITHUB_ENV"
+          }
+          download "$UPGRADE_FROM_TAG" ENGRAMDB_UPGRADE_FROM
+          # Only "no such release" may leave the 0.11 test out. Any other
+          # failed request fails the job.
+          if err=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$UPGRADE_VIA_TAG" 2>&1 >/dev/null); then
+            download "$UPGRADE_VIA_TAG" ENGRAMDB_UPGRADE_VIA
+          elif grep -q "HTTP 404" <<< "$err"; then
+            msg="$UPGRADE_VIA_TAG is not released yet: the upgrade through 0.11 was NOT tested"
+            echo "::notice title=Upgrade through 0.11 skipped::$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::could not ask for $UPGRADE_VIA_TAG: $err"
+            exit 1
+          fi
 
       - name: Stage the models
         run: >-
           cargo nextest run -p engram-models --all-features --locked
           --run-ignored only -E 'test(=staging::stage_default_models)'
 
-      - name: Run the upgrade test
-        run: >-
-          cargo nextest run -p engram-cli --locked --test cli
-          --run-ignored only -E 'test(upgrade::)'
+      - name: Run the upgrade tests
+        run: |
+          set -euo pipefail
+          tests='test(upgrade::)'
+          [ -n "${ENGRAMDB_UPGRADE_VIA:-}" ] || tests="$tests - test(through_0_11)"
+          cargo nextest run -p engram-cli --locked --test cli --run-ignored only -E "$tests"
 
   # `ops::compress::dot_unit` is `fearless_simd`, whose `dispatch!` normalises
   # *up* to the best SIMD level the CPU supports and offers no runtime way down.

@@ -113,5 +113,5 @@ then reports the folder as not copied and never deletes it.
 - The "Upgrade from 0.10.0" CI job is back. It builds a store with the
   released 0.10.0 binary and checks that this build rebuilds it, warns once,
   and embeds it again (`crates/engram-cli/tests/cli/upgrade.rs`).
-  The upgrade from 0.11 has no CI job yet: it needs a released 0.11.0
-  binary.
+  Once 0.11.0 is published it also runs the recommended way, 0.10.0 to
+  0.11.0 to this build, and expects every vector, summary and usage count.

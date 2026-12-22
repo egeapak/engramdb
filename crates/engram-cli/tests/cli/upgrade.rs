@@ -6,9 +6,14 @@
 //! and `reindex --embeddings-only` brings semantic search back. The old
 //! binary still reads its untouched `lancedb/` afterwards.
 //!
-//! Ignored by default: it needs the old binary and the staged models. CI's
-//! "Upgrade from 0.10.0" job downloads the release and runs it with
-//! `--run-ignored only`.
+//! The second test takes the recommended way: the 0.11 release named by
+//! `ENGRAMDB_UPGRADE_VIA` opens the 0.10 store once, and this build then finds
+//! its vectors, curated summaries and usage counts.
+//!
+//! Ignored by default: they need the old binaries and the staged models. CI's
+//! "Upgrade from 0.10.0" job downloads the releases and runs them with
+//! `--run-ignored only`; it leaves the second one out until 0.11.0 is
+//! published.
 
 use super::helpers::{extract_id, isolation_env, private_tempdir};
 use std::path::{Path, PathBuf};
@@ -78,6 +83,46 @@ impl Machine {
         extract_id(&out.stdout)
     }
 
+    /// Writes a Claude Code transcript of a session in this project.
+    fn write_session(&self, session: &str) {
+        let cwd = self.project.path().canonicalize().unwrap();
+        let encoded: String = cwd
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let dir = self.home.path().join(".claude/projects").join(encoded);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |role: &str, minute: u32, text: &str| {
+            serde_json::json!({
+                "type": role,
+                "cwd": cwd.to_string_lossy(),
+                "timestamp": format!("2026-07-01T10:{minute:02}:00Z"),
+                "message": { "role": role, "content": [{ "type": "text", "text": text }] }
+            })
+            .to_string()
+        };
+        let lines = [
+            line("user", 0, "How should the payment webhook retry?"),
+            line("assistant", 1, "With exponential backoff and jitter."),
+        ];
+        std::fs::write(
+            dir.join(format!("{session}.jsonl")),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+    }
+
+    /// How often `stats` says the memory was read with `get`.
+    fn fetched(&self, binary: &Path, id: &str) -> u64 {
+        let out = self.run(binary, &["--format", "json", "stats", "--memory", id]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        let json: serde_json::Value = serde_json::from_str(&text).expect("stats' JSON");
+        json["fetched"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("no fetched count: {text}"))
+    }
+
     /// `reindex` re-embeds no memory: every one's vectors are current.
     fn assert_embeds_nothing(&self, binary: &Path) {
         let out = self.run(binary, &["reindex"]);
@@ -100,9 +145,14 @@ impl Machine {
 }
 
 fn old_binary() -> PathBuf {
-    let path = std::env::var_os("ENGRAMDB_UPGRADE_FROM")
+    released_binary("ENGRAMDB_UPGRADE_FROM")
+}
+
+/// The released binary the environment variable `var` names.
+fn released_binary(var: &str) -> PathBuf {
+    let path = std::env::var_os(var)
         .map(PathBuf::from)
-        .expect("ENGRAMDB_UPGRADE_FROM names the released engramdb to upgrade from");
+        .unwrap_or_else(|| panic!("{var} names a released engramdb"));
     assert!(path.is_file(), "{} is not a file", path.display());
     path
 }
@@ -228,6 +278,105 @@ fn a_store_that_skipped_0_11_is_rebuilt_and_embedded_again() {
         ],
     );
     assert_semantic_hit(&found.stdout, &ids[0]);
+}
+
+/// The upgrade the release notes recommend: 0.10, then 0.11 once
+/// (`engramdb doctor`), then this build. Nothing is lost.
+#[test]
+#[ignore = "needs ENGRAMDB_UPGRADE_FROM (0.10), ENGRAMDB_UPGRADE_VIA (0.11) and the staged models"]
+fn a_store_upgraded_through_0_11_keeps_vectors_summaries_and_usage() {
+    const SESSION: &str = "0b2f7c1e-5a4d-4c55-9a51-6f1f6f0c1d2e";
+    const SUMMARY: &str = "Chose exponential backoff for the payment webhook.";
+    let old = old_binary();
+    let via = released_binary("ENGRAMDB_UPGRADE_VIA");
+    let new = new_binary();
+
+    let m = Machine::new();
+    m.run(&old, &["init"]);
+    let id = m.add(
+        &old,
+        "Use Rust for the backend",
+        "The service is written in Rust.",
+    );
+    m.add(
+        &old,
+        "Snake case for variables",
+        "Every variable uses snake_case.",
+    );
+    m.write_session(SESSION);
+    m.run(&old, &["harvest", "index", SESSION]);
+    m.run(&old, &["harvest", "summary", SESSION, SUMMARY]);
+    for _ in 0..3 {
+        m.run(&old, &["get", &id]);
+    }
+    // `gc` moves the usage log into the table, which is what 0.11 copies.
+    m.run(&old, &["gc", "--confirm"]);
+    assert_eq!(m.fetched(&old, &id), 3, "the 0.10 store has the usage");
+    let lancedb = walk_for(m.data.path(), "lancedb");
+    let before = tree(&lancedb);
+
+    m.run(&via, &["doctor"]);
+
+    let listed = m.run(&new, &["--format", "json", "list"]);
+    let stderr = String::from_utf8_lossy(&listed.stderr);
+    assert!(
+        !stderr.contains("did not copy"),
+        "the new binary reports a loss: {stderr}"
+    );
+    // The vectors are there: found by meaning, and nothing to embed.
+    let found = m.run(
+        &new,
+        &[
+            "--format",
+            "json",
+            "query",
+            "--mode",
+            "filter",
+            "--show-scores",
+            "which language is the service in",
+        ],
+    );
+    assert_semantic_hit(&found.stdout, &id);
+    m.assert_embeds_nothing(&new);
+    // The conversation, with the summary a person wrote.
+    let found = m.run(
+        &new,
+        &[
+            "--format",
+            "json",
+            "harvest",
+            "search",
+            "webhook retry policy",
+        ],
+    );
+    let text = String::from_utf8_lossy(&found.stdout);
+    assert!(
+        text.contains(SESSION) && text.contains(SUMMARY),
+        "the conversation or its summary is lost: {text}"
+    );
+    assert_eq!(m.fetched(&new, &id), 3, "the usage counts are lost");
+
+    let report: serde_json::Value = serde_json::from_str(&m.doctor(&new)).expect("doctor's JSON");
+    let check = find_object(&report, "name", "Old LanceDB data")
+        .unwrap_or_else(|| panic!("doctor does not name the old folder: {report}"));
+    assert_eq!(check["status"], "info", "{check}");
+    assert_eq!(tree(&lancedb), before, "lancedb/ was changed");
+}
+
+/// The first object in `v` whose `key` is `value`.
+fn find_object<'a>(
+    v: &'a serde_json::Value,
+    key: &str,
+    value: &str,
+) -> Option<&'a serde_json::Value> {
+    match v {
+        serde_json::Value::Object(o) if o.get(key).and_then(|k| k.as_str()) == Some(value) => {
+            Some(v)
+        }
+        serde_json::Value::Object(o) => o.values().find_map(|c| find_object(c, key, value)),
+        serde_json::Value::Array(a) => a.iter().find_map(|c| find_object(c, key, value)),
+        _ => None,
+    }
 }
 
 /// Every file under `dir` with its length and modification time.
