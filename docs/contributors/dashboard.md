@@ -25,6 +25,8 @@ Paths are relative to `crates/engram-dashboard/` unless they start with `crates/
 
 **No writes on GET**: stores open through `MemoryStore::open_read_only` / `open_global_read_only` / `open_group_read_only` (no `.gitignore` backfill, no dir/table/lock creation via `LanceIndex::open_existing`, no migration — `schema_state()` *reports* a stale schema) and sit behind `stores::ReadStore`, whose `MemoryStore` is private and which exposes reads only, in an 8-entry LRU keyed by location (failures never cached). It records **no usage event**: a page view is not a `fetched`, and counting it would let browsing feed promotion.
 
+**A project's handle is keyed by the id its root has now.** `StoreCache::get` computes it again per request (off the runtime, under `ROW_TIMEOUT`; no answer keeps the handle) and opens the store anew when it changed, as it does when a git remote is added (`a_project_whose_id_changed_is_opened_again`). An index can owe a rebuild while its version is current; the 409 then says "must be rebuilt" and names no version. That fact is inside the index, which `/api/projects` does not open, so a row shows it only while the store's handle is in the cache (`StoreCache::peek`).
+
 ## The layout cache, the one write outside stores
 
 **The one declared write outside stores** is the server-side layout cache (below): `<dirs::cache_dir()>/engramdb/dashboard/layouts/<digest>.json` (`paths::dashboard_layout_cache_dir`, overridden by `ENGRAMDB_DASHBOARD_CACHE_DIR`, which the `#[ctor]` test arm points at a temp dir; `ENGRAMDB_DASHBOARD_LAYOUT_CACHE=0` turns it off), never under a store, `.engramdb/` or the data dir; `the_server_layout_fits_the_response_and_is_cached_outside_the_store` pins that.

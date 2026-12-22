@@ -1080,6 +1080,57 @@ async fn stores_are_cached_and_a_stale_schema_is_reported_not_fixed() {
     assert_eq!(m.schema_version, "0.1.0", "the dashboard never migrates");
 }
 
+/// An index can owe a rebuild while its version is current (it was lost, or
+/// its rebuild was cut short): the reason names the rebuild, not a version
+/// that is "older" than itself, and the project list says so too.
+#[tokio::test]
+async fn an_index_that_owes_a_rebuild_says_so_not_that_its_version_is_old() {
+    let fx = fixture().await;
+    let current = engramdb::storage::manifest::CURRENT_SCHEMA_VERSION;
+    engramdb::storage::test_support::downgrade_dropping(&fx.dir, &[], current).await;
+    let app = app(Some(fx.current.clone()));
+    let (s, v) = get_json(&app, &format!("/api/projects/{}/memories", fx.id)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "schema_behind");
+    let said = v["error"]["message"].as_str().unwrap();
+    assert!(said.contains("index must be rebuilt"), "{said}");
+    assert!(!said.contains("older than"), "{said}");
+    assert!(said.contains("engramdb reindex"), "{said}");
+
+    let (_, v) = get_json(&app, "/api/projects").await;
+    let schema = &find(&v, &fx.id)["schema"];
+    assert_eq!(schema["needs_migration"], true, "{schema}");
+    assert_eq!(schema["stored"], current, "{schema}");
+}
+
+/// A project's id follows its git remote, and its index with it: a dashboard
+/// that had the store open shows the new index, not the one left behind.
+#[tokio::test]
+async fn a_project_whose_id_changed_is_opened_again() {
+    let fx = fixture().await;
+    let app = app(Some(fx.current.clone()));
+    let uri = format!("/api/projects/{}/memories", fx.id);
+    let (s, v) = get_json(&app, &uri).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    std::fs::create_dir_all(fx.dir.join(".git")).unwrap();
+    std::fs::write(
+        fx.dir.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://example.com/acme/moved.git\n",
+    )
+    .unwrap();
+    std::fs::write(fx.dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let store = MemoryStore::open(&fx.dir).await.unwrap();
+    assert_ne!(store.project_id, fx.id, "the remote names the project");
+    store.reindex().await.unwrap();
+    let new = memory(MemoryType::Decision, "Added under the new id", &[], &[]);
+    store.create(&new).await.unwrap();
+
+    let (s, v) = get_json(&app, &uri).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v.to_string().contains("Added under the new id"), "{v}");
+}
+
 /// ST-2 review: a store with a table but no index state (a stripped
 /// committed manifest, nothing seeded on this machine yet) reads as an
 /// unknown schema, not as behind: no 409 `schema_behind`, nothing created.
