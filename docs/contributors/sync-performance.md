@@ -114,12 +114,12 @@ the all-stores query varies by up to 20 %.
 - **Index-row cache** (`engram_storage::row_cache`, `[server]
   index_row_cache`, default on in the server, off everywhere else). It
   keeps each memories table's full filtering projection in memory, keyed
-  by the table URI, the table directory's inode and the table
-  **version**. Every Lance write makes a new version, so a cached entry
-  is never stale: a read whose version differs scans again. The inode is
+  by the environment's path, its folder's inode and its **generation**.
+  Every write transaction increments the generation, so a cached entry
+  is never stale: a read whose generation differs scans again. The inode is
   in the key because a store deleted and created again at the same path
-  starts its versions at 1 again; without it, the deleted table's rows
-  came back once the new table reached the cached version. Without an
+  starts its generation again; without it, the deleted store's rows
+  came back once the new one reached the cached generation. Without an
   inode (not unix) the cache is not used. Entries unused for 10 minutes are dropped on the
   next put. With the cache the engine filters in Rust only, with no
   pushdown predicate; the Rust filters were always authoritative, so the
@@ -127,7 +127,8 @@ the all-stores query varies by up to 20 %.
   runs the pinned queries through the cache against the same golden. Measured:
   ~205 → 161–191 ms p50, CPU per query 612 → 484–574 ms. Memory: about
   1 KB per memory (20 × 1,000 memories ≈ 20 MiB).
-  `the_row_cache_follows_the_table_version` pins freshness.
+  `the_caches_answer_like_a_cold_read_and_see_every_write` pins freshness.
+  (Measured on LanceDB, where the key was the table version.)
 - **Periodic heap trim** (`[server] heap_trim_interval_secs`, default 10,
   0 = off; `daemon::server::spawn_heap_trimmer`). glibc keeps freed
   memory after a burst of queries and embeds. A trim every 10 s brought
@@ -137,9 +138,9 @@ the all-stores query varies by up to 20 %.
 Rejected:
 
 - `MALLOC_ARENA_MAX=2`: CPU per query 612 → 833 ms.
-- A KNN in Rust with its own distance code: it would change float bits
-  and so the ranking output. The vector cache below calls Lance's own
-  distance function instead.
+- A KNN in Rust with its own distance code, while the index was LanceDB: it
+  would have changed float bits and so the ranking. Since 0.11 the index has
+  its own exact int8 search, and the cache below runs the same one.
 
 ## Final pass (memory and performance, 2026-12-15)
 
@@ -164,26 +165,21 @@ on the server child and `heaptrack` with a `line-tables-only` build.
   loaded the NLI model and a T5 pool of two members (each with its own
   42.7 MB tokenizer trie). A read never runs NLI or T5, and an apply only
   embeds. A create still loads both, as it needs them.
-- **The vector cache** (`engram_storage::vector_cache`) keeps each chunks
-  table's vectors, `_rowid`s and memory ids, keyed like the row cache
-  (table URI, table directory inode, Lance version). A query computes the
-  distances with `lance_linalg`'s `DistanceType::L2.batch`,
-  the function Lance's flat search calls (`lance-index`
-  `vector::flat::compute_distance`; for dimensions above 16 each vector's
-  distance is computed on its own, so it does not depend on the batch),
-  applies the `restrict_to` filter before the top-k (Lance prefilters),
-  leaves out rows with no vector, and keeps the first `k` by
-  `(_distance, _rowid)`, Lance's sort. `cached_vector_search_matches_lance`
-  checks the chunks and the distance bits against Lance, with ties at the
-  cut. A table with a vector index is left to Lance. A table is rebuilt at
-  most every 30 s (`MIN_REBUILD`) and by one query at a time; a store
-  written more often, and every other query during a build, is searched
-  through Lance, because rebuilding on every version under steady writes
-  cost more than it saved. Both caches now key a table on its directory's
-  inode **and creation time**: on ext4 a re-created store can get the
-  freed inode back. Memory: about
-  1.5 KiB per chunk (+~85 MiB RSS on 20 × 1,000). `[server] vector_cache =
-  false` turns it off.
+- **The vector cache** (`engram_storage::vector_cache`) keeps each store's
+  int8 chunk vectors and memory ids, keyed like the row cache (path, inode
+  and creation time, generation). The creation time is in the key because on
+  ext4 a re-created store can get the freed inode back. A query runs the same
+  exact search over them as over the environment (`dot_i8`, the
+  `restrict_to` filter before the top-k, order by distance, memory id, chunk),
+  so the output is the same
+  (`the_caches_answer_like_a_cold_read_and_see_every_write`). An entry is
+  rebuilt at most every 30 s (`MIN_REBUILD`) and by one query at a time; a
+  store written more often, and every other query during a build, is searched
+  in the environment, because rebuilding at every generation under steady
+  writes cost more than it saved. Memory: about 400 bytes per chunk (384
+  int8 values, a scale and a norm; 1.5 KiB with the `f32` vectors of 0.10,
+  which is what the +~85 MiB RSS on 20 × 1,000 was measured with).
+  `[server] vector_cache = false` turns it off.
 - **Op-log folds.** The server keeps the fold of every store it writes to
   (`store::sync::StoreSync`). heaptrack: ~190 MiB of heap for 20 × 1,000
   memories, about 9 KiB per memory (`BTreeMap<String, Lww>` per memory,

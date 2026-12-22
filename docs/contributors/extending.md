@@ -6,7 +6,7 @@ Each recipe lists which files to touch. Use an existing implementation as the te
 
 ## Add a new embedding provider
 
-`OnnxProvider` (`crates/engram-models/src/embeddings/onnx.rs`) is the template.
+`BurnProvider` (`crates/engram-models/src/embeddings/burn.rs`) is the template.
 
 1. Implement `EmbeddingProvider` in `crates/engram-models/src/embeddings/<name>.rs`. **`model_id()` is persisted to the manifest** — distinct quantization (fp32 vs int8) MUST produce distinct IDs.
 2. Add a `ModelSpec` constant and export it from `crates/engram-models/src/embeddings/mod.rs`.

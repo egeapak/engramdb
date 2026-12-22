@@ -1015,27 +1015,23 @@ the usage and hook step of the two-device e2e test.
   a daemon sends them after its next maintenance pass or `gc`.
 - **Apply.** `apply_remote` takes the rows of ops other devices made and,
   after it released the store's write lock (the usage rollup has its own
-  lock), inserts them with `merge_insert` on `id`, then refreshes the rollup
+  lock), inserts them keyed by time and `id` (a row that is already there stays one
+  row), then refreshes the rollup
   rows they touch. A usage row's `store_id` is set to the receiving store. A
   hook row gets the sending device (the op's) in `device`. A row that does
   not parse is skipped and counted in a warning. `[sync] usage` /
   `hook_stats` off on the receiver, or the receiving store's `[stats]
   enabled` off, skips the step.
-- **The `device` column** of `hook_events` is nullable; `NULL` is this
-  device. A table gets the column only when its first received row is
-  written (`add_columns`, all nulls, metadata only), so a machine without
-  sync keeps the schema older binaries write. A batch without the column
-  still writes to a table that has it (Lance fills a missing nullable column
-  with nulls), so older binaries and a write racing the column's addition
-  keep working. `stats` counts every device's calls together.
+- **The `device` field** of a `hook_events` row is optional; absent is this
+  device. `stats` counts every device's calls together.
 - **Declared gaps.**
   - A device that joins after `keep_ops_days` gets only that window of
     events; the snapshot does not carry per-memory usage base counts (§6.11
     of the plan) yet.
   - A received usage event older than the receiving store's rollup
     watermark is stored but not counted, like any late event.
-  - Rows a receiver skips (stats or the kind off) or fails to insert (a
-    LanceDB error) are not inserted later: the pull has moved past their
+  - Rows a receiver skips (stats or the kind off) or fails to insert (an
+    index error) are not inserted later: the pull has moved past their
     ops, and nothing reads the telemetry family back into the tables.
   - A crash between the daemon's insert and its send loses those rows from
     replication (the JSONL drain re-drains its claimed files instead).

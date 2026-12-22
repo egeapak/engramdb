@@ -23,7 +23,7 @@ Paths are relative to `crates/engram-dashboard/` unless they start with `crates/
 
 ## Read path and stores
 
-**No writes on GET**: stores open through `MemoryStore::open_read_only` / `open_global_read_only` / `open_group_read_only` (no `.gitignore` backfill, no dir/table/lock creation via `LanceIndex::open_existing`, no migration — `schema_state()` *reports* a stale schema) and sit behind `stores::ReadStore`, whose `MemoryStore` is private and which exposes reads only, in an 8-entry LRU keyed by location (failures never cached). It records **no usage event**: a page view is not a `fetched`, and counting it would let browsing feed promotion.
+**No writes on GET**: stores open through `MemoryStore::open_read_only` / `open_global_read_only` / `open_group_read_only` (no `.gitignore` backfill, no dir/table/lock creation via `LmdbIndex::open_existing`, no migration — `schema_state()` *reports* a stale schema) and sit behind `stores::ReadStore`, whose `MemoryStore` is private and which exposes reads only, in an 8-entry LRU keyed by location (failures never cached). It records **no usage event**: a page view is not a `fetched`, and counting it would let browsing feed promotion.
 
 ## The layout cache, the one write outside stores
 

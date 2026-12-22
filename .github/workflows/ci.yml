@@ -329,7 +329,7 @@ jobs:
         run: python3 .github/scripts/check_storage_api.py
 
   repo-checks:
-    name: Release rules
+    name: Release rules and doc paths
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -337,6 +337,10 @@ jobs:
       # release.yml runs this script only for a tag, so its cases run here.
       - name: An older version never becomes "latest"
         run: python3 .github/scripts/release_channels.py --self-test
+      - name: The doc path check detects what it is meant to detect
+        run: python3 .github/scripts/check_doc_paths.py --self-test
+      - name: Every file the contributor docs name exists
+        run: python3 .github/scripts/check_doc_paths.py
 
   # The dashboard frontend is vanilla ES modules with no bundler and no build
   # step, so no tool looked at the JavaScript before a browser did. Cheap
