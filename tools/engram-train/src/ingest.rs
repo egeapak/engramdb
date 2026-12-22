@@ -4,9 +4,10 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
 /// Mirrors `engram_storage::registry::RegistryEntry`.
@@ -90,6 +91,79 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
         let perms = fs::Permissions::from_mode(0o700);
         fs::set_permissions(dir, perms)
             .with_context(|| format!("set 0700 permissions on {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Creates `dir` and its missing parents, each `0700` on Unix. A directory that
+/// exists keeps its permissions: it is the user's, and may be their home.
+pub fn create_private_dirs(dir: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .with_context(|| format!("create directory {}", dir.display()))
+}
+
+/// The directory a file at `path` goes into.
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Refuses an output path that is a symlink or a directory.
+fn check_target(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!("refusing to overwrite symlink {}", path.display())
+        }
+        Ok(meta) if meta.is_dir() => bail!("{} is a directory", path.display()),
+        _ => Ok(()),
+    }
+}
+
+/// Fails unless a file can be written at `path`. Creates the missing parent
+/// directories. Training runs for hours and writes its result at the end, so
+/// it calls this first.
+pub fn check_output_writable(path: &Path) -> Result<()> {
+    check_target(path)?;
+    let parent = parent_dir(path);
+    create_private_dirs(parent)?;
+    tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("cannot write to {}", parent.display()))?;
+    Ok(())
+}
+
+/// Writes `bytes` to `path` with owner-only permissions (`0600` on Unix),
+/// through a synced temp file and a rename. The permissions of a parent
+/// directory that exists do not change. When only the rename fails, the
+/// finished temp file is kept and the error names it.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    check_target(path)?;
+    let parent = parent_dir(path);
+    create_private_dirs(parent)?;
+    // `tempfile` creates the file 0600.
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("create temp file in {}", parent.display()))?;
+    tmp.write_all(bytes)
+        .and_then(|()| tmp.as_file().sync_all())
+        .with_context(|| format!("write temp file for {}", path.display()))?;
+    if let Err(e) = crate::replace_file::persist_replacing(tmp, path) {
+        let cause = e.error;
+        return Err(match e.file.keep() {
+            Ok((_, kept)) => anyhow!(
+                "rename to {}: {cause}; the finished file is kept as {}",
+                path.display(),
+                kept.display()
+            ),
+            Err(keep) => anyhow!("rename to {}: {cause}; {}", path.display(), keep.error),
+        });
     }
     Ok(())
 }
@@ -222,4 +296,72 @@ pub fn discover_memory_dirs(opts: &IngestOptions) -> Result<Vec<PathBuf>> {
     }
 
     Ok(dirs_out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    /// `--out model.engw` in a directory other users read must not lock them
+    /// out of it.
+    #[cfg(unix)]
+    #[test]
+    fn writing_a_file_keeps_the_mode_of_an_existing_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = shared.join("new/deep/model.engw");
+        check_output_writable(&out).unwrap();
+        write_private_file(&out, b"one").unwrap();
+        write_private_file(&out, b"two").unwrap();
+        write_private_file(&shared.join("model.engw"), b"three").unwrap();
+
+        assert_eq!(fs::read(&out).unwrap(), b"two");
+        assert_eq!(mode(&shared), 0o755);
+        assert_eq!(mode(&shared.join("new")), 0o700);
+        assert_eq!(mode(&shared.join("new/deep")), 0o700);
+        assert_eq!(mode(&out), 0o600);
+        assert_eq!(fs::read_dir(out.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_output_that_cannot_be_written_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(check_output_writable(tmp.path()).is_err(), "a directory");
+        let file = tmp.path().join("file");
+        fs::write(&file, "x").unwrap();
+        assert!(check_output_writable(&file.join("model.engw")).is_err());
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(check_output_writable(&link).is_err());
+            assert!(write_private_file(&link, b"y").is_err());
+            assert_eq!(fs::read(&file).unwrap(), b"x");
+        }
+    }
+
+    /// A rename that fails must not cost the trained model.
+    #[test]
+    fn a_failed_rename_keeps_the_finished_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A name longer than any file system allows, so only the rename fails.
+        let out = tmp.path().join("m".repeat(300));
+        let err = write_private_file(&out, b"weights")
+            .unwrap_err()
+            .to_string();
+        let kept: Vec<_> = fs::read_dir(tmp.path()).unwrap().flatten().collect();
+        assert_eq!(kept.len(), 1, "{err}");
+        assert_eq!(fs::read(kept[0].path()).unwrap(), b"weights");
+        assert!(err.contains(kept[0].file_name().to_str().unwrap()), "{err}");
+    }
 }

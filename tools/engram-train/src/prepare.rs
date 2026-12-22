@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::ingest::{create_private_dirs, write_private_file};
 use crate::memory_file;
 
 /// Configuration for `cargo xtask lora-prepare`.
@@ -177,8 +178,26 @@ pub fn run_prepare(source: &str, out_dir: &str, cfg: &PrepareConfig) -> Result<(
 /// [`run_prepare`] over the memory directories of several stores, each read
 /// where it is.
 pub fn run_prepare_stores(dirs: &[PathBuf], out_dir: &str, cfg: &PrepareConfig) -> Result<()> {
+    remove_old_staging(Path::new(out_dir))?;
     check_config(cfg)?;
     prepare_loaded(load_memory_dirs(dirs)?, "the memory stores", out_dir, cfg)
+}
+
+/// Earlier versions copied every memory into `<out>/.staging_memories` first.
+/// A run that was cut short left the copies there, personal ones too, and the
+/// next run trained on them. Nothing is copied now, and such a rest is
+/// removed.
+fn remove_old_staging(out: &Path) -> Result<()> {
+    let staging = out.join(".staging_memories");
+    if fs::symlink_metadata(&staging).is_ok_and(|m| m.is_dir()) {
+        fs::remove_dir_all(&staging)
+            .with_context(|| format!("remove the memory copies in {}", staging.display()))?;
+        eprintln!(
+            "Removed {}: memory copies an interrupted run of an earlier version left",
+            staging.display()
+        );
+    }
+    Ok(())
 }
 
 fn prepare_loaded(
@@ -337,7 +356,7 @@ fn prepare_loaded(
     }
 
     let out = Path::new(out_dir);
-    fs::create_dir_all(out).with_context(|| format!("create output dir {out_dir}"))?;
+    create_private_dirs(out)?;
     write_jsonl(&out.join("train.jsonl"), &train_rows)?;
     write_jsonl(&out.join("val.jsonl"), &val_rows)?;
 
@@ -361,8 +380,7 @@ fn prepare_loaded(
         eval_files_checked: eval_paths,
     };
     let stats_json = serde_json::to_string_pretty(&stats)?;
-    fs::write(out.join("stats.json"), &stats_json)
-        .with_context(|| format!("write {out_dir}/stats.json"))?;
+    write_private_file(&out.join("stats.json"), stats_json.as_bytes())?;
 
     println!(
         "Prepared LoRA dataset in {out_dir}: {} train pairs ({train_memories} memories), {} val pairs ({val_memories} memories)",
@@ -381,7 +399,7 @@ fn write_jsonl(path: &Path, rows: &[LoraTrainRow]) -> Result<()> {
         buf.push_str(&serde_json::to_string(r)?);
         buf.push('\n');
     }
-    fs::write(path, buf).with_context(|| format!("write {}", path.display()))
+    write_private_file(path, buf.as_bytes())
 }
 
 struct EvalExclusions {
@@ -1080,6 +1098,39 @@ mod tests {
             let err = run_prepare(testdata.to_str().unwrap(), out.to_str().unwrap(), &cfg)
                 .expect_err("one memory is left");
             assert!(err.to_string().contains("leakage=1"), "{field}: {err}");
+        }
+    }
+
+    /// Copies an interrupted run of an earlier version left behind, with
+    /// memories this run was not asked to use.
+    #[test]
+    fn a_leftover_staging_directory_is_removed_and_never_trained_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        fs::create_dir(&store).unwrap();
+        for i in 0..4 {
+            fs::write(
+                store.join(format!("m{i}.md")),
+                format!("---\nid: m{i}\ntitle: Shared {i}\n---\nThe shared text number {i}, long enough to be kept.\n"),
+            )
+            .unwrap();
+        }
+        let out = tmp.path().join("out");
+        let old = out.join(".staging_memories/p000");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(
+            old.join("personal.md"),
+            "---\nid: personal\ntitle: Mine\n---\nA personal memory that must not reach the dataset.\n",
+        )
+        .unwrap();
+
+        run_prepare_stores(&[store], out.to_str().unwrap(), &PrepareConfig::default()).unwrap();
+
+        assert!(!out.join(".staging_memories").exists());
+        for file in ["train.jsonl", "val.jsonl"] {
+            assert!(read_rows(&out.join(file))
+                .iter()
+                .all(|r| r.memory_id != "personal"));
         }
     }
 
