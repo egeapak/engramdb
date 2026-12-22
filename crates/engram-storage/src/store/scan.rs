@@ -702,6 +702,11 @@ impl MemoryStore {
             .collect();
         let mut applied: Vec<Applied> = Vec::new();
         unwritten.retain(|id| !skip.contains(id));
+        // The branch's version went with the file, so the fold's is written:
+        // `pending_applied` leaves out what has a baseline.
+        for id in &unwritten {
+            sync.clear_baseline(id)?;
+        }
         if !unwritten.is_empty() {
             let s = sync.clone();
             let pending = super::sync::Pending {
