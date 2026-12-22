@@ -63,7 +63,7 @@ impl MemoryStore {
         let Some((_, memory)) = live.into_iter().find(|(id, _)| *id == full) else {
             return Ok(DeleteTarget::Here(full));
         };
-        if self.ids_with_a_file().await?.contains(&full) {
+        if self.has_file(&full).await? {
             return Ok(DeleteTarget::Here(full));
         }
         Ok(DeleteTarget::Absent { id: full, memory })
@@ -84,15 +84,11 @@ impl MemoryStore {
         let Some(sync) = self.sync.clone() else {
             return Ok(Vec::new());
         };
-        let mut absent = tokio::task::spawn_blocking(move || sync.absent_memories())
+        let dir = self.project_dir.clone();
+        let project = self.project_id.clone();
+        tokio::task::spawn_blocking(move || sync.absent_memories(&dir, &project))
             .await
-            .map_err(|e| StorageError::Validation(format!("op log: {e}")))??;
-        if !absent.is_empty() {
-            // Back since the last scan.
-            let here = self.ids_with_a_file().await?;
-            absent.retain(|a| !here.contains(&a.id));
-        }
-        Ok(absent)
+            .map_err(|e| StorageError::Validation(format!("op log: {e}")))?
     }
 
     /// The memories of the op log that are live and whose id starts with
@@ -121,24 +117,36 @@ impl MemoryStore {
         .map_err(|e| StorageError::Validation(format!("op log fold: {e}")))?
     }
 
-    async fn ids_with_a_file(&self) -> Result<HashSet<String>> {
-        let mut ids = HashSet::new();
-        for dir in [
-            paths::memories_dir(&self.project_dir),
-            paths::personal_memories_dir(&self.project_id)?,
-        ] {
-            let mut entries = match async_fs::read_dir(&dir).await {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            };
-            while let Some(entry) = entries.next_entry().await? {
-                let path = entry.path();
-                if path.extension().is_some_and(|e| e == "md") {
-                    ids.extend(stem_id(&path).map(str::to_string));
-                }
+    /// Whether this checkout has a file of memory `id`.
+    async fn has_file(&self, id: &str) -> Result<bool> {
+        let dir = self.project_dir.clone();
+        let project = self.project_id.clone();
+        let here = tokio::task::spawn_blocking(move || ids_with_a_file(&dir, &project))
+            .await
+            .map_err(|e| StorageError::Validation(format!("memory files: {e}")))??;
+        Ok(here.contains(id))
+    }
+}
+
+/// The ids that have a memory file in this checkout, shared or personal, by
+/// their names. Blocking.
+pub(super) fn ids_with_a_file(project_dir: &Path, project_id: &str) -> Result<HashSet<String>> {
+    let mut ids = HashSet::new();
+    for dir in [
+        paths::memories_dir(project_dir),
+        paths::personal_memories_dir(project_id)?,
+    ] {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "md") {
+                ids.extend(stem_id(&path).map(str::to_string));
             }
         }
-        Ok(ids)
     }
+    Ok(ids)
 }

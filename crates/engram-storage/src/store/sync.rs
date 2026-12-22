@@ -410,8 +410,13 @@ impl StoreSync {
     }
 
     /// The memories git took out of the checkout ([`Baseline::Absent`]) that
-    /// are still live, by id, as of the last scan.
-    pub fn absent_memories(&self) -> Result<Vec<AbsentMemory>> {
+    /// are still live, by id. One whose file is back in `project_dir` since
+    /// the last scan is left out.
+    pub fn absent_memories(
+        &self,
+        project_dir: &Path,
+        project_id: &str,
+    ) -> Result<Vec<AbsentMemory>> {
         let entries = match std::fs::read_dir(self.log.dir().join("git_baseline")) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -426,6 +431,10 @@ impl StoreSync {
             if matches!(self.baseline(id)?, Some(Baseline::Absent)) {
                 ids.insert(id.to_string());
             }
+        }
+        if !ids.is_empty() {
+            let here = super::absent::ids_with_a_file(project_dir, project_id)?;
+            ids.retain(|id| !here.contains(id));
         }
         if ids.is_empty() {
             return Ok(Vec::new());

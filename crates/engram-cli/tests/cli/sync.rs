@@ -703,6 +703,12 @@ fn a_memory_with_no_file_here_is_named_and_deleted_everywhere() {
     assert!(doctor.contains("Memories without a file"), "{doctor}");
     assert!(doctor.contains(&line), "{doctor}");
 
+    // Back with its branch, also before the next sync looks.
+    git(&repo_a, &["checkout", "-q", "feature"]);
+    let status = a.run(&repo_a, &["--format", "plain", "sync", "status"]);
+    assert!(!status.contains("not in this checkout"), "{status}");
+    git(&repo_a, &["checkout", "-q", "main"]);
+
     // Not without an answer, and the question says what it is about.
     let out = a
         .cmd()
