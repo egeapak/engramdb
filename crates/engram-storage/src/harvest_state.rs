@@ -1326,7 +1326,10 @@ pub fn clear_harvested(project_dir: &Path, session_id: &str) -> Result<ClearOutc
 /// treats as advisory ("the old decisions, not the harvest") — and it is also
 /// what makes the source safe to read without a lock: once the live path is
 /// free, a concurrent writer recreates it with just its own line, which the
-/// next adoption picks up.
+/// next adoption picks up. A write to the root that fails after the move
+/// gives the old file its name back, so the next adoption tries again; when
+/// that is not possible a warning names the `.adopted` file, which nothing
+/// reads by itself. So does a crash between the two steps, with no warning.
 pub fn adopt_ledger(sub_dir: &Path, root_dir: &Path) -> Result<()> {
     // Compare the resolved *directories*, not the spellings. A textual `==`
     // looks sufficient but is not: the shipped MCP entry is `serve --dir .`, so
@@ -1398,7 +1401,19 @@ pub fn adopt_ledger(sub_dir: &Path, root_dir: &Path) -> Result<()> {
     if !body.ends_with('\n') {
         body.push('\n');
     }
-    append_ledger(root_dir, &body)?;
+    if let Err(e) = append_ledger(root_dir, &body) {
+        if let Err(undo) = crate::state_file::restore_state_file(&adopted, &legacy) {
+            tracing::warn!(
+                "harvest ledger: the decisions of {} are not in {}, and the file could not \
+                 be moved back ({undo}); they are in {}: append its lines to {} to keep them",
+                sub_dir.display(),
+                ledger_path(root_dir).display(),
+                adopted.display(),
+                legacy.display()
+            );
+        }
+        return Err(e);
+    }
     replicate(root_dir, &parse_lines(&body));
     maybe_compact(root_dir);
     Ok(())
@@ -2970,6 +2985,29 @@ mod tests {
             !is_harvested(&root, "s1"),
             "a reset session came back from the un-retired sub-ledger"
         );
+    }
+
+    /// The append can fail after the move aside (a full disk). Here the
+    /// ledger's invalid bytes, each three long once replaced, take it over
+    /// the size limit.
+    #[test]
+    fn a_failed_append_leaves_the_ledger_where_it_was() {
+        let tmp = TempDir::new().unwrap();
+        let (sub, root) = (tmp.path().join("child"), tmp.path().join("root"));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        mark_harvested(&sub, "s1", &[], HarvestDecision::Skipped, None).unwrap();
+        let path = ledger_path(&sub);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.resize(MAX_LOG_BYTES as usize / 3 + 1024, 0xff);
+        std::fs::write(&path, &bytes).unwrap();
+
+        assert!(crate::state_file::is_too_large(
+            &adopt_ledger(&sub, &root).unwrap_err()
+        ));
+        assert!(!ledger_path(&root).exists() || !is_harvested(&root, "s1"));
+        assert!(!path.with_extension("jsonl.adopted").exists());
+        assert!(std::fs::read(&path).unwrap() == bytes, "the ledger changed");
     }
 
     #[test]
