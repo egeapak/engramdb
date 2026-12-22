@@ -8946,6 +8946,17 @@ async fn a_blank_id_is_refused_by_every_write() {
         }))
         .await;
     assert_eq!(parse_err(&deleted)["error"]["code"], "VALIDATION_ERROR");
+    let got = server
+        .memory_get(Parameters(GetInput {
+            id: blank.clone(),
+            project: None,
+        }))
+        .await;
+    assert_eq!(parse_err(&got)["error"]["code"], "VALIDATION_ERROR");
+    let update: UpdateInput =
+        serde_json::from_value(serde_json::json!({ "id": blank, "summary": "Changed" })).unwrap();
+    let updated = server.memory_update(Parameters(update)).await;
+    assert_eq!(parse_err(&updated)["error"]["code"], "VALIDATION_ERROR");
     for action in ["delete", "keep", "update", "invalidate"] {
         let resolved = server
             .memory_resolve(Parameters(ResolveInput {
@@ -8970,7 +8981,9 @@ async fn a_blank_id_is_refused_by_every_write() {
     let got = server
         .memory_get(Parameters(GetInput { id, project: None }))
         .await;
-    assert_eq!(parse_ok(&got)["status"], "active");
+    let got = parse_ok(&got);
+    assert_eq!(got["status"], "active");
+    assert_eq!(got["summary"], "The only one");
 }
 
 /// A value `resolve` refuses is the caller's error, never "not found".

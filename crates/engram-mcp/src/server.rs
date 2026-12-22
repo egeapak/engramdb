@@ -137,30 +137,32 @@ fn refuse_blank_session(id: &str) -> Result<(), String> {
 }
 
 /// True for an id that is ambiguous or blank, which is the caller's to fix. A
-/// typed check: storage reports them as `StorageError::AmbiguousId` and
-/// `StorageError::Validation`, and an index failure as `StorageError::Index`,
-/// which must never read as the caller's fault.
+/// typed check: any other storage error (a failed index read, an op log that
+/// cannot be written) must never read as the caller's fault.
 fn is_unusable_id(e: &anyhow::Error) -> bool {
     matches!(
         e.downcast_ref::<engramdb::storage::StorageError>(),
         Some(
             engramdb::storage::StorageError::AmbiguousId { .. }
-                | engramdb::storage::StorageError::Validation(_)
+                | engramdb::storage::StorageError::BlankId { .. }
         )
     )
 }
 
-/// The error code of a failed `delete`, `challenge`, `resolve` or `verify`.
-/// An error that is not storage's own is a refused value (a summary over the
-/// limit), as in `update`.
-fn write_error_code(e: &anyhow::Error) -> ErrorCode {
+/// The error code of a failed call that takes a memory id: a missing memory,
+/// an id or a value the caller must change (an error that is not storage's
+/// own is a refused value, such as a summary over the limit), or a store
+/// that could not be read or written.
+fn id_error_code(e: &anyhow::Error) -> ErrorCode {
     let refused = e
         .downcast_ref::<engramdb::storage::StorageError>()
         .is_none();
-    if refused || is_unusable_id(e) {
+    if is_not_found(e) {
+        ErrorCode::MemoryNotFound
+    } else if refused || is_unusable_id(e) {
         ErrorCode::ValidationError
     } else {
-        ErrorCode::MemoryNotFound
+        ErrorCode::InternalError
     }
 }
 
@@ -1543,16 +1545,9 @@ impl EngramDbServer {
         } else {
             (self.open_store_for(input.project.as_deref()).await?, None)
         };
-        let memory = ops::get_memory(&store, &input.id).await.map_err(|e| {
-            let code = if is_not_found(&e) {
-                ErrorCode::MemoryNotFound
-            } else {
-                // Store I/O failures are not "not found" — the memory may
-                // well exist.
-                ErrorCode::InternalError
-            };
-            error_response(code, &e.to_string())
-        })?;
+        let memory = ops::get_memory(&store, &input.id)
+            .await
+            .map_err(|e| error_response(id_error_code(&e), &e.to_string()))?;
 
         ops::record_fetched(
             &store,
@@ -1703,22 +1698,7 @@ impl EngramDbServer {
             ops::Surface::Mcp,
         )
         .await
-        .map_err(|e| {
-            let code = if is_not_found(&e) {
-                ErrorCode::MemoryNotFound
-            } else if e
-                .downcast_ref::<engramdb::storage::StorageError>()
-                .is_some()
-            {
-                // A storage failure other than NotFound is an I/O problem.
-                ErrorCode::InternalError
-            } else {
-                // update_memory's non-storage failures are input validation
-                // (score/summary/decay-strategy checks before the write).
-                ErrorCode::ValidationError
-            };
-            error_response(code, &e.to_string())
-        })?;
+        .map_err(|e| error_response(id_error_code(&e), &e.to_string()))?;
 
         let link_errors = apply_links(&store_for_links, &input.id, links).await;
         let mut out = serde_json::json!({
@@ -1748,7 +1728,7 @@ impl EngramDbServer {
         let store = self.open_store_for(input.project.as_deref()).await?;
         ops::delete_memory(&store, &input.id, ops::Surface::Mcp)
             .await
-            .map_err(|e| error_response(write_error_code(&e), &e.to_string()))?;
+            .map_err(|e| error_response(id_error_code(&e), &e.to_string()))?;
 
         let r = serde_json::to_string(&serde_json::json!({
             "id": input.id,
@@ -1789,7 +1769,7 @@ impl EngramDbServer {
             ops::Surface::Mcp,
         )
         .await
-        .map_err(|e| error_response(write_error_code(&e), &e.to_string()))?;
+        .map_err(|e| error_response(id_error_code(&e), &e.to_string()))?;
 
         let mut out = serde_json::json!({
             "challenged": result.challenged,
@@ -1923,7 +1903,7 @@ impl EngramDbServer {
             ops::Surface::Mcp,
         )
         .await
-        .map_err(|e| error_response(write_error_code(&e), &e.to_string()))?;
+        .map_err(|e| error_response(id_error_code(&e), &e.to_string()))?;
 
         let r = serde_json::to_string(&serde_json::json!({
             "id": input.id,
@@ -2094,7 +2074,7 @@ impl EngramDbServer {
 
         let result = ops::verify_memory(&store, &input.id, ops::Surface::Mcp)
             .await
-            .map_err(|e| error_response(write_error_code(&e), &e.to_string()))?;
+            .map_err(|e| error_response(id_error_code(&e), &e.to_string()))?;
 
         let r = serde_json::to_string(&serde_json::json!({
             "id": result.id,
@@ -2647,16 +2627,9 @@ impl EngramDbServer {
             ));
         }
         if let Some(id) = input.memory_id.as_deref() {
-            let report = ops::memory_usage_report(&store, id).await.map_err(|e| {
-                let code = if is_not_found(&e) {
-                    ErrorCode::MemoryNotFound
-                } else if is_unusable_id(&e) {
-                    ErrorCode::ValidationError
-                } else {
-                    ErrorCode::InternalError
-                };
-                error_response(code, &e.to_string())
-            })?;
+            let report = ops::memory_usage_report(&store, id)
+                .await
+                .map_err(|e| error_response(id_error_code(&e), &e.to_string()))?;
             payload["memory_usage"] = serde_json::to_value(&report).unwrap_or_default();
         }
         if let Some(n) = input.top {

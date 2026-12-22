@@ -5687,7 +5687,7 @@ async fn a_blank_id_never_names_the_only_memory() {
     store.create(&memory).await.unwrap();
     for blank in ["", "  ", "\t"] {
         let refused = |r: Result<()>, what: &str| match r {
-            Err(StorageError::Validation(m)) => assert!(m.contains("id is empty"), "{m}"),
+            Err(StorageError::BlankId { what: "memory" }) => {}
             other => panic!("{what} with {blank:?}: {other:?}"),
         };
         refused(store.resolve_id(blank).await.map(|_| ()), "resolve_id");

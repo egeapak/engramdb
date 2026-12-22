@@ -50,6 +50,9 @@ impl ApiError {
             e @ StorageError::AmbiguousId { .. } => {
                 Self::new(StatusCode::BAD_REQUEST, "ambiguous_id", e.to_string())
             }
+            e @ StorageError::BlankId { .. } => {
+                Self::new(StatusCode::BAD_REQUEST, "invalid", e.to_string())
+            }
             StorageError::Validation(msg) => Self::new(StatusCode::BAD_REQUEST, "invalid", msg),
             other => Self::internal(other),
         }
