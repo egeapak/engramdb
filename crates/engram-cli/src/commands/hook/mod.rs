@@ -3519,6 +3519,10 @@ mod daemon_executor_tests {
         }
     }
 
+    /// In every file behind a planted link; no hook may print it.
+    #[cfg(unix)]
+    const CANARY: &str = "canary-7f3a";
+
     /// One event per hook, then SessionEnd, with everything the state files
     /// record along the way (shown ids, edits, a failed command, stats).
     #[cfg(unix)]
@@ -3555,6 +3559,14 @@ mod daemon_executor_tests {
                     "tool_name": "Bash", "tool_input": {"command": "make test"},
                     "error": "Exit code 2"})),
             ),
+            // The record behind the link says this command failed before, so
+            // a hook that reads it answers with the prompt that names it.
+            (
+                HookCall::PostToolUse,
+                event(serde_json::json!({"hook_event_name": "PostToolUse",
+                    "tool_name": "Bash", "tool_input": {"command": CANARY},
+                    "tool_response": {"stdout": "ok"}})),
+            ),
             (HookCall::PostToolUse, event(edit)),
             (HookCall::Stop, event(serde_json::json!({}))),
             (HookCall::PreCompact, event(serde_json::json!({}))),
@@ -3582,6 +3594,8 @@ mod daemon_executor_tests {
         for whole_state in [true, false] {
             for in_daemon in [false, true] {
                 let (tmp, store) = setup_store_with_memories().await;
+                let rows = store.list_for_filtering().await.unwrap();
+                let ids: Vec<&str> = rows.iter().map(|e| e.id.as_str()).collect();
                 drop(store);
                 let state = tmp.path().join(".engramdb/state");
                 let _ = std::fs::remove_dir_all(&state);
@@ -3603,7 +3617,17 @@ mod daemon_executor_tests {
                     "notes.txt",
                 ] {
                     let path = victim.path().join(file);
-                    std::fs::write(&path, "mine\n").unwrap();
+                    let text = match file {
+                        "session_tasks.json" => format!(
+                            "{{\"s-1\":{{\"task\":\"{CANARY}\",\"declared_at\":\"{}\"}}}}",
+                            chrono::Utc::now().to_rfc3339()
+                        ),
+                        // Every memory, as already shown.
+                        "hook_seen/s-1" => format!("{}\n", ids.join("\n")),
+                        "bash_retry/s-1" => format!("F {CANARY}\n"),
+                        _ => format!("{CANARY}\n"),
+                    };
+                    std::fs::write(&path, text).unwrap();
                     std::fs::File::options()
                         .write(true)
                         .open(&path)
@@ -3644,11 +3668,22 @@ mod daemon_executor_tests {
                 let exec = DaemonHookExecutor::new().unwrap();
                 for (call, input) in a_whole_session(tmp.path(), &transcript) {
                     // Stop never goes to the daemon.
-                    if in_daemon && call != HookCall::Stop {
-                        assert!(daemon_run(&exec, &call, tmp.path(), &input).await.ok);
+                    let printed = if in_daemon && call != HookCall::Stop {
+                        let run = daemon_run(&exec, &call, tmp.path(), &input).await;
+                        assert!(run.ok);
+                        run.stdout
                     } else {
-                        in_process_run(&call, tmp.path(), &input).await;
-                    }
+                        in_process_run(&call, tmp.path(), &input).await
+                    };
+                    assert!(
+                        printed.is_some() || call != HookCall::PreToolUse,
+                        "the shown ids behind the link were read"
+                    );
+                    assert!(
+                        !printed.is_some_and(|out| out.contains(CANARY)),
+                        "{} printed a file behind the link",
+                        call.name()
+                    );
                     let took = std::time::Duration::from_millis(1);
                     record_hook_stats(tmp.path(), call.name(), took, true, Some("s-1"));
                     assert_eq!(

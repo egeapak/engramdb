@@ -55,7 +55,8 @@
 //! [`remove_state_file`], [`prune_state_dir`]): `std::fs` on a path under
 //! `state/` is a defect. Directories *above* `.engramdb` are the user's
 //! (a linked checkout is normal) and are not looked at; neither are the data
-//! directory's, whose files (op log, index state) also use this module.
+//! directory's, whose files (op log, index state) also use this module and
+//! whose stores (global, group, hosted) no repository can put a link in.
 //!
 //! Declared: the directories are checked by path just before the operation,
 //! not held open across it, so a process that swaps one for a link in between
@@ -90,15 +91,18 @@ fn refuse_links(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The innermost `.engramdb/state` at or above `dir`. `None` for the data
+/// directory's own files.
+fn state_root(dir: &Path) -> Option<&Path> {
+    let is = |p: &Path, name: &str| p.file_name().is_some_and(|n| n == name);
+    dir.ancestors()
+        .find(|d| is(d, "state") && d.parent().is_some_and(|p| is(p, ".engramdb")))
+}
+
 /// [`refuse_links`] for a directory itself: `dir` is checked too.
 fn refuse_linked_dirs(dir: &Path) -> std::io::Result<()> {
-    let is = |p: &Path, name: &str| p.file_name().is_some_and(|n| n == name);
-    // From the innermost `.engramdb/state` down; a path without one (the
-    // data directory's files) has nothing to check.
-    let Some(state) = dir
-        .ancestors()
-        .find(|d| is(d, "state") && d.parent().is_some_and(|p| is(p, ".engramdb")))
-    else {
+    // From `.engramdb/state` down; a path without one has nothing to check.
+    let Some(state) = state_root(dir) else {
         return Ok(());
     };
     let below = dir
@@ -107,10 +111,23 @@ fn refuse_linked_dirs(dir: &Path) -> std::io::Result<()> {
         .chain([Some(state), state.parent()].into_iter().flatten());
     for d in below {
         if std::fs::symlink_metadata(d).is_ok_and(|m| is_link(&m)) {
+            // Asked only now: the ordinary case has no link.
+            if in_data_dir(state) {
+                return Ok(());
+            }
             return Err(link_refused(d));
         }
     }
     Ok(())
+}
+
+/// Whether `state` belongs to a store in the data directory (`global/`,
+/// `groups/<id>/`, `hosted/<id>/`). No repository can put a link there, and
+/// a user who moved one of those directories elsewhere may have. Both paths
+/// are built from [`crate::paths::global_data_dir`], so comparing them as
+/// text is enough; another spelling only keeps the check on.
+fn in_data_dir(state: &Path) -> bool {
+    crate::paths::global_data_dir().is_ok_and(|data| data.is_absolute() && state.starts_with(data))
 }
 
 fn link_refused(path: &Path) -> std::io::Error {
@@ -145,7 +162,10 @@ pub(crate) fn remove_state_file(path: &Path) -> std::io::Result<bool> {
 /// Rename a state file within `state/`. `rename` never dereferences either
 /// end itself, so only the directories need the check.
 pub(crate) fn rename_state_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    for parent in [from.parent(), to.parent()].into_iter().flatten() {
+    if let Some(parent) = from.parent() {
+        refuse_linked_dirs(parent)?;
+    }
+    if let Some(parent) = to.parent().filter(|p| Some(*p) != from.parent()) {
         refuse_linked_dirs(parent)?;
     }
     std::fs::rename(from, to)
@@ -581,10 +601,11 @@ fn write_via_temp(
 }
 
 /// Make the rename itself durable. Best-effort: the new file is already in
-/// place, and not every filesystem lets a directory be synced.
+/// place, and not every filesystem lets a directory be synced. The callers
+/// have just checked the directories ([`prepare_parent`]).
 fn sync_parent_dir(path: &Path) {
     #[cfg(unix)]
-    if let Some(parent) = path.parent().filter(|p| refuse_linked_dirs(p).is_ok()) {
+    if let Some(parent) = path.parent() {
         if let Ok(dir) = std::fs::File::open(parent) {
             let _ = dir.sync_all();
         }
@@ -1114,6 +1135,31 @@ pub(crate) mod link_tests {
         link_dir(&real, &data);
         append_state_file(&data.join("oplog/seg"), "x\n").unwrap();
         assert!(real.join("oplog/seg").exists());
+    }
+
+    /// A store in the data directory (global, group, hosted) is the user's
+    /// own, whatever they linked: opening it follows such a link, so its
+    /// state must too.
+    #[test]
+    fn a_linked_store_in_the_data_directory_still_works() {
+        let elsewhere = TempDir::new().unwrap();
+        for (store, linked) in [
+            ("global", ".engramdb"),
+            ("groups/__g_moved", ".engramdb/state"),
+            ("hosted/00000000000000aa", ".engramdb/state/handoff"),
+        ] {
+            let store = crate::paths::global_data_dir().unwrap().join(store);
+            let link = store.join(linked);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let target = elsewhere.path().join(store.file_name().unwrap());
+            std::fs::create_dir(&target).unwrap();
+            link_dir(&target, &link);
+            let path = store.join(".engramdb/state/handoff/s-1");
+            append_state_file(&path, "one\n").unwrap();
+            assert_eq!(read_state_file(&path).unwrap().as_deref(), Some("one\n"));
+            assert_eq!(prune_state_dir(path.parent().unwrap(), |_| None), 0);
+            assert!(remove_state_file(&path).unwrap());
+        }
     }
 
     /// `std::fs` on a path under `state/` skips every check above, so the
