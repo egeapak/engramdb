@@ -247,25 +247,76 @@ fn is_terminal_active(c: char) -> bool {
         || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
 }
 
+/// A JSON document for a terminal: what [`is_terminal_active`] names is
+/// written as `\uXXXX`. serde_json escapes only the controls below U+0020,
+/// and the others occur only inside strings, so it is the same JSON.
+fn json_for_terminal(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(is_terminal_active) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        if is_terminal_active(c) {
+            let _ = write!(out, "\\u{:04x}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    out.into()
+}
+
+/// The writer behind the log lines on stderr: a warning quotes paths and
+/// parse errors. `tracing-subscriber` escapes the control characters of the
+/// message, but not the bidi ones, and nothing in a `%` field.
+pub(crate) struct LogWriter<W> {
+    pub(crate) inner: W,
+    pub(crate) ansi: bool,
+}
+
+impl<W: io::Write> io::Write for LogWriter<W> {
+    /// One call holds one whole event.
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        let text = keep_styles(&text, if self.ansi { &LOG_STYLES } else { &[] });
+        self.inner.write_all(text.as_bytes())?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// The colour sequences this crate writes (owo-colors' and their resets).
 const OWN_STYLES: [&str; 11] = [
     "\x1b[0m", "\x1b[1m", "\x1b[2m", "\x1b[22m", "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[34m",
     "\x1b[36m", "\x1b[39m", "\x1b[m",
 ];
 
+/// The colour sequences `tracing-subscriber` writes.
+const LOG_STYLES: [&str; 9] = [
+    "\x1b[0m", "\x1b[1m", "\x1b[2m", "\x1b[3m", "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[34m",
+    "\x1b[35m",
+];
+
 /// The backstop behind every write of a human-readable line: whatever a
 /// renderer forgot to pass through [`clean`], no control sequence but the
 /// crate's own colours (and those only when `styled`) reaches the terminal.
 fn terminal_safe(text: String, styled: bool) -> String {
-    if !styled || !text.contains('\x1b') {
-        return clean_text(&text).into_owned();
+    keep_styles(&text, if styled { &OWN_STYLES } else { &[] })
+}
+
+/// [`clean_text`] that leaves the sequences in `styles`.
+fn keep_styles(text: &str, styles: &[&str]) -> String {
+    if styles.is_empty() || !text.contains('\x1b') {
+        return clean_text(text).into_owned();
     }
     let mut out = String::with_capacity(text.len());
-    let mut rest = text.as_str();
+    let mut rest = text;
     while let Some(at) = rest.find('\x1b') {
         out.push_str(&clean_text(&rest[..at]));
         rest = &rest[at..];
-        let len = match OWN_STYLES.iter().find(|s| rest.starts_with(**s)) {
+        let len = match styles.iter().find(|s| rest.starts_with(**s)) {
             Some(style) => {
                 out.push_str(style);
                 style.len()
@@ -468,6 +519,8 @@ fn print_validity_lines(f: &OutputFormatter, memory: &Memory) {
 pub struct OutputFormatter {
     format: OutputFormat,
     use_color: bool,
+    /// Whether stdout is a terminal ([`json_for_terminal`]).
+    on_terminal: bool,
     out: Sink,
     err: Sink,
     /// Suppress everything. Used when one command delegates to another and
@@ -503,6 +556,7 @@ impl OutputFormatter {
         Self {
             format,
             use_color,
+            on_terminal: is_tty,
             out: Sink::Stdout,
             err: Sink::Stderr,
             silent: false,
@@ -524,6 +578,7 @@ impl OutputFormatter {
         Self {
             format: OutputFormat::Plain,
             use_color: false,
+            on_terminal: false,
             out: Sink::Stdout,
             err: Sink::Stderr,
             silent: true,
@@ -584,6 +639,7 @@ impl OutputFormatter {
         let formatter = Self {
             format,
             use_color,
+            on_terminal: false,
             out: Sink::Capture(Arc::clone(&out)),
             err: Sink::Capture(Arc::clone(&err)),
             silent: false,
@@ -616,7 +672,10 @@ impl OutputFormatter {
         if self.silent {
             return;
         }
-        if self.is_json() {
+        if self.is_json() && self.on_terminal {
+            self.out
+                .line(format_args!("{}", json_for_terminal(&args.to_string())));
+        } else if self.is_json() {
             // A machine reads this; its strings are JSON-escaped.
             self.out.line(args);
         } else {
@@ -631,7 +690,10 @@ impl OutputFormatter {
         if self.silent {
             return;
         }
-        if self.is_json() {
+        if self.is_json() && self.on_terminal {
+            self.out
+                .raw(format_args!("{}", json_for_terminal(&args.to_string())));
+        } else if self.is_json() {
             self.out.raw(args);
         } else {
             self.out.raw(format_args!("{}", self.safe(args)));
@@ -2568,6 +2630,58 @@ pub fn format_ping_line(ping_count: u64, last_ping_secs_ago: Option<u64>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On a terminal the JSON is the same document with nothing a terminal
+    /// acts on; anywhere else its bytes are untouched.
+    #[test]
+    fn json_on_a_terminal_escapes_what_a_terminal_acts_on() {
+        let text = "a\u{7f}\u{9b}2J\u{202e}\u{2066}\u{2028}\\ é 👩\u{200d}💻";
+        for on_terminal in [true, false] {
+            let (mut f, capture) = OutputFormatter::capturing(OutputFormat::Json);
+            f.on_terminal = on_terminal;
+            f.print_message(text);
+            let got = capture.stdout();
+            assert_eq!(got.contains(is_terminal_active), !on_terminal, "{got:?}");
+            assert!(got.contains("👩\u{200d}💻"));
+            let value: serde_json::Value = serde_json::from_str(&got).unwrap();
+            assert_eq!(value["message"], text);
+            if !on_terminal {
+                assert_eq!(got, format!("{}\n", serde_json::json!({ "message": text })));
+            }
+        }
+    }
+
+    #[test]
+    fn a_log_line_never_carries_an_escape_to_the_terminal() {
+        for ansi in [true, false] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            struct Shared(Arc<Mutex<Vec<u8>>>);
+            impl io::Write for Shared {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let sink = Arc::clone(&log);
+            let subscriber = crate::log_format(ansi, move || Shared(Arc::clone(&sink))).finish();
+            tracing::subscriber::with_default(subscriber, || {
+                let text = "x\u{1b}[2J\u{9b}2J\u{202e}é\u{2028}y";
+                tracing::warn!(field = %text, "{text}");
+            });
+            let got = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+            assert!(got.contains('é') && got.ends_with('\n'), "{got:?}");
+            // The colours tracing writes itself: SGR only.
+            assert!(!got.contains("\u{1b}[2J"), "{got:?}");
+            assert_eq!(got.contains('\u{1b}'), ansi, "{got:?}");
+            assert!(
+                !got.contains(|c| is_terminal_active(c) && c != '\u{1b}'),
+                "{got:?}"
+            );
+        }
+    }
     use chrono::TimeZone as _;
     use engramdb::retrieval::engine::{RetrievalResult, ScoredMemory};
     use engramdb::scoring::ScoreBreakdown;
