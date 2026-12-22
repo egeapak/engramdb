@@ -6,8 +6,27 @@
 // level down so a memory cannot out-shout the page), - / * / 1. lists,
 // > quotes, ``` fences, `code`, **bold**, *em* / _em_, and [text](url) for
 // http(s) URLs only (other schemes, javascript: included, stay text).
+//
+// Bodies are about code, so an emphasis mark counts only around whole words
+// (`standsAlone`): ENGRAMDB_DATA_DIR and *.rs keep every character.
 
 import { h } from './dom.js';
+
+const BEFORE = /[\s([{"'“‘\u2013\u2014-]/;
+const AFTER = /[\s)\]}"'”’.,;:!?\u2013\u2014-]/;
+
+/**
+ * Whether the emphasis `marked` (its marks included) at `at` in `text` is
+ * emphasis and not part of a name, a glob or an expression: nothing but
+ * space, a quote, a bracket or a dash before it, the same or punctuation
+ * after it, and content that neither starts with a dot nor starts or ends
+ * with a space. Stricter than CommonMark, which reads two globs in one
+ * sentence as emphasis.
+ */
+function standsAlone(text, at, marked, content) {
+  const end = at + marked.length;
+  return (at === 0 || BEFORE.test(text[at - 1])) && (end === text.length || AFTER.test(text[end])) && !/^[\s.]|\s$/.test(content);
+}
 
 function inline(text) {
   const out = [];
@@ -16,6 +35,12 @@ function inline(text) {
   let last = 0;
   let m;
   while ((m = re.exec(text)) !== null) {
+    const emphasis = m[3] ?? m[4] ?? m[5];
+    if (emphasis !== undefined && !standsAlone(text, m.index, m[0], emphasis)) {
+      // Plain text: go on right after its opening mark.
+      re.lastIndex = m.index + (m[3] !== undefined ? 2 : 1);
+      continue;
+    }
     if (m.index > last) out.push(text.slice(last, m.index));
     if (m[1]) out.push(h('code', null, m[2]));
     else if (m[3] !== undefined) out.push(h('strong', null, ...inline(m[3])));
