@@ -444,31 +444,32 @@ impl StoreCache {
         current.is_ok_and(|id| id != store.store_id())
     }
 
-    /// The open handle of `location`, if there is one. Opens nothing.
-    pub async fn peek(&self, location: &Location) -> Option<Arc<ReadStore>> {
-        let entries = self.entries.lock().await;
-        let entry = entries.iter().find(|e| &e.0 == location)?;
-        Some(entry.1.clone())
+    /// The open handle of `location`, if there is one that is still that
+    /// store's. Opens nothing. A handle under an id its root no longer has,
+    /// or whose index folder was deleted and created again (it maps the
+    /// unlinked file), is dropped.
+    pub async fn current(&self, location: &Location) -> Option<Arc<ReadStore>> {
+        let open = {
+            let entries = self.entries.lock().await;
+            entries.iter().find(|e| &e.0 == location)?.1.clone()
+        };
+        let stale = open.inner.index_replaced() || Self::id_changed(&open).await;
+        let mut entries = self.entries.lock().await;
+        // Another request may have replaced the entry meanwhile.
+        let i = entries.iter().position(|e| Arc::ptr_eq(&e.1, &open));
+        if stale {
+            i.map(|i| entries.swap_remove(i));
+            return None;
+        }
+        if let Some(i) = i {
+            entries[i].2 = Instant::now();
+        }
+        Some(open)
     }
 
     pub async fn get(&self, location: &Location) -> Result<Arc<ReadStore>, ApiError> {
-        if let Some(open) = self.peek(location).await {
-            if Self::id_changed(&open).await {
-                self.invalidate(location).await;
-            }
-        }
-        {
-            let mut entries = self.entries.lock().await;
-            if let Some(i) = entries.iter().position(|e| &e.0 == location) {
-                // An LMDB index folder deleted and created again is opened
-                // anew: the old handle maps the unlinked file.
-                if entries[i].1.inner.index_replaced() {
-                    entries.swap_remove(i);
-                } else {
-                    entries[i].2 = Instant::now();
-                    return Ok(entries[i].1.clone());
-                }
-            }
+        if let Some(open) = self.current(location).await {
+            return Ok(open);
         }
         // Opened outside the lock: a slow index open for one project
         // must not stall every other request.

@@ -540,7 +540,7 @@ export async function renderGraph(main, ctx) {
 
   // Every proposed contradiction between the memories the status filters
   // admit, drawn or not (the limit, an opened scope).
-  const allContradictions = (g.scope_edges || []).reduce((n, row) => n + (((row.kinds || {}).contradicts || {}).proposed || 0), 0);
+  const allContradictions = (g.counts && g.counts.all_proposed_contradictions) || 0;
 
   function renderNotes(ks) {
     const shown = ks.map((k) => g.edges[k]);

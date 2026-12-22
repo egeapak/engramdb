@@ -159,7 +159,7 @@ async fn list_projects(State(state): State<Arc<AppState>>) -> ApiResult {
             kind: p.kind,
             root: p.path.clone().into(),
         };
-        if let Some(store) = state.stores.peek(&location).await {
+        if let Some(store) = state.stores.current(&location).await {
             p.schema = Some(store.schema_state().await);
         }
     }
