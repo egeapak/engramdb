@@ -4,7 +4,7 @@ This file lists the notable changes of each release. Each release also has a
 page with the upgrade steps and the full detail. Numbers in parentheses are
 pull requests.
 
-## [Unreleased]
+## [0.12.0] - DATE (set before tagging)
 
 Upgrade steps and the full detail:
 [docs/release-notes-0.12.0.md](./docs/release-notes-0.12.0.md).
@@ -220,5 +220,6 @@ See the GitHub releases:
 [0.7.0](https://github.com/egeapak/engramdb/releases/tag/v0.7.0), and
 [all releases](https://github.com/egeapak/engramdb/releases).
 
+[0.12.0]: https://github.com/egeapak/engramdb/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/egeapak/engramdb/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/egeapak/engramdb/compare/v0.9.0...v0.10.0
