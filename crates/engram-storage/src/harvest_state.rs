@@ -91,7 +91,7 @@
 //! job, and [`adopt_ledger`] is what folds a log an older version left at a
 //! non-root path into the root's.
 
-use crate::error::Result;
+use crate::error::{Result, StorageError};
 use chrono::{DateTime, Duration, Utc};
 use engram_types::sync::{DeviceId, Hlc, HlcClock};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -525,8 +525,8 @@ pub fn append_replicated(project_dir: &Path, patches: &[LedgerPatch]) -> Result<
             );
             continue;
         };
-        let encoded = serde_json::to_string(&line)
-            .map_err(|e| crate::error::StorageError::Validation(e.to_string()))?;
+        let encoded =
+            serde_json::to_string(&line).map_err(|e| StorageError::Validation(e.to_string()))?;
         body.push_str(&encoded);
         body.push('\n');
         n += 1;
@@ -1031,7 +1031,7 @@ pub fn mark_harvested(
     // (this is reachable from the MCP `harvest_mark` tool) would aim a later,
     // entirely innocent command at a file outside the store.
     if !crate::transcripts::is_valid_session_id(session_id) {
-        return Err(crate::error::StorageError::Validation(format!(
+        return Err(StorageError::Validation(format!(
             "cannot record a harvest for session id {session_id:?}: expected a \
              plain identifier (letters, digits, '-', '_', '.') that is not a path"
         )));
@@ -1044,7 +1044,7 @@ pub fn mark_harvested(
     // are both covered. Omitting the ids entirely is the supported way to
     // record a session that yielded nothing.
     if let Some(pos) = memory_ids.iter().position(|id| id.trim().is_empty()) {
-        return Err(crate::error::StorageError::Validation(format!(
+        return Err(StorageError::Validation(format!(
             "cannot record a harvest for session {session_id}: the memory id at \
              position {pos} is empty — omit it entirely (a zero-yield review is \
              recorded by passing no memory ids at all)"
@@ -1326,6 +1326,16 @@ pub fn clear_harvested(project_dir: &Path, session_id: &str) -> Result<ClearOutc
 /// what makes the source safe to read without a lock: once the live path is
 /// free, a concurrent writer recreates it with just its own line, which the
 /// next adoption picks up.
+///
+/// **An adoption cut short is finished, not forgotten** (ST-6). The ledger is
+/// first moved to `.jsonl.adopting`, and becomes `.jsonl.adopted` only once
+/// its lines are in the root's. A failed append (a full disk, a refused path)
+/// or a crash leaves the `.adopting` file, which the next adoption appends
+/// first; it used to be named `.adopted` already, which nothing reads and the
+/// next adoption renamed over. Appending the same lines twice is harmless:
+/// the fold is per stamp. Declared: two processes adopting one ledger while a
+/// third writes a new one can still, within microseconds, rename the new one
+/// over the first before it was read.
 pub fn adopt_ledger(sub_dir: &Path, root_dir: &Path) -> Result<()> {
     // Compare the resolved *directories*, not the spellings. A textual `==`
     // looks sufficient but is not: the shipped MCP entry is `serve --dir .`, so
@@ -1355,35 +1365,69 @@ pub fn adopt_ledger(sub_dir: &Path, root_dir: &Path) -> Result<()> {
     migrate_legacy_map(sub_dir);
 
     let legacy = ledger_path(sub_dir);
+    let adopting = legacy.with_extension("jsonl.adopting");
+    let adopted = legacy.with_extension("jsonl.adopted");
+    // An earlier adoption that did not reach the root's ledger.
+    if std::fs::symlink_metadata(&adopting).is_ok() {
+        finish_adoption(&adopting, &adopted, root_dir)?;
+    }
     if !legacy.exists() {
         return Ok(());
     }
-    let adopted = legacy.with_extension("jsonl.adopted");
-    std::fs::rename(&legacy, &adopted)?;
+    // The last move must be able to succeed before anything is appended (see
+    // above: a source that cannot be retired is appended again every time).
+    if adopted.is_dir() {
+        return Err(StorageError::Io(std::io::Error::other(format!(
+            "{} is a directory",
+            adopted.display()
+        ))));
+    }
+    std::fs::rename(&legacy, &adopting)?;
+    finish_adoption(&adopting, &adopted, root_dir)
+}
 
+/// The second half of [`adopt_ledger`]: append the moved ledger at `adopting`
+/// to the root's, then retire it to `adopted`.
+fn finish_adoption(adopting: &Path, adopted: &Path, root_dir: &Path) -> Result<()> {
     // The read, not the rename, is where a planted path bites: `rename(2)`
-    // moves a symlink rather than its target, so the `.adopted` file is still
+    // moves a symlink rather than its target, so the moved file is still
     // the symlink and reading *it* would follow. That is the arbitrary-file
     // read, and this function's own contract — "adoption is a concatenation" —
     // would then copy whatever it pointed at, verbatim, into the root
     // project's ledger. Refused rather than absorbed: adoption is
     // all-or-nothing and the caller already treats a failure as advisory.
-    let raw = crate::state_file::read_state_file(&adopted)?.unwrap_or_default();
-    if raw.trim().is_empty() {
-        return Ok(());
+    let raw = match crate::state_file::read_state_file(adopting) {
+        Ok(raw) => raw.unwrap_or_default(),
+        Err(e) => {
+            // Something that is not a file never becomes readable: out of the
+            // way, or it blocks every later adoption. A file that failed to
+            // read stays for the next try.
+            if std::fs::symlink_metadata(adopting).is_ok_and(|m| !m.is_file()) {
+                std::fs::rename(adopting, adopted)?;
+            }
+            return Err(e);
+        }
+    };
+    if !raw.trim().is_empty() {
+        // Verbatim, so tombstones and clears travel too. The newline matters:
+        // if the adopted file's last line was torn, concatenating without one
+        // would splice it onto the next record appended to the root and take
+        // that record down with it. Terminated, the torn fragment is one
+        // skipped line.
+        let mut body = raw;
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        crate::state_file::append_state_file(&ledger_path(root_dir), &body)?;
+        replicate(root_dir, &parse_lines(&body));
+        maybe_compact(root_dir);
     }
-    // Verbatim, so tombstones and clears travel too. The newline matters: if
-    // the adopted file's last line was torn, concatenating without one would
-    // splice it onto the next record appended to the root and take that record
-    // down with it. Terminated, the torn fragment is one skipped line.
-    let mut body = raw;
-    if !body.ends_with('\n') {
-        body.push('\n');
+    match std::fs::rename(adopting, adopted) {
+        Ok(()) => Ok(()),
+        // Another process finished the same adoption.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
     }
-    crate::state_file::append_state_file(&ledger_path(root_dir), &body)?;
-    replicate(root_dir, &parse_lines(&body));
-    maybe_compact(root_dir);
-    Ok(())
 }
 
 /// Read the pre-log JSON map once, append it as lines, and retire the file.
@@ -1522,8 +1566,8 @@ struct LegacyEntry {
 fn append(project_dir: &Path, lines: &[LedgerLine]) -> Result<()> {
     let mut body = String::new();
     for line in lines {
-        let encoded = serde_json::to_string(line)
-            .map_err(|e| crate::error::StorageError::Validation(e.to_string()))?;
+        let encoded =
+            serde_json::to_string(line).map_err(|e| StorageError::Validation(e.to_string()))?;
         body.push_str(&encoded);
         body.push('\n');
     }
@@ -2937,6 +2981,42 @@ mod tests {
             !is_harvested(&root, "s1"),
             "a reset session came back from the un-retired sub-ledger"
         );
+    }
+
+    /// ST-6: the ledger was moved aside before its lines were in the root's,
+    /// so a failed append left them where nothing reads, and the next
+    /// adoption renamed over them.
+    #[test]
+    fn an_adoption_whose_append_failed_is_finished_by_the_next_one() {
+        let tmp = TempDir::new().unwrap();
+        let sub = tmp.path().join("child");
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(&sub).unwrap();
+        mark_harvested(&sub, "s1", &[], HarvestDecision::Skipped, None).unwrap();
+
+        // The root's ledger cannot be appended to: a directory is there.
+        std::fs::create_dir_all(ledger_path(&root)).unwrap();
+        assert!(adopt_ledger(&sub, &root).is_err());
+
+        // The sub-project writes a new ledger meanwhile, and the root's
+        // becomes writable again.
+        mark_harvested(&sub, "s2", &[], HarvestDecision::Deferred, None).unwrap();
+        std::fs::remove_dir(ledger_path(&root)).unwrap();
+        adopt_ledger(&sub, &root).unwrap();
+
+        let merged = read_harvested(&root);
+        assert_eq!(
+            merged.get("s1").map(|e| e.decision()),
+            Some(HarvestDecision::Skipped),
+            "the lines of the failed adoption were lost"
+        );
+        assert_eq!(merged["s2"].decision(), HarvestDecision::Deferred);
+        assert!(!ledger_path(&sub).with_extension("jsonl.adopting").exists());
+
+        // Finished once: nothing is left to undo a later reset.
+        assert!(clear_harvested(&root, "s1").unwrap().changed());
+        adopt_ledger(&sub, &root).unwrap();
+        assert!(!is_harvested(&root, "s1"));
     }
 
     #[test]

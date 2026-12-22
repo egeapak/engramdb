@@ -1092,7 +1092,8 @@ and the old file is kept alongside as `harvest_ledger.jsonl.adopted`. Moving
 it aside is what commits the adoption, so a sub-project directory that cannot
 be written to adopts nothing (with a warning naming the path) rather than
 re-appending the same entries on every command — which would undo a
-`harvest reset` each time.
+`harvest reset` each time. An adoption cut short (a full disk) leaves
+`harvest_ledger.jsonl.adopting`; the next harvest command finishes it.
 
 **The ledger is an append-only log.** Every state change is one JSON line, and
 a line records only the fields that change — so the SessionEnd hook writing
