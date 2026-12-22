@@ -119,7 +119,7 @@ async fn a_backup_restores_into_an_empty_machine() {
     empty_dir(&config);
     std::fs::remove_dir_all(paths::project_dir(&project)).unwrap();
 
-    let restored = restore(&registry, &out, None, None).await.unwrap();
+    let restored = restore(&registry, &out, None, None, false).await.unwrap();
     // The registry keeps the canonical path (`/private/var/…` on macOS,
     // `\\?\C:\…` on Windows), not the spelling `TempDir` gave.
     assert_eq!(
@@ -177,7 +177,7 @@ async fn a_backup_restores_into_an_empty_machine() {
     assert_eq!(usage_after.by_memory, usage.by_memory);
 
     // A second restore is refused: the machine holds stores now.
-    assert!(restore(&registry, &out, None, None).await.is_err());
+    assert!(restore(&registry, &out, None, None, false).await.is_err());
 }
 
 #[test]
@@ -238,7 +238,7 @@ async fn a_shared_config_and_data_directory_is_copied_once() {
 
     drop(store);
     empty_dir(&data);
-    let restored = restore_with(&registry, &out, None, None, &dirs)
+    let restored = restore_with(&registry, &out, None, None, true, &dirs)
         .await
         .unwrap();
     assert_eq!(restored.checkouts_skipped.len(), 1, "{restored:?}");
@@ -273,7 +273,7 @@ async fn a_restore_checks_every_destination_first() {
     // Another device id is already here.
     std::fs::create_dir_all(dirs.data.join("sync")).unwrap();
     std::fs::write(dirs.data.join("sync/device_id"), "device-b").unwrap();
-    let err = restore_with(&registry, &out, None, None, &dirs)
+    let err = restore_with(&registry, &out, None, None, false, &dirs)
         .await
         .unwrap_err()
         .to_string();
@@ -282,7 +282,7 @@ async fn a_restore_checks_every_destination_first() {
     assert!(!dirs.registry_file.exists(), "nothing written");
 
     std::fs::remove_file(dirs.data.join("sync/device_id")).unwrap();
-    let restored = restore_with(&registry, &out, None, None, &dirs)
+    let restored = restore_with(&registry, &out, None, None, false, &dirs)
         .await
         .unwrap();
     assert!(restored.checkouts_restored.is_empty());
@@ -439,7 +439,7 @@ async fn a_restore_until_a_time_rewinds_the_logs_and_asks_devices_to_follow() {
     // A time after the backup was taken is refused before anything is
     // written: devices sent changes after it that no log here holds.
     let late = Utc::now() + chrono::Duration::hours(1);
-    let err = restore(&registry, &out, None, Some(late))
+    let err = restore(&registry, &out, None, Some(late), false)
         .await
         .unwrap_err()
         .to_string();
@@ -449,7 +449,9 @@ async fn a_restore_until_a_time_rewinds_the_logs_and_asks_devices_to_follow() {
         "a refused restore wrote"
     );
 
-    let restored = restore(&registry, &out, None, Some(until)).await.unwrap();
+    let restored = restore(&registry, &out, None, Some(until), false)
+        .await
+        .unwrap();
     assert!(
         restored
             .rewound
@@ -530,7 +532,7 @@ async fn a_restore_until_a_time_a_snapshot_folded_past_is_refused() {
     empty_dir(&config);
     std::fs::remove_dir_all(paths::project_dir(&project)).unwrap();
 
-    let err = restore(&registry, &out, None, Some(until))
+    let err = restore(&registry, &out, None, Some(until), false)
         .await
         .unwrap_err()
         .to_string();
@@ -585,7 +587,7 @@ async fn the_memory_vectors_come_back_from_a_restore() {
     empty_dir(&config);
     std::fs::remove_dir_all(paths::project_dir(&project)).unwrap();
 
-    let restored = restore(&registry, &out, None, None).await.unwrap();
+    let restored = restore(&registry, &out, None, None, false).await.unwrap();
     assert!(restored.tables >= 1, "{restored:?}");
     let store = MemoryStore::open(&project).await.unwrap();
     assert_eq!(store.get("v1").await.unwrap().id, "v1");
@@ -632,4 +634,119 @@ async fn a_backup_of_another_index_backend_is_refused() {
             }
         }
     }
+}
+
+/// A device's op log on `store`, as sync attaches it.
+fn with_log(store: &mut MemoryStore) {
+    let key = StoreKey::project(&store.project_id).unwrap();
+    let dir = oplog::oplog_dir(&key).unwrap();
+    let device = oplog::load_or_create_device_id(&oplog::device_id_path().unwrap()).unwrap();
+    let log = OpLog::open(&dir, key, device, oplog::OplogOptions::default()).unwrap();
+    store.attach_sync(crate::storage::store::sync::StoreSync::shared(log));
+}
+
+/// `m1`, then a time, then `m2`.
+async fn two_memories_around_a_time(store: &MemoryStore) -> DateTime<Utc> {
+    store.create(&memory("m1", "before")).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let until = Utc::now();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    store.create(&memory("m2", "after")).await.unwrap();
+    until
+}
+
+/// Restoring on the machine that made the backup, into another data
+/// directory: the registry of the backup names the live checkout, which the
+/// restore neither rewinds nor reindexes. `--rewrite-checkouts` asks for it.
+#[tokio::test]
+async fn a_restore_leaves_a_live_checkout_alone_unless_asked() {
+    let registry = FileRegistry::new(paths::registry_path().unwrap());
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut store = MemoryStore::init(&project, &registry).await.unwrap();
+    with_log(&mut store);
+    let id = store.project_id.clone();
+    let until = two_memories_around_a_time(&store).await;
+    let out = tmp.path().join("backup");
+    backup(&registry, &out).await.unwrap();
+    drop(store);
+    let live = files(&paths::project_dir(&project));
+
+    // The live data directory plays no part from here on: emptying it is
+    // the same as naming another one.
+    let data = paths::global_data_dir().unwrap();
+    let config = paths::global_config_dir().unwrap();
+    for until in [None, Some(until)] {
+        empty_dir(&data);
+        empty_dir(&config);
+        let r = restore(&registry, &out, None, until, false).await.unwrap();
+        assert_eq!(files(&paths::project_dir(&project)), live, "{r:?}");
+        assert!(r.rewound.is_empty(), "{r:?}");
+        assert!(r.reindexed.iter().all(|(s, _)| *s != id), "{r:?}");
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains(&id) && w.contains("did not write")),
+            "{r:?}"
+        );
+    }
+
+    empty_dir(&data);
+    empty_dir(&config);
+    let r = restore(&registry, &out, None, Some(until), true)
+        .await
+        .unwrap();
+    assert_eq!(r.rewound, vec![(id, 1)], "{r:?}");
+    let store = MemoryStore::open(&project).await.unwrap();
+    assert_eq!(store.list_ids().await.unwrap(), vec!["m1"]);
+}
+
+/// A server's hosted store: the backup's registry names it in the live
+/// server's data directory. The restore works on its own copy and points
+/// the restored registry at it.
+#[tokio::test]
+async fn a_restore_rewinds_its_own_hosted_copy_not_the_live_one() {
+    let registry = FileRegistry::new(paths::registry_path().unwrap());
+    let tmp = TempDir::new().unwrap();
+    let id = "0123456789abcdef";
+    let data = paths::global_data_dir().unwrap();
+    let config = paths::global_config_dir().unwrap();
+    let hosted = paths::hosted_project_dir(id).unwrap();
+    paths::ensure_private_dir(hosted.parent().unwrap()).unwrap();
+    let mut store = MemoryStore::init(&hosted, &registry).await.unwrap();
+    assert_eq!(store.project_id, id);
+    with_log(&mut store);
+    let until = two_memories_around_a_time(&store).await;
+    drop(store);
+    // The backup of a server whose data directory is elsewhere: copy the
+    // hosted project there and register it at that place.
+    let live = tmp.path().join("live-data").join("hosted").join(id);
+    crate::storage::release_index_handles();
+    let out = tmp.path().join("backup");
+    let mut reg = registry.load().await.unwrap();
+    copy_tree(&hosted, &live, &|_| false, &mut CopyStats::default()).unwrap();
+    reg.projects[0].project_path = live.to_string_lossy().into_owned();
+    registry.save(&reg).await.unwrap();
+    backup(&registry, &out).await.unwrap();
+    let before = files(&live);
+    empty_dir(&data);
+    empty_dir(&config);
+
+    let r = restore(&registry, &out, None, Some(until), false)
+        .await
+        .unwrap();
+    assert_eq!(files(&live), before, "the live store changed: {r:?}");
+    assert_eq!(r.rewound, vec![(id.to_string(), 1)], "{r:?}");
+    assert!(r.reindexed.contains(&(id.to_string(), 1)), "{r:?}");
+    assert!(r.checkouts_skipped.is_empty(), "{r:?}");
+    let entry = registry.load().await.unwrap().projects[0]
+        .project_path
+        .clone();
+    assert_eq!(
+        std::fs::canonicalize(entry).unwrap(),
+        std::fs::canonicalize(&hosted).unwrap()
+    );
+    let store = MemoryStore::open(&hosted).await.unwrap();
+    assert_eq!(store.list_ids().await.unwrap(), vec!["m1"]);
 }

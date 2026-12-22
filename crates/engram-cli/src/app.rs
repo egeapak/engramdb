@@ -762,6 +762,11 @@ pub enum SyncCommand {
         /// op logs drop every change after it, and devices follow
         #[arg(long, value_parser = parse_until)]
         until: Option<chrono::DateTime<chrono::Utc>>,
+        /// Also reindex (and with --until rewind) a checkout that already has
+        /// its own .engramdb/. Only on a machine that replaces the old one:
+        /// it changes the memory files of that checkout
+        #[arg(long)]
+        rewrite_checkouts: bool,
     },
 }
 

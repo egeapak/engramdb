@@ -2195,6 +2195,7 @@ json\:"JSON output for programmatic parsing"
 plain\:"Plain text output without colors"))' \
 '--dir=[Working directory (default\: current directory)]:DIR:_files' \
 '--embedding-backend=[Embedding backend\: auto, burn, or ollama ("onnx" is an alias of burn)]:EMBEDDING_BACKEND:_default' \
+'--rewrite-checkouts[Also reindex (and with --until rewind) a checkout that already has its own .engramdb/. Only on a machine that replaces the old one\: it changes the memory files of that checkout]' \
 '--sync[Turn sync on \[config\: sync.enabled; default\: on when remote.url is set\]]' \
 '--no-sync[Turn sync off]' \
 '--json[Output as JSON]' \

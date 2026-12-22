@@ -132,11 +132,20 @@ pub async fn run_sync(command: Option<SyncCommand>, formatter: &OutputFormatter)
             }
             Ok(())
         }
-        Some(SyncCommand::Restore { from, until }) => {
+        Some(SyncCommand::Restore {
+            from,
+            until,
+            rewrite_checkouts,
+        }) => {
             let cache = engramdb::ops::ProviderCache::new();
-            let report =
-                engramdb::sync::backup::restore(registry()?.as_ref(), &from, Some(&cache), until)
-                    .await?;
+            let report = engramdb::sync::backup::restore(
+                registry()?.as_ref(),
+                &from,
+                Some(&cache),
+                until,
+                rewrite_checkouts,
+            )
+            .await?;
             engramdb::retrieval::drain_ingests(EMBED_WAIT).await;
             if formatter.is_json() {
                 outln!(formatter, "{}", serde_json::to_string(&report)?);

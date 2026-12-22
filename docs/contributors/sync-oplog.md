@@ -607,6 +607,12 @@ lost cursor and `remote detach`).
   the files and index from it. `Record` ops are kept whatever their time
   (the ledger file, summaries and transcript copies they describe are not
   rewound either), and the new snapshot's cut covers every op it folds.
+  A restore opens only what it wrote (`backup::Place`): the copied registry
+  names the backed-up machine's places, which can be live stores of this
+  machine, so hosted entries are pointed at this data directory's copy and
+  a checkout with its own `.engramdb/` is neither rewound nor reindexed
+  (its log is not rewound and not followed either) without
+  `--rewrite-checkouts`.
   The restore refuses before writing when `--until` is after the backup
   (`Manifest::created_at`: later device pushes are in no log here) or when
   a backed-up snapshot passed the cut (`oplog::snapshot_cut_in`). A store
