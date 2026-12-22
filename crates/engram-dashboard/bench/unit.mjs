@@ -229,12 +229,27 @@ export function ok(name, cond, detail) {
     'Match *.rs and *.md files.',
     'src/*.rs, tests/*.rs',
     'src/** and tests/**/*.rs',
+    'a/**/b/**/c',
+    'src/**,tests/**',
+    '**/src/**',
+    'x**2 + y**2',
+    'f(**a) and g(**b)',
     '(*.rs,*.md)',
     'a * b * c, 2*3*4, x_1 _y',
     'def __init__(self): a_ and _b_c',
   ])
     eq(`markdown: ${plain} stays as written`, md(plain), `<p>${plain.trim()}</p>`);
   eq('markdown: emphasis around words', md('an _important_ word, *also* (_this_), **and** *this one*.'), '<p>an <em>important</em> word, <em>also</em> (<em>this</em>), <strong>and</strong> <em>this one</em>.</p>');
+  for (const [src, want] of [
+    ['**.env** must', '<strong>.env</strong> must'],
+    ['**Note:**text', '<strong>Note:</strong>text'],
+    ['**read**/**write**', '<strong>read</strong>/<strong>write</strong>'],
+    ['key=**value**', 'key=<strong>value</strong>'],
+    ['→ **Fix**…', '→ <strong>Fix</strong>…'],
+    ['**粗体**文字', '<strong>粗体</strong>文字'],
+    ['**src/** holds it', '<strong>src/</strong> holds it'],
+  ])
+    eq(`markdown: bold in ${src}`, md(src), `<p>${want}</p>`);
   eq('markdown: emphasis after a name with underscores', md('A_B_C is _set_'), '<p>A_B_C is <em>set</em></p>');
   eq('markdown: nested', md('**bold _and_ code `a_b_c`**'), '<p><strong>bold <em>and</em> code <code>a_b_c</code></strong></p>');
 }
