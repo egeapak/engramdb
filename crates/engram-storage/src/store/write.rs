@@ -116,12 +116,12 @@ impl MemoryStore {
             }
             let mut m = self.get(id).await?;
             if m.id == memory.id {
-                return Err(StorageError::Validation(format!(
+                return Err(StorageError::Refused(format!(
                     "memory {id} cannot be created and updated in one write"
                 )));
             }
             old_visibility.push(m.visibility);
-            f(&mut m).map_err(|e| StorageError::Validation(format!("{:#}", e)))?;
+            f(&mut m).map_err(StorageError::from_caller)?;
             m.mark_updated();
             posts.push(m);
         }
@@ -445,9 +445,9 @@ impl MemoryStore {
 
         check(memory.clone())
             .await
-            .map_err(|e| StorageError::Validation(format!("{:#}", e)))?;
+            .map_err(StorageError::from_caller)?;
 
-        f(&mut memory).map_err(|e| StorageError::Validation(format!("{:#}", e)))?;
+        f(&mut memory).map_err(StorageError::from_caller)?;
         memory.mark_updated();
 
         self.write_updated_locked(id, &memory, old_visibility).await
@@ -1092,7 +1092,7 @@ fn refuse_unknown_type(memory: &Memory) -> Result<()> {
     if memory.type_.is_known() {
         return Ok(());
     }
-    Err(StorageError::Validation(format!(
+    Err(StorageError::Refused(format!(
         "memory {} has type {}, which this version of EngramDB does not know; \
          update it with a newer version",
         memory.id,

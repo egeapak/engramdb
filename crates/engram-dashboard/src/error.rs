@@ -53,7 +53,9 @@ impl ApiError {
             e @ StorageError::BlankId { .. } => {
                 Self::new(StatusCode::BAD_REQUEST, "invalid", e.to_string())
             }
-            StorageError::Validation(msg) => Self::new(StatusCode::BAD_REQUEST, "invalid", msg),
+            StorageError::Validation(msg) | StorageError::Refused(msg) => {
+                Self::new(StatusCode::BAD_REQUEST, "invalid", msg)
+            }
             other => Self::internal(other),
         }
     }

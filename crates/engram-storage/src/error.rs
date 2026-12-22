@@ -43,6 +43,12 @@ pub enum StorageError {
     #[error("Validation error: {0}")]
     Validation(String),
 
+    /// A write refused because of what the caller asked for (a memory of a
+    /// type this binary does not know, an edit's own check). Apart from
+    /// [`StorageError::Validation`], which storage's own files can cause too.
+    #[error("Validation error: {0}")]
+    Refused(String),
+
     /// The id to look up was empty or blank ([`StorageError::refuse_blank_id`]).
     #[error("the {what} id is empty; give an id or the start of one")]
     BlankId { what: &'static str },
@@ -85,6 +91,13 @@ impl StorageError {
             next = err.source();
         }
         false
+    }
+
+    /// The error of a caller's check or edit that failed: a storage failure
+    /// in it stays what it is, anything else is a refusal.
+    pub(crate) fn from_caller(e: anyhow::Error) -> Self {
+        e.downcast::<StorageError>()
+            .unwrap_or_else(|e| StorageError::Refused(format!("{e:#}")))
     }
 
     /// Refuse an empty or blank id before it is looked up by prefix.

@@ -151,12 +151,15 @@ fn is_unusable_id(e: &anyhow::Error) -> bool {
 
 /// The error code of a failed call that takes a memory id: a missing memory,
 /// an id or a value the caller must change (an error that is not storage's
-/// own is a refused value, such as a summary over the limit), or a store
+/// own is a refused value, such as a summary over the limit, and so is
+/// `StorageError::Refused`), or a store
 /// that could not be read or written.
 fn id_error_code(e: &anyhow::Error) -> ErrorCode {
-    let refused = e
-        .downcast_ref::<engramdb::storage::StorageError>()
-        .is_none();
+    use engramdb::storage::StorageError;
+    let refused = matches!(
+        e.downcast_ref::<StorageError>(),
+        None | Some(StorageError::Refused(_))
+    );
     if is_not_found(e) {
         ErrorCode::MemoryNotFound
     } else if refused || is_unusable_id(e) {
@@ -4514,6 +4517,22 @@ mod error_mapping_tests {
         assert!(!is_unusable_id(
             &StorageError::index("open")(anyhow::anyhow!("no such table")).into()
         ));
+    }
+
+    /// Storage's refusal of what was asked is the caller's; its own failure
+    /// (an op log it cannot append to) is not, though both read
+    /// "Validation error".
+    #[test]
+    fn a_refused_write_is_validation_and_a_failed_one_internal() {
+        let code = |e: StorageError| id_error_code(&e.into()).as_str();
+        assert_eq!(
+            code(StorageError::Refused("a type".into())),
+            "VALIDATION_ERROR"
+        );
+        assert_eq!(
+            code(StorageError::Validation("op log".into())),
+            "INTERNAL_ERROR"
+        );
     }
 
     /// The variant decides, not the message: an index failure whose text
