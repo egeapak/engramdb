@@ -62,13 +62,15 @@ export function href(view, id, extra) {
 
 /**
  * Whether a route should refetch the project catalog before it renders:
- * the Projects view always, and a route whose project the catalog does not
+ * the views that show its counts and last write times (Projects, Overview)
+ * always, and a route whose project the catalog does not
  * know or holds as unavailable (a drive mounted since the page loaded, a
  * project registered since).
  */
 export function needsCatalog(route, catalog) {
   if (route.view === 'projects') return true;
   if (!route.id || !catalog) return false;
+  if (route.view === 'overview') return true;
   const p = (catalog.projects || []).find((q) => q.id === route.id);
   return !p || !p.available;
 }

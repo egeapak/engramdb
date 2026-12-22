@@ -71,7 +71,8 @@ export { href };
 /**
  * Fetch the project catalog again (on failure keep the copy we have): the
  * one fetched at boot goes stale when a drive is mounted or a project is
- * registered while the page is open.
+ * registered while the page is open, and with every write (its counts and
+ * last write times).
  */
 async function refreshCatalog() {
   try {
