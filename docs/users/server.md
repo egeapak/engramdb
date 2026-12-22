@@ -290,6 +290,17 @@ machine. For a checkout that is not (not cloned yet, or another home
 directory), the report names the copy under `checkouts/` to put back after
 you clone it.
 
+A checkout that already has its own `.engramdb/` is left as it is: the restore
+does not rewind it, does not reindex it and says so. So you can try a backup on
+the machine that made it: set `ENGRAMDB_DATA_DIR` and `ENGRAMDB_CONFIG_DIR` to
+new directories, and the live checkouts and the live server's stores do not
+change. A hosted project is restored into the new data directory, and the
+restored registry names it there. On a machine that replaces the old one, where
+you cloned a repository with committed memories before the restore, either run
+`engramdb reindex` in that checkout after the restore, or restore with
+`--rewrite-checkouts`, which also reindexes such checkouts and, with `--until`,
+rewinds their memory files.
+
 The backup holds the machine's sync device id. Restore it onto the machine
 it came from, or onto a new server that replaces the old one. Do not restore
 a device's backup onto a second device while the first one still syncs: two

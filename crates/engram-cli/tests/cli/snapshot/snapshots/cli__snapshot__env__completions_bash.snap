@@ -6280,7 +6280,7 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__sync__subcmd__restore)
-            opts="-q -v -h --from --until --url --headers-file --request-timeout-secs --pull-interval-secs --push-debounce-ms --keep-for-sync --sync --no-sync --keep-ops-days --segment-bytes --device-label --sync-kinds --transcripts-fetch --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
+            opts="-q -v -h --from --until --rewrite-checkouts --url --headers-file --request-timeout-secs --pull-interval-secs --push-debounce-ms --keep-for-sync --sync --no-sync --keep-ops-days --segment-bytes --device-label --sync-kinds --transcripts-fetch --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
