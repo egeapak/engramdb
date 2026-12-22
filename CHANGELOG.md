@@ -16,6 +16,7 @@ Upgrade steps and the full detail of the index change:
   older than two days in whatever directory a cloned repository linked there.
 - The PostToolUse warning shows a memory's summary defanged, on one line of at
   most 200 characters, under a trust note, and names at most five memories.
+  One edit reads at most 20 memory files for it.
 - `config.toml`, `manifest.toml` and memory files are read only when they are
   regular files, up to 1 MiB (settings) or 64 MiB (memories). A link to
   `/dev/zero` in a cloned repository made every hook read until memory ran
@@ -24,6 +25,23 @@ Upgrade steps and the full detail of the index change:
   MiB (the harvest ledger and the stats logs), and one index rebuild reads at
   most 256 MiB of memory files per directory. What is over a limit is reported
   and kept, never replaced or dropped from the index.
+- A project store whose `.engramdb` or `.engramdb/memories` is a symlink is
+  refused. A cloned repository could link another project's memories there,
+  and `query` and `delete` then worked on them. A git worktree with such a
+  link uses the main checkout's store. `doctor` fails with the reason.
+- A memory file that is a symlink is no longer read; it counts as a file that
+  does not parse. A cloned repository could link any file of yours into its
+  memories.
+- Opening a store no longer creates a file through a dangling link at
+  `.engramdb/.gitignore` or `config.toml`, and `update -e` does not open a
+  linked memory file in the editor.
+- MCP `doctor`, `projects_info`, `reindex` and `gc` mark their payload as
+  stored text (`trust` first) and escape it, and so do `projects_list` paths
+  and every error message.
+- CLI output, prompts, progress bars and log lines neutralize terminal escapes
+  in stored text. `get --raw` still writes the exact file when its output is
+  not a terminal, and piped JSON is unchanged.
+- A device reads a sync server's answers only up to a limit.
 
 ### Breaking
 
@@ -58,11 +76,17 @@ Upgrade steps and the full detail of the index change:
   was left out for good. `doctor` names what is missing.
 - Conversations that another embedding model made are reported as not copied,
   and their summaries are kept for the sessions that are indexed here.
-- Memories that an older process creates, edits or deletes after the upgrade
-  are indexed by the next command.
+- Memories that an older process creates or edits after the upgrade are added
+  to the index by the next command, which removes nothing.
+- Two clones of one repository keep each other's index rows and vectors in the
+  upgrade. Run one command in each clone to index its memories.
+- A memory file that cannot be read (not UTF-8, no permission, an I/O error)
+  is reported and kept. It was taken for a deleted memory, and sync deleted it
+  on every device.
+- A conversation removed with `harvest ledger rm` does not come back from
+  `lancedb/`.
 - `harvest ledger rm` says when the conversation can still be read in the
   `lancedb/` folder of 0.10, which no command changes.
-
 - `serve --listen`, the daemon and the dashboard raise their limit of open
   files, and the systemd unit sets `LimitNOFILE`. A server with many stores
   could not open, or not copy, the rest.

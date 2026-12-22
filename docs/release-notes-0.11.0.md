@@ -13,7 +13,8 @@ breaking changes and what you can notice.
    running still writes to the old LanceDB index. 0.11 copies most of what
    it adds on its next open (see [Mixed versions](#mixed-versions)), but not
    everything: stop it to be sure.
-2. **Run any command in each project once,** for example `engramdb doctor`.
+2. **Run any command in each project once,** for example `engramdb doctor`,
+   and in each clone when you have two clones of one repository.
    The first command that opens a store for writing copies its data. The
    network server copies every store it hosts at start-up, before `/readyz`
    answers 200.
@@ -36,11 +37,11 @@ breaking changes and what you can notice.
   memory's summary into the agent's context as it was written, so a committed
   memory could imitate a harness instruction. It is now escaped, cut to one
   line of 200 characters, marked as stored data, and limited to five memories
-  per edit.
+  per edit. One edit reads at most 20 memory files for it.
 - **Links to devices.** `.engramdb/config.toml` or a memory file linked to
   `/dev/zero` made a hook, or the daemon serving it, read until memory ran
   out. These files must now be regular files of at most 1 MiB (settings) or 64
-  MiB (a memory). A link to a regular file is still followed.
+  MiB (a memory). A linked settings file is still followed.
 - **Oversized files.** A few megabytes in git can check out as gigabytes, and
   hooks read the files under `.engramdb/state/` on every tool call. Session
   records are now read up to 4 MiB, the harvest ledger and the stats logs up
@@ -48,10 +49,44 @@ breaking changes and what you can notice.
   larger stats log is moved aside as `too_large.*`. An index rebuild reads at
   most 256 MiB of memory files per directory, smallest first; `reindex` lists
   the files it left out, and their index rows and vectors are kept.
-- **Linked worktree stores.** A git worktree whose `.engramdb` or
-  `.engramdb/memories` is a symlink is left alone and uses the main checkout's
-  store. Before, a link to that store was taken for a stray store of the
-  worktree, and any command run there deleted the main checkout's memories.
+- **Linked stores.** A project whose `.engramdb` or `.engramdb/memories` is a
+  symlink (on Windows also a junction) is no longer opened: a cloned
+  repository could point it at another project's memories, and queries,
+  updates and deletes then worked on that project. If you made such a link
+  yourself, replace it with a real directory, and share memories with
+  `engramdb groups subscribe` or `engramdb projects link`. A link above
+  `.engramdb` (a linked checkout) still works. `engramdb doctor` fails and
+  names the link, and the SessionStart hook tells the agent once per session.
+- **Linked worktree stores.** A git worktree with such a link is left alone
+  and uses the main checkout's store. Before, a link to that store was taken
+  for a stray store of the worktree, and any command run there deleted the
+  main checkout's memories.
+- **Linked memory files.** A symlink in the place of a memory file
+  (`.engramdb/memories/*.md`) is no longer read: a cloned repository could
+  link any file of yours there, and its text then reached the agent, the
+  index and the sync server. Such a memory is treated like a file that does
+  not parse: its index row and vectors stay, sync sends no delete and no edit,
+  and `reindex` and `doctor` name it. If you made such a link yourself,
+  replace it with the file.
+- **Files made through links.** Opening a store could create a small file
+  wherever a dangling `.engramdb/.gitignore` or `config.toml` link pointed. It
+  no longer does. `update -e` refuses a memory file that is a symlink, because
+  the editor would have changed the file it points to.
+- **MCP maintenance tools.** `doctor`, `projects_info`, `reindex` and `gc`
+  returned stored text (memory summaries, the committed project name, quoted
+  parse errors) as it was. They now start with a `trust` field and escape
+  harness tags, and so do `projects_list` paths and all error messages.
+- **Terminal escapes.** `engramdb get`, `list`, `query`, `review` and the
+  other commands printed control sequences found in a memory file, so a cloned
+  repository could clear the screen or set the window title. Such characters,
+  and the ones that reverse the order of the text around them, are now shown
+  as `�`, also in error messages, prompts and log lines. Text in any script
+  is printed as written. `get --raw` writes the exact file when its output is
+  redirected. JSON is unchanged when piped; on a terminal the same characters
+  are written as `\uXXXX`.
+- **Sync answers.** A device read a sync server's answer whole before it
+  looked at its size, so a broken or hostile server could fill the memory of
+  the daemon. Each answer now has a limit.
 
 ## Breaking
 
@@ -84,7 +119,8 @@ directory (`<global_data_dir>/projects/<id>/db/` for a project). On the first
 writable open, 0.11:
 
 - Rebuilds the memory rows and the relations (`edges`) from the memory
-  files, as a reindex does. This takes seconds.
+  files. This takes seconds. Rows and vectors of memories that this checkout
+  does not have are kept, because another clone may have them.
 - Copies every memory's vectors with their embed digests, so `reindex` sees
   them as current and embeds nothing. The record of the model that made them
   comes too, also from a store last opened by 0.9, which kept it in
@@ -107,13 +143,24 @@ write that failed is tried again on the next open. Neither stops the command.
   before the upgrade) keeps writing to `lancedb/`. Each later writable open
   of 0.11 copies what is new there: the vectors of memories created since
   the last copy, conversations indexed since, and new telemetry rows.
-  `doctor` counts those as `copied later`. The same open indexes the
-  memories that the older process created, edited or deleted. Any command or
-  MCP call opens the store; until then queries and hooks of 0.11 do not see
-  them. A later copy takes no vectors
-  of a memory that existed at the first copy: one the older process embeds
-  again keeps its 0.11 vectors, and `engramdb reindex` brings it up to
-  date.
+  `doctor` counts those as `copied later`. The same open adds the memories
+  that the older process created or edited to the index. Any command, hook or
+  MCP call that opens the store for writing does this. It removes nothing: a
+  memory that the older process deleted keeps its index row until you run
+  `engramdb reindex`, and queries leave it out because it has no file. When
+  the pass fails, an open tries it again an hour later, and
+  `engramdb reindex` does it at once. A later copy takes no vectors of a
+  memory that existed at the first copy: one the older process embeds again
+  keeps its 0.11 vectors, and `engramdb reindex` brings it up to date.
+- **Two clones of one repository** on one machine have the same project id
+  and share one index. The first clone that you use after the upgrade
+  rebuilds the index from its own files. The vectors, conversations and
+  transcript copies of memories that only the other clone has are kept, but
+  queries do not find those memories yet. So **run one command in each
+  clone**, for example `engramdb doctor`: it adds that clone's memories and
+  removes none. As in 0.10, a full `engramdb reindex` keeps only the
+  memories of the clone it runs in, vectors included. Do not run it while
+  the clones hold different memories: commit and pull the memory files first.
 - **Going back to 0.10** works: `lancedb/` is as 0.10 left it. 0.10 does not
   see what 0.11 wrote to its own index: vectors of memories created with
   0.11, newly indexed conversations and new telemetry, and its memory rows
@@ -121,10 +168,11 @@ write that failed is tried again on the next open. Neither stops the command.
   0.10: it rebuilds the rows from the memory files and embeds the memories
   that have no vectors.
 - **A conversation deleted with `harvest ledger rm`** is deleted from the new
-  index. `lancedb/` is never written, so if the session was indexed before the
-  upgrade, its first prompt and summary can still be read there, and deleting
-  `db/` copies them back. The command says so. To remove them for good, delete
-  `lancedb/` once `doctor` says that everything is copied.
+  index, and later copies leave it out. `lancedb/` is never written, so if
+  the session was indexed before the upgrade, its first prompt and summary
+  can still be read there, and deleting `db/` copies them back. The command
+  says so. To remove them for good, delete `lancedb/` once
+  `doctor` says that everything is copied.
 - **Sync** between 0.10 and 0.11 devices and servers works as before. The
   op log and the protocol did not change.
 
@@ -168,6 +216,11 @@ write that failed is tried again on the next open. Neither stops the command.
 - **`projects prune` keeps both harvest indexes.** A data directory with a
   `lancedb/conversations.lance` or a `db/conversations` folder holds data
   that exists nowhere else and is kept.
+
+- **A memory file that cannot be read is kept.** A file with a byte that is
+  not UTF-8, without read permission or with an I/O error was taken for a
+  deleted memory, and with sync on it was then deleted on every device. It is
+  now reported, keeps its index row and vectors, and sends nothing.
 
 ## For contributors
 
