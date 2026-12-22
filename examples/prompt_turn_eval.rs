@@ -121,6 +121,7 @@ impl GateReport {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    engram_test_support::arm();
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/examples/data/prompt_turn_eval.json"

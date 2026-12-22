@@ -24,7 +24,7 @@ Arguments (optional): $ARGUMENTS
    ```bash
    engramdb train prepare --all-projects --out ~/.cache/engramdb/train/dataset
    ```
-   This reads `registry.json` and `.engramdb/memories/*.md` directly and writes disjoint `train.jsonl` / `val.jsonl`.
+   This reads `registry.json` and `.engramdb/memories/*.md` directly and writes disjoint `train.jsonl` / `val.jsonl`, readable by the user only. Handoffs and invalidated memories are left out; relay any warning about a file it could not read.
 
 3. **Fine-tune with the built-in self-eval gate**
    - **Reranker (recommended first — zero reindex required):**

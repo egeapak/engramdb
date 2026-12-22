@@ -36,7 +36,7 @@ re-exported from it).
 |-------|----------|------------------|
 | `engram-types` | `engram_types` | Config + shared domain types. Leaf, no heavy deps — `cargo check -p engram-types` is ~seconds. |
 | `engram-burn` | `engram_burn` | The local inference engine: reads the ONNX model files and runs the MiniLM embedders, the NLI and reranker cross-encoders and T5 on its own kernels. Leaf; depends on no EngramDB crate. |
-| `engram-storage` | `engram_storage` | `MemoryStore`, LanceDB index, paths/registry, telemetry. Re-exported as `engramdb::storage` / `::telemetry`. |
+| `engram-storage` | `engram_storage` | `MemoryStore`, the LMDB index, paths/registry, telemetry. Re-exported as `engramdb::storage` / `::telemetry`. |
 | `engram-models` | `engram_models` | `embeddings` / `nli` / `rerank` / `title` providers over `engram-burn` and Ollama, model download and integrity. Re-exported as `engramdb::embeddings` etc. |
 | `engram-test-support` | `engram_test_support` | The `#[ctor]` test-isolation arm (dev-only). |
 | `engramdb` (root) | `engramdb` | The core: `daemon`, `ops`, `retrieval`, `scope`, `scoring`, `search`. |
@@ -60,7 +60,7 @@ re-exported from it).
 └── env.rs               # env-var helpers (truthy parsing etc.)
 ```
 
-### `crates/engram-storage/src/` — disk + LanceDB
+### `crates/engram-storage/src/` — disk + LMDB
 
 ```
 ├── lib.rs               # public re-exports
@@ -68,41 +68,34 @@ re-exported from it).
 ├── index/               # backend-neutral index rows: IndexEntry, IndexForFiltering, VectorMatch, ...
 │   ├── edges.rs         # EdgeRow, EdgeField, edges_of, dedupe (the derived edges table's rows)
 │   ├── conversations.rs # ConversationRow, ConversationHit, MatchedOn; re-exports ConversationIndex
-│   └── decode.rs        # stored-name parsers and vector-match ranking both backends share
-├── backend/lance/       # the LanceDB backend (crate-private)
-│   ├── memories.rs      # LanceIndex: memories + chunks tables, Arrow schema, batch decoders
-│   ├── edges.rs         # the edges table
-│   ├── conversations.rs # ConversationIndex: the conversations table
-│   └── telemetry/       # the telemetry tables: stats_events, hook_events, memory_events +
-│                        #   memory_usage, daemon_metrics; the shared per-store connection
-├── backend/mod.rs       # MemoryIndex (the active backend's index, chosen by feature) and index_dir
-├── backend/lmdb/        # the LMDB backend (feature `store-lmdb`, on by default; crate-private)
+│   └── decode.rs        # stored-name parsers and vector-match ranking
+├── backend/mod.rs       # MemoryIndex (= LmdbIndex) and index_dir
+├── backend/lmdb/        # the LMDB backend (crate-private; the only code that names heed)
 │   ├── env.rs           # the environment registry (the one unsafe open), read/write transactions,
 │   │                    #   map growth, layout versions, the generation counter
 │   ├── spec.rs          # the db/index, db/conversations and db/telemetry environments
 │   ├── codec.rs         # the value encoding (version byte + postcard) and time keys
 │   ├── rows.rs          # a memory row split over `filter` (query columns, stems) and `memories`
 │   ├── vectors.rs       # int8 chunk values (scale + norm² + i8 per chunk), top-k, the resident set
-│   ├── memories.rs      # LmdbIndex: the LanceIndex memory + chunk API over LMDB
+│   ├── memories.rs      # LmdbIndex: the memory rows and their chunk vectors
 │   ├── edges.rs         # the derived edges table: rows per owner + an `edge_ends` index by end
 │   ├── conversations.rs # LmdbConversationIndex: the harvest index (two int8 vectors, model id, width)
 │   ├── telemetry.rs     # LmdbTelemetry: usage events + rollup, hook, stats, daemon metrics
-│   ├── store_api.rs     # LanceIndex-named calls LmdbIndex answers for MemoryStore (no-ops, SQL refused)
-│   ├── telemetry_api.rs # the backend::lance::telemetry functions over LmdbTelemetry, handle cache
-│   ├── parity_tests.rs  # LmdbIndex against LanceIndex on the same rows and vectors
-│   ├── harvest_parity_tests.rs # edges and the harvest index against their Lance versions
-│   └── telemetry_parity_tests.rs # the telemetry tables against their Lance versions
+│   ├── store_api.rs     # calls kept from LanceDB that MemoryStore still makes (no-ops, SQL refused)
+│   ├── telemetry_api.rs # the functions `telemetry/` calls, over LmdbTelemetry; handle cache
+│   ├── export.rs        # the logical export of the tables, for backups
+│   └── *_tests.rs       # memories, harvest (edges, conversations), telemetry, export, processes
 ├── manifest.rs          # manifest.toml (committed, project identity): Manifest, EmbeddingFingerprint
 ├── index_state.rs       # index_state.toml beside lancedb/ (per machine): stamps, fingerprint, stats
-├── memory_file/         # frontmatter+markdown serializer (v1 YAML, v2 TOML)
-├── paths.rs             # platform paths (project/global/cache/lancedb/...)
+├── memory_file/         # markdown with YAML frontmatter (v2; v1, all fields in it, for `rollback`)
+├── paths.rs             # platform paths (project, global, cache, the store's index folder, ...)
 ├── project_id.rs        # SHA-256-derived 16-char IDs, the hosted-id rule, detect_worktree_main
 ├── registry.rs          # FileRegistry/InMemoryRegistry, parent-child
 ├── task_state.rs        # session→task association (.engramdb/state/, flock-serialized)
 ├── worktree.rs          # resolve_project_root, consolidate_worktree_into_main
 ├── write_lock.rs        # per-project advisory flock
 ├── config.rs            # load_config from config.toml
-├── telemetry/           # StatsCollector, JSONL logs, usage policy; table I/O in backend/lance/telemetry/
+├── telemetry/           # StatsCollector, JSONL logs, usage policy; table I/O in backend/lmdb/telemetry.rs
 ├── error.rs             # storage::Result, StorageError
 └── test_support.rs      # cfg(test) helpers
 ```
@@ -253,18 +246,18 @@ Black-box CLI integration tests live in `crates/engram-cli/tests/cli/` (see
 |--------------|------|
 | Add a new CLI subcommand | `crates/engram-cli/src/app.rs` (Clap), `crates/engram-cli/src/commands/<new>.rs`, `crates/engram-cli/src/lib.rs` (dispatch), and the `src/ops/<new>.rs` it calls |
 | Add a new MCP tool | `crates/engram-mcp/src/server.rs` (the `#[tool]` macro) calling into the same `src/ops/<new>.rs` |
-| Change a memory field | `crates/engram-types/src/memory.rs` + `crates/engram-storage/src/index/mod.rs` (row) + `crates/engram-storage/src/backend/lance/memories.rs` (schema) + `crates/engram-storage/src/memory_file/` (serializer) + `crates/engram-types/src/config.rs` if it has a default |
+| Change a memory field | `crates/engram-types/src/memory.rs` + `crates/engram-storage/src/index/mod.rs` (row) + `crates/engram-storage/src/backend/lmdb/rows.rs` (the stored row; see "Change the index layout") + `crates/engram-storage/src/oplog/convert.rs` (`KNOWN_FIELDS`) + `crates/engram-storage/src/memory_file/` (serializer) + `crates/engram-types/src/config.rs` if it has a default |
 | Add a new memory type variant | `crates/engram-types/src/memory.rs::MemoryType` + the default_decay and default_epistemic matches + `src/ops/parsing.rs::parse_memory_type` |
 | Add a new embedding provider | `crates/engram-models/src/embeddings/<provider>.rs` + extend `provider_specs` in `src/ops/mod.rs` (see [extending.md](./extending.md)) |
 | Add a new config field | `crates/engram-types/src/config.rs` (with `#[serde(default)]` + a `default_*` fn) + extend `provider_cache_key` if it affects model loading |
 | Change scoring | `src/scoring/composite.rs` (formula) or `src/scoring/decay.rs`, `src/scoring/trust.rs` (the multipliers) |
-| Change the retrieval pipeline | `src/retrieval/engine/mod.rs` (stages) or `src/retrieval/filters.rs` (the `IndexFilter` it builds; `crates/engram-storage/src/index_filter.rs` renders it for LanceDB) |
+| Change the retrieval pipeline | `src/retrieval/engine/mod.rs` (stages) or `src/retrieval/filters.rs` (the `IndexFilter` it builds; the scan in `crates/engram-storage/src/backend/lmdb/memories.rs` applies it) |
 | Add a hook | `crates/engram-cli/src/commands/hook/` (`events.rs` + `execute_hook` in `mod.rs`) + `crates/engram-cli/src/app.rs::HookCommand` + plugin manifest `.claude-plugin/plugin.json` + setup writer `crates/engram-cli/src/commands/setup.rs` |
 | Add a daemon RPC | `src/daemon/protocol.rs` (wire) + `src/daemon/server.rs` (handler) + `src/daemon/remote.rs` (client) + bump `PROTOCOL_VERSION` if breaking |
 | Add a dashboard API endpoint | `crates/engram-dashboard/src/api.rs` (or a new module beside `graph.rs`) + the route in `src/lib.rs` + a test in `src/tests.rs`. A GET must write nothing. Read [dashboard.md](./dashboard.md) first. |
 | Change a dashboard layout | `crates/engram-dashboard/src/layout/` + bump `LAYOUT_VERSION` when the output changes + `src/layout/tests.rs`. See [dashboard.md](./dashboard.md#server-side-layout-and-cache). |
 | Add a graph style | See "Add a graph style" in [extending.md](./extending.md) |
-| Touch the LanceDB schema | `crates/engram-storage/src/backend/lance/memories.rs` (Arrow schema) + a migration in `crates/engram-cli/src/commands/migrate.rs` |
+| Change the index layout | The key or value format in `crates/engram-storage/src/backend/lmdb/` + bump `layout` and add a `Step` in `spec.rs`. A new column of the memories index also bumps `CURRENT_SCHEMA_VERSION` in `manifest.rs`, so stores rebuild their rows from the files. |
 
 ## Keep the DAG a DAG
 

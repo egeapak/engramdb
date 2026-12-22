@@ -78,11 +78,11 @@ Example:
   "tool": "create",
   "arguments": {
     "type": "hazard",
-    "summary": "LanceDB connector drops table on conflicting schema upsert",
-    "content": "Calling Connector::upsert with a schema that differs from the existing table (even by Arrow metadata) silently drops and recreates the table, losing data. Always read the existing schema first and match it exactly.",
-    "physical": ["crates/engram-storage/src/lance_index.rs"],
-    "logical": ["storage.lancedb"],
-    "tags": ["lancedb", "data-loss"],
+    "summary": "Warehouse connector drops the table on a conflicting schema upsert",
+    "content": "Calling Connector::upsert with a schema that differs from the existing table (even by column metadata) silently drops and recreates the table, losing data. Always read the existing schema first and match it exactly.",
+    "physical": ["src/warehouse/connector.rs"],
+    "logical": ["storage.warehouse"],
+    "tags": ["warehouse", "data-loss"],
     "criticality": 0.9
   }
 }

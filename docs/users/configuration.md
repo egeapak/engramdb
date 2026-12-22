@@ -191,7 +191,7 @@ mcp_session_keep_alive_secs = 1800
 max_concurrent_ingests = 2
 fan_in_max_stores = 1000
 index_row_cache = true         # keep parsed index rows in memory between queries
-vector_cache = true            # keep chunk vectors in memory (~1.5 KiB per chunk)
+vector_cache = true            # keep chunk vectors in memory (~400 bytes per chunk)
 heap_trim_interval_secs = 10   # return freed heap to the OS this often; 0 = off
 keep_all_transcripts = true
 local_daemon = false           # also bind the daemon socket
@@ -365,7 +365,7 @@ staleness_max_bytes = 8388608       # 8 MiB budget for the "content" tier's hash
 | `ENGRAM_TRAIN_BIN` | Path of the `engram-train` binary that `engramdb train` runs. Default: the `engram-train` beside `engramdb`, then the one on `PATH`. |
 | `ENGRAMDB_DASHBOARD_CACHE_DIR` | Where `engramdb dashboard` keeps its layout cache (default `<cache dir>/engramdb/dashboard/layouts/`; must be yours with mode 0700). See [dashboard.md](./dashboard.md#what-it-reads-and-what-it-never-does). |
 | `ENGRAMDB_DASHBOARD_LAYOUT_CACHE` | `0` turns the dashboard's layout cache off (memory and disk). |
-| `OLLAMA_HOST` | Address of the Ollama server. Default `http://localhost:11434`. |
+| `OLLAMA_HOST` | Address of the Ollama server, in any form Ollama accepts: `host`, `host:port` or a URL. Without a scheme it is `http`; without both a scheme and a port the port is 11434. `0.0.0.0` means this machine. A port that is not a number is replaced by the default port, with a warning. Default `http://localhost:11434`. |
 | `CLAUDE_CONFIG_DIR` | Claude Code's own config directory (default `~/.claude`). Read, never written. `harvest` uses it to find session transcripts. |
 | `CLAUDE_SESSION_ID`, `MCP_SESSION_ID` | The session id. The first one that is set and not empty wins. The MCP server and `engramdb task` use it, and the CLI attaches it to the usage events of `query` and `get`. Without one, the MCP server makes a new id per process, and CLI usage events have no session. |
 | `EDITOR` | Editor for `add -e`, `update -e` and the `harvest` editor flow. Default `vi`. |

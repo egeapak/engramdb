@@ -140,6 +140,11 @@ then reports the folder as not copied and never deletes it.
   time. An edit by hand in an ignored `.engramdb/` is sent after a checkout. A
   removed conversation leaves no uploaded copy on the server. A device limits
   how much it reads from the server.
+- **`engramdb train`.** `prepare` puts only memory text in the dataset, leaves
+  out handoffs and invalidated memories, and writes private files.
+  Prepare a dataset made with an older version again.
+- **`OLLAMA_HOST`** may be `host` or `host:port` without a scheme, as Ollama
+  itself accepts it.
 
 ## Security fixes
 
@@ -162,5 +167,5 @@ then reports the folder as not copied and never deletes it.
 - The "Upgrade from 0.10.0" CI job is back. It builds a store with the
   released 0.10.0 binary and checks that this build rebuilds it, warns once,
   and embeds it again (`crates/engram-cli/tests/cli/upgrade.rs`).
-  The upgrade from 0.11 has no CI job yet: it needs a released 0.11.0
-  binary.
+  Once 0.11.0 is published it also runs the recommended way, 0.10.0 to
+  0.11.0 to this build, and expects every vector, summary and usage count.

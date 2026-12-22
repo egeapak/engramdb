@@ -88,6 +88,7 @@ async fn run_point(
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
+    engram_test_support::arm();
     let path =
         std::env::var("EMBED_EVAL_DATA").unwrap_or_else(|_| "examples/data/embed_eval.json".into());
     let ds: Dataset = serde_json::from_str(&std::fs::read_to_string(&path).expect("eval data"))

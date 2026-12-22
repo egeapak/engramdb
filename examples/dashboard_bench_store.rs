@@ -29,6 +29,7 @@ use std::path::PathBuf;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    engram_test_support::arm();
     let mut args = std::env::args().skip(1);
     let out = PathBuf::from(args.next().ok_or_else(|| {
         anyhow::anyhow!("usage: dashboard_bench_store <out dir> [s60|s1k|s2k|s10k|sfault …]")

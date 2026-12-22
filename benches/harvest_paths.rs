@@ -57,15 +57,14 @@ fn runtime() -> tokio::runtime::Runtime {
 ///
 /// The conversation index, the index directories and the write locks all
 /// resolve through `paths::global_data_dir()`, which reads `ENGRAMDB_DATA_DIR`;
-/// the transcript listing resolves through `CLAUDE_CONFIG_DIR`. Benches get no
-/// `#[ctor]` test-isolation arm, so without this a bench run would seed
-/// conversation tables into the developer's real store, `ConversationIndex::
-/// exists` would see their projects rather than the fixture's, and
-/// `index_sessions` would list their real conversations.
+/// the transcript listing resolves through `CLAUDE_CONFIG_DIR`, which the
+/// test-isolation arm does not move: without this a bench run would list the
+/// developer's real conversations. All three share one root here.
 ///
 /// Leaked rather than dropped: it must outlive every group. Returns the Claude
 /// home so a group can plant transcripts where `locate` will find them.
 fn isolate_data_dir() -> &'static Path {
+    engram_test_support::arm();
     use std::sync::OnceLock;
     static ROOT: OnceLock<&'static TempDir> = OnceLock::new();
     ROOT.get_or_init(|| {

@@ -56,6 +56,7 @@ async fn get(app: &axum::Router, uri: &str) -> usize {
 }
 
 fn bench(c: &mut Criterion) {
+    engram_test_support::arm();
     let tmp = tempfile::TempDir::new().unwrap();
     dashboard_store::use_machine_dir(tmp.path()).unwrap();
     // The layout cache's disk half, in the temp dir, never the user's cache.

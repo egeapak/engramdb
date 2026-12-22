@@ -3,6 +3,7 @@
 use libfuzzer_sys::fuzz_target;
 
 use engramdb::storage::memory_file::{parse_memory_file, write_memory_file};
+use engramdb::types::MemoryType;
 
 // For any input that parses to a `Memory`, serializing and re-parsing must
 // succeed, and re-serializing must be a fixed point. This catches data loss
@@ -23,16 +24,15 @@ fuzz_target!(|data: &[u8]| {
 
     assert_eq!(written, rewritten, "memory file write is not idempotent");
 
-    // Epistemic emission is off-diagonal-only: a memory whose class equals its
-    // type-derived default must write NO `epistemic` key in the frontmatter
-    // (the region between the first two `---` fences — body text is free to
-    // contain the string). This is the no-rewrite-churn invariant for every
-    // pre-epistemic file.
-    if reparsed.epistemic == reparsed.type_.default_epistemic() {
-        let frontmatter = written.split("---").nth(1).unwrap_or("");
-        assert!(
-            !frontmatter.contains("epistemic:"),
-            "diagonal memory must not write an epistemic key"
-        );
-    }
+    // `epistemic` is written only where it says something: a memory of a type
+    // from before handoffs whose class is the type's default has no such key
+    // (or every older file would be rewritten for nothing). A handoff, and a
+    // type this build does not know, always has it, so that no binary has to
+    // guess that type's default. Only the region between the first two `---`
+    // fences counts; body text may hold the word.
+    let always = !reparsed.type_.is_known() || reparsed.type_ == MemoryType::Handoff;
+    let expected = always || reparsed.epistemic != reparsed.type_.default_epistemic();
+    let frontmatter = written.split("---").nth(1).unwrap_or("");
+    let has_key = frontmatter.lines().any(|l| l.starts_with("epistemic:"));
+    assert_eq!(has_key, expected, "epistemic key of a {:?}", reparsed.type_);
 });

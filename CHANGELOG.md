@@ -4,7 +4,7 @@ This file lists the notable changes of each release. Each release also has a
 page with the upgrade steps and the full detail. Numbers in parentheses are
 pull requests.
 
-## [Unreleased]
+## [0.12.0] - DATE (set before tagging)
 
 Upgrade steps and the full detail:
 [docs/release-notes-0.12.0.md](./docs/release-notes-0.12.0.md).
@@ -92,6 +92,15 @@ Upgrade steps and the full detail:
 - A `reindex` that is killed leaves the old index whole. It left an empty one
   that no later command repaired, and lost the index rows of files that do
   not parse.
+- `engram-train prepare` reads memory files by their real format (hidden
+  blocks, provenance and escapes no longer reach the dataset) and leaves out
+  handoffs and invalidated memories.
+- `engram-train` writes datasets and models with mode 0600, checks its output
+  paths before it trains, and copies no memory files into a staging folder.
+- `engram-train prepare --all-projects` skips only real git worktrees and names
+  them; commands that change the model manifest wait for each other.
+- `OLLAMA_HOST` works in every form Ollama accepts (`host`, `host:port`,
+  `0.0.0.0`, a URL with a path), and messages never show its password.
 
 ### Security
 
@@ -285,5 +294,6 @@ See the GitHub releases:
 [0.7.0](https://github.com/egeapak/engramdb/releases/tag/v0.7.0), and
 [all releases](https://github.com/egeapak/engramdb/releases).
 
+[0.12.0]: https://github.com/egeapak/engramdb/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/egeapak/engramdb/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/egeapak/engramdb/compare/v0.9.0...v0.10.0
