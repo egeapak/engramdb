@@ -986,8 +986,8 @@ pub struct StoreStatus {
     pub last_push_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_pull_ms: Option<u64>,
-    /// How many memories are live in sync and have no file in this checkout,
-    /// as of the last scan: git took the file away, so no delete was sent.
+    /// How many memories are live in sync and have no file in this checkout:
+    /// git took the file away, so no delete was sent.
     #[serde(skip_serializing_if = "is_zero")]
     pub absent: usize,
     /// The first [`ABSENT_LISTED`] of them.
@@ -1039,6 +1039,7 @@ pub async fn status(
     global: &GlobalConfig,
 ) -> anyhow::Result<Vec<StoreStatus>> {
     let keys = super::stores::local_keys(registry).await?;
+    let projects = registry.load().await?.projects;
     let global = global.clone();
     Ok(tokio::task::spawn_blocking(move || {
         keys.into_iter()
@@ -1078,10 +1079,22 @@ pub async fn status(
                     s.pulled_epoch = c.pulled_epoch;
                     s.last_push_ms = c.last_push_ms;
                     s.last_pull_ms = c.last_pull_ms;
-                    let mut absent = sync.absent_memories()?;
-                    s.absent = absent.len();
-                    absent.truncate(ABSENT_LISTED);
-                    s.absent_memories = absent;
+                    // Only a project has a git checkout that can lose files.
+                    if key.as_str().starts_with("p:") {
+                        let dir = projects
+                            .iter()
+                            .filter(|e| e.project_id == id)
+                            .map(|e| std::path::PathBuf::from(&e.project_path))
+                            .find(|p| crate::storage::paths::project_dir(p).is_dir());
+                        let dir = match dir {
+                            Some(dir) => dir,
+                            None => crate::storage::paths::hosted_project_dir(&id)?,
+                        };
+                        let mut absent = sync.absent_memories(&dir, &id)?;
+                        s.absent = absent.len();
+                        absent.truncate(ABSENT_LISTED);
+                        s.absent_memories = absent;
+                    }
                     Ok(())
                 };
                 if let Err(e) = read() {
