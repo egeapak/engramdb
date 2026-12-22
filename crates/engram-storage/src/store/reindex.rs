@@ -15,7 +15,7 @@ pub(super) enum Pass {
     /// removes none, since another checkout's memories have no file here.
     Migrate,
     /// Adds this checkout's memories (`store::checkouts`): removes none, and
-    /// leaves the row of one another checkout also has.
+    /// leaves the row of one that another checkout derived.
     Adopt,
 }
 
@@ -172,6 +172,7 @@ impl MemoryStore {
         state.normalizer = Some(engram_types::NORMALIZER_STAMP.to_string());
         state.lance_import = self.index.import_stamp_at_open().map(str::to_owned);
         crate::index_state::save(&path, &state).await?;
+        self.note_checkouts(&state);
         // Only now: a rebuild cut short before the stamp is still owed.
         self.index
             .schema_rebuilt()
@@ -537,6 +538,7 @@ impl MemoryStore {
         // those of the project's other checkouts: their files are not here,
         // so every memory of theirs would look deleted. The checkout that is
         // not the registered one removes nothing at all.
+        let unparseable_ids: HashSet<String> = kept_ids.iter().cloned().collect();
         let keep = match pass {
             Pass::Migrate | Pass::Adopt => Keep::All,
             _ if foreign_checkout.is_some() => Keep::All,
@@ -546,22 +548,35 @@ impl MemoryStore {
             }
         };
         if pass == Pass::Adopt {
-            let held = self.held_elsewhere().await?;
-            rows.retain(|row: &IndexEntry| !(existing.contains(&row.id) && held.covers(&row.id)));
+            let derived = self.derived_elsewhere().await?;
+            rows.retain(|row: &IndexEntry| {
+                !(existing.contains(&row.id) && derived.contains(&row.id))
+            });
         }
         // Rows, tags, vectors and edges in one transaction: a reader sees the
         // old index or the new one, never an empty one (which also reads as
         // "no harvest pins"), and a kill leaves the old one whole.
-        self.index
+        let lost_edges = self
+            .index
             .rebuild(Rebuild {
                 rows,
                 local,
                 edges,
                 keep,
+                unparseable: unparseable_ids,
                 fresh: pass != Pass::Incremental,
             })
             .await
             .map_err(StorageError::index("rebuild"))?;
+        if !lost_edges.is_empty() {
+            tracing::warn!(
+                "the relations of {} in the index did not read and were dropped: their files are \
+                 in another checkout of this project, whose next command adds them again",
+                lost_edges.join(", ")
+            );
+            // A kill before this leaves them to a reindex there.
+            self.owe_other_checkouts().await?;
+        }
 
         // Every row was derived again: a rebuild the index owed is done. (A
         // migration says so itself, after its stamp.)

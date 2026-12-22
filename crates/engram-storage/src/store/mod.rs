@@ -161,6 +161,9 @@ pub struct MemoryStore {
     /// The store's op log, when sync is on for it ([`sync`]). Only writable
     /// opens attach one.
     sync: Option<std::sync::Arc<sync::StoreSync>>,
+    /// See [`Self::index_may_be_shared`]. One flag for every clone of the
+    /// handle.
+    index_shared: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Keep `.engramdb/state/` out of version control.

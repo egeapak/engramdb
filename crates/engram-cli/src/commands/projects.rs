@@ -237,6 +237,16 @@ pub async fn run_projects(
                 project_id
             ));
         }
+        ProjectsCommand::ForgetCheckout { path } => {
+            let path = std::path::absolute(&path)?;
+            let store = super::open_store(dir, false).await?;
+            store.forget_checkout(&path).await?;
+            formatter.print_success(&format!(
+                "Forgot the checkout at {}. Run `engramdb reindex` to drop the memories only it \
+                 had from the index.",
+                path.display()
+            ));
+        }
         ProjectsCommand::Alias { from, to } => {
             engramdb::storage::registry_sync::record_alias(&from, &to).await?;
             formatter.print_success(&format!(

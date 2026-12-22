@@ -12,7 +12,8 @@ use std::collections::HashSet;
 
 use anyhow::Result;
 
-use super::edges::{by_owner, put_owned, stored_by_owner, StoredEdge};
+use super::codec;
+use super::edges::{by_owner, put_owned, StoredEdge};
 use super::memories::{
     delete_id, delete_row, indexable, key_str, put_key, put_row, tags_of, LmdbIndex,
 };
@@ -31,6 +32,8 @@ pub(crate) struct Rebuild {
     pub edges: Vec<EdgeRow>,
     /// The other memories whose rows, vectors and edges stay as they are.
     pub keep: Keep,
+    /// The kept memories whose files are here and do not parse.
+    pub unparseable: HashSet<String>,
     /// Write rows and tags from nothing (a full pass), not over what is
     /// there (an incremental one).
     pub fresh: bool,
@@ -62,13 +65,18 @@ struct KeptRow {
 }
 
 impl LmdbIndex {
-    /// Writes `plan` in one transaction.
-    pub(crate) async fn rebuild(&self, plan: Rebuild) -> Result<()> {
+    /// Writes `plan` in one transaction. Returns the kept owners whose edges
+    /// did not decode and are gone: their files are in another checkout, so
+    /// an error would block every rebuild here with nothing to repair. For a
+    /// file here that does not parse it is an error: fixing the file repairs
+    /// both.
+    pub(crate) async fn rebuild(&self, plan: Rebuild) -> Result<Vec<String>> {
         let Rebuild {
             rows,
             local,
             edges,
             keep,
+            unparseable,
             fresh,
         } = plan;
         // A row whose id LMDB cannot key is left out with a warning.
@@ -141,19 +149,29 @@ impl LmdbIndex {
                     delete_id(dbs.vectors, txn, id)?;
                 }
 
-                // A kept owner's edges that do not decode fail the whole
-                // rebuild: they cannot be derived again here.
-                let kept = stored_by_owner(txn, dbs, |o| !local.contains(o) && !gone(o)).map_err(
-                    |err| {
-                        heed::Error::Decoding(
-                            format!(
-                                "the relations of a memory whose file is unparseable, or in \
-                                 another checkout, do not read ({err}); nothing was changed"
-                            )
-                            .into(),
-                        )
-                    },
-                )?;
+                let mut undecodable = Vec::new();
+                let mut kept = Vec::new();
+                for item in dbs.edges.iter(txn)? {
+                    let (key, value) = item?;
+                    let owner = key_str(key)?;
+                    if local.contains(owner) || gone(owner) {
+                        continue;
+                    }
+                    match codec::decode::<Vec<StoredEdge>>(value) {
+                        Ok(rows) => kept.push((owner.to_owned(), rows)),
+                        Err(err) if unparseable.contains(owner) => {
+                            return Err(heed::Error::Decoding(
+                                format!(
+                                    "the relations of memory {owner}, whose file is \
+                                     unparseable, do not read ({err}); nothing was changed: \
+                                     fix the file and reindex"
+                                )
+                                .into(),
+                            ));
+                        }
+                        Err(_) => undecodable.push(owner.to_owned()),
+                    }
+                }
                 if !dbs.edges.is_empty(txn)? {
                     dbs.edges.clear(txn)?;
                     dbs.edge_ends.clear(txn)?;
@@ -161,7 +179,7 @@ impl LmdbIndex {
                 for (owner, rows) in kept.iter().chain(&edges) {
                     put_owned(txn, dbs, owner, rows)?;
                 }
-                Ok(())
+                Ok(undecodable)
             })
         })
         .await

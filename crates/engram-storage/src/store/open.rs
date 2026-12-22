@@ -110,6 +110,7 @@ impl MemoryStore {
             project_id,
             index,
             sync,
+            index_shared: Default::default(),
         };
         // Release the init lock before migrating: the schema migration runs a
         // reindex, which re-acquires the per-project write lock (a second
@@ -364,6 +365,7 @@ impl MemoryStore {
             project_id,
             index,
             sync,
+            index_shared: Default::default(),
         };
         drop(lock);
         store.migrate_schema_if_needed().await?;
@@ -553,12 +555,19 @@ impl MemoryStore {
                 project_dir.display()
             ))
         })?;
-        Ok(Self {
+        let store = Self {
             project_dir,
             project_id,
             index,
             sync: None,
-        })
+            index_shared: Default::default(),
+        };
+        if !store.is_global() && !store.is_group() {
+            if let Some(state) = store.index_state().await {
+                store.note_checkouts(&state);
+            }
+        }
+        Ok(store)
     }
 
     /// Where this store's on-disk schema stands against this binary's, read

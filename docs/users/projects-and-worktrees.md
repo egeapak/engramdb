@@ -48,7 +48,14 @@ engramdb projects info       # current project
 Two clones of one repository on one machine share an ID, an index and the
 personal memories; each has its own `.engramdb/memories/`. The index holds the
 memories of both. A clone adds its own the first time a command opens it, and
-`engramdb reindex` removes an entry only when neither clone has its file.
+`engramdb reindex` removes an entry only when neither clone has its file. A
+query in one clone finds only the memories whose files are there. A `reindex`
+by an engramdb older than 0.12 in one clone still removes the other's entries:
+run `engramdb reindex` in the other one when it warns. A clone you deleted from
+a folder that looks like an unmounted drive must be
+[forgotten by hand](./cli-reference.md): `engramdb projects forget-checkout
+<path>`. On Windows, a clone whose path is not valid Unicode is not recorded
+(a warning says so), so a `reindex` in another clone can remove its entries.
 
 ### How an ID is computed
 

@@ -199,12 +199,12 @@ async fn the_unregistered_clone_is_warned_about_its_own_missing_row() {
 /// A checkout on a drive that is not plugged in may hold any memory; one
 /// that was deleted holds none.
 #[cfg(unix)]
-#[test]
-fn an_unmounted_checkout_is_unreadable_and_a_deleted_one_gone() {
+#[tokio::test]
+async fn an_unmounted_checkout_is_unreadable_and_a_deleted_one_gone() {
     let tmp = TempDir::new().unwrap();
     let deleted = tmp.path().join("deleted").display().to_string();
     let unplugged = "/media/nobody-here/usb/repo".to_string();
-    let others = classify("id", vec![deleted.clone(), unplugged.clone()]);
+    let others = classify("id", vec![deleted.clone(), unplugged.clone()]).await;
     assert_eq!(others.gone, [deleted]);
     assert_eq!(others.unreadable, [PathBuf::from(unplugged)]);
     assert!(others.live.is_empty());
@@ -267,4 +267,232 @@ async fn the_pin_check_reads_the_files_the_index_does_not_describe() {
     store.index_for_test().delete(A_ID).await.unwrap();
     let err = store.list_source_session_links().await.unwrap_err();
     assert!(err.to_string().contains(A_ID), "{err}");
+}
+
+/// Puts the schema stamp behind, so the next writable open migrates.
+async fn put_schema_behind(state_path: &Path) {
+    let mut state = crate::index_state::load(state_path).await.unwrap().unwrap();
+    state.schema_version = "0.8.0".into();
+    crate::index_state::save(state_path, &state).await.unwrap();
+}
+
+/// Marks a row as one only its checkout can derive again.
+async fn spoil_row(store: &MemoryStore, id: &str) {
+    store
+        .index_for_test()
+        .null_keyword_stems_for_test(&[id.to_owned()])
+        .await
+        .unwrap();
+}
+
+async fn row_is_derived(store: &MemoryStore, id: &str) -> bool {
+    store
+        .list_for_filtering()
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.id == id && r.keyword_stems.is_some())
+}
+
+/// B and C both have a memory A lacks, and A migrates. Each of B and C is
+/// owed, so neither may leave the row to the other.
+#[tokio::test]
+async fn an_owed_row_two_other_clones_have_is_derived_by_the_first_to_open() {
+    let tmp = TempDir::new().unwrap();
+    let (a, b, data) = two_clones(&tmp).await;
+    let c = clone_dir(tmp.path(), "c");
+    std::fs::create_dir_all(paths::memories_dir(&c)).unwrap();
+    for name in ["manifest.toml", "config.toml"] {
+        std::fs::copy(
+            paths::project_dir(&b).join(name),
+            paths::project_dir(&c).join(name),
+        )
+        .unwrap();
+    }
+    for file in std::fs::read_dir(paths::memories_dir(&b)).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), paths::memories_dir(&c).join(file.file_name())).unwrap();
+    }
+    drop(MemoryStore::open(&c).await.unwrap());
+    put_schema_behind(&data.join(paths::INDEX_STATE_FILE)).await;
+
+    let store = MemoryStore::open(&a).await.unwrap();
+    spoil_row(&store, B_ID).await;
+    drop(store);
+    let store = MemoryStore::open(&b).await.unwrap();
+    assert!(row_is_derived(&store, B_ID).await);
+}
+
+/// Two clones are enough when one cannot be read: it may have every file,
+/// but it does not derive anything while it is away.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_owed_clone_derives_its_rows_while_another_is_unreadable() {
+    let tmp = TempDir::new().unwrap();
+    let (a, b, data) = two_clones(&tmp).await;
+    let state_path = data.join(paths::INDEX_STATE_FILE);
+    let mut state = crate::index_state::load(&state_path)
+        .await
+        .unwrap()
+        .unwrap();
+    state
+        .checkouts
+        .insert("/media/nobody-here/usb/repo".into(), true);
+    crate::index_state::save(&state_path, &state).await.unwrap();
+    put_schema_behind(&state_path).await;
+
+    let store = MemoryStore::open(&a).await.unwrap();
+    spoil_row(&store, B_ID).await;
+    drop(store);
+    let store = MemoryStore::open(&b).await.unwrap();
+    assert!(row_is_derived(&store, B_ID).await);
+}
+
+/// A file that is no memory cites nothing. One that names a memory and does
+/// not parse still stops the check.
+#[tokio::test]
+async fn a_stray_file_does_not_stop_the_pin_check() {
+    let tmp = TempDir::new().unwrap();
+    let store = MemoryStore::init(tmp.path(), &registry::InMemoryRegistry::new())
+        .await
+        .unwrap();
+    store.create(&memory(A_ID, "sess-a")).await.unwrap();
+    let dir = paths::memories_dir(tmp.path());
+    std::fs::write(dir.join("README.md"), "# Our memories\n").unwrap();
+    assert_eq!(store.list_source_session_links().await.unwrap().len(), 1);
+
+    // The id is only in the text.
+    std::fs::write(
+        dir.join("renamed.md"),
+        format!("---\nid: {B_ID}\n<<<<<<< HEAD\n"),
+    )
+    .unwrap();
+    let err = store.list_source_session_links().await.unwrap_err();
+    assert!(err.to_string().contains("renamed.md"), "{err}");
+}
+
+/// The relations of B's memory do not decode. A cannot derive them again,
+/// and must not be stuck on them: B does it at its next open.
+#[tokio::test]
+async fn an_undecodable_edge_of_another_clone_does_not_block_the_migration() {
+    let tmp = TempDir::new().unwrap();
+    let (a, b, data) = two_clones(&tmp).await;
+    let store = MemoryStore::open(&a).await.unwrap();
+    crate::test_support::damage_edge_rows_of(&store, B_ID).await;
+    drop(store);
+    put_schema_behind(&data.join(paths::INDEX_STATE_FILE)).await;
+
+    drop(MemoryStore::open(&a).await.expect("migrates"));
+    let store = MemoryStore::open(&b).await.unwrap();
+    assert_whole(&store, true, "after B opened").await;
+
+    // The same in an explicit reindex, with no migration to owe anything.
+    crate::test_support::damage_edge_rows_of(&store, B_ID).await;
+    drop(store);
+    let store = MemoryStore::open(&a).await.unwrap();
+    store.reindex().await.unwrap();
+    drop(store);
+    let store = MemoryStore::open(&b).await.unwrap();
+    assert_whole(&store, true, "after a reindex in A").await;
+}
+
+/// Linux allows any bytes in a path.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_checkout_whose_path_is_not_utf8_is_recorded() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = TempDir::new().unwrap();
+    let parent = tmp.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    let tmp_a = TempDir::new().unwrap();
+    let registry = registry::FileRegistry::global().unwrap();
+    let a = clone_dir(tmp_a.path(), "a");
+    let b = clone_dir(&parent, "b");
+    for (dir, id, session) in [(&a, A_ID, "sess-a"), (&b, B_ID, "sess-b")] {
+        let store = MemoryStore::init(dir, &registry).await.unwrap();
+        store.create(&memory(id, session)).await.unwrap();
+        store
+            .upsert_chunks(id, vec![vec![0.5f32; 384]])
+            .await
+            .unwrap();
+    }
+    let store = MemoryStore::open(&a).await.unwrap();
+    store.reindex().await.unwrap();
+    assert_whole(&store, true, "a reindex in A").await;
+}
+
+#[cfg(unix)]
+#[test]
+fn a_checkout_key_gives_its_path_back() {
+    use std::os::unix::ffi::OsStrExt;
+    for bytes in [&b"/home/me/repo"[..], b"/caf\xe9/repo", b"/path-bytes:zz"] {
+        let path = Path::new(std::ffi::OsStr::from_bytes(bytes));
+        assert_eq!(key_path(&checkout_key(path).unwrap()), path);
+    }
+}
+
+/// A clone deleted from a plain folder under `/media` looks unmounted for
+/// ever. Forgetting it changes the record and nothing else.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_forgotten_checkout_no_longer_holds_the_index() {
+    let tmp = TempDir::new().unwrap();
+    let (a, b, data) = two_clones(&tmp).await;
+    let state_path = data.join(paths::INDEX_STATE_FILE);
+    let unplugged = "/media/nobody-here/usb/repo";
+    let mut state = crate::index_state::load(&state_path)
+        .await
+        .unwrap()
+        .unwrap();
+    state.checkouts.insert(unplugged.into(), false);
+    crate::index_state::save(&state_path, &state).await.unwrap();
+
+    let store = MemoryStore::open(&a).await.unwrap();
+    for (path, why) in [
+        (Path::new("/media/nobody-here/other"), "recorded: "),
+        (&a, "in use"),
+        (&b, "can be read"),
+    ] {
+        let err = store.forget_checkout(path).await.unwrap_err();
+        assert!(err.to_string().contains(why), "{err}");
+    }
+    let err = store.list_source_session_links().await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains(&format!("projects forget-checkout '{unplugged}'")),
+        "{err}"
+    );
+
+    store.forget_checkout(Path::new(unplugged)).await.unwrap();
+    assert_whole(&store, true, "nothing is removed yet").await;
+    let after = crate::index_state::load(&state_path)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.checkouts.len(), 2, "{:?}", after.checkouts);
+    std::fs::remove_dir_all(&b).unwrap();
+    store.reindex().await.unwrap();
+    assert_eq!(store.list_ids().await.unwrap(), [A_ID]);
+}
+
+/// A checkout on a mount that hangs (a dead NFS server) makes a read wait
+/// once, briefly, and stops every removal.
+#[tokio::test]
+async fn a_hanging_checkout_does_not_block_a_read() {
+    let tmp = TempDir::new().unwrap();
+    let (a, b, _) = two_clones(&tmp).await;
+    let store = MemoryStore::open(&a).await.unwrap();
+    *HANGING_DIR.lock().unwrap() = Some(std::fs::canonicalize(&b).unwrap());
+    let cfg = IndexConfig::default();
+    let read = tokio::time::timeout(PROBE_WAIT * 5, store.check_staleness(&cfg));
+    assert_eq!(read.await.expect("a bounded read").unwrap(), None);
+    // The stuck look is still there: the next one does not wait for it.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let again = Instant::now();
+    store
+        .check_staleness(&IndexConfig::default())
+        .await
+        .unwrap();
+    assert!(again.elapsed() < PROBE_WAIT, "{:?}", again.elapsed());
+    assert!(store.held_elsewhere().await.unwrap().covers("any"));
+    *HANGING_DIR.lock().unwrap() = None;
 }

@@ -646,9 +646,20 @@ engramdb projects stats                         # cross-project aggregate stats
 engramdb projects delete <project_id> [-f] [--cascade] [--purge]
 engramdb projects link <child_id> --parent <parent_id>
 engramdb projects unlink <project_id>
+engramdb projects forget-checkout <path>        # a clone that is gone for good
 engramdb projects alias <from_id> <to_id>          # one project, two ids (sync server)
 engramdb projects prune [-f]
 ```
+
+`projects forget-checkout` is for a clone of this repository that you deleted
+from a folder that looks like an unmounted drive (under `/mnt`, `/media` or
+`/Volumes`). Clones share one index, and EngramDB cannot tell that clone from
+one on a drive you will plug in again, so `reindex` removes no memory and
+`harvest ledger prune` can refuse to run. Both messages name the command. It
+removes the record only, no file. The next `reindex` then drops the memories
+only that clone had from the index, and transcript copies that only they cite
+may be deleted: do not use it for a drive that is only unplugged. A path that
+is not recorded, or a clone that can be read, is refused.
 
 `projects alias` is for a project that has two ids on two machines (a
 folder with no git remote gets an id from its path). It needs sync on for

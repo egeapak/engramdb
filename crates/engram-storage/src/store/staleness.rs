@@ -33,7 +33,12 @@ impl MemoryStore {
         // row's version with the other, only a memory of its own that is not
         // indexed is worth a warning.
         let conflict = self.checkout_conflict().await.is_some();
-        let held = self.held_elsewhere().await?;
+        // Listed once, and not at all where every missing file is forgiven.
+        let held = if conflict {
+            checkouts::HeldElsewhere::default()
+        } else {
+            self.held_elsewhere().await?
+        };
         let shared = conflict || !held.is_empty();
         let forgive = |mut findings: StalenessFindings| {
             findings.forgive_missing(|id| conflict || held.covers(id));
@@ -46,16 +51,13 @@ impl MemoryStore {
             staleness_check: StalenessCheck::Size,
             ..cfg.clone()
         };
-        let cfg = if shared && cfg.staleness_check == StalenessCheck::Counts {
-            &by_id
+        // The counts tier read no ids; the others' first pass has them.
+        let (cfg, first) = if shared && cfg.staleness_check == StalenessCheck::Counts {
+            (&by_id, self.staleness_pass(&by_id).await?)
         } else {
-            cfg
+            (cfg, first)
         };
-        let first = if shared {
-            forgive(self.staleness_pass(cfg).await?)
-        } else {
-            first
-        };
+        let first = forgive(first);
         if first.is_clean() {
             return Ok(None);
         }

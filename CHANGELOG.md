@@ -28,6 +28,8 @@ Upgrade steps and the full detail:
 - An MCP session embeds the memories of a store that skipped 0.11 again
   when it starts, in the background: its project, the global store and its
   subscribed groups (#272).
+- `engramdb projects forget-checkout <path>` forgets a clone that was deleted
+  from a folder that looks like an unmounted drive.
 
 ### Changed
 

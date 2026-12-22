@@ -26,7 +26,20 @@ impl MemoryStore {
         }
         let registry = super::registry::FileRegistry::global().ok()?;
         let reg = registry.load().await.ok()?;
-        super::registry::conflicting_checkout_path(&reg, &self.project_id, &self.project_dir)
+        let registered = PathBuf::from(
+            &reg.projects
+                .iter()
+                .find(|e| e.project_id == self.project_id)?
+                .project_path,
+        );
+        let (id, dir) = (self.project_id.clone(), self.project_dir.clone());
+        // One on a mount that hangs counts as another checkout: nothing is
+        // removed, and no read waits for it.
+        super::checkouts::bounded(&registered, move || {
+            super::registry::conflicting_checkout_path(&reg, &id, &dir)
+        })
+        .await
+        .unwrap_or(Some(registered))
     }
 
     /// Read the persisted embedding-model fingerprint of this machine's

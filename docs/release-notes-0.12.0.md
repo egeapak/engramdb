@@ -101,11 +101,14 @@ then reports the folder as not copied and never deletes it.
   the marks that keep their transcript copies from being deleted. Now each
   clone's memories stay, and a clone whose memories are missing adds them
   the first time a command opens it. Run a command in each clone once after
-  the upgrade, before `engramdb reindex` in either.
+  the upgrade, before `engramdb reindex` in either. A query finds only the
+  memories of the clone it runs in. `engramdb projects forget-checkout <path>`
+  forgets a clone deleted from a folder that looks like an unmounted drive.
 - **An interrupted `reindex`** leaves the old index whole.
 - **A damaged index file** is an error that names the file, not a crash.
   `engramdb reindex` or `doctor --fix` moves it aside and builds a new index
-  from the memory files. `doctor` reported such a store as healthy before. The
+  from the memory files. `doctor` reported such a store as healthy before, and
+  a new session now says so too. The
   conversations and usage counts are in other files, which no repair touches.
 - **`sync backup` fails** when a conversation index does not read, instead of
   leaving its summaries out without a word.

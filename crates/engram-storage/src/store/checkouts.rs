@@ -19,11 +19,26 @@
 //!   recorded checkout has the file, and removes none while one of them
 //!   cannot be read (an unmounted drive).
 //!
-//! **Declared limit.** A clone no version from 0.12 on has opened yet is not
-//! recorded. An explicit reindex elsewhere removes its rows, unless it is
-//! the registered checkout; its first open puts them back (not the vectors).
+//! A checkout deleted from a path that looks like an unmounted drive stays
+//! recorded until [`MemoryStore::forget_checkout`] (`engramdb projects
+//! forget-checkout`). No age limit does it: forgetting a clone that is still
+//! there releases the transcript copies its memories cite.
+//!
+//! **Declared limits.**
+//!
+//! - A clone no version from 0.12 on has opened yet is not recorded. An
+//!   explicit reindex elsewhere removes its rows, unless it is the
+//!   registered checkout; its first open puts them back (not the vectors).
+//! - A `reindex` or a migration by a version before 0.12 in one clone removes
+//!   the other clones' rows and leaves their entries here as they were, so no
+//!   open puts them back. The staleness warning of each such clone names the
+//!   missing memories and `engramdb reindex` there adds them. The pin check
+//!   reads the files, so it misses nothing meanwhile.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use super::*;
 use crate::backend::lmdb::rebuild::Keep;
@@ -38,7 +53,7 @@ pub(super) struct Others {
     /// There or not, their files cannot be read now (an unmounted drive, a
     /// permission error).
     unreadable: Vec<PathBuf>,
-    /// Deleted, or another project now.
+    /// Deleted, or another project now ([`checkout_key`]s).
     gone: Vec<String>,
 }
 
@@ -106,32 +121,181 @@ fn memory_files(dir: &Path) -> std::io::Result<Vec<FileOnDisk>> {
     Ok(out)
 }
 
-/// Sorts the recorded checkouts into live, unreadable and gone.
-fn classify(project_id: &str, paths: Vec<String>) -> Others {
+/// The ids the files directly in `dir` are named after. Reads no file and
+/// asks nothing about one: a reader pays for this on every query.
+fn memory_file_ids(dir: &Path) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        let name = Path::new(&name);
+        if name.extension().and_then(|e| e.to_str()) == Some("md") {
+            ids.extend(stem_id(name).map(str::to_owned));
+        }
+    }
+    Ok(ids)
+}
+
+/// Marks a key that holds a path's bytes as hex, because the path is not
+/// UTF-8. A key is an absolute path otherwise, so the two cannot meet.
+const RAW_KEY: &str = "path-bytes:";
+
+/// The key of `path` in [`IndexState::checkouts`], from which [`key_path`]
+/// gets the same path back. `None` (Windows only) for a path that is not
+/// Unicode.
+fn checkout_key(path: &Path) -> Option<String> {
+    if let Some(path) = path.to_str() {
+        return Some(path.to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let hex: String = path
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Some(format!("{RAW_KEY}{hex}"))
+    }
+    #[cfg(not(unix))]
+    {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "the path {} is not Unicode, so other checkouts of this project cannot know \
+                 of it: `engramdb reindex` in one of them can remove its memories from the \
+                 index",
+                path.display()
+            )
+        });
+        None
+    }
+}
+
+/// The path a [`checkout_key`] stands for.
+fn key_path(key: &str) -> PathBuf {
+    #[cfg(unix)]
+    if let Some(hex) = key.strip_prefix(RAW_KEY) {
+        use std::os::unix::ffi::OsStringExt;
+        let bytes: Option<Vec<u8>> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+            .collect();
+        if let Some(bytes) = bytes {
+            return std::ffi::OsString::from_vec(bytes).into();
+        }
+    }
+    PathBuf::from(key)
+}
+
+/// How long a look at another checkout may take. One on a mount that hangs
+/// counts as unreadable, which removes nothing and warns about nothing.
+const PROBE_WAIT: Duration = Duration::from_secs(2);
+
+/// The looks at other checkouts that run now, by directory and start.
+static PROBES: Mutex<Vec<(PathBuf, Instant)>> = Mutex::new(Vec::new());
+
+/// Test hook: a look at this directory never returns.
+#[cfg(test)]
+static HANGING_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Runs `look`, which reads `dir` of another checkout, for at most
+/// [`PROBE_WAIT`]; `None` past it, and at once while an earlier look at
+/// `dir` is stuck. On a thread of its own: the end of a runtime waits for
+/// its blocking pool, so a command would hang at exit instead.
+pub(super) async fn bounded<T: Send + 'static>(
+    dir: &Path,
+    look: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    struct Running(PathBuf, Instant);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let mut running = PROBES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = running.iter().position(|r| r.0 == self.0 && r.1 == self.1) {
+                running.swap_remove(i);
+            }
+        }
+    }
+    let running = {
+        let mut running = PROBES.lock().unwrap_or_else(|e| e.into_inner());
+        if running
+            .iter()
+            .any(|(d, start)| d == dir && start.elapsed() > PROBE_WAIT)
+        {
+            return None;
+        }
+        let entry = (dir.to_path_buf(), Instant::now());
+        running.push(entry.clone());
+        Running(entry.0, entry.1)
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("engramdb-checkout".into())
+        .spawn(move || {
+            #[cfg(test)]
+            while HANGING_DIR.lock().unwrap().as_ref() == Some(&running.0) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let found = look();
+            drop(running);
+            let _ = tx.send(found);
+        })
+        .ok()?;
+    tokio::time::timeout(PROBE_WAIT, rx).await.ok()?.ok()
+}
+
+enum CheckoutState {
+    Live,
+    Unreadable,
+    Gone,
+}
+
+fn checkout_state(project_id: &str, dir: &Path) -> CheckoutState {
+    match std::fs::metadata(paths::project_dir(dir)) {
+        Ok(_) if project_id::compute_project_id(dir) == project_id => {
+            match std::fs::read_dir(paths::memories_dir(dir)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => CheckoutState::Unreadable,
+                _ => CheckoutState::Live,
+            }
+        }
+        // Its remote changed: its memories are another project's now.
+        Ok(_) => CheckoutState::Gone,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && !crate::volume::on_unmounted_volume(dir) =>
+        {
+            CheckoutState::Gone
+        }
+        Err(_) => CheckoutState::Unreadable,
+    }
+}
+
+/// Sorts recorded checkouts into live, unreadable and gone.
+async fn classify(project_id: &str, keys: Vec<String>) -> Others {
     let mut others = Others::default();
-    for path in paths {
-        let dir = PathBuf::from(&path);
-        match std::fs::metadata(paths::project_dir(&dir)) {
-            Ok(_) if project_id::compute_project_id(&dir) == project_id => {
-                match std::fs::read_dir(paths::memories_dir(&dir)) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        others.unreadable.push(dir)
-                    }
-                    _ => others.live.push(dir),
-                }
-            }
-            // Its remote changed: its memories are another project's now.
-            Ok(_) => others.gone.push(path),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    && !crate::volume::on_unmounted_volume(&dir) =>
-            {
-                others.gone.push(path)
-            }
-            Err(_) => others.unreadable.push(dir),
+    for key in keys {
+        let dir = key_path(&key);
+        let (id, probed) = (project_id.to_owned(), dir.clone());
+        match bounded(&dir, move || checkout_state(&id, &probed)).await {
+            Some(CheckoutState::Live) => others.live.push(dir),
+            Some(CheckoutState::Gone) => others.gone.push(key),
+            Some(CheckoutState::Unreadable) | None => others.unreadable.push(dir),
         }
     }
     others
+}
+
+/// What to do about a checkout that cannot be read.
+fn forget_hint(dir: &Path) -> String {
+    format!(
+        "if it is deleted for good, run `engramdb projects forget-checkout '{}'`",
+        dir.display()
+    )
 }
 
 async fn blocking<T: Send + 'static>(
@@ -154,8 +318,40 @@ impl MemoryStore {
         {
             return None;
         }
-        let path = std::fs::canonicalize(&self.project_dir).ok()?;
-        path.to_str().map(str::to_owned)
+        checkout_key(&std::fs::canonicalize(&self.project_dir).ok()?)
+    }
+
+    /// Whether the index may hold rows whose file is not here, so a query
+    /// has to leave them out before it ranks ([`Self::local_file_ids`]).
+    /// What the open read, or a query found since: free to ask.
+    pub fn index_may_be_shared(&self) -> bool {
+        self.index_shared.load(Ordering::Relaxed)
+    }
+
+    /// Makes [`Self::index_may_be_shared`] true for this handle: a query
+    /// found a row without a file.
+    pub fn note_row_without_file(&self) {
+        self.index_shared.store(true, Ordering::Relaxed);
+    }
+
+    /// Sets [`Self::index_may_be_shared`] from the state an open read.
+    pub(super) fn note_checkouts(&self, state: &IndexState) {
+        if state.checkouts.is_empty() {
+            return;
+        }
+        let me = self.checkout_key();
+        if state.checkouts.keys().any(|key| Some(key) != me.as_ref()) {
+            self.note_row_without_file();
+        }
+    }
+
+    /// The ids that have a file here, in the shared or the personal
+    /// directory. One listing of each.
+    pub async fn local_file_ids(&self) -> Result<HashSet<String>> {
+        let mut ids = HashSet::new();
+        collect_stems(&paths::memories_dir(&self.project_dir), &mut ids).await;
+        collect_stems(&paths::personal_memories_dir(&self.project_id)?, &mut ids).await;
+        Ok(ids)
     }
 
     /// The other checkouts recorded in `state`, and the registered one.
@@ -165,7 +361,7 @@ impl MemoryStore {
             .map(|s| s.checkouts.keys().cloned().collect())
             .unwrap_or_default();
         if let Some(registered) = self.checkout_conflict().await {
-            paths.extend(registered.to_str().map(str::to_owned));
+            paths.extend(checkout_key(&registered));
         }
         paths.retain(|p| Some(p) != me.as_ref());
         paths.sort();
@@ -173,11 +369,7 @@ impl MemoryStore {
         if paths.is_empty() {
             return Ok(Others::default());
         }
-        let id = self.project_id.clone();
-        blocking("reading the project's other checkouts", move || {
-            classify(&id, paths)
-        })
-        .await
+        Ok(classify(&self.project_id, paths).await)
     }
 
     /// The memories other checkouts of this project may have files for. A
@@ -190,23 +382,101 @@ impl MemoryStore {
     }
 
     async fn held_by(&self, others: Others) -> Result<HeldElsewhere> {
-        if others.is_empty() {
-            return Ok(HeldElsewhere::default());
-        }
-        blocking("listing the project's other checkouts", move || {
-            let mut held = HeldElsewhere {
-                ids: HashSet::new(),
-                unknown: others.unreadable,
-            };
-            for dir in others.live {
-                match memory_files(&paths::memories_dir(&dir)) {
-                    Ok(files) => held.ids.extend(files.into_iter().map(|f| f.id)),
-                    Err(_) => held.unknown.push(dir),
-                }
+        let mut held = HeldElsewhere {
+            ids: HashSet::new(),
+            unknown: others.unreadable,
+        };
+        for dir in others.live {
+            let memories = paths::memories_dir(&dir);
+            match bounded(&dir, move || memory_file_ids(&memories)).await {
+                Some(Ok(ids)) => held.ids.extend(ids),
+                Some(Err(_)) | None => held.unknown.push(dir),
             }
-            held
-        })
-        .await
+        }
+        Ok(held)
+    }
+
+    /// The memories a readable checkout has whose rows the index state says
+    /// are derived: the ones an adoption leaves alone. Not
+    /// [`Self::held_elsewhere`]: another checkout that is owed its rows too,
+    /// or cannot be read, derives nothing, and each would leave the row to
+    /// the other for good.
+    pub(super) async fn derived_elsewhere(&self) -> Result<HashSet<String>> {
+        let (_, mut state) = self.index_state_for_update().await?;
+        state.checkouts.retain(|_, current| *current);
+        let me = self.checkout_key();
+        let keys = state
+            .checkouts
+            .into_keys()
+            .filter(|key| Some(key) != me.as_ref())
+            .collect();
+        let mut others = classify(&self.project_id, keys).await;
+        others.unreadable.clear();
+        Ok(self.held_by(others).await?.ids)
+    }
+
+    /// Forgets that the checkout at `dir` shares this index
+    /// (`engramdb projects forget-checkout`): for one that was deleted from
+    /// a path that looks like an unmounted drive, which is never forgotten
+    /// on its own. Changes only the index state. The next explicit reindex
+    /// then removes the rows no other checkout has a file for, and with them
+    /// the pins of the transcript copies they cite.
+    ///
+    /// Refused for a path that is not recorded, for this checkout, and for
+    /// one that can be read: it is not gone, and its next open would record
+    /// it again.
+    pub async fn forget_checkout(&self, dir: &Path) -> Result<()> {
+        let refuse = |why: String| Err(StorageError::Validation(why));
+        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let (path, mut state) = self.index_state_for_update().await?;
+        let canonical = {
+            let probed = dir.to_path_buf();
+            bounded(dir, move || std::fs::canonicalize(probed).ok())
+                .await
+                .flatten()
+        };
+        let Some(key) = state
+            .checkouts
+            .keys()
+            .find(|key| {
+                let recorded = key_path(key);
+                recorded == dir || Some(&recorded) == canonical.as_ref()
+            })
+            .cloned()
+        else {
+            let me = self.checkout_key();
+            let known: Vec<String> = state
+                .checkouts
+                .keys()
+                .filter(|key| Some(*key) != me.as_ref())
+                .map(|key| key_path(key).display().to_string())
+                .collect();
+            return refuse(format!(
+                "{} is not a recorded checkout of this project ({})",
+                dir.display(),
+                if known.is_empty() {
+                    "no other one is".to_string()
+                } else {
+                    format!("recorded: {}", known.join(", "))
+                }
+            ));
+        };
+        if Some(&key) == self.checkout_key().as_ref() {
+            return refuse(format!("{} is the checkout in use", dir.display()));
+        }
+        if !classify(&self.project_id, vec![key.clone()])
+            .await
+            .live
+            .is_empty()
+        {
+            return refuse(format!(
+                "the checkout at {} is there and can be read, so it is not forgotten: its next \
+                 command would record it again",
+                dir.display()
+            ));
+        }
+        state.checkouts.remove(&key);
+        crate::index_state::save(&path, &state).await
     }
 
     /// What a reindex keeps of the rows it has no file for: `unparseable`,
@@ -221,12 +491,13 @@ impl MemoryStore {
         if !held.unknown.is_empty() {
             tracing::warn!(
                 "another checkout of this project cannot be read ({}): no memory is removed \
-                 from the index",
+                 from the index; {}",
                 held.unknown
                     .iter()
                     .map(|p| p.display().to_string())
                     .collect::<Vec<_>>()
-                    .join(", ")
+                    .join(", "),
+                forget_hint(&held.unknown[0])
             );
             return Ok(Keep::All);
         }
@@ -280,6 +551,9 @@ impl MemoryStore {
         let Some(me) = self.checkout_key() else {
             return;
         };
+        if state.checkouts.keys().any(|key| *key != me) {
+            self.note_row_without_file();
+        }
         if state.checkouts.get(&me) == Some(&true) {
             return;
         }
@@ -301,6 +575,9 @@ impl MemoryStore {
         // The usual store: one checkout, made or upgraded just now. Its rows
         // are the ones a check would find, so it is only recorded. (What it
         // lacks because of a `git pull` is the staleness check's to say.)
+        if !others.is_empty() {
+            self.note_row_without_file();
+        }
         if others.is_empty() && !state.checkouts.contains_key(me) {
             return self.checkout_is_current(false).await;
         }
@@ -336,32 +613,41 @@ impl MemoryStore {
         let others = self.other_checkouts(state.as_ref()).await?;
         if let Some(state) = &state {
             if let Some(owed) = others.unreadable.iter().find(|dir| {
-                dir.to_str()
-                    .is_none_or(|dir| state.checkouts.get(dir) != Some(&true))
+                checkout_key(dir).is_none_or(|key| state.checkouts.get(&key) != Some(&true))
             }) {
                 return Err(StorageError::Validation(format!(
                     "the checkout of this project at {} cannot be read and its memories are not \
-                     all in the index, so which conversations they cite is unknown",
-                    owed.display()
+                     all in the index, so which conversations they cite is unknown; {}",
+                    owed.display(),
+                    forget_hint(owed)
                 )));
             }
         }
-        let mut dirs = vec![
+        let own = [
             paths::memories_dir(&self.project_dir),
             paths::personal_memories_dir(&self.project_id)?,
         ];
-        dirs.extend(others.live.iter().map(|dir| paths::memories_dir(dir)));
         // Files first, then rows: a memory written in between has both.
-        let files = blocking("listing memory files", move || {
+        let does_not_read = |dir: &Path, e: &str| {
+            StorageError::Validation(format!("{} does not read: {e}", dir.display()))
+        };
+        let mut files = blocking("listing memory files", move || {
             let mut files = Vec::new();
-            for dir in &dirs {
-                files.extend(memory_files(dir).map_err(|e| {
-                    StorageError::Validation(format!("{} does not read: {e}", dir.display()))
-                })?);
+            for dir in &own {
+                files.extend(memory_files(dir).map_err(|e| does_not_read(dir, &e.to_string()))?);
             }
             Ok::<_, StorageError>(files)
         })
         .await??;
+        for dir in &others.live {
+            let memories = paths::memories_dir(dir);
+            files.extend(
+                bounded(dir, move || memory_files(&memories))
+                    .await
+                    .ok_or_else(|| does_not_read(dir, "no answer"))?
+                    .map_err(|e| does_not_read(dir, &e.to_string()))?,
+            );
+        }
         let mut links = self
             .index
             .list_source_session_links()
@@ -391,7 +677,12 @@ fn read_links(files: Vec<(FileOnDisk, bool)>) -> Result<Vec<SourceSessionLink>> 
     let mut links = Vec::new();
     for (file, has_row) in files {
         let read = match std::fs::read_to_string(&file.path) {
-            Ok(text) => memory_file::parse_memory_file(&text).map_err(|e| e.to_string()),
+            Ok(text) => match memory_file::parse_memory_file(&text) {
+                // No memory: a README, a note. One that names a memory, in
+                // its text or its name, is broken and must stop the caller.
+                Err(_) if memory_file::recover_id(&text, &file.path).is_none() => continue,
+                parsed => parsed.map_err(|e| e.to_string()),
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => Err(e.to_string()),
         };

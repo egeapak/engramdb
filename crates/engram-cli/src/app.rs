@@ -643,6 +643,20 @@ pub enum ProjectsCommand {
         /// Project ID of the child
         project_id: String,
     },
+    /// Forget another clone of this repository that is gone for good.
+    ///
+    /// Clones of one repository share one index, which remembers each of
+    /// them. One deleted from a folder that looks like an unmounted drive
+    /// (under /mnt, /media or /Volumes) is never forgotten on its own: the
+    /// drive could come back. Until then `reindex` removes no memory, and
+    /// `harvest ledger prune` can refuse to run. This removes the record and
+    /// no file. The next `reindex` drops the memories only that clone had
+    /// from the index, and conversation copies that only they cite may then
+    /// be deleted, so do not use it for a drive that is only unplugged.
+    ForgetCheckout {
+        /// Path of the clone, as the warning names it
+        path: std::path::PathBuf,
+    },
     /// Make one project an alias of another on the sync server.
     ///
     /// Use it when two machines gave the same project two ids (a folder
