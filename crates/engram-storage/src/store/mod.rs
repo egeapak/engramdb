@@ -340,8 +340,10 @@ impl MemoryStore {
     /// Reindex all .md files in a directory with a given visibility,
     /// appending the IDs of successfully indexed memories to `indexed_ids`.
     ///
-    /// Skips files that cannot be read or parsed, logging a warning for each,
-    /// so that a single corrupted file does not abort the entire reindex.
+    /// A file that cannot be read (an I/O error, a byte that is not UTF-8)
+    /// or parsed is reported in [`ScannedDir::unparseable`] and warned, so
+    /// that a single corrupted file does not abort the entire reindex, and
+    /// its memory is neither dropped from the index nor read as deleted.
     ///
     /// When two files share one memory ID (a stale duplicate left by an
     /// update that crashed between writing the renamed file and removing the
@@ -361,10 +363,18 @@ impl MemoryStore {
 
         // Phase 1 — enumerate. Cheap, and it has to be sequential anyway.
         let mut md_paths: Vec<PathBuf> = Vec::new();
-        let mut entries = async_fs::read_dir(dir).await?;
+        let mut entries = match async_fs::read_dir(dir).await {
+            Ok(entries) => entries,
+            // Only a directory that is not there holds no files. Any other
+            // error fails the pass: its files are unknown, not gone.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ScannedDir::default()),
+            Err(e) => return Err(e.into()),
+        };
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("md") {
+            if path.extension().and_then(|s| s.to_str()) == Some("md")
+                && !entry.file_type().await.is_ok_and(|t| t.is_dir())
+            {
                 md_paths.push(path);
             }
         }
@@ -377,25 +387,36 @@ impl MemoryStore {
         // Phase 2 — read + stat, overlapped. Bounded at the same width as
         // `get_batch` so a large store cannot exhaust the fd table.
         use futures_util::{stream, StreamExt};
-        let read: Vec<(PathBuf, std::time::SystemTime, String)> = stream::iter(md_paths)
+        type ReadFile = std::result::Result<
+            (PathBuf, std::time::SystemTime, String),
+            (UnparseableMemoryFile, bool),
+        >;
+        let read: Vec<ReadFile> = stream::iter(md_paths)
             .map(|path| async move {
-                match crate::bounded_read::read_memory_file(&path).await {
-                    Ok(content) => {
-                        let mtime = file_mtime(&path).await;
-                        Some((path, mtime, content))
-                    }
-                    Err(e) => {
-                        tracing::warn!("Skipping {}: failed to read: {}", path.display(), e);
-                        None
-                    }
-                }
+                let (error, bytes) = match crate::bounded_read::read_memory_file_bytes(&path).await
+                {
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Ok(content) => {
+                            let mtime = file_mtime(&path).await;
+                            return Ok((path, mtime, content));
+                        }
+                        Err(e) => (e.to_string(), Some(e.into_bytes())),
+                    },
+                    Err(e) => (e.to_string(), None),
+                };
+                // The id is ASCII, whatever the rest of the file holds.
+                let text = String::from_utf8_lossy(bytes.as_deref().unwrap_or_default());
+                let file = UnparseableMemoryFile {
+                    id: memory_file::recover_id(&text, &path),
+                    path,
+                    error: format!("cannot be read: {error}"),
+                    preserved: false,
+                };
+                Err((file, bytes.is_none()))
             })
             .buffered(PARALLEL_READ_WIDTH)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
+            .collect()
+            .await;
 
         // Phase 3 — parse, in parallel. Frontmatter deserialization plus the
         // V2 section split is pure CPU and pure per-file: measured at ~20ms
@@ -420,32 +441,51 @@ impl MemoryStore {
         // keep its existing row and vectors, and it is reported. Dropping it
         // made a merge conflict in a hidden block delete the memory from the
         // index — and its vectors with it — on the next reindex.
-        let results: Vec<std::result::Result<_, UnparseableMemoryFile>> = read
+        let results: Vec<std::result::Result<_, (UnparseableMemoryFile, bool)>> = read
             .into_par_iter()
-            .map(|(path, mtime, content)| {
+            .map(|file| {
+                let (path, mtime, content) = file?;
                 match memory_file::parse_memory_file_at(&content, mtime.into()) {
                     Ok(memory) => {
                         let digest = FileDigest::of(content.as_bytes());
                         Ok((path, mtime, memory, digest))
                     }
-                    Err(e) => Err(UnparseableMemoryFile {
-                        id: memory_file::recover_id(&content, &path),
-                        path,
-                        error: e.to_string(),
-                        preserved: false,
-                    }),
+                    Err(e) => {
+                        let file = UnparseableMemoryFile {
+                            id: memory_file::recover_id(&content, &path),
+                            path,
+                            error: e.to_string(),
+                            preserved: false,
+                        };
+                        Err((file, false))
+                    }
                 }
             })
             .collect();
         let mut parsed: Vec<(PathBuf, std::time::SystemTime, Memory, FileDigest)> = Vec::new();
+        // Too large to be read here, some without a known id.
+        let mut unidentified = over_budget.iter().any(|u| u.id.is_none());
         let mut unparseable = over_budget;
         for r in results {
             match r {
                 Ok(p) => parsed.push(p),
-                Err(u) => {
+                Err((mut u, unread)) => {
+                    // An id that is not a UUID (an older store's) can only be
+                    // recognised as one the index holds.
+                    if u.id.is_none() {
+                        if let Some(id) = stem_id(&u.path) {
+                            let known = self
+                                .index
+                                .find_ids_by_prefix(id)
+                                .await
+                                .map_err(StorageError::index("prefix search"))?;
+                            u.id = known.into_iter().find(|k| k == id);
+                        }
+                    }
+                    unidentified |= unread && u.id.is_none();
                     tracing::warn!(
-                        "{} does not parse ({}); its index row and vectors are kept as they \
-                         were — fix the file (an unresolved merge conflict?) and reindex",
+                        "{} is not a readable memory ({}); its index row and vectors are kept as \
+                         they were — fix the file (an unresolved merge conflict?) and reindex",
                         u.path.display(),
                         u.error
                     );
@@ -547,6 +587,7 @@ impl MemoryStore {
             owned,
             paths,
             unparseable,
+            unidentified,
             renamed,
         })
     }
@@ -1179,21 +1220,26 @@ struct RowIdentity {
 }
 
 /// One directory's parse result ([`MemoryStore::scan_dir`]).
+#[derive(Default)]
 struct ScannedDir {
     owned: Vec<(String, Memory, crate::digest::FileDigest)>,
     /// The file each owned id was read from.
     paths: HashMap<String, PathBuf>,
+    /// Files that could not be read or parsed.
     unparseable: Vec<UnparseableMemoryFile>,
+    /// Whether one of them could not be read at all and does not say whose
+    /// it is: any memory without a file may be in it.
+    unidentified: bool,
     /// Files renamed because their name hid their id: `(id, new path)`.
     renamed: Vec<(String, PathBuf)>,
 }
 
-/// A memory file `reindex` could not parse.
+/// A memory file `reindex` could not read or parse.
 ///
 /// Its row and vectors are kept as they were (`preserved`) rather than
 /// dropped: the file still exists, it is just unreadable right now — most
-/// often an unresolved merge conflict, or too large ([`within_scan_budget`]) —
-/// and dropping the row would delete the
+/// often an unresolved merge conflict, a byte that is not UTF-8, or a size past
+/// the limit ([`within_scan_budget`]) — and dropping the row would delete the
 /// memory from every query until someone noticed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct UnparseableMemoryFile {

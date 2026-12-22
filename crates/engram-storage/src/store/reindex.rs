@@ -325,26 +325,8 @@ impl MemoryStore {
         // parse decide which existing rows must survive the rebuild.
         let shared_dir = paths::memories_dir(&self.project_dir);
         let personal_dir = paths::personal_memories_dir(&self.project_id)?;
-        let mut shared = if shared_dir.exists() {
-            self.scan_dir(&shared_dir).await?
-        } else {
-            ScannedDir {
-                owned: Vec::new(),
-                paths: HashMap::new(),
-                unparseable: Vec::new(),
-                renamed: Vec::new(),
-            }
-        };
-        let mut personal = if personal_dir.exists() {
-            self.scan_dir(&personal_dir).await?
-        } else {
-            ScannedDir {
-                owned: Vec::new(),
-                paths: HashMap::new(),
-                unparseable: Vec::new(),
-                renamed: Vec::new(),
-            }
-        };
+        let mut shared = self.scan_dir(&shared_dir).await?;
+        let mut personal = self.scan_dir(&personal_dir).await?;
         // An id with a file in BOTH directories is one memory: index the
         // winner, keep and report the loser (see `ReindexCounts::shadowed`).
         // Writing both rows let whichever directory was written last win the

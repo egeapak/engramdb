@@ -9,8 +9,11 @@
 //!    index row records (every EngramDB write stamps the row from the bytes
 //!    it wrote), or when the fold does not know its id yet (the store's
 //!    memories from before sync was on). A live memory of the fold with no
-//!    file is a **candidate delete**. An unparseable file (a merge conflict)
-//!    is reported and produces nothing, and its id is never a delete.
+//!    file is a **candidate delete**. A file that does not parse (a merge
+//!    conflict) or cannot be read (a permission, an I/O error, a byte that is
+//!    not UTF-8) is reported and produces nothing, and its id is never a
+//!    delete; when such a file does not even say whose it is, the scan sends
+//!    no delete at all.
 //! 3. A candidate in the committed shared directory of a git checkout goes
 //!    through the git rule ([`super::git_rule`]): when git made it, it is
 //!    **skipped**: no ops, the file becomes the memory's git baseline
@@ -97,11 +100,14 @@ pub struct ScanReport {
     pub git_skipped: Vec<String>,
     /// Memories whose file was removed and a `delete` sent.
     pub deleted: Vec<String>,
+    /// Memories whose file is gone while a file that may be theirs cannot be
+    /// read: nothing was decided, the next scan looks again.
+    pub held: Vec<String>,
     /// Live memories of the op log that this binary cannot materialize (a
     /// newer binary's memory): no op is sent for them, neither a delete for
     /// a missing file nor an edit from a stale one.
     pub unmaterializable: Vec<String>,
-    /// Files that did not parse: nothing was produced for them.
+    /// Files that did not parse or could not be read: nothing was produced for them.
     pub unparseable: Vec<UnparseableMemoryFile>,
     /// Memories whose index row changed, as their file now reads, for the
     /// caller to embed.
@@ -226,11 +232,11 @@ impl MemoryStore {
         let shared_dir = paths::memories_dir(&self.project_dir);
         let personal_dir = paths::personal_memories_dir(&self.project_id)?;
         let mut found: HashMap<String, Found> = HashMap::new();
+        // A file that cannot be read and whose name holds no known id.
+        let mut unidentified = false;
         for (dir, shared) in [(&shared_dir, true), (&personal_dir, false)] {
-            if !dir.exists() {
-                continue;
-            }
             let scanned = self.scan_dir(dir).await?;
+            unidentified |= scanned.unidentified;
             report.unparseable.extend(scanned.unparseable);
             for (id, memory, digest) in scanned.owned {
                 let keep = match found.get(&id) {
@@ -259,10 +265,13 @@ impl MemoryStore {
                 }
             }
         }
+        // The name counts too: an id that is not a UUID is recovered only
+        // while the index holds it.
         let unparseable_ids: HashSet<String> = report
             .unparseable
             .iter()
-            .filter_map(|u| u.id.clone())
+            .flat_map(|u| [u.id.clone(), stem_id(&u.path).map(str::to_string)])
+            .flatten()
             .collect();
 
         // 2. Candidates.
@@ -415,6 +424,15 @@ impl MemoryStore {
         report.unmaterializable = unreadable.into_iter().collect();
         report.unmaterializable.sort();
         removed.sort();
+        if unidentified && !removed.is_empty() {
+            tracing::warn!(
+                "{}: {} memories have no file, but a file here cannot be read and may be \
+                 one of theirs (see the warning above); no delete is sent",
+                self.project_dir.display(),
+                removed.len()
+            );
+            report.held = std::mem::take(&mut removed);
+        }
 
         // 3. The git rule, for committed shared files of a project store.
         let mut skip: HashSet<String> = owner_baselined.iter().cloned().collect();
@@ -472,7 +490,9 @@ impl MemoryStore {
                     git_dir.display()
                 );
             }
-            if let Some(position) = &check.position {
+            // Not while a delete is held back: the next scan must find the
+            // same reflog entries.
+            if let (Some(position), true) = (&check.position, report.held.is_empty()) {
                 sync.set_reflog_position(position)?;
             }
         }

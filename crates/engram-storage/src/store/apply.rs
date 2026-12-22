@@ -285,6 +285,7 @@ impl MemoryStore {
         let Some((bases, mut applied)) = found else {
             return Ok(HashSet::new());
         };
+        let mut failed: Vec<String> = Vec::new();
         if !applied.is_empty() {
             let rows: HashMap<String, Option<String>> = self
                 .index
@@ -300,12 +301,25 @@ impl MemoryStore {
             ];
             let mut listings = super::Listings::exact();
             let mut keep = Vec::with_capacity(applied.len());
+            let mut unread: Vec<String> = Vec::new();
             'next: for a in applied {
                 for dir in &dirs {
                     for path in listings.find(dir, &a.id).await? {
-                        let Ok(bytes) = crate::bounded_read::read_memory_file_bytes(&path).await
-                        else {
-                            continue;
+                        let bytes = match crate::bounded_read::read_memory_file_bytes(&path).await {
+                            Ok(bytes) => bytes,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            // It may hold an edit made by hand: never
+                            // replaced unseen, tried again next time.
+                            Err(e) => {
+                                tracing::warn!(
+                                    "memory {}: {} cannot be read ({e}); a received change \
+                                     to it stays pending",
+                                    a.id,
+                                    path.display()
+                                );
+                                unread.push(a.id);
+                                continue 'next;
+                            }
                         };
                         let digest = crate::digest::FileDigest::of(&bytes);
                         let row = rows.get(&a.id).cloned().flatten();
@@ -326,6 +340,7 @@ impl MemoryStore {
                 keep.push(a);
             }
             applied = keep;
+            failed = unread;
         }
         tracing::warn!(
             "{}: an earlier sync apply stopped before writing its files; writing {} \
@@ -333,7 +348,8 @@ impl MemoryStore {
             self.project_id,
             applied.len()
         );
-        let outcome = self.write_applied_locked(applied).await?;
+        let mut outcome = self.write_applied_locked(applied).await?;
+        outcome.failed.extend(failed);
         sync_finish_pending(&Some(sync), &outcome, &HashSet::new()).await?;
         Ok(outcome.failed.into_iter().collect())
     }

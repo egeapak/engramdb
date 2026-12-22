@@ -143,8 +143,11 @@ entry point the Phase 3 sync loop will call (it also embeds what changed).
   bytes it wrote), or when the fold does not know its id (memories from
   before sync was turned on: the first scan creates them). A live memory
   of the fold with no file is a candidate delete.
-- **Unparseable files** (merge conflicts) are reported, produce no ops and
-  are never deletes.
+- **Unparseable and unreadable files** (a merge conflict, a byte that is not
+  UTF-8, no permission, an I/O error) are reported, produce no ops and are
+  never deletes. When a file cannot be read and its name holds no known id
+  either, any missing memory may be in it, so the scan sends no delete at
+  all. A memories directory that cannot be listed fails the scan.
 - **Memories this binary cannot read are never deletes.** A live memory
   of the fold that does not materialize (a field or value a newer binary
   wrote) has no file because this binary could not write one. The scan

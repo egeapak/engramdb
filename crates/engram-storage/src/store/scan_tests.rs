@@ -864,3 +864,129 @@ async fn a_shared_handoff_hides_personal_successors_only() {
         "personal kept, deleted removed"
     );
 }
+
+/// A second shared memory, created through the store and not committed.
+async fn untracked(f: &Fixture, summary: &str) -> String {
+    let m = memory(summary);
+    f.store.create(&m).await.unwrap();
+    assert!(f.scan().await.is_empty());
+    m.id
+}
+
+impl Fixture {
+    async fn is_on_disk(&self, id: &str) -> bool {
+        let dir = paths::memories_dir(&self.project());
+        find_memory_files(&dir, id)
+            .await
+            .is_ok_and(|found| !found.is_empty())
+    }
+
+    fn deleted_in_log(&self, id: &str) -> bool {
+        self.sync.log().fold().unwrap().deleted.contains_key(id)
+    }
+
+    async fn scan_deletes(&self, id: &str) {
+        assert!(!self.is_on_disk(id).await, "the file is still there");
+        let report = self.scan().await;
+        assert_eq!(report.deleted, vec![id.to_string()], "{report:?}");
+        assert!(self.deleted_in_log(id));
+    }
+}
+
+/// SY-3: a file that is there but cannot be read (here one Latin-1 byte, a
+/// link to nothing, no permission) is no deletion, and its memory keeps its
+/// row through a reindex.
+#[tokio::test]
+async fn a_file_that_cannot_be_read_is_neither_deleted_nor_dropped() {
+    let f = fixture().await;
+    let mut damaged: Vec<(String, PathBuf, Vec<u8>)> = Vec::new();
+    let latin1 = untracked(&f, "cafe note").await;
+    // An id that is not a UUID cannot be recovered from the file alone.
+    let mut old = memory("an older store's id");
+    old.id = "legacy-7".into();
+    f.store.create(&old).await.unwrap();
+    for id in [&latin1, &old.id] {
+        let path = f.path_of(id).await;
+        let good = std::fs::read(&path).unwrap();
+        let mut bad = good.clone();
+        bad.push(0xe9);
+        std::fs::write(&path, bad).unwrap();
+        damaged.push((id.clone(), path, good));
+    }
+    #[cfg(unix)]
+    {
+        let id = untracked_beside(&f, "a dangling link").await;
+        let path = f.path_of(&id).await;
+        let good = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("nowhere", &path).unwrap();
+        damaged.push((id, path, good));
+    }
+    let before = f.ops().len();
+    for _ in 0..2 {
+        let report = f.scan().await;
+        assert!(report.deleted.is_empty(), "{report:?}");
+        assert_eq!(report.unparseable.len(), damaged.len(), "{report:?}");
+        let counts = f.store.reindex_counted().await.unwrap();
+        assert_eq!(counts.unparseable.len(), damaged.len(), "{counts:?}");
+        assert!(counts.unparseable.iter().all(|u| u.preserved), "{counts:?}");
+    }
+    let counts = f.store.reindex_incremental().await.unwrap();
+    assert_eq!(counts.unparseable.len(), damaged.len(), "{counts:?}");
+    assert_eq!(f.ops().len(), before);
+    let ids = f.store.list_ids().await.unwrap();
+    for (id, path, good) in &damaged {
+        assert!(ids.contains(id), "{id} lost its row");
+        assert!(!f.deleted_in_log(id));
+        std::fs::remove_file(path).unwrap();
+        std::fs::write(path, good).unwrap();
+    }
+    assert!(f.scan().await.is_empty(), "repaired files changed nothing");
+}
+
+/// [`untracked`] in a store whose other files do not scan clean.
+#[cfg(unix)]
+async fn untracked_beside(f: &Fixture, summary: &str) -> String {
+    let m = memory(summary);
+    f.store.create(&m).await.unwrap();
+    m.id
+}
+
+/// A file that cannot be read and whose name does not say whose it is: any
+/// missing memory may be in it.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_file_without_an_id_holds_deletes_back() {
+    let f = fixture().await;
+    let id = untracked(&f, "renamed by hand").await;
+    let path = f.path_of(&id).await;
+    let odd = path.with_file_name("my notes.md");
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("nowhere", &odd).unwrap();
+    let report = f.scan().await;
+    assert_eq!(report.held, vec![id.clone()], "{report:?}");
+    assert!(!f.deleted_in_log(&id));
+    std::fs::remove_file(&odd).unwrap();
+    f.scan_deletes(&id).await;
+}
+
+/// A memories directory that cannot be listed says nothing about its files.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_directory_that_cannot_be_listed_fails_the_scan() {
+    let f = fixture().await;
+    let id = untracked(&f, "kept").await;
+    let dir = paths::memories_dir(&f.project());
+    let away = f.tmp.path().join("away");
+    std::fs::rename(&dir, &away).unwrap();
+    // A link to itself: neither a directory nor absent, like one without
+    // permission.
+    std::os::unix::fs::symlink(&dir, &dir).unwrap();
+    assert!(f.store.scan_external().await.is_err());
+    assert!(f.store.reindex().await.is_err());
+    assert!(!f.deleted_in_log(&id));
+    assert!(f.store.list_ids().await.unwrap().contains(&id));
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::rename(&away, &dir).unwrap();
+    assert!(f.scan().await.is_empty());
+}
