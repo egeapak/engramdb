@@ -708,6 +708,39 @@ fn ledger_rm_force_removes_entry_and_archive() {
     assert!(list.contains("aaaa1111"), "rm did not re-offer: {list}");
 }
 
+/// After the upgrade from 0.10 the conversation is also in `lancedb/`, which
+/// this version never writes: `ledger rm` says so instead of implying that
+/// the text is gone (LI-5). On the LanceDB backend that folder is the index
+/// itself, so there the row is deleted and nothing is said.
+#[test]
+#[cfg(feature = "store-lmdb")]
+fn ledger_rm_names_the_lancedb_copy_it_cannot_delete() {
+    let c = build_corpus();
+    init_with_worktree(&c);
+    c.session_end(&c.main, "aaaa1111-rich");
+    c.session_end(&c.main, "bbbb2222-empty");
+    let rm = |id: &str| {
+        let out = c
+            .engramdb(&c.main, &["harvest", "ledger", "rm", id, "--force"])
+            .assert()
+            .success();
+        String::from_utf8_lossy(&out.get_output().stderr).into_owned()
+    };
+    let err = rm("bbbb");
+    assert!(
+        !err.contains("lancedb"),
+        "a store that never had one: {err}"
+    );
+
+    let archive = find_archive("aaaa1111-rich").unwrap();
+    let store = archive.parent().unwrap().parent().unwrap();
+    let table = store.join("lancedb/conversations.lance");
+    std::fs::create_dir_all(&table).unwrap();
+    let err = rm("aaaa");
+    assert!(err.contains("can still be read in"), "{err}");
+    assert!(err.contains("conversations.lance"), "{err}");
+}
+
 #[test]
 fn ledger_rm_archive_only_reports_nothing_when_there_is_no_archive() {
     let c = build_corpus();

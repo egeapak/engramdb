@@ -226,7 +226,9 @@ pub enum Seeded {
 /// the state with what was done.
 ///
 /// `table_has_rows` answers whether this machine's memories table holds any
-/// row; it is asked only when there is no state file. A missing file is
+/// row, or the LanceDB one an older binary left (whose vectors the open just
+/// imported, while the new rows are still to be rebuilt); it is asked only
+/// when there is no state file. A missing file is
 /// seeded from the committed manifest's old fields when the table has rows
 /// (an upgrade: the values describe this machine's table as well as the
 /// committed file ever could, so no reindex), as a new table's state when it

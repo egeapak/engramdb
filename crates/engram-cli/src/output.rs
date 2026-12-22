@@ -199,11 +199,148 @@ fn edge_state_suffix(e: &EdgeView) -> String {
     }
 }
 
-/// Every string in an edge row comes from a memory file, which is committed
-/// and hand-editable: an `Other` kind/status/origin, a store id or a target
-/// id can carry terminal escapes or a newline that forges a row.
-fn clean(s: &str) -> std::borrow::Cow<'_, str> {
-    sanitize_one_line(s)
+/// A stored string on one line. Every string of a memory comes from its
+/// file, which is committed and hand-editable: a summary, a tag, an edge's
+/// `Other` kind or a target id can carry terminal escapes or a newline that
+/// forges a row.
+pub(crate) fn clean(s: &str) -> std::borrow::Cow<'_, str> {
+    let text = clean_text(s);
+    if !text.contains(['\n', '\t']) {
+        return text;
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ").into()
+}
+
+/// [`clean`] for a list field.
+fn clean_list(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|s| clean(s))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Stored text of several lines: what a terminal acts on becomes U+FFFD,
+/// newlines and tabs stay. A CRLF file's `\r` goes, or each of its lines
+/// would end in a replacement character.
+///
+/// Not `sanitize_for_terminal`, which also drops every invisible character
+/// so that a forged harness tag matches a filter. Here a person reads the
+/// text, and those characters are part of it: Persian is misspelled without
+/// its zero-width non-joiners, and an emoji sequence falls apart without its
+/// joiners, selectors and tags.
+fn clean_text(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains(is_terminal_active) {
+        return s.into();
+    }
+    s.replace("\r\n", "\n")
+        .replace(is_terminal_active, "\u{fffd}")
+        .into()
+}
+
+/// Whether a terminal does something with `c` other than show it: a control
+/// character, a bidi embedding, override or isolate (they reorder the text
+/// around them; the plain marks LRM, RLM and ALM do not), or a line or
+/// paragraph separator.
+fn is_terminal_active(c: char) -> bool {
+    (c.is_control() && c != '\n' && c != '\t')
+        || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
+}
+
+/// A JSON document for a terminal: what [`is_terminal_active`] names is
+/// written as `\uXXXX`. serde_json escapes only the controls below U+0020,
+/// and the others occur only inside strings, so it is the same JSON.
+fn json_for_terminal(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(is_terminal_active) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        if is_terminal_active(c) {
+            let _ = write!(out, "\\u{:04x}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    out.into()
+}
+
+/// The writer behind the log lines on stderr: a warning quotes paths and
+/// parse errors. `tracing-subscriber` escapes the control characters of the
+/// message, but not the bidi ones, and nothing in a `%` field.
+pub(crate) struct LogWriter<W> {
+    pub(crate) inner: W,
+    pub(crate) ansi: bool,
+}
+
+impl<W: io::Write> io::Write for LogWriter<W> {
+    /// One call holds one whole event.
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        let text = keep_styles(&text, if self.ansi { &LOG_STYLES } else { &[] });
+        self.inner.write_all(text.as_bytes())?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// The colour sequences this crate writes (owo-colors' and their resets).
+const OWN_STYLES: [&str; 11] = [
+    "\x1b[0m", "\x1b[1m", "\x1b[2m", "\x1b[22m", "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[34m",
+    "\x1b[36m", "\x1b[39m", "\x1b[m",
+];
+
+/// The colour sequences `tracing-subscriber` writes.
+const LOG_STYLES: [&str; 9] = [
+    "\x1b[0m", "\x1b[1m", "\x1b[2m", "\x1b[3m", "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[34m",
+    "\x1b[35m",
+];
+
+/// The backstop behind every write of a human-readable line: whatever a
+/// renderer forgot to pass through [`clean`], no control sequence but the
+/// crate's own colours (and those only when `styled`) reaches the terminal.
+fn terminal_safe(text: String, styled: bool) -> String {
+    keep_styles(&text, if styled { &OWN_STYLES } else { &[] })
+}
+
+/// [`clean_text`] that leaves the sequences in `styles`.
+fn keep_styles(text: &str, styles: &[&str]) -> String {
+    if styles.is_empty() || !text.contains('\x1b') {
+        return clean_text(text).into_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\x1b') {
+        out.push_str(&clean_text(&rest[..at]));
+        rest = &rest[at..];
+        let len = match styles.iter().find(|s| rest.starts_with(**s)) {
+            Some(style) => {
+                out.push_str(style);
+                style.len()
+            }
+            None => {
+                out.push('\u{fffd}');
+                1
+            }
+        };
+        rest = &rest[len..];
+    }
+    out.push_str(&clean_text(rest));
+    out
+}
+
+/// Print the error a command ended with, as `main` returning it would
+/// (`Error: ` and the cause chain): a cause can quote a config file or a
+/// memory, so it goes through the same filter as all other output.
+pub fn print_command_error(e: &anyhow::Error) {
+    write_stderr(format_args!("{}\n", command_error_text(e)));
+}
+
+fn command_error_text(e: &anyhow::Error) -> String {
+    terminal_safe(format!("Error: {e:?}"), false)
 }
 
 fn edge_pretty_line(e: &EdgeView) -> String {
@@ -336,16 +473,16 @@ fn epistemic_tags(
 fn print_validity_lines(f: &OutputFormatter, memory: &Memory) {
     if let Some(v) = &memory.valid_while {
         if let Some(premise) = &v.premise {
-            outln!(f, "Premise: {}", premise);
+            outln!(f, "Premise: {}", clean(premise));
         }
         if !v.invalidated_by.is_empty() {
-            outln!(f, "Invalidated by: {}", v.invalidated_by.join(", "));
+            outln!(f, "Invalidated by: {}", clean_list(&v.invalidated_by));
         }
         if let Some(task) = &v.origin_task {
             outln!(
                 f,
                 "Origin task: {} (generality: {})",
-                task,
+                clean(task),
                 v.generality.as_str()
             );
         }
@@ -382,6 +519,8 @@ fn print_validity_lines(f: &OutputFormatter, memory: &Memory) {
 pub struct OutputFormatter {
     format: OutputFormat,
     use_color: bool,
+    /// Whether stdout is a terminal ([`json_for_terminal`]).
+    on_terminal: bool,
     out: Sink,
     err: Sink,
     /// Suppress everything. Used when one command delegates to another and
@@ -417,6 +556,7 @@ impl OutputFormatter {
         Self {
             format,
             use_color,
+            on_terminal: is_tty,
             out: Sink::Stdout,
             err: Sink::Stderr,
             silent: false,
@@ -438,6 +578,7 @@ impl OutputFormatter {
         Self {
             format: OutputFormat::Plain,
             use_color: false,
+            on_terminal: false,
             out: Sink::Stdout,
             err: Sink::Stderr,
             silent: true,
@@ -498,6 +639,7 @@ impl OutputFormatter {
         let formatter = Self {
             format,
             use_color,
+            on_terminal: false,
             out: Sink::Capture(Arc::clone(&out)),
             err: Sink::Capture(Arc::clone(&err)),
             silent: false,
@@ -530,7 +672,15 @@ impl OutputFormatter {
         if self.silent {
             return;
         }
-        self.out.line(args);
+        if self.is_json() && self.on_terminal {
+            self.out
+                .line(format_args!("{}", json_for_terminal(&args.to_string())));
+        } else if self.is_json() {
+            // A machine reads this; its strings are JSON-escaped.
+            self.out.line(args);
+        } else {
+            self.out.line(format_args!("{}", self.safe(args)));
+        }
     }
 
     /// Write to the stdout sink with no trailing newline. See [`outraw!`].
@@ -540,17 +690,41 @@ impl OutputFormatter {
         if self.silent {
             return;
         }
-        self.out.raw(args);
+        if self.is_json() && self.on_terminal {
+            self.out
+                .raw(format_args!("{}", json_for_terminal(&args.to_string())));
+        } else if self.is_json() {
+            self.out.raw(args);
+        } else {
+            self.out.raw(format_args!("{}", self.safe(args)));
+        }
+    }
+
+    fn safe(&self, args: std::fmt::Arguments<'_>) -> String {
+        terminal_safe(args.to_string(), self.styled())
+    }
+
+    /// Print a stored file byte for byte (`get --raw`), so that a redirected
+    /// copy is the file. On a terminal its escapes are neutralized.
+    pub(crate) fn print_file_verbatim(&self, content: &str) {
+        if self.silent {
+            return;
+        }
+        if io::stdout().is_terminal() {
+            self.out.raw(format_args!("{}", clean_text(content)));
+        } else {
+            self.out.raw(format_args!("{content}"));
+        }
     }
 
     /// Write a line to the stderr sink. See [`errln!`].
     pub(crate) fn write_err_line(&self, args: std::fmt::Arguments<'_>) {
-        self.err.line(args);
+        self.err.line(format_args!("{}", self.safe(args)));
     }
 
     /// Write to the stderr sink with no trailing newline. See [`errraw!`].
     pub(crate) fn write_err_raw(&self, args: std::fmt::Arguments<'_>) {
-        self.err.raw(args);
+        self.err.raw(format_args!("{}", self.safe(args)));
     }
 
     /// Whether output is JSON (machine-consumed; never prompt interactively).
@@ -944,23 +1118,23 @@ impl OutputFormatter {
                 chrono::Utc::now()
             )
         );
-        outln!(self, "Summary: {}", memory.summary);
-        outln!(self, "Content: {}", memory.content);
+        outln!(self, "Summary: {}", clean(&memory.summary));
+        outln!(self, "Content: {}", clean_text(&memory.content));
 
         if let Some(ref details) = memory.details {
-            outln!(self, "Details: {}", details);
+            outln!(self, "Details: {}", clean_text(details));
         }
 
         if !memory.physical.is_empty() {
-            outln!(self, "Physical: {}", memory.physical.join(", "));
+            outln!(self, "Physical: {}", clean_list(&memory.physical));
         }
 
         if !memory.logical.is_empty() {
-            outln!(self, "Logical: {}", memory.logical.join(", "));
+            outln!(self, "Logical: {}", clean_list(&memory.logical));
         }
 
         if !memory.tags.is_empty() {
-            outln!(self, "Tags: {}", memory.tags.join(", "));
+            outln!(self, "Tags: {}", clean_list(&memory.tags));
         }
 
         outln!(self, "Criticality: {:.2}", memory.criticality);
@@ -993,23 +1167,23 @@ impl OutputFormatter {
                 chrono::Utc::now()
             )
         );
-        outln!(self, "Summary: {}", memory.summary);
-        outln!(self, "Content: {}", memory.content);
+        outln!(self, "Summary: {}", clean(&memory.summary));
+        outln!(self, "Content: {}", clean_text(&memory.content));
 
         if let Some(ref details) = memory.details {
-            outln!(self, "Details: {}", details);
+            outln!(self, "Details: {}", clean_text(details));
         }
 
         if !memory.physical.is_empty() {
-            outln!(self, "Physical: {}", memory.physical.join(", "));
+            outln!(self, "Physical: {}", clean_list(&memory.physical));
         }
 
         if !memory.logical.is_empty() {
-            outln!(self, "Logical: {}", memory.logical.join(", "));
+            outln!(self, "Logical: {}", clean_list(&memory.logical));
         }
 
         if !memory.tags.is_empty() {
-            outln!(self, "Tags: {}", memory.tags.join(", "));
+            outln!(self, "Tags: {}", clean_list(&memory.tags));
         }
 
         outln!(self, "Criticality: {:.2}", memory.criticality);
@@ -1070,7 +1244,7 @@ impl OutputFormatter {
                     score_str.if_supports_color(Stream::Stdout, |text| text.green()),
                     id_short.if_supports_color(Stream::Stdout, |text| text.cyan()),
                     type_str.if_supports_color(Stream::Stdout, |text| text.yellow()),
-                    sm.memory.summary
+                    clean(&sm.memory.summary)
                 );
             } else {
                 outln!(
@@ -1079,7 +1253,7 @@ impl OutputFormatter {
                     score_str,
                     id_short,
                     type_str,
-                    sm.memory.summary
+                    clean(&sm.memory.summary)
                 );
             }
         }
@@ -1103,7 +1277,7 @@ impl OutputFormatter {
                 score_str,
                 id_short,
                 type_str,
-                sm.memory.summary
+                clean(&sm.memory.summary)
             );
         }
     }
@@ -1196,7 +1370,7 @@ impl OutputFormatter {
                         id_short.if_supports_color(Stream::Stdout, |text| text.cyan()),
                         type_str.if_supports_color(Stream::Stdout, |text| text.yellow()),
                         tags,
-                        sm.memory.summary
+                        clean(&sm.memory.summary)
                     );
                 } else {
                     outln!(
@@ -1206,7 +1380,7 @@ impl OutputFormatter {
                         id_short,
                         type_str,
                         tags,
-                        sm.memory.summary
+                        clean(&sm.memory.summary)
                     );
                 }
             } else if self.styled() {
@@ -1216,7 +1390,7 @@ impl OutputFormatter {
                     id_short.if_supports_color(Stream::Stdout, |text| text.cyan()),
                     type_str.if_supports_color(Stream::Stdout, |text| text.yellow()),
                     tags,
-                    sm.memory.summary
+                    clean(&sm.memory.summary)
                 );
             } else {
                 outln!(
@@ -1225,7 +1399,7 @@ impl OutputFormatter {
                     id_short,
                     type_str,
                     tags,
-                    sm.memory.summary
+                    clean(&sm.memory.summary)
                 );
             }
             for line in retrieval_annotations(&sm.score_breakdown, show_scores) {
@@ -1267,7 +1441,7 @@ impl OutputFormatter {
                     id_short,
                     type_str,
                     tags,
-                    sm.memory.summary
+                    clean(&sm.memory.summary)
                 );
             } else {
                 outln!(
@@ -1276,7 +1450,7 @@ impl OutputFormatter {
                     id_short,
                     type_str,
                     tags,
-                    sm.memory.summary
+                    clean(&sm.memory.summary)
                 );
             }
             for line in retrieval_annotations(&sm.score_breakdown, show_scores) {
@@ -1338,7 +1512,7 @@ impl OutputFormatter {
                     entry.invalidated_at,
                     chrono::Utc::now()
                 ),
-                entry.summary
+                clean(&entry.summary)
             );
 
             if verbose {
@@ -1350,7 +1524,7 @@ impl OutputFormatter {
                     entry.visibility
                 );
                 if !entry.tags.is_empty() {
-                    outln!(self, "    Tags: {}", entry.tags.join(", "));
+                    outln!(self, "    Tags: {}", clean_list(&entry.tags));
                 }
             }
         }
@@ -1375,7 +1549,7 @@ impl OutputFormatter {
                     entry.invalidated_at,
                     chrono::Utc::now()
                 ),
-                entry.summary
+                clean(&entry.summary)
             );
 
             if verbose {
@@ -1387,7 +1561,7 @@ impl OutputFormatter {
                     entry.visibility
                 );
                 if !entry.tags.is_empty() {
-                    outln!(self, "    Tags: {}", entry.tags.join(", "));
+                    outln!(self, "    Tags: {}", clean_list(&entry.tags));
                 }
             }
         }
@@ -1813,7 +1987,7 @@ impl OutputFormatter {
                 } else {
                     info.project_id.clone()
                 };
-                outln!(self, "Project: {}", info.project_name);
+                outln!(self, "Project: {}", clean(&info.project_name));
                 outln!(self, "ID: {}", id_display);
                 if let Some(parent) = info.parent_project_id.as_deref() {
                     let parent_display = if self.styled() {
@@ -1828,7 +2002,7 @@ impl OutputFormatter {
                 outln!(self, "Path: {}", info.project_path);
                 outln!(self, "Memories: {}", info.memory_count);
                 if !info.logical_scopes.is_empty() {
-                    outln!(self, "Scopes: {}", info.logical_scopes.join(", "));
+                    outln!(self, "Scopes: {}", clean_list(&info.logical_scopes));
                 }
                 outln!(
                     self,
@@ -1837,7 +2011,7 @@ impl OutputFormatter {
                 );
             }
             OutputFormat::Plain => {
-                outln!(self, "Project: {}", info.project_name);
+                outln!(self, "Project: {}", clean(&info.project_name));
                 outln!(self, "ID: {}", info.project_id);
                 if let Some(parent) = info.parent_project_id.as_deref() {
                     outln!(self, "Parent: {}", parent);
@@ -1845,7 +2019,7 @@ impl OutputFormatter {
                 outln!(self, "Path: {}", info.project_path);
                 outln!(self, "Memories: {}", info.memory_count);
                 if !info.logical_scopes.is_empty() {
-                    outln!(self, "Scopes: {}", info.logical_scopes.join(", "));
+                    outln!(self, "Scopes: {}", clean_list(&info.logical_scopes));
                 }
                 outln!(
                     self,
@@ -2167,7 +2341,7 @@ fn print_top_used_pretty(f: &OutputFormatter, top: &TopUsedView) {
             "  {}. {} {}",
             i + 1,
             id,
-            m.summary.as_deref().unwrap_or("(deleted)")
+            clean(m.summary.as_deref().unwrap_or("(deleted)"))
         );
         outln!(
             f,
@@ -2456,6 +2630,58 @@ pub fn format_ping_line(ping_count: u64, last_ping_secs_ago: Option<u64>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On a terminal the JSON is the same document with nothing a terminal
+    /// acts on; anywhere else its bytes are untouched.
+    #[test]
+    fn json_on_a_terminal_escapes_what_a_terminal_acts_on() {
+        let text = "a\u{7f}\u{9b}2J\u{202e}\u{2066}\u{2028}\\ é 👩\u{200d}💻";
+        for on_terminal in [true, false] {
+            let (mut f, capture) = OutputFormatter::capturing(OutputFormat::Json);
+            f.on_terminal = on_terminal;
+            f.print_message(text);
+            let got = capture.stdout();
+            assert_eq!(got.contains(is_terminal_active), !on_terminal, "{got:?}");
+            assert!(got.contains("👩\u{200d}💻"));
+            let value: serde_json::Value = serde_json::from_str(&got).unwrap();
+            assert_eq!(value["message"], text);
+            if !on_terminal {
+                assert_eq!(got, format!("{}\n", serde_json::json!({ "message": text })));
+            }
+        }
+    }
+
+    #[test]
+    fn a_log_line_never_carries_an_escape_to_the_terminal() {
+        for ansi in [true, false] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            struct Shared(Arc<Mutex<Vec<u8>>>);
+            impl io::Write for Shared {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let sink = Arc::clone(&log);
+            let subscriber = crate::log_format(ansi, move || Shared(Arc::clone(&sink))).finish();
+            tracing::subscriber::with_default(subscriber, || {
+                let text = "x\u{1b}[2J\u{9b}2J\u{202e}é\u{2028}y";
+                tracing::warn!(field = %text, "{text}");
+            });
+            let got = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+            assert!(got.contains('é') && got.ends_with('\n'), "{got:?}");
+            // The colours tracing writes itself: SGR only.
+            assert!(!got.contains("\u{1b}[2J"), "{got:?}");
+            assert_eq!(got.contains('\u{1b}'), ansi, "{got:?}");
+            assert!(
+                !got.contains(|c| is_terminal_active(c) && c != '\u{1b}'),
+                "{got:?}"
+            );
+        }
+    }
     use chrono::TimeZone as _;
     use engramdb::retrieval::engine::{RetrievalResult, ScoredMemory};
     use engramdb::scoring::ScoreBreakdown;
@@ -2693,6 +2919,134 @@ mod tests {
             criticality: 0.8,
             ..Default::default()
         }
+    }
+
+    /// Sets the title, colours, clears the screen, C1 CSI.
+    const HOSTILE: &str = "a\x1b]0;PWN\x07b\x1b[31mc\x1b[2Jd\u{9b}2Je";
+
+    /// SEC-F6: no stored string reaches the terminal with a control
+    /// sequence in it, not even one of the colours the CLI uses itself.
+    #[test]
+    fn stored_text_never_carries_an_escape_to_the_terminal() {
+        let h = || HOSTILE.to_string();
+        let mut memory = rich_memory();
+        memory.summary = h();
+        memory.content = format!("line one\r\n\tline {HOSTILE}\nend");
+        memory.details = Some(h());
+        memory.physical = vec![h()];
+        memory.logical = vec![h()];
+        memory.tags = vec![h()];
+        if let Some(v) = &mut memory.valid_while {
+            v.premise = Some(h());
+            v.invalidated_by = vec![h()];
+            v.origin_task = Some(h());
+        }
+        let mut entry = test_index_entry();
+        entry.summary = h();
+        entry.tags = vec![h()];
+
+        for format in [OutputFormat::Pretty, OutputFormat::Plain] {
+            for colored in [false, true] {
+                let render = |body: &dyn Fn(&OutputFormatter)| {
+                    let (f, cap) = OutputFormatter::capturing_inner(format, colored);
+                    owo_colors::with_override(colored, || body(&f));
+                    let mut text = cap.transcript();
+                    if colored {
+                        // The renderer's own cyan id and yellow type.
+                        for own in ["\x1b[36m", "\x1b[33m", "\x1b[39m"] {
+                            text = text.replace(own, "");
+                        }
+                    }
+                    let bad = |c: char| c.is_control() && c != '\n' && c != '\t';
+                    assert!(!text.contains(bad), "{format:?} {colored}: {text:?}");
+                    text
+                };
+                let text = render(&|f| f.print_memory(&memory));
+                assert!(
+                    text.contains("Content: line one\n\tline a\u{fffd}]0;PWN"),
+                    "newlines and tabs stay, a CRLF leaves no mark: {text:?}"
+                );
+                render(&|f| f.print_memory_list(std::slice::from_ref(&entry), true));
+                // The backstop, for a renderer that forgot to clean.
+                let text = render(&|f| {
+                    let bare = HOSTILE.replace("\x1b[31m", "");
+                    outln!(f, "{}", bare);
+                    errln!(f, "{}", bare);
+                    outraw!(f, "{}", bare);
+                });
+                assert_eq!(text.matches("PWN").count(), 3);
+            }
+        }
+        // JSON is for machines and keeps the exact string.
+        let (f, cap) = OutputFormatter::capturing(OutputFormat::Json);
+        f.print_memory(&memory);
+        let text = cap.out.lock().unwrap().clone();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["summary"], HOSTILE);
+    }
+
+    /// Text in other scripts and emoji are not escapes: the filter for
+    /// harness text dropped the characters that join them.
+    #[test]
+    fn stored_text_in_any_script_is_printed_as_written() {
+        for text in [
+            // Zero-width non-joiners: "I want", "the books".
+            "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645} \u{6a9}\u{62a}\u{627}\u{628}\u{200c}\u{647}\u{627}",
+            // Hebrew with a right-to-left and a left-to-right mark.
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd}\u{200f} (C++\u{200e})",
+            // Arabic letter mark.
+            "\u{61c}1-2 \u{639}",
+            // A family, joined.
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            // Emoji and text presentation of a heart.
+            "\u{2764}\u{fe0f} \u{2764}\u{fe0e}",
+            // The flag of Scotland: a tag sequence.
+            "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+        ] {
+            assert_eq!(clean(text), text);
+            let lines = format!("{text}\n\t{text}");
+            assert_eq!(clean_text(&lines), lines);
+            assert_eq!(terminal_safe(lines.clone(), true), lines);
+            let mut memory = rich_memory();
+            memory.summary = text.to_string();
+            let (f, cap) = OutputFormatter::capturing(OutputFormat::Plain);
+            f.print_memory(&memory);
+            assert!(cap.transcript().contains(text), "{text}");
+        }
+        // What reorders or breaks lines is still marked, as is a lone CR.
+        for c in "\u{202a}\u{202e}\u{2066}\u{2069}\u{2028}\u{2029}\u{85}\u{7f}\r\0".chars() {
+            assert_eq!(clean(&format!("a{c}b")), "a\u{fffd}b", "{c:?}");
+        }
+        assert_eq!(clean("one\r\n\ttwo"), "one two");
+    }
+
+    /// `main` printed the error itself, past every filter.
+    #[test]
+    fn a_command_error_never_carries_an_escape_to_the_terminal() {
+        let e = anyhow::anyhow!("bad value {HOSTILE}\n  |").context("reading the config");
+        let text = command_error_text(&e);
+        assert!(
+            !text.contains(|c: char| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+        let plain = anyhow::anyhow!("bad value\n  |").context("reading the config");
+        assert_eq!(command_error_text(&plain), format!("Error: {plain:?}"));
+    }
+
+    #[test]
+    fn every_style_the_formatter_uses_passes_the_backstop() {
+        let styled = format!(
+            "{}{}{}{}{}{}{}",
+            "r".red(),
+            "g".green(),
+            "y".yellow(),
+            "b".blue(),
+            "c".cyan(),
+            "B".bold(),
+            "d".dimmed()
+        );
+        assert_eq!(terminal_safe(styled.clone(), true), styled);
+        assert!(!terminal_safe(styled, false).contains('\x1b'));
     }
 
     fn test_index_entry() -> IndexFilterable {

@@ -1,13 +1,12 @@
 //! Get a single memory by ID.
 
 use super::staleness_config;
-use crate::output::{outln, outraw, OutputFormatter};
+use crate::output::{outln, OutputFormatter};
 use anyhow::Result;
 use engramdb::ops::get_memory;
 use engramdb::storage::{memory_file, paths};
 use engramdb::types::Visibility;
 use std::path::Path;
-use tokio::fs;
 
 /// Retrieve and display a single memory by ID.
 ///
@@ -64,8 +63,9 @@ pub async fn run_get(
 
     // Handle --raw flag: read and print raw markdown file
     if raw {
-        let content = fs::read_to_string(&memory_file_path()?).await?;
-        outraw!(formatter, "{}", content);
+        let content =
+            engramdb::storage::bounded_read::read_memory_file(&memory_file_path()?).await?;
+        formatter.print_file_verbatim(&content);
         return Ok(());
     }
 

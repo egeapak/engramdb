@@ -2,7 +2,55 @@
 
 use super::*;
 
+/// Refuse a project store whose `.engramdb` or `.engramdb/memories` is a
+/// link (on Windows also a junction).
+///
+/// Both are committed with a repository, so a clone could name another
+/// project's directory there: this project's queries would return that
+/// project's memories, and `update`, `delete` and `gc` would change its
+/// files, with no cross-project gate in the way because the caller named no
+/// other project. Links above `.engramdb` (a linked checkout, a linked
+/// `hosted/<id>`) are the user's own and stay fine. The global and group
+/// stores are not checked: nothing under the data directory comes from a
+/// repository.
+///
+/// Checked by path at every project open, and again each time the store got
+/// its write lock ([`MemoryStore::write_lock`]). Declared limits: a link put
+/// there after the open is seen by the next open or write only (the daemon
+/// asks again before it reuses a cached store). A single linked memory *file*
+/// does not stop the open: it does not read (`bounded_read`).
+pub fn refuse_linked_store(project_dir: &Path) -> Result<()> {
+    for dir in [
+        paths::project_dir(project_dir),
+        paths::memories_dir(project_dir),
+    ] {
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if crate::state_file::is_link(&meta) => {
+                return Err(StorageError::Validation(format!(
+                    "{} is a link, so this store is not opened: a repository can commit a \
+                     link that leads to another project's memories. Replace the link with a \
+                     real directory; to share memories between projects, use \
+                     `engramdb groups subscribe` or `engramdb projects link`",
+                    dir.display()
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl MemoryStore {
+    /// This store's write lock. Refuses a store that became a link since it
+    /// was opened, or while this waited.
+    pub(super) async fn write_lock(&self) -> Result<write_lock::WriteLockGuard> {
+        let lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        if !self.is_global() && !self.is_group() {
+            refuse_linked_store(&self.project_dir)?;
+        }
+        Ok(lock)
+    }
+
     /// Initialize a new EngramDB store in the given directory.
     ///
     /// Idempotent: re-running `init` on an already-initialized project is
@@ -12,6 +60,7 @@ impl MemoryStore {
     /// missing pieces are created.
     pub async fn init(dir: &Path, registry: &dyn RegistryBackend) -> Result<Self> {
         let engramdb_dir = paths::project_dir(dir);
+        refuse_linked_store(dir)?;
 
         // Compute the project ID up front so concurrent inits serialize on
         // the per-project advisory write lock. The lock file lives under the
@@ -20,6 +69,20 @@ impl MemoryStore {
         // bootstrap-ordering problem with the project dirs created below.
         let project_id = project_id::compute_project_id(dir);
         let _lock = write_lock::acquire_write_lock(&project_id).await?;
+        // The wait can be long.
+        refuse_linked_store(dir)?;
+
+        // A `.engramdb/` made again where the op log last scanned one (a
+        // `git clean -fdx`, a deleted folder): the memories it lacks were
+        // not deleted one by one, so the next scan must not send them as
+        // deletes. Marked before the directory exists: an `init` cut short
+        // must not leave an unmarked one.
+        if !engramdb_dir.try_exists()? {
+            let (id, checkout) = (project_id.clone(), dir.to_path_buf());
+            tokio::task::spawn_blocking(move || sync::checkout_made_again(&id, &checkout))
+                .await
+                .map_err(|e| StorageError::Validation(format!("op log: {e}")))??;
+        }
 
         // Create directory structure (create_dir_all is idempotent)
         async_fs::create_dir_all(&engramdb_dir).await?;
@@ -50,13 +113,11 @@ impl MemoryStore {
         // a user-customized config (a dimensions change alone would make the
         // next open build LanceIndex against an incompatible chunks table).
         let config_path = engramdb_dir.join("config.toml");
-        if !config_path.exists() {
-            async_fs::write(
-                &config_path,
-                "# EngramDB configuration\n# See documentation for available settings\n",
-            )
-            .await?;
-        }
+        create_if_missing(
+            &config_path,
+            "# EngramDB configuration\n# See documentation for available settings\n",
+        )
+        .await?;
 
         // Create global LanceDB directory
         let index_path = crate::backend::index_dir(&paths::lancedb_dir(&project_id)?);
@@ -111,14 +172,16 @@ impl MemoryStore {
             index,
             sync,
         };
-        store
-            .import_lance_if_due(&paths::lancedb_dir(&store.project_id)?, Some(&_lock))
+        let older = store
+            .import_lance_if_due(&paths::lancedb_dir(&store.project_id)?, Some(&_lock), false)
             .await;
         // Release the init lock before migrating: the schema migration runs a
         // reindex, which re-acquires the per-project write lock (a second
         // acquire in this process would deadlock).
         drop(_lock);
+        let owed = store.index.memories_schema_was_behind();
         store.migrate_schema_if_needed().await?;
+        store.index_older_process_writes(older, owed).await;
         Ok(store)
     }
 
@@ -152,13 +215,11 @@ impl MemoryStore {
 
         // Create empty config if missing
         let config_path = engramdb_dir.join("config.toml");
-        if !config_path.exists() {
-            async_fs::write(
-                &config_path,
-                "# EngramDB global configuration\n# See documentation for available settings\n",
-            )
-            .await?;
-        }
+        create_if_missing(
+            &config_path,
+            "# EngramDB global configuration\n# See documentation for available settings\n",
+        )
+        .await?;
 
         let config: engram_types::EngramConfig = load_config_or_default(&config_path).await;
         Self::open_writable_at(
@@ -236,13 +297,11 @@ impl MemoryStore {
 
         // Create empty config if missing
         let config_path = engramdb_dir.join("config.toml");
-        if !config_path.exists() {
-            async_fs::write(
-                &config_path,
-                "# EngramDB group configuration\n# See documentation for available settings\n",
-            )
-            .await?;
-        }
+        create_if_missing(
+            &config_path,
+            "# EngramDB group configuration\n# See documentation for available settings\n",
+        )
+        .await?;
 
         let config: engram_types::EngramConfig = load_config_or_default(&config_path).await;
         Self::open_writable_at(
@@ -290,6 +349,7 @@ impl MemoryStore {
         if !engramdb_dir.exists() {
             return Err(StorageError::NotInitialized);
         }
+        refuse_linked_store(dir)?;
 
         // Backfill on open, not just on init: every store created before the
         // `.gitignore` existed would otherwise keep `state/` tracked forever,
@@ -368,9 +428,13 @@ impl MemoryStore {
             index,
             sync,
         };
-        store.import_lance_if_due(lance_path, lock.as_ref()).await;
+        let older = store
+            .import_lance_if_due(lance_path, lock.as_ref(), false)
+            .await;
         drop(lock);
+        let owed = store.index.memories_schema_was_behind();
         store.migrate_schema_if_needed().await?;
+        store.index_older_process_writes(older, owed).await;
         Ok(store)
     }
 
@@ -382,16 +446,27 @@ impl MemoryStore {
     /// another process holds it. Never
     /// fails the open: a failure is warned and the import is tried again by
     /// a later open ([`crate::backend::lmdb::lance_import`]).
+    ///
+    /// `retry_now` also reads the tables a failed or refused read left out
+    /// (`lance_import::due`).
+    ///
+    /// Returns the fingerprint of the LanceDB `memories` table when the rows
+    /// here are not known to follow it for this checkout's files
+    /// (`lance_import::rows_due`), for [`Self::index_older_process_writes`].
     async fn import_lance_if_due(
         &self,
         lance_path: &Path,
         held: Option<&write_lock::WriteLockGuard>,
-    ) {
+        retry_now: bool,
+    ) -> Option<String> {
         #[cfg(feature = "store-lmdb")]
         {
             use crate::backend::lmdb::lance_import;
+            let mut rows_moved = None;
             let run = async {
-                let Some(due) = lance_import::due(lance_path, &self.index).await? else {
+                let checkout = lance_import::checkout_key(&self.project_dir);
+                rows_moved = lance_import::rows_due(lance_path, &self.index, &checkout).await?;
+                let Some(due) = lance_import::due(lance_path, &self.index, retry_now).await? else {
                     return Ok(None);
                 };
                 let mut report: Option<lance_import::ImportReport> = None;
@@ -400,22 +475,31 @@ impl MemoryStore {
                 if due.contains_key("chunks") {
                     let _own = match held {
                         Some(_) => None,
-                        None => Some(write_lock::acquire_write_lock(&self.project_id).await?),
+                        None => Some(self.write_lock().await?),
                     };
                     // Looked at again under the lock: another process may
                     // have imported meanwhile.
-                    if let Some(tables) = lance_import::due(lance_path, &self.index)
+                    if let Some(tables) = lance_import::due(lance_path, &self.index, retry_now)
                         .await?
                         .map(|t| lance_import::only(t, |name| name == "chunks"))
                         .filter(|t| !t.is_empty())
                     {
                         // A re-import keeps only memories whose file is
-                        // here (see `lance_import::run`).
-                        let file_ids = Some(self.list_file_ids().await?.into_iter().collect());
+                        // here (see `import_vectors`), unless another clone
+                        // shares the index: its files are not here.
+                        let shared = lance_import::followed_elsewhere(&self.index, &checkout)
+                            .await?
+                            || self.checkout_conflict().await.is_some();
+                        let file_ids = if shared {
+                            None
+                        } else {
+                            Some(self.list_file_ids().await?.into_iter().collect())
+                        };
                         let r = lance_import::run(
                             lance_path,
                             &self.index,
                             &self.project_id,
+                            &self.project_dir,
                             tables,
                             file_ids,
                         )
@@ -430,7 +514,7 @@ impl MemoryStore {
                     let Some(_import) = lance_import::lock(lance_path).await else {
                         return Ok(report);
                     };
-                    if let Some(tables) = lance_import::due(lance_path, &self.index)
+                    if let Some(tables) = lance_import::due(lance_path, &self.index, retry_now)
                         .await?
                         .map(|t| lance_import::only(t, |name| name != "chunks"))
                         .filter(|t| !t.is_empty())
@@ -439,6 +523,7 @@ impl MemoryStore {
                             lance_path,
                             &self.index,
                             &self.project_id,
+                            &self.project_dir,
                             tables,
                             None,
                         )
@@ -460,11 +545,7 @@ impl MemoryStore {
                     "imported {}'s LanceDB data into LMDB ({}): vectors of {} memories, {} \
                      conversations, {} telemetry rows{}",
                     lance_path.display(),
-                    if r.first {
-                        "first import"
-                    } else {
-                        "again: it changed"
-                    },
+                    if r.first { "first import" } else { "again" },
                     r.vectors,
                     r.conversations,
                     r.telemetry.total(),
@@ -484,9 +565,73 @@ impl MemoryStore {
                     lance_path.display()
                 ),
             }
+            rows_moved
         }
         #[cfg(not(feature = "store-lmdb"))]
-        let _ = (lance_path, held);
+        {
+            let _ = (lance_path, held, retry_now);
+            None
+        }
+    }
+
+    /// Adds the rows of the memories written here since this checkout last
+    /// followed the LanceDB `memories` table (`moved`, from
+    /// [`Self::import_lance_if_due`]): an older process still running after
+    /// the upgrade writes to the files and to `lancedb/` only
+    /// ([`Self::index_new_files`], which removes nothing). A second clone
+    /// that shares the index comes here at its first open too, since each
+    /// checkout is recorded on its own: the rebuild by the first one could
+    /// not see its files. Nothing but the record when the open just rebuilt
+    /// every row (`owed`: it was due before the migration ran, and is not any
+    /// more).
+    ///
+    /// Runs after the migration, without the write lock (the pass takes it,
+    /// so it waits for a write the older process has under way). Never fails
+    /// the open: a failure is warned and tried again by an open an hour
+    /// later. The attempt is recorded before the pass, so one that is killed
+    /// (a hook's timeout), or an index that cannot be written, does not cost
+    /// every open a pass over the files.
+    async fn index_older_process_writes(&self, moved: Option<String>, owed: bool) {
+        #[cfg(feature = "store-lmdb")]
+        if let Some(fp) = moved {
+            use crate::backend::lmdb::lance_import;
+            let rebuilt = owed && !self.index.memories_schema_was_behind();
+            let checkout = lance_import::checkout_key(&self.project_dir);
+            let done = async {
+                if !rebuilt {
+                    lance_import::record_rows_try(&self.index, &checkout).await?;
+                    let n = self.index_new_files().await?;
+                    tracing::info!(
+                        "looked for memories an older engramdb or another clone wrote to {}: \
+                         {n} rows added or brought up to date",
+                        self.project_dir.display()
+                    );
+                }
+                lance_import::record_rows(&self.index, fp, &checkout).await
+            };
+            if let Err(e) = done.await {
+                tracing::warn!(
+                    "indexing the memories written to {} since the upgrade failed: {e:#}; an \
+                     open an hour from now tries again, or run `engramdb reindex`",
+                    self.project_dir.display()
+                );
+            }
+        }
+        #[cfg(not(feature = "store-lmdb"))]
+        let _ = (moved, owed);
+    }
+
+    /// Reads again what an upgraded store's LanceDB import could not read
+    /// or left out: an explicit `reindex`, before it rebuilds the rows. An
+    /// open tries a failed table again only an hour after the failure. The
+    /// caller must not hold the write lock. A failure is warned and stays
+    /// recorded for `doctor`; a store with nothing left out does no work.
+    pub async fn retry_lance_import(&self) {
+        let Ok(data_dir) = paths::store_data_dir(&self.project_id) else {
+            return;
+        };
+        self.import_lance_if_due(&data_dir.join("lancedb"), None, true)
+            .await;
     }
 
     /// The op log of a writable open, when the global settings turn sync on
@@ -620,6 +765,7 @@ impl MemoryStore {
         if !engramdb_dir.is_dir() {
             return Err(StorageError::NotInitialized);
         }
+        refuse_linked_store(dir)?;
         let project_id = project_id::compute_project_id(dir);
         let lance_path = paths::lancedb_dir(&project_id)?;
         Self::open_read_only_at(dir.to_path_buf(), project_id, &lance_path).await

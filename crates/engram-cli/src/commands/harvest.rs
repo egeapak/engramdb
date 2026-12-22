@@ -361,6 +361,7 @@ searched. {}",
 /// transcript and no ledger entry at all is perfectly indexable, and refusing
 /// it would mean nothing could be indexed before it was reviewed.
 fn resolve_indexable(scope: &harvest::SessionScope, prefix: &str) -> Result<String> {
+    engramdb::storage::StorageError::refuse_blank_id("session", prefix)?;
     let mut matches: Vec<String> = harvest_index::all_indexable(scope)?
         .into_iter()
         .filter(|id| id.starts_with(prefix))
@@ -1133,6 +1134,18 @@ citation{}.",
                         (false, false) => "ledger entry",
                     }
                 ));
+                if let Some(table) =
+                    engramdb::storage::paths::legacy_conversations_dir(&scope.root_project_id)
+                {
+                    formatter.print_warning(&format!(
+                        "The search index of engramdb 0.10 is still on disk and is not changed. \
+If this conversation was indexed before the upgrade, its first prompt and summary \
+can still be read in {}, and deleting the store's db/ folder copies them back. To remove them for good, \
+delete the lancedb/ folder once `engramdb doctor` says that everything in it is copied and you \
+no longer need to go back to 0.10.",
+                        table.display()
+                    ));
+                }
             }
         }
 
@@ -1334,6 +1347,7 @@ fn resolve_session(
     prefix: &str,
     all_projects: bool,
 ) -> Result<engramdb::storage::transcripts::SessionSummary> {
+    engramdb::storage::StorageError::refuse_blank_id("session", prefix)?;
     let params = harvest::SelectParams {
         include_harvested: true,
         all_projects,

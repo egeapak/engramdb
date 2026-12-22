@@ -63,7 +63,7 @@ impl MemoryStore {
         &self,
         fingerprint: manifest::EmbeddingFingerprint,
     ) -> Result<()> {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
 
         let (path, mut state) = self.index_state_for_update().await?;
         state.embedding = Some(fingerprint);
@@ -85,7 +85,7 @@ impl MemoryStore {
         &self,
         fingerprint: manifest::EmbeddingFingerprint,
     ) -> Result<bool> {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
 
         let (path, mut state) = self.index_state_for_update().await?;
         if state.embedding.is_some() {

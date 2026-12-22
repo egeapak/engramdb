@@ -180,7 +180,20 @@ transcripts = false
 ```
 
 `engramdb sync status` shows what is not sent yet; `engramdb sync verify` compares every store with
-the server's copy. A project that has no checkout on this machine can be
+the server's copy. In a git checkout, a memory file you deleted is sent as a
+delete only after git has answered: while git is missing, too slow or in the
+middle of a merge or a rebase, the delete waits, the command warns, and the next
+sync looks again. When git also removed or moved memory files since the last
+sync, a delete may not be sent at all: use `engramdb delete` to delete a memory
+for good. That also works for a memory that has no file in this checkout, by
+its id; `engramdb sync status` and `engramdb doctor` name those. The other way
+round, two kinds of git command look like a delete of your own, and the next
+sync **deletes the memories on every device**, also when you committed nothing:
+`git clean` of memory files that were never committed, and a command that puts
+an older version of the whole directory back (`git restore --source=<old>`,
+`git checkout --no-overlay <old> -- <dir>`, `git read-tree -m -u <old>`), for
+the memories that version lacks. Put the files back before the next sync, or
+leave `.engramdb/` out of the command. A project that has no checkout on this machine can be
 replicated with `engramdb sync attach-project <id>`.
 
 Two clones of one repository on the same machine share one project id.
@@ -222,7 +235,8 @@ secret out of any repository.
 
 - `GET /healthz` answers 200 while the process runs. `GET /readyz` answers 503
   until every store was opened (and migrated, after an upgrade) at start, then
-  200.
+  200. Its `failed` list names the stores that did not open; check that it is
+  empty after an upgrade.
 - The log goes to stderr. `RUST_LOG=info` adds the startup and maintenance
   lines. Memory text is never logged.
 - To upgrade, replace the binary (or pull the new image) and restart. The
@@ -232,6 +246,13 @@ secret out of any repository.
   receives a change in a newer format keeps it and passes it on unchanged.
 - Stopping takes a second or two. Every step is bounded: requests get 15 s,
   each background task 15 s, embeddings that are still running 10 s.
+
+**Open files.** An open store takes 4 file descriptors (8 with its usage
+statistics), and a query over every store opens them all for 30 seconds. The
+server raises its own soft limit to the hard limit when it starts. The
+systemd unit sets both to 65536. By hand or in a container, a hard limit
+(`ulimit -Hn`) of 8 times the number of stores and some spare is enough; over
+it, a query names the stores it could not open in `stores_unreadable`.
 
 ## Back up
 
@@ -281,6 +302,17 @@ A checkout's `.engramdb/` is written back only into a checkout that is on the
 machine. For a checkout that is not (not cloned yet, or another home
 directory), the report names the copy under `checkouts/` to put back after
 you clone it.
+
+A checkout that already has its own `.engramdb/` is left as it is: the restore
+does not rewind it, does not reindex it and says so. So you can try a backup on
+the machine that made it: set `ENGRAMDB_DATA_DIR` and `ENGRAMDB_CONFIG_DIR` to
+new directories, and the live checkouts and the live server's stores do not
+change. A hosted project is restored into the new data directory, and the
+restored registry names it there. On a machine that replaces the old one, where
+you cloned a repository with committed memories before the restore, either run
+`engramdb reindex` in that checkout after the restore, or restore with
+`--rewrite-checkouts`, which also reindexes such checkouts and, with `--until`,
+rewinds their memory files.
 
 The backup holds the machine's sync device id. Restore it onto the machine
 it came from, or onto a new server that replaces the old one. Do not restore

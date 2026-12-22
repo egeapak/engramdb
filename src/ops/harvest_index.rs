@@ -25,6 +25,7 @@ use crate::storage::harvest_state::{self, HarvestStage};
 use crate::storage::index::conversations::{ConversationHit, ConversationIndex, ConversationRow};
 use crate::storage::summary_sync;
 use crate::storage::transcripts::{self, SessionSummary};
+use crate::storage::MemoryStore;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use std::collections::HashMap;
@@ -894,6 +895,46 @@ pub async fn reindex_from_copies(
         .collect();
     ids.sort();
     index_sessions_with(scope, index, engine, &ids, true, Prefer::Copy).await
+}
+
+/// The last step of `reindex --archive-only` on a store upgraded from
+/// LanceDB: tries again to copy the conversations its import could not read
+/// or left out, then embeds each curated summary that came without a vector
+/// (one from another model's index is attached as text only). Returns the
+/// summaries that could not be embedded.
+///
+/// After the rows are rebuilt: a summary lands only on a session's row, and
+/// the index then names its model, so another model's rows stay out.
+pub async fn finish_lance_import(
+    scope: &SessionScope,
+    index: &ConversationIndex,
+    engine: &RetrievalEngine,
+) -> Result<Vec<String>> {
+    claim_index_model(index, engine).await?;
+    match MemoryStore::open(&scope.root_dir).await {
+        Ok(store) => store.retry_lance_import().await,
+        Err(e) => tracing::warn!(
+            "could not look for conversations left in lancedb/ of {}: {e}",
+            scope.root_dir.display()
+        ),
+    }
+    let mut errors = Vec::new();
+    for (session_id, summary) in index.curated_summaries().await? {
+        let Some(mut row) = index.fetch(&session_id).await? else {
+            continue;
+        };
+        if row.summary_vec.is_some() {
+            continue;
+        }
+        match engine.embed_text_result(&summary).await {
+            Ok(vector) => {
+                row.summary_vec = Some(vector);
+                index.upsert(&row).await?;
+            }
+            Err(e) => errors.push(format!("{session_id}: {e:#}")),
+        }
+    }
+    Ok(errors)
 }
 
 /// Replace a session's curated summary and re-embed **only** `summary_vec`.
@@ -2794,6 +2835,49 @@ mod tests {
         scope.root_project_id = "forget-none-proj".into();
         assert!(!forget_session(&scope, "s1").await.unwrap());
         assert!(!ConversationIndex::exists(&scope.root_project_id));
+    }
+
+    /// A summary the LanceDB import attached as text only (another model's
+    /// vector stays out) becomes searchable again.
+    #[tokio::test]
+    async fn a_summary_without_a_vector_is_embedded_by_the_archive_rebuild() {
+        let tmp = TempDir::new().unwrap();
+        let mut scope = scope_at(tmp.path());
+        scope.root_project_id = "summary-text-proj".into();
+        let engine = engine_with_embeddings(tmp.path()).await;
+        let index = open_index(&scope, DIM).await.unwrap();
+        let at = Utc::now();
+        index
+            .upsert(&ConversationRow {
+                session_id: "s1".into(),
+                project_id: scope.root_project_id.clone(),
+                cwd: None,
+                git_branch: None,
+                started_at: None,
+                ended_at: Some(at),
+                indexed_at: at,
+                user_turns: 1,
+                assistant_turns: 1,
+                first_prompt: None,
+                indexed_chars: 10,
+                indexed_complete: true,
+                digest_sha256: "sha".into(),
+                summary: Some("the daemon socket comes from resolve_socket".into()),
+                summary_updated_at: Some(at),
+                digest_vec: vec![0.5; DIM],
+                summary_vec: None,
+            })
+            .await
+            .unwrap();
+        let errors = finish_lance_import(&scope, &index, &engine).await.unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        let row = index.fetch("s1").await.unwrap().unwrap();
+        assert!(row.summary_vec.is_some());
+        assert_eq!(
+            row.summary_updated_at.map(|t| t.timestamp_micros()),
+            Some(at.timestamp_micros()),
+            "the text did not change"
+        );
     }
 
     // ---- the width-change repair ----

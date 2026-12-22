@@ -27,6 +27,7 @@ use std::sync::Arc;
 use crate::ops::ProviderCache;
 use crate::retrieval::RetrievalEngine;
 use crate::storage::oplog::OpLog;
+use crate::storage::store::sync::AbsentMemory;
 use crate::storage::{MemoryStore, OpenMode, RegistryBackend};
 use engram_types::sync::{Op, OpId, StoreKey};
 use engram_types::sync_wire::{Hello, HelloReply, MAX_PUSH_OPS};
@@ -985,8 +986,22 @@ pub struct StoreStatus {
     pub last_push_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_pull_ms: Option<u64>,
+    /// How many memories are live in sync and have no file in this checkout:
+    /// git took the file away, so no delete was sent.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub absent: usize,
+    /// The first [`ABSENT_LISTED`] of them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub absent_memories: Vec<AbsentMemory>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// How many absent memories `sync status` and `doctor` name.
+pub const ABSENT_LISTED: usize = 10;
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// The id of the project store in `dir` when sync is on for it but the
@@ -1024,6 +1039,7 @@ pub async fn status(
     global: &GlobalConfig,
 ) -> anyhow::Result<Vec<StoreStatus>> {
     let keys = super::stores::local_keys(registry).await?;
+    let projects = registry.load().await?.projects;
     let global = global.clone();
     Ok(tokio::task::spawn_blocking(move || {
         keys.into_iter()
@@ -1036,6 +1052,8 @@ pub async fn status(
                     pulled_epoch: None,
                     last_push_ms: None,
                     last_pull_ms: None,
+                    absent: 0,
+                    absent_memories: Vec::new(),
                     error: None,
                 };
                 let Some(id) = super::stores::project_id_of(&key) else {
@@ -1061,6 +1079,22 @@ pub async fn status(
                     s.pulled_epoch = c.pulled_epoch;
                     s.last_push_ms = c.last_push_ms;
                     s.last_pull_ms = c.last_pull_ms;
+                    // Only a project has a git checkout that can lose files.
+                    if key.as_str().starts_with("p:") {
+                        let dir = projects
+                            .iter()
+                            .filter(|e| e.project_id == id)
+                            .map(|e| std::path::PathBuf::from(&e.project_path))
+                            .find(|p| crate::storage::paths::project_dir(p).is_dir());
+                        let dir = match dir {
+                            Some(dir) => dir,
+                            None => crate::storage::paths::hosted_project_dir(&id)?,
+                        };
+                        let mut absent = sync.absent_memories(&dir, &id)?;
+                        s.absent = absent.len();
+                        absent.truncate(ABSENT_LISTED);
+                        s.absent_memories = absent;
+                    }
                     Ok(())
                 };
                 if let Err(e) = read() {

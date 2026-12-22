@@ -182,12 +182,12 @@ impl StoreSync {
                 )));
             }
         }
-        // Before this device ever pushed, a memory the fold does not know
-        // is one found on disk (or written before the first sync): its ops
-        // are stamped at its `updated_at` (§6.11), so an old copy does not
-        // beat a newer edit of the same memory on another replica.
-        let stamp_initial =
-            self.log.keeps_unacked_local() && self.log.cursors()?.acked_local.is_none();
+        // Before this device ever pushed (or, on a server, before the feed
+        // took any op of its own), a memory the fold does not know is one
+        // found on disk (or written before the first sync): its ops are
+        // stamped at its `updated_at` (§6.11), so an old copy does not beat
+        // a newer edit of the same memory on another replica.
+        let stamp_initial = self.log.cursors()?.acked_local.is_none();
         self.with_fold(|cache| {
             let mut bodies: Vec<(Option<u64>, OpBody)> = Vec::new();
             // A batch may list one id twice (`create_batch`: the later
@@ -380,6 +380,24 @@ impl StoreSync {
         })
     }
 
+    /// Change the memory `id` as the fold holds it, and return the memories
+    /// whose file that changes. Caller holds the store's write lock.
+    pub(super) fn record_change(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut Memory),
+    ) -> Result<Vec<Applied>> {
+        self.with_fold(|cache| {
+            let mut post = convert::materialize(cache.state(), id)?;
+            f(&mut post);
+            post.mark_updated();
+            let bodies = convert::write_ops(cache.state(), &post)?;
+            changed_files(cache, BTreeSet::from([id.to_string()]), |cache, _| {
+                self.append(cache, bodies).map(|_| ())
+            })
+        })
+    }
+
     fn baseline_path(&self, id: &str, ext: &str) -> Option<PathBuf> {
         self.per_memory_path("git_baseline", id, ext)
     }
@@ -407,6 +425,50 @@ impl StoreSync {
             return Ok(Some(Baseline::Absent));
         }
         Ok(None)
+    }
+
+    /// The memories git took out of the checkout ([`Baseline::Absent`]) that
+    /// are still live, by id. One whose file is back in `project_dir` since
+    /// the last scan is left out.
+    pub fn absent_memories(
+        &self,
+        project_dir: &Path,
+        project_id: &str,
+    ) -> Result<Vec<AbsentMemory>> {
+        let entries = match std::fs::read_dir(self.log.dir().join("git_baseline")) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut ids = BTreeSet::new();
+        for entry in entries {
+            let name = entry?.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".absent")) else {
+                continue;
+            };
+            if matches!(self.baseline(id)?, Some(Baseline::Absent)) {
+                ids.insert(id.to_string());
+            }
+        }
+        if !ids.is_empty() {
+            let here = super::absent::ids_with_a_file(project_dir, project_id)?;
+            ids.retain(|id| !here.contains(id));
+        }
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_fold(|cache| {
+            let state = cache.state();
+            let live: std::collections::HashSet<&String> = state.live().map(|(id, _)| id).collect();
+            Ok(ids
+                .into_iter()
+                .filter(|id| live.contains(id))
+                .map(|id| AbsentMemory {
+                    summary: convert::materialize(state, &id).ok().map(|m| m.summary),
+                    id,
+                })
+                .collect())
+        })
     }
 
     /// Record a memory's git baseline.
@@ -497,6 +559,8 @@ impl StoreSync {
                 Err(e) => return Err(e.into()),
             }
         }
+        remove_if_present(&self.log.dir().join("git_reflog.edits"))?;
+        remove_if_present(&self.log.dir().join("git_stashes"))?;
         remove_if_present(&self.log.dir().join("git_reflog"))
     }
 
@@ -516,8 +580,8 @@ impl StoreSync {
         Ok(true)
     }
 
-    /// Where the HEAD reflog ended at the last scan (its length and last
-    /// line; see `git_rule::reflog_check`).
+    /// Where the HEAD reflog ended at the last scan that judged every
+    /// missing file (its length and last line; see `git_rule::HeadLog`).
     pub fn reflog_position(&self) -> Result<Option<String>> {
         state_file::read_state_file(&self.log.dir().join("git_reflog"))
     }
@@ -525,6 +589,33 @@ impl StoreSync {
     /// Record where the HEAD reflog ends, for the next scan.
     pub fn set_reflog_position(&self, position: &str) -> Result<()> {
         state_file::write_state_file(&self.log.dir().join("git_reflog"), position)
+    }
+
+    /// The stashes there were at the scan [`Self::reflog_position`] names,
+    /// by commit. `None` before the first scan of a binary that records them.
+    pub fn known_stashes(&self) -> Result<Option<std::collections::HashSet<String>>> {
+        let text = state_file::read_state_file(&self.log.dir().join("git_stashes"))?;
+        Ok(text.map(|t| t.lines().map(str::to_string).collect()))
+    }
+
+    pub fn set_known_stashes(&self, stashes: &std::collections::HashSet<String>) -> Result<()> {
+        let mut lines: Vec<&str> = stashes.iter().map(String::as_str).collect();
+        lines.sort_unstable();
+        let path = self.log.dir().join("git_stashes");
+        state_file::write_state_file(&path, &lines.join("\n"))
+    }
+
+    /// Where the HEAD reflog ended at the last scan, also one that held
+    /// deletes back: the position changed files are judged from. `None`
+    /// before the first scan of a binary that records it; the later of this
+    /// and [`Self::reflog_position`] counts (an older binary moves only
+    /// that one).
+    pub fn edit_reflog_position(&self) -> Result<Option<String>> {
+        state_file::read_state_file(&self.log.dir().join("git_reflog.edits"))
+    }
+
+    pub fn set_edit_reflog_position(&self, position: &str) -> Result<()> {
+        state_file::write_state_file(&self.log.dir().join("git_reflog.edits"), position)
     }
 
     /// Which memories the fold holds live (with whether each is shared) and
@@ -870,6 +961,21 @@ pub fn mark_owner_replaced_in(log_dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// The checkout `checkout` of this project is about to get a new, empty
+/// `.engramdb/`: when its op log last scanned that very path, the next scan
+/// is a take-over ([`mark_owner_replaced_in`]), which writes the memories
+/// the new directory lacks from the fold. With sync off too: it may be
+/// turned on again. A stamp that names another checkout is left alone.
+pub fn checkout_made_again(project_id: &str, checkout: &Path) -> Result<()> {
+    let log_dir = crate::oplog::oplog_dir(&store_key(project_id)?)?;
+    let stamp = state_file::read_state_file(&log_dir.join(PENDING_ERA_FILE))?;
+    let here = canonical_checkout(checkout);
+    if stamp.is_some_and(|s| Path::new(s.trim_end_matches('\n')) == here) {
+        mark_owner_replaced_in(&log_dir)?;
+    }
+    Ok(())
+}
+
 /// The owner stamp whose checkout state a take-over already dropped
 /// ([`StoreSync::forget_checkout_state_once`]).
 const FORGOT_FILE: &str = "materialize_pending.forgot";
@@ -980,6 +1086,16 @@ pub enum Baseline {
     /// Git removed the file (a checkout to a branch without it): no
     /// tombstone was sent.
     Absent,
+}
+
+/// A memory that is live in sync and has no file in this checkout
+/// ([`StoreSync::absent_memories`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AbsentMemory {
+    pub id: String,
+    /// `None` when this binary cannot read the memory (a newer binary's).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 fn remove_if_present(path: &Path) -> Result<()> {

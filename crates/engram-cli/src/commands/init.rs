@@ -77,6 +77,12 @@ pub async fn run_init(
     let template_applied = template.is_some();
     if let Some(template_path) = template {
         let config_path = dir.join(".engramdb/config.toml");
+        // A copy writes through a link, and a cloned repository chooses where
+        // it leads: the link is replaced, never its target.
+        if config_path.is_symlink() {
+            fs::remove_file(&config_path)
+                .with_context(|| format!("Failed to replace {}", config_path.display()))?;
+        }
         fs::copy(&template_path, &config_path)
             .with_context(|| format!("Failed to copy template from {}", template_path.display()))?;
         formatter.print_success("Applied config template");
@@ -275,6 +281,30 @@ mod tests {
         // The index should be in the global data directory
         let pid = project_id::compute_project_id(project_dir);
         assert!(paths::index_dir_for(&paths::lancedb_dir(&pid).unwrap()).exists());
+    }
+
+    /// SEC-F8: `init --template` replaces a linked config.toml, it does not
+    /// write the template into the link's target.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn init_template_replaces_a_linked_config() {
+        let tmp = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let theirs = outside.path().join("theirs.toml");
+        fs::write(&theirs, "# theirs\n").unwrap();
+        let template = outside.path().join("template.toml");
+        fs::write(&template, "# template\n").unwrap();
+        let config = tmp.path().join(".engramdb/config.toml");
+        fs::create_dir(tmp.path().join(".engramdb")).unwrap();
+        std::os::unix::fs::symlink(&theirs, &config).unwrap();
+        let f = OutputFormatter::new(None, false, true);
+        let reg = InMemoryRegistry::new();
+        run_init(tmp.path(), &reg, true, Some(template), None, &f)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "# theirs\n");
+        assert_eq!(fs::read_to_string(&config).unwrap(), "# template\n");
+        assert!(!config.is_symlink());
     }
 
     #[tokio::test]

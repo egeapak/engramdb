@@ -539,7 +539,16 @@ pub(super) async fn process_session_start_in(
         Ok(s) => s,
         Err(e) => {
             tracing::debug!("Hook store open failed (non-fatal): {}", e);
-            return notice_only(notice);
+            // No memory reaches the agent, now or from any later hook, and
+            // nobody reads a hook's stderr: say why once per session start.
+            let refused = engramdb::storage::store::refuse_linked_store(dir)
+                .err()
+                .map(|e| {
+                    let why = engramdb::ops::harvest::defang_one_line(&e.to_string(), usize::MAX);
+                    format!("[EngramDB] This project's memories are off. {why}. Tell the user.")
+                });
+            let lines: Vec<String> = notice.into_iter().chain(refused).collect();
+            return notice_only((!lines.is_empty()).then(|| lines.join("\n")));
         }
     };
 
@@ -1068,6 +1077,12 @@ pub(super) async fn process_user_prompt_submit_in(
     Ok(Some(json))
 }
 
+/// Most warnings one edit prints; the rest are counted.
+pub(super) const MAX_WATCH_WARNINGS: usize = 5;
+
+/// Most memory files one edit reads while looking for those.
+pub(super) const MAX_WATCH_READS: usize = 20;
+
 /// Core PostToolUse logic (§8.5.2): after a file mutation, match the edited
 /// path against the `watch_paths` index column, restricted to currently-valid
 /// memories (this hook bypasses the query path, so it applies the §2.4
@@ -1152,22 +1167,23 @@ pub(super) async fn process_post_tool_use_in(
         return Ok(None);
     }
 
-    // Load ONLY the matched memories (rare, bounded) for their summaries.
-    let matched = store.get_batch(&matched_ids).await.unwrap_or_default();
-    let warnings: Vec<String> = matched
-        .iter()
-        .map(|(id, m)| {
-            format!(
-                "⚠ this edit may invalidate memory {} ('{}') — verify it or update/invalidate it",
-                crate::output::short_id(id),
-                m.summary
-            )
-        })
-        .collect();
-    if warnings.is_empty() {
+    // Load files, for the summaries, only until enough are found: a store
+    // can hold any number of memories that watch `**`. A row can outlive its
+    // file, so this goes on past ids that load nothing, up to a limit.
+    let (matched, others) = store
+        .get_first(&matched_ids, MAX_WATCH_WARNINGS, MAX_WATCH_READS)
+        .await
+        .unwrap_or_default();
+    if matched.is_empty() && others.is_empty() {
         return Ok(None);
     }
-    let context = format!("[EngramDB]\n{}", warnings.join("\n"));
+    let mut lines = vec!["[EngramDB]".to_string(), PREVIEW_TRUST_NOTE.to_string()];
+    lines.extend(matched.iter().map(|(_, m)| watch_warning(m)));
+    if !others.is_empty() {
+        let others: Vec<&str> = others.iter().map(String::as_str).collect();
+        lines.push(more_watchers(&others));
+    }
+    let context = lines.join("\n");
     let json = build_hook_response("PostToolUse", &context)?;
     Ok(Some(json))
 }

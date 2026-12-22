@@ -543,6 +543,8 @@ impl NetworkState {
     /// CLI on the server wrote is found too. The build runs outside the map
     /// lock, so hits never wait for it, and one build at a time.
     pub async fn locate(&self, id: &str) -> Result<StoreKey, String> {
+        engramdb::storage::StorageError::refuse_blank_id("memory", id)
+            .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))?;
         let fresh = {
             let map = self.id_map.lock().await;
             if let Some(found) = Self::lookup(&map, id)? {

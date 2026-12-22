@@ -139,7 +139,7 @@ pub async fn run_gc(
                         "  {} {:8}  {} (criticality: {:.2})",
                         id_short,
                         format!("{:?}", memory.type_),
-                        memory.summary,
+                        crate::output::clean(&memory.summary),
                         memory.criticality
                     );
                 }

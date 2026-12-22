@@ -1688,6 +1688,7 @@ set edit:completion:arg-completer[engramdb] = {|@words|
             cand --format 'Output format'
             cand --dir 'Working directory (default: current directory)'
             cand --embedding-backend 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)'
+            cand --rewrite-checkouts 'Also reindex (and with --until rewind) a checkout that already has its own .engramdb/. Only on a machine that replaces the old one: it changes the memory files of that checkout'
             cand --sync 'Turn sync on [config: sync.enabled; default: on when remote.url is set]'
             cand --no-sync 'Turn sync off'
             cand --json 'Output as JSON'

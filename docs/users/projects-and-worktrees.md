@@ -51,6 +51,10 @@ engramdb projects info       # current project
 - Without one, the ID comes from the directory's canonical path.
 - **Hosted projects** are the exception. A hosted project is a project with no checkout on this machine. Its store lives in `<data dir>/hosted/<id>/`, and its ID is that directory's name. The rule applies when the directory's name is 16 lowercase hex digits and it sits directly in the data directory's `hosted/` folder (a symlink there counts). A `hosted/<id>` folder anywhere else is an ordinary project. Nothing creates hosted projects yet; the self-hosted server and device sync will.
 
+## Linked stores
+
+A project's `.engramdb` and `.engramdb/memories` must be real directories. A symlink there (on Windows also a junction) is refused, because a cloned repository can commit one that leads to another project's memories. To share memories, use a [group](cli-reference.md) or `engramdb projects link`. A linked checkout directory is fine, and a git worktree uses the main checkout's store whatever its own `.engramdb` is.
+
 ## Personal vs shared visibility
 
 When you add a memory, `--visibility` decides where it goes:

@@ -37,7 +37,8 @@ pub struct ResolveResult {
 ///
 /// - Keep: Set status to Active, clear challenges, set verified_at to now
 /// - Update: Same as keep, plus update content/summary
-/// - Delete: Remove the memory entirely
+/// - Delete: Remove the memory entirely, through the ordinary delete, which
+///   settles what it superseded
 ///
 /// Records a `resolved` usage event from `surface` (`related_id` = the
 /// successor of an invalidation), plus `deleted` for the delete action.
@@ -120,7 +121,7 @@ async fn resolve_memory_unrecorded(
             })
         }
         ResolveAction::Delete => {
-            store.delete(&params.id).await?;
+            super::delete::delete_memory_unrecorded(store, &params.id).await?;
             Ok(ResolveResult {
                 resolved: true,
                 action: "delete".to_string(),

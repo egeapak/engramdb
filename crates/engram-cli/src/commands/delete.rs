@@ -3,6 +3,7 @@
 use crate::output::{errraw, OutputFormatter};
 use anyhow::Result;
 use engramdb::ops::{delete_memory, get_memory};
+use engramdb::storage::store::DeleteTarget;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -25,7 +26,16 @@ pub async fn run_delete(
     let store = super::open_store(dir, global).await?;
 
     // Get the memory to confirm what we're deleting
-    let memory = get_memory(&store, id).await?;
+    let target = store.resolve_for_delete(id).await?;
+    let id = target.id().to_string();
+    let what = match target {
+        DeleteTarget::Here(_) => get_memory(&store, &id).await?.summary,
+        // Git took its file (another branch), so only sync knows it.
+        DeleteTarget::Absent { memory, .. } => format!(
+            "{}, which has no file here; this deletes it on every device",
+            memory.map_or("not readable by this version".to_string(), |m| m.summary)
+        ),
+    };
 
     // Confirm deletion unless --force
     if !force {
@@ -39,8 +49,8 @@ pub async fn run_delete(
         errraw!(
             formatter,
             "Delete memory {} ({})? [y/N] ",
-            memory.id,
-            memory.summary
+            id,
+            crate::output::clean(&what)
         );
         io::stderr().flush()?;
 
@@ -59,8 +69,8 @@ pub async fn run_delete(
         }
     }
 
-    delete_memory(&store, &memory.id, engramdb::ops::Surface::Cli).await?;
+    delete_memory(&store, &id, engramdb::ops::Surface::Cli).await?;
 
-    formatter.print_success(&format!("Deleted memory {}", memory.id));
+    formatter.print_success(&format!("Deleted memory {id}"));
     Ok(())
 }

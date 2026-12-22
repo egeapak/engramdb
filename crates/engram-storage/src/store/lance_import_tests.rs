@@ -230,8 +230,9 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
     assert_eq!(digests.get("mem-a"), Some(&Some("digest-a".to_owned())));
     assert_eq!(digests.get("mem-b"), Some(&Some("digest-b".to_owned())));
     assert!(
-        !digests.contains_key("mem-gone"),
-        "the rebuild pruned a deleted memory's vectors"
+        digests.contains_key("mem-gone"),
+        "a memory with no file here may be another clone's (ST-1): only an explicit reindex \
+         prunes its vectors"
     );
     let flags: HashMap<String, bool> = store
         .index
@@ -243,6 +244,8 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
         .collect();
     assert_eq!(flags.len(), 3, "every file was indexed");
     assert!(flags["mem-a"] && flags["mem-b"] && !flags["mem-c"]);
+    store.reindex().await.unwrap();
+    assert_eq!(vector_ids(&store).await, ["mem-a", "mem-b"], "pruned now");
 
     let db = crate::backend::lmdb::db_dir_beside(&lance_dir);
     let conv = LmdbConversationIndex::open_existing_at(&db)
@@ -314,7 +317,7 @@ async fn an_upgraded_store_keeps_its_vectors_conversations_and_telemetry() {
         std::fs::write(&touch, b"").unwrap();
         std::fs::remove_file(&touch).unwrap();
     }
-    assert!(lance_import::due(&lance_dir, &store.index)
+    assert!(lance_import::due(&lance_dir, &store.index, false)
         .await
         .unwrap()
         .is_none());
@@ -498,7 +501,7 @@ async fn an_unreadable_table_does_not_stop_the_open() {
     let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
     store.create(&memory("mem-a")).await.unwrap();
     let lance_dir = paths::lancedb_dir(&store.project_id).unwrap();
-    assert!(lance_import::due(&lance_dir, &store.index)
+    assert!(lance_import::due(&lance_dir, &store.index, false)
         .await
         .unwrap()
         .is_none());
@@ -526,7 +529,7 @@ async fn an_unreadable_table_does_not_stop_the_open() {
         serde_json::from_str(&store.index.lance_import_stamp().await.unwrap().unwrap()).unwrap();
     assert_eq!(stamp.failed(), vec!["chunks".to_owned()]);
     assert!(
-        lance_import::due(&lance_dir, &store.index)
+        lance_import::due(&lance_dir, &store.index, false)
             .await
             .unwrap()
             .is_none(),
@@ -753,7 +756,7 @@ async fn conversations_of_another_width_are_recorded_as_not_read() {
         "{conv:?}"
     );
     assert!(
-        lance_import::due(&lance_dir, &store.index)
+        lance_import::due(&lance_dir, &store.index, false)
             .await
             .unwrap()
             .is_none(),
@@ -796,4 +799,587 @@ fn the_fingerprint_follows_the_newest_version() {
     std::fs::write(versions.join("restored.tmp"), b"").unwrap();
     std::fs::remove_file(versions.join("restored.tmp")).unwrap();
     assert_eq!(fp(&v2), after);
+}
+
+/// LI-1: a store last opened by 0.9 (the fingerprint and the stamps in the
+/// committed manifest, no `index_state.toml`, no `db/`) keeps the record of
+/// the model that made its vectors, whatever that model is.
+#[tokio::test]
+async fn a_store_from_0_9_keeps_its_embedding_fingerprint() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    store.create(&memory("mem-a")).await.unwrap();
+    let store_id = store.project_id.clone();
+    let dims = store.index.dimensions();
+    let lance_dir = paths::lancedb_dir(&store_id).unwrap();
+    let rows = store
+        .index
+        .snapshot_entries(&["mem-a".to_owned()])
+        .await
+        .unwrap();
+    drop(store);
+    let old = lance::memories::LanceIndex::new(&lance_dir, dims)
+        .await
+        .unwrap();
+    old.upsert_batch(&rows).await.unwrap();
+    old.upsert_chunks_batch(&[("mem-a".into(), vec![vector(dims, 3)], None)])
+        .await
+        .unwrap();
+    drop(old);
+    forget_lmdb(&lance_dir).await;
+    let state_path = paths::index_state_path(&store_id).unwrap();
+    std::fs::remove_file(&state_path).unwrap();
+    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
+    std::fs::write(
+        &manifest_path,
+        format!(
+            "schema_version = \"{}\"\nnormalizer = \"{}\"\nproject = \"p\"\n\
+             created_at = \"2020-01-01T00:00:00Z\"\ndescription = \"d\"\n\n\
+             [stats]\nmemory_count = 1\nlogical_scopes = []\n\n\
+             [embedding]\nmodel = \"onnx/all-minilm-l12-int8\"\ndimensions = {dims}\n",
+            manifest::CURRENT_SCHEMA_VERSION,
+            engram_types::NORMALIZER_STAMP
+        ),
+    )
+    .unwrap();
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert_eq!(
+        store.index.chunks_for_memory("mem-a").await.unwrap().len(),
+        1,
+        "the vectors came"
+    );
+    assert_eq!(
+        store.index.list_ids().await.unwrap(),
+        vec!["mem-a".to_owned()],
+        "the rows are rebuilt although the manifest's stamps are current"
+    );
+    let fp = store
+        .embedding_fingerprint()
+        .await
+        .unwrap()
+        .expect("the model that made the vectors is still on record");
+    assert_eq!(fp.model, "onnx/all-minilm-l12-int8");
+    assert_eq!(fp.dimensions, dims);
+    let state = crate::index_state::load(&state_path)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.schema_version, manifest::CURRENT_SCHEMA_VERSION);
+    let committed = manifest::load_manifest(&manifest_path).await.unwrap();
+    assert!(!committed.has_legacy_index_fields());
+}
+
+/// Rewrites the recorded import stamp as JSON.
+async fn edit_stamp(
+    store: &MemoryStore,
+    edit: impl Fn(&mut serde_json::Value) + Send + Sync + 'static,
+) {
+    store
+        .index
+        .update_lance_import_stamp(move |s| {
+            let mut v: serde_json::Value = serde_json::from_str(s?).ok()?;
+            edit(&mut v);
+            Some(v.to_string())
+        })
+        .await
+        .unwrap();
+}
+
+/// LI-2: a read error that passes (too many open files, an I/O error, a
+/// permission) does not cost the table for good, although nothing writes
+/// `lancedb/` any more: an open an hour after the failed read tries again,
+/// one before that does not, and an explicit `reindex` tries at once.
+#[tokio::test]
+async fn a_failed_table_is_read_again_an_hour_later() {
+    a_failed_table_is_read_again(false).await;
+}
+
+#[tokio::test]
+async fn a_failed_table_is_read_again_by_reindex() {
+    a_failed_table_is_read_again(true).await;
+}
+
+async fn a_failed_table_is_read_again(explicit: bool) {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    store.create(&memory("mem-a")).await.unwrap();
+    let dims = store.index.dimensions();
+    let lance_dir = paths::lancedb_dir(&store.project_id).unwrap();
+    drop(store);
+    let old = lance::memories::LanceIndex::new(&lance_dir, dims)
+        .await
+        .unwrap();
+    old.upsert_chunks_batch(&[("mem-a".into(), vec![vector(dims, 3)], None)])
+        .await
+        .unwrap();
+    drop(old);
+    forget_lmdb(&lance_dir).await;
+    // The table's data cannot be read for a while; its versions can.
+    let data = lance_dir.join("chunks.lance/data");
+    let aside = lance_dir.join("chunks.lance/data.aside");
+    std::fs::rename(&data, &aside).unwrap();
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    let failed = migrated(&store).await["chunks"].clone();
+    assert!(failed.failed && !failed.changed, "{failed:?}");
+    drop(store);
+    std::fs::rename(&aside, &data).unwrap();
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert!(
+        migrated(&store).await["chunks"].failed,
+        "not tried again at once: a damaged table must not cost every open a read"
+    );
+    let store = if explicit {
+        // What `engramdb reindex` runs first.
+        store.retry_lance_import().await;
+        store
+    } else {
+        edit_stamp(&store, |v| {
+            v["tables"]["chunks"]["tried"] = (Utc::now() - chrono::Duration::minutes(61))
+                .to_rfc3339()
+                .into();
+        })
+        .await;
+        drop(store);
+        MemoryStore::open(tmp.path()).await.unwrap()
+    };
+    let chunks = migrated(&store).await["chunks"].clone();
+    assert!(!chunks.failed && chunks.read_at.is_some(), "{chunks:?}");
+    assert_eq!(
+        store.index.chunks_for_memory("mem-a").await.unwrap().len(),
+        1
+    );
+    assert!(
+        store
+            .index
+            .list_for_filtering()
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.has_embedding),
+        "the row's flag follows its vectors"
+    );
+}
+
+/// LI-3: conversations another model embedded are not taken as rows, and
+/// the table is recorded as not copied (0.12 offers to delete a folder whose
+/// tables were all copied); a curated summary still reaches the session's
+/// row here, as text.
+#[tokio::test]
+async fn conversations_of_another_model_are_recorded_as_not_read() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    let dims = store.index.dimensions();
+    let lance_dir = paths::lancedb_dir(&store.project_id).unwrap();
+    drop(store);
+    let table = lance::conversations::ConversationIndex::open_at(&lance_dir, dims)
+        .await
+        .unwrap();
+    let mut summarized = conversation("sess-a", dims);
+    summarized.summary_updated_at = Some(Utc::now());
+    table.upsert(&summarized).await.unwrap();
+    table.upsert(&conversation("sess-b", dims)).await.unwrap();
+    table.record_model("model-old").await.unwrap();
+    drop(table);
+    forget_lmdb(&lance_dir).await;
+    // This index was set up by another model before the import.
+    let db = crate::backend::lmdb::db_dir_beside(&lance_dir);
+    let here = LmdbConversationIndex::open_at(&db, dims).await.unwrap();
+    let mut plain = conversation("sess-a", dims);
+    plain.summary = None;
+    plain.summary_vec = None;
+    here.upsert(&plain).await.unwrap();
+    here.record_model("model-new").await.unwrap();
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    let conv = migrated(&store).await["conversations"].clone();
+    assert!(
+        !conv.failed && !conv.changed && conv.read_at.is_none(),
+        "{conv:?}"
+    );
+    let why = conv.skipped.expect("the reason is recorded");
+    assert!(
+        why.contains("model-old") && why.contains("model-new"),
+        "{why}"
+    );
+    assert!(here.fetch("sess-b").await.unwrap().is_none());
+    let a = here.fetch("sess-a").await.unwrap().unwrap();
+    assert_eq!(a.summary.as_deref(), Some("a summary"));
+    assert!(
+        a.summary_vec.is_none(),
+        "the other model's vector does not come with it"
+    );
+    assert_eq!(
+        here.stored_model().await.unwrap().as_deref(),
+        Some("model-new")
+    );
+}
+
+/// A conversation removed here after the upgrade does not come back from
+/// `lancedb/`: not when the table that failed is read later (LI-2), not
+/// after a read left out for another model (LI-3), and not within the
+/// re-import's look back. One an older binary reset still comes, as does one
+/// indexed again since the removal.
+#[tokio::test]
+async fn a_conversation_removed_here_does_not_come_back() {
+    use crate::harvest_state::HarvestDecision;
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    let dims = store.index.dimensions();
+    let lance_dir = paths::lancedb_dir(&store.project_id).unwrap();
+    drop(store);
+    let table = lance::conversations::ConversationIndex::open_at(&lance_dir, dims)
+        .await
+        .unwrap();
+    let just_now = |id: &str| {
+        let mut c = conversation(id, dims);
+        c.indexed_at = Utc::now();
+        c
+    };
+    for id in ["sess-failed", "sess-slack", "sess-reset"] {
+        table.upsert(&just_now(id)).await.unwrap();
+    }
+    table.record_model("model-x").await.unwrap();
+    let remove = |id: &str| {
+        crate::harvest_state::mark_harvested(tmp.path(), id, &[], HarvestDecision::Skipped, None)
+            .unwrap();
+        crate::harvest_state::clear_harvested(tmp.path(), id).unwrap();
+    };
+    // `harvest reset` by the older binary: the row was kept.
+    remove("sess-reset");
+    forget_lmdb(&lance_dir).await;
+    let db = crate::backend::lmdb::db_dir_beside(&lance_dir);
+    let here = || async {
+        let conv = LmdbConversationIndex::open_at(&db, dims).await.unwrap();
+        let mut ids = Vec::new();
+        for id in ["sess-failed", "sess-slack", "sess-reset", "sess-again"] {
+            if conv.fetch(id).await.unwrap().is_some() {
+                ids.push(id);
+            }
+        }
+        ids
+    };
+
+    // The first read fails; the user removes a conversation meanwhile.
+    let data = lance_dir.join("conversations.lance/data");
+    let aside = lance_dir.join("conversations.lance/data.aside");
+    // Windows renames no folder with an open file in it.
+    drop(table);
+    std::fs::rename(&data, &aside).unwrap();
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert!(migrated(&store).await["conversations"].failed);
+    remove("sess-failed");
+    std::fs::rename(&aside, &data).unwrap();
+    store.retry_lance_import().await;
+    assert_eq!(here().await, ["sess-slack", "sess-reset"]);
+
+    // Removed, then an older process adds one within the look back.
+    let table = lance::conversations::ConversationIndex::open_at(&lance_dir, dims)
+        .await
+        .unwrap();
+    let conv = LmdbConversationIndex::open_at(&db, dims).await.unwrap();
+    conv.delete("sess-slack").await.unwrap();
+    remove("sess-slack");
+    remove("sess-again");
+    table.upsert(&just_now("sess-again")).await.unwrap();
+    drop(store);
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert_eq!(here().await, ["sess-reset", "sess-again"]);
+
+    // A read left out for another model keeps the time of the last good one.
+    let read_at = migrated(&store).await["conversations"].read_at;
+    assert!(read_at.is_some());
+    conv.record_model("model-new").await.unwrap();
+    table.upsert(&just_now("sess-other")).await.unwrap();
+    drop(store);
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    let skipped = migrated(&store).await["conversations"].clone();
+    assert!(skipped.skipped.is_some(), "{skipped:?}");
+    assert_eq!(skipped.read_at, read_at);
+}
+
+/// The file of memory `id` in the store's shared directory.
+fn file_of(dir: &Path, id: &str) -> PathBuf {
+    std::fs::read_dir(paths::memories_dir(dir))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().contains(id))
+        .unwrap()
+}
+
+/// The rows of `store`, their vectors and one more `memories` commit by an
+/// older process, in `lancedb/`.
+async fn older_process_writes(store: &MemoryStore, dims: usize) {
+    let lance_dir = paths::lancedb_dir(&store.project_id).unwrap();
+    let ids = store.index.list_ids().await.unwrap();
+    let rows = store.index.snapshot_entries(&ids).await.unwrap();
+    let old = lance::memories::LanceIndex::new(&lance_dir, dims)
+        .await
+        .unwrap();
+    old.upsert_batch(&rows).await.unwrap();
+    let chunks: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.clone(), vec![vector(dims, i)], None))
+        .collect();
+    old.upsert_chunks_batch(&chunks).await.unwrap();
+}
+
+async fn sorted_ids(store: &MemoryStore) -> Vec<String> {
+    let mut ids = store.index.list_ids().await.unwrap();
+    ids.sort();
+    ids
+}
+
+async fn vector_ids(store: &MemoryStore) -> Vec<String> {
+    let mut ids = store.index.list_chunk_memory_ids().await.unwrap();
+    ids.sort();
+    ids
+}
+
+async fn rows_due(store: &MemoryStore) -> bool {
+    lance_import::rows_due(
+        &paths::lancedb_dir(&store.project_id).unwrap(),
+        &store.index,
+        &lance_import::checkout_key(&store.project_dir),
+    )
+    .await
+    .unwrap()
+    .is_some()
+}
+
+/// LI-4: what an older process creates and edits after the upgrade (its file
+/// and its LanceDB row) reaches the rows here on the next open, which takes
+/// nothing away: not the row or vectors of a memory whose file is gone (a
+/// branch was switched) or cannot be read, and no file.
+#[tokio::test]
+async fn an_older_process_s_memories_are_added_by_the_next_open() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    for id in ["mem-a", "mem-b", "mem-c"] {
+        store.create(&memory(id)).await.unwrap();
+    }
+    let dims = store.index.dimensions();
+    let lance_dir = paths::lancedb_dir(&store.project_id).unwrap();
+    older_process_writes(&store, dims).await;
+    drop(store);
+    forget_lmdb(&lance_dir).await;
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert_eq!(sorted_ids(&store).await, ["mem-a", "mem-b", "mem-c"]);
+    assert_eq!(vector_ids(&store).await, ["mem-a", "mem-b", "mem-c"]);
+
+    // The older process creates mem-d and edits mem-a. mem-b's file is not on
+    // this branch, mem-c's has a byte that is not UTF-8, and mem-a has a
+    // stale duplicate.
+    store.create(&memory("mem-d")).await.unwrap();
+    store.index.delete("mem-d").await.unwrap();
+    let a = file_of(tmp.path(), "mem-a");
+    let text = std::fs::read_to_string(&a).unwrap();
+    let duplicate = a.with_file_name("copy_mem-a.md");
+    std::fs::write(&duplicate, &text).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&a, text.replace("summary mem-a", "edited mem-a")).unwrap();
+    std::fs::remove_file(file_of(tmp.path(), "mem-b")).unwrap();
+    let c = file_of(tmp.path(), "mem-c");
+    std::fs::write(&c, b"caf\xe9").unwrap();
+    older_process_writes(&store, dims).await;
+    drop(store);
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert_eq!(
+        sorted_ids(&store).await,
+        ["mem-a", "mem-b", "mem-c", "mem-d"]
+    );
+    assert!(vector_ids(&store).await.starts_with(&[
+        "mem-a".into(),
+        "mem-b".into(),
+        "mem-c".into()
+    ]));
+    let a = store
+        .index
+        .snapshot_entries(&["mem-a".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(a[0].summary, "edited mem-a");
+    assert!(duplicate.exists(), "no file is deleted by an open");
+    assert!(!rows_due(&store).await, "the next open does no work");
+
+    // The explicit reindex is what removes a memory with no file.
+    store.reindex().await.unwrap();
+    assert_eq!(sorted_ids(&store).await, ["mem-a", "mem-c", "mem-d"]);
+    assert_eq!(vector_ids(&store).await, ["mem-a", "mem-c"]);
+}
+
+/// The same with sync on: the pass sends nothing, and an edit it does not
+/// know from the op log is left to the scan, which finds it by its old row.
+#[tokio::test]
+async fn adding_new_files_writes_no_op_and_hides_no_edit() {
+    use crate::oplog::{OpLog, OplogOptions};
+    use engram_types::sync::{DeviceId, Family, StoreKey};
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store = MemoryStore::init(&dir, &InMemoryRegistry::new())
+        .await
+        .unwrap();
+    let log = OpLog::open(
+        &tmp.path().join("oplog"),
+        "p:shared".parse::<StoreKey>().unwrap(),
+        DeviceId::random(),
+        OplogOptions::default(),
+    )
+    .unwrap();
+    let sync = crate::store::sync::StoreSync::unshared(log);
+    store.attach_sync(sync.clone());
+    for id in ["mem-a", "mem-b", "mem-c"] {
+        store.create(&memory(id)).await.unwrap();
+    }
+    store.scan_external().await.unwrap();
+    let ops = || sync.log().read_family(Family::Memory).unwrap().ops.len();
+    let before = ops();
+    std::fs::remove_file(file_of(&dir, "mem-b")).unwrap();
+    store.index.delete("mem-c").await.unwrap();
+    let a = file_of(&dir, "mem-a");
+    let text = std::fs::read_to_string(&a).unwrap();
+    std::fs::write(&a, text.replace("summary mem-a", "edited mem-a")).unwrap();
+
+    assert_eq!(store.index_new_files().await.unwrap(), 1, "mem-c only");
+    assert_eq!(ops(), before);
+    assert_eq!(sorted_ids(&store).await, ["mem-a", "mem-b", "mem-c"]);
+    let report = store.scan_external().await.unwrap();
+    assert_eq!(report.replicated, ["mem-a"], "{report:?}");
+}
+
+/// A pass over the files that fails is not paid for by every open.
+#[tokio::test]
+async fn a_failing_pass_over_the_files_waits_an_hour() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    store.create(&memory("mem-a")).await.unwrap();
+    let dims = store.index.dimensions();
+    let lance_dir = paths::lancedb_dir(&store.project_id).unwrap();
+    older_process_writes(&store, dims).await;
+    drop(store);
+    forget_lmdb(&lance_dir).await;
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    older_process_writes(&store, dims).await;
+    drop(store);
+
+    // The memories directory cannot be listed: a file is in its place.
+    let memories = paths::memories_dir(tmp.path());
+    let away = tmp.path().join("away");
+    std::fs::rename(&memories, &away).unwrap();
+    std::fs::write(&memories, "").unwrap();
+    ADDITIVE_PASSES.store(0, SeqCst);
+    for _ in 0..3 {
+        drop(MemoryStore::open(tmp.path()).await.unwrap());
+    }
+    assert_eq!(ADDITIVE_PASSES.load(SeqCst), 1);
+
+    std::fs::remove_file(&memories).unwrap();
+    std::fs::rename(&away, &memories).unwrap();
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert_eq!(ADDITIVE_PASSES.load(SeqCst), 1, "not within the hour");
+    edit_stamp(&store, |v| {
+        for (_, at) in v["tables"]["memories"]["trying"]
+            .as_object_mut()
+            .unwrap()
+            .iter_mut()
+        {
+            *at = (Utc::now() - chrono::Duration::minutes(61))
+                .to_rfc3339()
+                .into();
+        }
+    })
+    .await;
+    drop(store);
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert_eq!(ADDITIVE_PASSES.load(SeqCst), 2);
+    assert!(!rows_due(&store).await);
+}
+
+/// ST-1: two clones of one remote share the index. The upgrade in one keeps
+/// the vectors and the transcript pins of the other, whose rows follow at its
+/// own first open, and an older process's memory in either is indexed by the
+/// next open there, whichever clone opens first.
+#[tokio::test]
+async fn an_upgrade_keeps_the_memories_of_both_clones() {
+    let tmp = TempDir::new().unwrap();
+    let registry = registry::FileRegistry::global().unwrap();
+    let clone = |name: &str| {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(
+            dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/example/lance-clones.git\n",
+        )
+        .unwrap();
+        dir
+    };
+    let (a, b) = (clone("a"), clone("b"));
+    let mut dims = 0;
+    let mut lance_dir = PathBuf::new();
+    for (dir, id) in [(&a, "mem-a"), (&b, "mem-b")] {
+        let store = MemoryStore::init(dir, &registry).await.unwrap();
+        let mut m = memory(id);
+        m.source_sessions = vec![format!("sess-{id}")];
+        store.create(&m).await.unwrap();
+        dims = store.index.dimensions();
+        lance_dir = paths::lancedb_dir(&store.project_id).unwrap();
+        if id == "mem-b" {
+            older_process_writes(&store, dims).await;
+        }
+    }
+    let both = ["mem-a", "mem-b"];
+    for order in [[&a, &b], [&b, &a]] {
+        forget_lmdb(&lance_dir).await;
+        let first = MemoryStore::open(order[0]).await.unwrap();
+        assert_eq!(vector_ids(&first).await, both, "{order:?}");
+        let mut cited: Vec<String> = first
+            .list_source_session_links()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| l.memory_id)
+            .collect();
+        cited.sort();
+        assert_eq!(cited, both, "{order:?}");
+        drop(first);
+        let second = MemoryStore::open(order[1]).await.unwrap();
+        assert_eq!(sorted_ids(&second).await, both, "{order:?}");
+        assert!(second
+            .index
+            .list_for_filtering()
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.has_embedding));
+        drop(second);
+    }
+
+    // An older process in A creates a memory; B opens first, then A.
+    let store = MemoryStore::open(&a).await.unwrap();
+    let mut new = memory("mem-new");
+    new.created_at = Utc::now();
+    store.create(&new).await.unwrap();
+    older_process_writes(&store, dims).await;
+    store.index.delete("mem-new").await.unwrap();
+    drop(store);
+    let store = MemoryStore::open(&b).await.unwrap();
+    assert_eq!(sorted_ids(&store).await, both, "B sees no file of it");
+    assert_eq!(vector_ids(&store).await, ["mem-a", "mem-b", "mem-new"]);
+    drop(store);
+    let store = MemoryStore::open(&a).await.unwrap();
+    assert_eq!(sorted_ids(&store).await, ["mem-a", "mem-b", "mem-new"]);
+    drop(store);
+    assert!(!rows_due(&MemoryStore::open(&b).await.unwrap()).await);
 }

@@ -69,7 +69,7 @@ pub async fn run_compress(
             "  {} {:8}  {} (criticality: {:.2})",
             id_short,
             candidate.type_,
-            candidate.summary,
+            crate::output::clean(&candidate.summary),
             candidate.criticality
         );
     }

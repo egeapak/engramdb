@@ -173,6 +173,9 @@ pub struct Feed {
     /// The open segment, its first sequence, its length and the newest
     /// arrival time in it.
     open: Option<(PathBuf, u64, u64, u64)>,
+    /// An append failed and the directory could not be read again after it:
+    /// nothing is numbered until it is ([`Self::ready`]).
+    stale: bool,
 }
 
 fn now_ms() -> u64 {
@@ -278,14 +281,38 @@ impl Feed {
             ids: HashMap::new(),
             closed: Vec::new(),
             open: None,
+            stale: false,
         };
         feed.load()?;
         Ok(feed)
     }
 
     /// Read the directory into memory, from scratch (also after a failed
-    /// append, whose bytes may be on disk in part).
+    /// append, whose bytes may be on disk in part). When that fails, what
+    /// was in memory stays and the feed is `stale`: a head read in part is
+    /// too low, and numbering after it would use sequences twice.
     fn load(&mut self) -> Result<()> {
+        let head = self.head;
+        let ids = std::mem::take(&mut self.ids);
+        let closed = std::mem::take(&mut self.closed);
+        let open = self.open.take();
+        let read = self.load_from_disk();
+        self.stale = read.is_err();
+        if self.stale {
+            (self.head, self.ids, self.closed, self.open) = (head, ids, closed, open);
+        }
+        read
+    }
+
+    /// Read a stale feed again, before anything is numbered or deleted.
+    fn ready(&mut self) -> Result<()> {
+        if self.stale {
+            self.load()?;
+        }
+        Ok(())
+    }
+
+    fn load_from_disk(&mut self) -> Result<()> {
         self.head = self.floor;
         self.ids.clear();
         self.closed.clear();
@@ -406,6 +433,7 @@ impl Feed {
 
     /// [`Self::append`] with the arrival time given.
     pub fn append_at(&mut self, at: u64, ops: &[Op]) -> Result<usize> {
+        self.ready()?;
         let mut buf = Vec::new();
         let mut added = Vec::new();
         let mut seq = self.head;
@@ -429,7 +457,7 @@ impl Feed {
             return Ok(0);
         }
         let first_new = self.head + 1;
-        let (path, first, _, newest) = match self.open.take() {
+        let (path, first, _, newest) = match self.open.clone() {
             Some(o) => o,
             None => (
                 self.dir.join(format!("{first_new:020}.jsonl")),
@@ -445,7 +473,8 @@ impl Feed {
                 // the next append numbers after them, never over them.
                 if let Err(reload) = self.load() {
                     tracing::warn!(
-                        "{}: re-reading after a failed append: {reload}",
+                        "{}: re-reading after a failed append: {reload}; nothing is \
+                         numbered until it can be read",
                         self.dir.display()
                     );
                 }
@@ -547,6 +576,7 @@ impl Feed {
     /// that old is closed first. `floor` is raised before anything is
     /// deleted.
     pub fn compact_at(&mut self, now_ms: u64) -> Result<FeedCompactReport> {
+        self.ready()?;
         let cutoff = now_ms.saturating_sub(u64::from(self.keep_ops_days) * MS_PER_DAY);
         if let Some((_, _, len, newest)) = &self.open {
             if *len > 0 && *newest < cutoff {
@@ -626,6 +656,31 @@ mod tests {
         let feed = Feed::open(tmp.path(), 300, 30).unwrap();
         assert_ne!(feed.epoch(), "0123456789abcdef");
         assert!(!feed.follows());
+    }
+
+    /// The append fails and so does the read after it: the numbering goes on
+    /// where it was once the directory reads again, never from the floor
+    /// (SY-9).
+    #[test]
+    fn a_feed_that_cannot_be_read_again_numbers_nothing() {
+        let tmp = TempDir::new().unwrap();
+        // `op` gives each call a new id.
+        let ops: Vec<Op> = (1..=3).map(op).collect();
+        let mut feed = Feed::open(tmp.path(), 1 << 20, 30).unwrap();
+        feed.append(&ops[..2]).unwrap();
+        let open = feed.open.clone().unwrap().0;
+        let aside = tmp.path().join("aside");
+        std::fs::rename(&open, &aside).unwrap();
+        std::fs::create_dir(&open).unwrap();
+        assert!(feed.append(&ops[2..]).is_err());
+        assert!(feed.append(&ops[2..]).is_err(), "still not readable");
+        assert_eq!(feed.head(), 2);
+        assert!(feed.contains(&ops[0].id));
+
+        std::fs::remove_dir(&open).unwrap();
+        std::fs::rename(&aside, &open).unwrap();
+        assert_eq!(feed.append(&ops).unwrap(), 1);
+        assert_eq!(seqs(feed.after(0, 10).unwrap()), (vec![1, 2, 3], false));
     }
 
     #[test]

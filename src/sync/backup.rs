@@ -69,7 +69,9 @@
 
 use crate::ops::{ProviderCache, ReindexOptions};
 use crate::storage::oplog::{self, OpLog};
-use crate::storage::{backup_tables, paths, write_lock, MemoryStore, OpenMode, RegistryBackend};
+use crate::storage::{
+    backup_tables, paths, write_lock, MemoryStore, OpenMode, RegistryBackend, StoreTarget,
+};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use engram_types::sync::{DeviceId, Hlc, StoreKey};
@@ -455,13 +457,31 @@ directory and the registry file, then run the restore again";
 /// far: the restore stops before any log is rewound, naming the earliest
 /// time. Declared: the harvest ledger file and the telemetry tables are
 /// not rewound (they are local records, not memory state).
+///
+/// **Only what this restore wrote is opened, rewound and reindexed.** The
+/// copied registry names the places of the machine that made the backup, and
+/// that can be this machine: its live checkouts, and its live server's
+/// hosted stores. A hosted project's entry is pointed at the copy in this
+/// data directory, and a checkout that has its own `.engramdb/` is left as
+/// it is, with a warning. `rewrite_checkouts` takes such a checkout in too:
+/// the case of a new machine whose repositories were cloned, with their
+/// committed memories, before the restore.
 pub async fn restore(
     registry: &dyn RegistryBackend,
     from: &Path,
     cache: Option<&ProviderCache>,
     until: Option<DateTime<Utc>>,
+    rewrite_checkouts: bool,
 ) -> Result<RestoreReport> {
-    restore_with(registry, from, cache, until, &Dirs::current()?).await
+    restore_with(
+        registry,
+        from,
+        cache,
+        until,
+        rewrite_checkouts,
+        &Dirs::current()?,
+    )
+    .await
 }
 
 /// [`restore`] with the given directories.
@@ -470,6 +490,7 @@ pub async fn restore_with(
     from: &Path,
     cache: Option<&ProviderCache>,
     until: Option<DateTime<Utc>>,
+    rewrite_checkouts: bool,
     dirs: &Dirs,
 ) -> Result<RestoreReport> {
     let manifest = read_manifest(from)?;
@@ -553,7 +574,16 @@ pub async fn restore_with(
     report.bytes = s.bytes;
     report.warnings.extend(s.skipped);
 
+    point_hosted_entries_here(registry, &data)
+        .await
+        .with_context(|| format!("updating the registry ({RESTORE_AGAIN})"))?;
+
     for c in &manifest.checkouts {
+        // A hosted project came back with the data directory. Its path here
+        // is the backed-up machine's, which can be a live server's.
+        if is_hosted_path(&c.path, &c.project_id) && hosted_copy(&data, &c.project_id).is_some() {
+            continue;
+        }
         // Only into a checkout that is here: a missing one (not cloned yet,
         // another home directory) gets no directory made for it.
         if !std::fs::symlink_metadata(&c.path).is_ok_and(|m| m.is_dir()) {
@@ -568,8 +598,13 @@ pub async fn restore_with(
         let dst = paths::project_dir(&c.path);
         if std::fs::symlink_metadata(&dst).is_ok() {
             report.checkouts_skipped.push(format!(
-                "{}: .engramdb exists there; left as it is",
-                c.path.display()
+                "{}: .engramdb exists there; {}",
+                c.path.display(),
+                if rewrite_checkouts {
+                    "its files are used, not the backup's copy"
+                } else {
+                    "left as it is"
+                }
             ));
             continue;
         }
@@ -639,48 +674,67 @@ pub async fn restore_with(
         }
     }
 
+    // Decided once, for the rewind and the reindex.
+    let mut places = Vec::new();
+    for s in &manifest.stores {
+        let place = match store_key_of(&s.id) {
+            Ok(key) => {
+                place_of(
+                    &key,
+                    &s.id,
+                    registry,
+                    &data,
+                    &report.checkouts_restored,
+                    rewrite_checkouts,
+                )
+                .await?
+            }
+            Err(e) => {
+                report.warnings.push(format!("store {}: {e}", s.id));
+                continue;
+            }
+        };
+        if let Place::LeftAlone(dir) = &place {
+            report.warnings.push(format!(
+                "store {}: {} has its own .engramdb, which this restore did not write, so the \
+                 store was not {}reindexed. If that checkout belongs to the restored data, run \
+                 `engramdb reindex` there{}",
+                s.id,
+                dir.display(),
+                if until.is_some() { "rewound or " } else { "" },
+                if until.is_some() {
+                    "; to rewind it too, start again with --rewrite-checkouts"
+                } else {
+                    ""
+                }
+            ));
+        }
+        places.push((s, place));
+    }
+
     if let Some(until) = until {
-        report.rewound =
-            rewind_stores(&manifest, &dirs.data, registry, until, &mut report.warnings).await?;
+        report.rewound = rewind_stores(&places, &dirs.data, until, &mut report.warnings).await?;
     }
 
     // Rebuild every index from the restored files.
-    for s in &manifest.stores {
-        let key = if s.id == paths::GLOBAL_PROJECT_ID {
-            StoreKey::global()
-        } else if paths::is_group_id(&s.id) {
-            match StoreKey::group(&s.id) {
-                Ok(k) => k,
-                Err(e) => {
-                    report.warnings.push(format!("store {}: {e}", s.id));
-                    continue;
-                }
-            }
-        } else {
-            match StoreKey::project(&s.id) {
-                Ok(k) => k,
-                Err(e) => {
-                    report.warnings.push(format!("store {}: {e}", s.id));
-                    continue;
-                }
+    for (s, place) in &places {
+        let target = match place {
+            Place::Written(target) => target,
+            Place::LeftAlone(_) => continue,
+            Place::Missing => {
+                report.warnings.push(format!(
+                    "store {}: no checkout or hosted copy on this machine, not reindexed{}",
+                    s.id,
+                    if arrow_tables(&manifest) {
+                        "; its tables wait in its lancedb/ folder until the store is first opened"
+                    } else {
+                        ""
+                    }
+                ));
+                continue;
             }
         };
-        let Some(target) = super::stores::target_for(&key, registry).await? else {
-            report.warnings.push(if arrow_tables(&manifest) {
-                format!(
-                    "store {}: no checkout or hosted copy on this machine, not reindexed; its \
-                     tables wait in its lancedb/ folder until the store is first opened",
-                    s.id
-                )
-            } else {
-                format!(
-                    "store {}: no checkout or hosted copy on this machine, not reindexed",
-                    s.id
-                )
-            });
-            continue;
-        };
-        let store = match MemoryStore::open_target(&target, OpenMode::ReadWrite).await {
+        let store = match MemoryStore::open_target(target, OpenMode::ReadWrite).await {
             Ok(store) => store,
             Err(e) => {
                 report
@@ -769,8 +823,97 @@ fn store_key_of(id: &str) -> std::result::Result<StoreKey, String> {
     }
 }
 
-/// Rewind every restored store's op log to `until` and rewrite its files
-/// (see [`restore`]). Every log is checked before any is rewound.
+/// Where a restored store's files are.
+enum Place {
+    /// Files this restore wrote (or was asked to take over).
+    Written(StoreTarget),
+    /// Only a checkout with a `.engramdb/` this restore did not write.
+    LeftAlone(PathBuf),
+    /// Neither a checkout nor a hosted copy on this machine.
+    Missing,
+}
+
+async fn place_of(
+    key: &StoreKey,
+    id: &str,
+    registry: &dyn RegistryBackend,
+    data: &Path,
+    written: &[PathBuf],
+    rewrite_checkouts: bool,
+) -> Result<Place> {
+    if *key == StoreKey::global() {
+        return Ok(Place::Written(StoreTarget::Global));
+    }
+    if paths::is_group_id(id) {
+        return Ok(Place::Written(StoreTarget::Group(id.to_string())));
+    }
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let hosted = hosted_copy(data, id).map(|p| canon(&p));
+    let written: Vec<PathBuf> = written.iter().map(|p| canon(p)).collect();
+    let mut left = None;
+    // The registered checkout first, as `stores::target_for` picks it.
+    for e in registry
+        .load()
+        .await?
+        .projects
+        .iter()
+        .filter(|e| e.project_id == id)
+    {
+        let dir = PathBuf::from(&e.project_path);
+        if !paths::project_dir(&dir).is_dir() {
+            continue;
+        }
+        let real = canon(&dir);
+        if rewrite_checkouts || written.contains(&real) || hosted.as_ref() == Some(&real) {
+            return Ok(Place::Written(StoreTarget::project(&dir)));
+        }
+        left.get_or_insert(dir);
+    }
+    Ok(match (left, hosted) {
+        (Some(dir), _) => Place::LeftAlone(dir),
+        (None, Some(dir)) => Place::Written(StoreTarget::project(&dir)),
+        (None, None) => Place::Missing,
+    })
+}
+
+/// The hosted copy of project `id` in the data directory `data`.
+fn hosted_copy(data: &Path, id: &str) -> Option<PathBuf> {
+    let dir = data.join("hosted").join(id);
+    paths::project_dir(&dir).is_dir().then_some(dir)
+}
+
+/// Whether `path` is `<some data directory>/hosted/<id>`.
+fn is_hosted_path(path: &Path, id: &str) -> bool {
+    path.ends_with(Path::new("hosted").join(id))
+}
+
+/// Point the copied registry's entries for hosted projects at the copies in
+/// `data`. They hold the absolute path in the data directory that was backed
+/// up, which on the machine that made the backup is the live store.
+async fn point_hosted_entries_here(registry: &dyn RegistryBackend, data: &Path) -> Result<()> {
+    let _guard = registry.lock_exclusive().await?;
+    let mut reg = registry.load().await?;
+    let mut changed = false;
+    for e in &mut reg.projects {
+        if !is_hosted_path(Path::new(&e.project_path), &e.project_id) {
+            continue;
+        }
+        let Some(here) = hosted_copy(data, &e.project_id) else {
+            continue;
+        };
+        let here = std::fs::canonicalize(&here).unwrap_or(here);
+        let here = here.to_string_lossy();
+        if e.project_path != here {
+            e.project_path = here.into_owned();
+            changed = true;
+        }
+    }
+    if changed {
+        registry.save(&reg).await?;
+    }
+    Ok(())
+}
+
 /// The HLC cut of `--until`: every op of that millisecond, from any device.
 fn until_cut(until: DateTime<Utc>) -> Result<Hlc> {
     let ms = u64::try_from(until.timestamp_millis())
@@ -810,25 +953,22 @@ fn check_until(manifest: &Manifest, from: &Path, until: DateTime<Utc>) -> Result
 /// Rewind every restored store's op log, files and index to `until`
 /// ([`OpLog::rewind_to`]), and ask each feed to be followed. A store with
 /// no op log, or whose files are not on this machine (a project with no
-/// checkout here), is left as restored, with a warning: rewinding its log
-/// alone would let a later scan send its newer files again.
+/// checkout here) or were not written by the restore, is left as restored,
+/// with a warning: rewinding its log alone would let a later scan send its
+/// newer files again.
 async fn rewind_stores(
-    manifest: &Manifest,
+    places: &[(&StoreEntry, Place)],
     data: &Path,
-    registry: &dyn RegistryBackend,
     until: DateTime<Utc>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<(String, usize)>> {
     let cut = until_cut(until)?;
     let device_path = data.join("sync").join("device_id");
     let mut out = Vec::new();
-    for s in &manifest.stores {
-        let key = match store_key_of(&s.id) {
-            Ok(k) => k,
-            Err(e) => {
-                warnings.push(format!("store {}: not rewound: {e}", s.id));
-                continue;
-            }
+    for (s, place) in places {
+        // Every placed store has a key.
+        let Ok(key) = store_key_of(&s.id) else {
+            continue;
         };
         let dir = oplog::oplog_dir_in(data, &key);
         if !dir.is_dir() {
@@ -838,17 +978,22 @@ async fn rewind_stores(
             ));
             continue;
         }
-        let Some(target) = super::stores::target_for(&key, registry).await? else {
-            warnings.push(format!(
-                "store {}: not rewound to {until}: its checkout is not on this machine",
-                s.id
-            ));
-            continue;
+        let target = match place {
+            Place::Written(target) => target,
+            // `restore_with` warned about it.
+            Place::LeftAlone(_) => continue,
+            Place::Missing => {
+                warnings.push(format!(
+                    "store {}: not rewound to {until}: its checkout is not on this machine",
+                    s.id
+                ));
+                continue;
+            }
         };
         let device = oplog::load_or_create_device_id(&device_path)?;
         let log = OpLog::open(&dir, key.clone(), device, oplog::OplogOptions::default())?;
         let sync = crate::storage::store::sync::StoreSync::shared(log);
-        let store = MemoryStore::open_target(&target, OpenMode::ReadWrite)
+        let store = MemoryStore::open_target(target, OpenMode::ReadWrite)
             .await
             .with_context(|| format!("opening store {} ({RESTORE_AGAIN})", s.id))?;
         let o = store

@@ -289,6 +289,11 @@ pub async fn reindex(
         );
     }
 
+    // What an upgraded store's import could not read from `lancedb/` is
+    // tried again first: vectors it brings are not embedded again, and the
+    // rebuild below sets the rows' flags from them.
+    store.retry_lance_import().await;
+
     // Rebuild index from files (unless embeddings_only). This rebuilds only
     // the metadata table; existing embedding vectors survive.
     if !embeddings_only {

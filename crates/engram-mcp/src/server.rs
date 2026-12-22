@@ -130,15 +130,40 @@ fn is_not_found(e: &anyhow::Error) -> bool {
     )
 }
 
-/// True for an ambiguous id prefix, which is the caller's to fix. A typed
-/// check: storage reports it as `StorageError::AmbiguousId`, and a LanceDB
-/// failure as `StorageError::Index`, which must never read as the caller's
-/// fault.
-fn is_ambiguous_prefix(e: &anyhow::Error) -> bool {
+/// A blank session id would match every session as a prefix.
+fn refuse_blank_session(id: &str) -> Result<(), String> {
+    engramdb::storage::StorageError::refuse_blank_id("session", id)
+        .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))
+}
+
+/// True for an id that is ambiguous or blank, which is the caller's to fix. A
+/// typed check: any other storage error (a failed index read, an op log that
+/// cannot be written) must never read as the caller's fault.
+fn is_unusable_id(e: &anyhow::Error) -> bool {
     matches!(
         e.downcast_ref::<engramdb::storage::StorageError>(),
-        Some(engramdb::storage::StorageError::AmbiguousId { .. })
+        Some(
+            engramdb::storage::StorageError::AmbiguousId { .. }
+                | engramdb::storage::StorageError::BlankId { .. }
+        )
     )
+}
+
+/// The error code of a failed call that takes a memory id: a missing memory,
+/// an id or a value the caller must change (an error that is not storage's
+/// own is a refused value, such as a summary over the limit), or a store
+/// that could not be read or written.
+fn id_error_code(e: &anyhow::Error) -> ErrorCode {
+    let refused = e
+        .downcast_ref::<engramdb::storage::StorageError>()
+        .is_none();
+    if is_not_found(e) {
+        ErrorCode::MemoryNotFound
+    } else if refused || is_unusable_id(e) {
+        ErrorCode::ValidationError
+    } else {
+        ErrorCode::InternalError
+    }
 }
 
 /// The error code of a failed `link` / `unlink` / `link_status`. The
@@ -152,7 +177,7 @@ fn link_error_code(e: &anyhow::Error) -> ErrorCode {
         ErrorCode::MemoryNotFound
     } else if e.downcast_ref::<ops::links::LinkRefused>().is_some()
         || e.downcast_ref::<ops::links::NotProposed>().is_some()
-        || is_ambiguous_prefix(e)
+        || is_unusable_id(e)
     {
         ErrorCode::ValidationError
     } else {
@@ -1497,16 +1522,9 @@ impl EngramDbServer {
         } else {
             (self.open_store_for(input.project.as_deref()).await?, None)
         };
-        let memory = ops::get_memory(&store, &input.id).await.map_err(|e| {
-            let code = if is_not_found(&e) {
-                ErrorCode::MemoryNotFound
-            } else {
-                // Store I/O failures are not "not found" — the memory may
-                // well exist.
-                ErrorCode::InternalError
-            };
-            error_response(code, &e.to_string())
-        })?;
+        let memory = ops::get_memory(&store, &input.id)
+            .await
+            .map_err(|e| error_response(id_error_code(&e), &e.to_string()))?;
 
         ops::record_fetched(
             &store,
@@ -1657,22 +1675,7 @@ impl EngramDbServer {
             ops::Surface::Mcp,
         )
         .await
-        .map_err(|e| {
-            let code = if is_not_found(&e) {
-                ErrorCode::MemoryNotFound
-            } else if e
-                .downcast_ref::<engramdb::storage::StorageError>()
-                .is_some()
-            {
-                // A storage failure other than NotFound is an I/O problem.
-                ErrorCode::InternalError
-            } else {
-                // update_memory's non-storage failures are input validation
-                // (score/summary/decay-strategy checks before the write).
-                ErrorCode::ValidationError
-            };
-            error_response(code, &e.to_string())
-        })?;
+        .map_err(|e| error_response(id_error_code(&e), &e.to_string()))?;
 
         let link_errors = apply_links(&store_for_links, &input.id, links).await;
         let mut out = serde_json::json!({
@@ -1702,7 +1705,7 @@ impl EngramDbServer {
         let store = self.open_store_for(input.project.as_deref()).await?;
         ops::delete_memory(&store, &input.id, ops::Surface::Mcp)
             .await
-            .map_err(|e| error_response(ErrorCode::MemoryNotFound, &e.to_string()))?;
+            .map_err(|e| error_response(id_error_code(&e), &e.to_string()))?;
 
         let r = serde_json::to_string(&serde_json::json!({
             "id": input.id,
@@ -1743,7 +1746,7 @@ impl EngramDbServer {
             ops::Surface::Mcp,
         )
         .await
-        .map_err(|e| error_response(ErrorCode::MemoryNotFound, &e.to_string()))?;
+        .map_err(|e| error_response(id_error_code(&e), &e.to_string()))?;
 
         let mut out = serde_json::json!({
             "challenged": result.challenged,
@@ -1865,7 +1868,7 @@ impl EngramDbServer {
             ops::Surface::Mcp,
         )
         .await
-        .map_err(|e| error_response(ErrorCode::MemoryNotFound, &e.to_string()))?;
+        .map_err(|e| error_response(id_error_code(&e), &e.to_string()))?;
 
         let r = serde_json::to_string(&serde_json::json!({
             "id": input.id,
@@ -2036,7 +2039,7 @@ impl EngramDbServer {
 
         let result = ops::verify_memory(&store, &input.id, ops::Surface::Mcp)
             .await
-            .map_err(|e| error_response(ErrorCode::MemoryNotFound, &e.to_string()))?;
+            .map_err(|e| error_response(id_error_code(&e), &e.to_string()))?;
 
         let r = serde_json::to_string(&serde_json::json!({
             "id": result.id,
@@ -2589,18 +2592,9 @@ impl EngramDbServer {
             ));
         }
         if let Some(id) = input.memory_id.as_deref() {
-            let report = ops::memory_usage_report(&store, id).await.map_err(|e| {
-                let code = if is_not_found(&e) {
-                    ErrorCode::MemoryNotFound
-                } else if is_ambiguous_prefix(&e) {
-                    // An ambiguous prefix is the caller's to fix; every other
-                    // `Validation` is a backend failure.
-                    ErrorCode::ValidationError
-                } else {
-                    ErrorCode::InternalError
-                };
-                error_response(code, &e.to_string())
-            })?;
+            let report = ops::memory_usage_report(&store, id)
+                .await
+                .map_err(|e| error_response(id_error_code(&e), &e.to_string()))?;
             payload["memory_usage"] = serde_json::to_value(&report).unwrap_or_default();
         }
         if let Some(n) = input.top {
@@ -2701,8 +2695,7 @@ impl EngramDbServer {
             // Post-deletion index maintenance (compaction + version pruning).
             response["index_bytes_reclaimed"] = serde_json::json!(m.bytes_removed);
         }
-        let r = serde_json::to_string(&response)
-            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        let r = trusted_payload(response)?;
         _scope.mark_success();
         Ok(r)
     }
@@ -2756,7 +2749,7 @@ impl EngramDbServer {
             let plan = ops::reindex_dry_run(store, engine.as_ref())
                 .await
                 .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
-            let r = serde_json::to_string(&serde_json::json!({
+            let r = trusted_payload(serde_json::json!({
                 "dry_run": true,
                 "current": plan.is_current(),
                 "on_disk": plan.on_disk,
@@ -2768,8 +2761,7 @@ impl EngramDbServer {
                 "undetermined": plan.undetermined,
                 "without_digest": plan.without_digest,
                 "embeddings_unavailable": plan.embeddings_unavailable,
-            }))
-            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+            }))?;
             _scope.mark_success();
             return Ok(r);
         }
@@ -2790,7 +2782,7 @@ impl EngramDbServer {
         .await
         .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
 
-        let r = serde_json::to_string(&serde_json::json!({
+        let r = trusted_payload(serde_json::json!({
             "indexed": result.indexed,
             "embedded": result.embedded,
             "skipped": result.skipped,
@@ -2798,8 +2790,7 @@ impl EngramDbServer {
             "errors": result.errors,
             "warnings": result.warnings,
             "unparseable": result.unparseable
-        }))
-        .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        }))?;
         _scope.mark_success();
         Ok(r)
     }
@@ -2938,8 +2929,7 @@ impl EngramDbServer {
         if epistemic.gaps.any() {
             response["enrichment_gaps"] = serde_json::json!(epistemic.gaps);
         }
-        let r = serde_json::to_string(&response)
-            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        let r = trusted_payload(response)?;
         _scope.mark_success();
         Ok(r)
     }
@@ -2954,7 +2944,7 @@ impl EngramDbServer {
             .await
             .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
 
-        let json: Vec<serde_json::Value> = entries
+        let mut json: serde_json::Value = entries
             .into_iter()
             .map(|e| {
                 let mut obj = serde_json::json!({
@@ -2968,6 +2958,9 @@ impl EngramDbServer {
                 obj
             })
             .collect();
+        // A path is a directory name someone else may have chosen. The payload
+        // is an array, so it has no `trust` key.
+        defang_json(&mut json);
 
         let r = serde_json::to_string(&json)
             .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
@@ -3000,8 +2993,7 @@ impl EngramDbServer {
         if let Some(parent) = info.parent_project_id {
             obj["parent_project_id"] = serde_json::Value::String(parent);
         }
-        let r = serde_json::to_string(&obj)
-            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        let r = trusted_payload(obj)?;
         _scope.mark_success();
         Ok(r)
     }
@@ -3273,6 +3265,7 @@ impl EngramDbServer {
         let ledger_dir = scope.root_dir.as_path();
 
         if input.clear.unwrap_or(false) {
+            refuse_blank_session(&input.session_id)?;
             // Resolved, not taken verbatim: `harvest_show` advertises prefixes,
             // so clearing the prefix an agent just showed reported
             // `cleared: false` while the real record stayed put. An unmatched
@@ -3659,6 +3652,7 @@ impl EngramDbServer {
             all_projects,
             ..Default::default()
         };
+        refuse_blank_session(prefix)?;
         // The ledger dir is the scope's root, not the caller's — taking it from
         // the scope rather than a parameter is what stops the two drifting.
         let sessions = ops::harvest::select_sessions(scope, &scope.root_dir, &params)
@@ -4464,15 +4458,20 @@ mod error_mapping_tests {
     }
 
     #[test]
-    fn only_an_ambiguous_prefix_is_the_callers_validation_error() {
-        assert!(is_ambiguous_prefix(
+    fn an_unusable_id_is_the_callers_validation_error() {
+        assert!(is_unusable_id(
+            &StorageError::refuse_blank_id("memory", "")
+                .unwrap_err()
+                .into()
+        ));
+        assert!(is_unusable_id(
             &StorageError::AmbiguousId {
                 prefix: "a".into(),
                 matches: 2
             }
             .into()
         ));
-        assert!(!is_ambiguous_prefix(
+        assert!(!is_unusable_id(
             &StorageError::index("open")(anyhow::anyhow!("no such table")).into()
         ));
     }
@@ -4486,7 +4485,7 @@ mod error_mapping_tests {
             "Ambiguous ID prefix 'a': matches 2 memories"
         )))
         .context("resolving the target");
-        assert!(!is_ambiguous_prefix(&e));
+        assert!(!is_unusable_id(&e));
         assert!(!is_not_found(&e));
     }
 }

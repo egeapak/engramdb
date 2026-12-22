@@ -450,3 +450,67 @@ fn update_editor_refuses_a_change_to_handoff() {
         "{get}"
     );
 }
+
+/// `$EDITOR` writes through a link, and a repository can commit a memory
+/// file, or the whole folder, as one that leads anywhere.
+#[test]
+fn update_editor_refuses_a_linked_memory() {
+    let f = Fixture::new();
+    f.init();
+    let id = add_one(&f);
+    let editor = f.fake_editor("clobber.sh", "echo clobbered > \"$1\"\n");
+    let memories = f.path().join(".engramdb/memories");
+    let file = std::fs::read_dir(&memories)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "md"))
+        .unwrap();
+    let elsewhere = tempfile::TempDir::new().unwrap();
+    let target = elsewhere.path().join(file.file_name().unwrap());
+    std::fs::rename(&file, &target).unwrap();
+    let before = std::fs::read(&target).unwrap();
+
+    std::os::unix::fs::symlink(&target, &file).unwrap();
+    let out = f.run_with_editor(&["update", &id, "-e"], &editor_arg(&editor));
+    assert!(out.contains("is a symlink"), "{out}");
+    assert_eq!(std::fs::read(&target).unwrap(), before);
+
+    std::fs::remove_file(&file).unwrap();
+    std::fs::remove_dir(&memories).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), &memories).unwrap();
+    let out = f.run_with_editor(&["update", &id, "-e"], &editor_arg(&editor));
+    assert!(out.contains("is a link"), "{out}");
+    assert_eq!(std::fs::read(&target).unwrap(), before);
+}
+
+/// An editor may leave a link at the path. The refused edit is undone by
+/// replacing it; writing the old text would have gone into its target. A
+/// valid edit is refused as well: a linked memory file is not read.
+#[test]
+fn update_editor_never_restores_through_a_link() {
+    let f = Fixture::new();
+    f.init();
+    let id = add_one(&f);
+    let victim = f.path().join("victim.txt");
+    for new_type in ["conventoin", "hazard"] {
+        let editor = f.fake_editor(
+            "relink.sh",
+            &format!(
+                "sed 's/^type: convention$/type: {new_type}/' \"$1\" > '{0}'\n\
+                 ln -sf '{0}' \"$1\"\n",
+                victim.display()
+            ),
+        );
+        let out = f.run_with_editor(&["update", &id, "-e"], &editor_arg(&editor));
+        assert!(out.contains("The editor left a symlink"), "{out}");
+        assert!(!out.contains("Edited memory"), "{out}");
+        let left = std::fs::read_to_string(&victim).unwrap();
+        assert!(
+            left.contains(&format!("type: {new_type}")),
+            "the target was written"
+        );
+        let get = f.run(&["get", &id]);
+        assert!(get.contains("convention"), "{get}");
+    }
+}

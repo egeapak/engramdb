@@ -439,6 +439,22 @@ pub fn index_state_path(store_id: &str) -> Result<PathBuf> {
     Ok(store_data_dir(store_id)?.join(INDEX_STATE_FILE))
 }
 
+/// The LanceDB conversation table an upgraded store still has beside its
+/// index, `None` when there is none. 0.11 copies it and never writes it, so
+/// a conversation deleted here is still in it, word for word; `harvest
+/// ledger rm` says so.
+pub fn legacy_conversations_dir(store_id: &str) -> Option<PathBuf> {
+    if !cfg!(feature = "store-lmdb") {
+        // On LanceDB this is the index itself.
+        return None;
+    }
+    let table = store_data_dir(store_id)
+        .ok()?
+        .join("lancedb")
+        .join("conversations.lance");
+    table.is_dir().then_some(table)
+}
+
 /// Compute a stable group ID from a human-readable group name.
 ///
 /// The ID is 16 characters (matching the project ID width) but carries a
@@ -529,9 +545,10 @@ pub async fn memory_path(dir: &Path, id: &str) -> Option<PathBuf> {
 /// 1. Extract the UUID part from each file stem and check for exact or prefix match.
 /// 2. If exactly one match is found, return it.
 /// 3. If multiple matches are found, return `None` (ambiguous).
-/// 4. If no matches are found, return `None`.
+/// 4. If no matches are found, or `id` is blank (a prefix of every id),
+///    return `None`.
 pub async fn find_memory_in_dir(dir: &Path, id: &str) -> Option<PathBuf> {
-    if !dir.exists() {
+    if id.trim().is_empty() || !dir.exists() {
         return None;
     }
 
@@ -543,6 +560,10 @@ pub async fn find_memory_in_dir(dir: &Path, id: &str) -> Option<PathBuf> {
 
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
+        // Memory files only: an editor's `<id>.bak` has the same stem.
+        if path.extension().and_then(|s| s.to_str()) != Some("md") {
+            continue;
+        }
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
             if super::memory_file::stem_matches_id_prefix(stem, id) {
                 let id_part = super::memory_file::extract_id_from_stem(stem);
@@ -1216,5 +1237,21 @@ mod tests {
 
         ensure_private_dir(&link).unwrap();
         assert_eq!(mode_of(&elsewhere), 0o755);
+    }
+
+    /// Only a memory file is found: not a backup beside it with the same
+    /// stem, and nothing at all for a blank id.
+    #[tokio::test]
+    async fn find_memory_in_dir_ignores_other_files_and_blank_ids() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("abc-1.bak"), "old").unwrap();
+        assert_eq!(find_memory_in_dir(tmp.path(), "abc-1").await, None);
+        std::fs::write(tmp.path().join("abc-1.md"), "x").unwrap();
+        assert_eq!(
+            find_memory_in_dir(tmp.path(), "abc-1").await,
+            Some(tmp.path().join("abc-1.md"))
+        );
+        assert_eq!(find_memory_in_dir(tmp.path(), "").await, None);
+        assert_eq!(find_memory_in_dir(tmp.path(), " ").await, None);
     }
 }

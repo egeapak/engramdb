@@ -387,7 +387,8 @@ pub struct MigratedTable {
     pub name: String,
     /// When it was last read with success; `None` when never.
     pub read_at: Option<DateTime<Utc>>,
-    /// Whether its last read failed (it is read again once it changes).
+    /// Whether its last read failed (it is read again once it changes, by
+    /// `reindex`, and by an open an hour after the failure).
     pub failed: bool,
     /// Whether it changed since it was last read, or was never read: the
     /// next writable open reads it.
@@ -396,8 +397,8 @@ pub struct MigratedTable {
     pub rows: u64,
     /// Rows later reads copied (an older process kept writing).
     pub again: u64,
-    /// Why it was left unread on purpose (a vector width that does not
-    /// match); `None` when it was not.
+    /// Why it was left unread on purpose (a vector width or an embedding
+    /// model that does not match); `None` when it was not.
     pub skipped: Option<String>,
 }
 

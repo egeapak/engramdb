@@ -13,6 +13,7 @@ use chrono::{DateTime, Utc};
 /// Parameters for updating a memory.
 ///
 /// All fields are optional; only provided fields will be updated.
+#[derive(Default)]
 pub struct UpdateParams {
     pub type_: Option<MemoryType>,
     pub content: Option<String>,

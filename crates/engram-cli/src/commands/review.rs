@@ -60,7 +60,11 @@ pub async fn run_review(
             memory.id.chars().take(8).collect::<String>()
         );
         outln!(formatter, "Type: {:?}", memory.type_);
-        outln!(formatter, "Summary: {}", memory.summary);
+        outln!(
+            formatter,
+            "Summary: {}",
+            crate::output::clean(&memory.summary)
+        );
         outln!(formatter, "Status: {:?}", memory.status);
         outln!(formatter, "Criticality: {:.2}", memory.criticality);
 
@@ -70,11 +74,11 @@ pub async fn run_review(
                 outln!(
                     formatter,
                     "  - {} ({})",
-                    challenge.evidence,
+                    crate::output::clean(&challenge.evidence),
                     challenge.timestamp.format("%Y-%m-%d")
                 );
                 if let Some(ref sf) = challenge.source_file {
-                    outln!(formatter, "    Source: {}", sf);
+                    outln!(formatter, "    Source: {}", crate::output::clean(sf));
                 }
             }
         }

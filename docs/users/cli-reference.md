@@ -168,6 +168,8 @@ engramdb delete <id> [-f] [--global]
 
 `-f, --force` skips the confirmation prompt. For a memory that *was* true but no longer is, prefer `engramdb update <id> --invalidate` — it keeps the history queryable.
 
+With [sync](#remote--sync--replicate-with-a-self-hosted-server) on, `delete` also accepts the id of a memory that is live in sync but has no file in this checkout, for example because it is on another branch. It is then deleted on every device. `sync status` and `doctor` name such memories.
+
 ## `verify` — confirm a memory is still accurate
 
 ```bash
@@ -325,7 +327,7 @@ Without a subcommand: full environment diagnostics (paths, embedding backend, da
 
 `doctor` exits non-zero when any check fails (see [Exit codes](#exit-codes)).
 
-Two store checks concern memory files and links. A memory file whose hidden `<!-- engramdb -->` block does not parse — typically an unresolved merge conflict — is listed by name under the store check: such a file is refused by `get`/`update` rather than read with its hidden fields silently reset, and `reindex` keeps its existing row, vectors and edges (and warns, naming it) instead of dropping it — resolve the conflict by hand, then reindex. **Memory edges** (shown only once the store has links) warns about dangling links (into a deleted memory), about a committed memory that names a personal one, and about an edges table out of step with the files (rebuilt by `reindex`); none of these changes the exit code.
+Two store checks concern memory files and links. A memory file whose hidden `<!-- engramdb -->` block does not parse — typically an unresolved merge conflict — is listed by name under the store check: such a file is refused by `get`/`update` rather than read with its hidden fields silently reset, and `reindex` keeps its existing row, vectors and edges (and warns, naming it) instead of dropping it — resolve the conflict by hand, then reindex. **Memory edges** (shown only once the store has links) warns about dangling links (into a deleted memory), about a committed memory that names a personal one, about a memory that is still open although another one supersedes it (two devices changed them between two syncs, or you reopened it), and about an edges table out of step with the files (rebuilt by `reindex`); none of these changes the exit code.
 
 ## `gc` — garbage collect
 
@@ -909,7 +911,7 @@ engramdb sync status
 engramdb sync attach-project <id>
 engramdb sync verify
 engramdb sync backup --out <dir>
-engramdb sync restore --from <dir> [--until <time>]
+engramdb sync restore --from <dir> [--until <time>] [--rewrite-checkouts]
 ```
 
 A device replicates its memories with a server that runs
@@ -920,11 +922,11 @@ A device replicates its memories with a server that runs
 | `remote attach <url>` | Checks that the server answers, writes `[remote] url` (and `headers_file`) to the global config, then runs the first sync. Every memory this device already has is pushed, and the server's memories are pulled. With `[sync] transcripts = true` (the default) the transcript copies the SessionEnd hook keeps (whole conversations, verbatim) are uploaded too, and the server keeps them; set `[sync] transcripts = false` in the global config first to keep them on this machine. `--no-sync` writes the settings only. |
 | `remote detach` | Removes `[remote] url` (`headers_file` stays). Sync stops; every memory stays on this device. While `ENGRAMDB_REMOTE_URL` is set, it still names the server; the command warns. |
 | `sync` | One push and pull with the server, in the foreground. Exits 1 when a store fails. |
-| `sync status` | Per store: local changes not sent yet, the last server sequence pulled, and when this device last pushed and pulled. Reads the local op logs only; no network. |
+| `sync status` | Per store: local changes not sent yet, the last server sequence pulled, when this device last pushed and pulled, and the memories that are live in sync but have no file in this checkout (up to 10 by name). Reads the local op logs only; no network. |
 | `sync attach-project <id>` | Replicates a project that has no checkout on this machine. The project's memories go to `hosted/<id>` in the data directory, and `engramdb --dir <data dir>/hosted/<id> …` opens them. Fails when the server does not hold the project. |
 | `sync verify` | Syncs, then compares each store with the server's copy, memory by memory. Exits 1 when a store differs; the output names the memories. A store whose server copy changed during the check is reported as "not compared": run it again. |
 | `sync backup --out <dir>` | Copies every store on this machine into a new directory: memory files, op logs, harvest ledgers, transcript copies, uploaded blobs, the usage, hook and conversation tables, the registry, the global config and each checkout's `.engramdb/`. Each store is copied under its write lock, so it can run while the server runs. The search index, a server's numbered feed and lock files are left out. The backup holds the device id: restore it only onto the machine it came from or a replacement. Fails when the directory is not empty. |
-| `sync restore --from <dir>` | Restores a backup into an empty data and config directory (it refuses a machine that already has stores, a registry or any file of the backup, before it writes anything; a `config.toml` that exists is kept). A checkout's `.engramdb/` is written back only into a checkout that is there and has none. A restore that stops partway leaves a partial copy: empty the data directory and delete the registry, then run it again. Then rebuilds every store's index from the memory files. A backup made by 0.11 holds the memory vectors, so nothing is embedded again; a 0.10 backup holds none, so that restore embeds every memory again. A restored server starts a new feed, so every device takes a full copy from it on its next sync and pushes back the changes the restored server lacks; a change only the server had is lost. `--until <time>` (RFC 3339) rewinds each store's memories to that time: the time must not be after the backup was taken nor before the last compaction of the backup's op logs, or the restore refuses before writing anything. Only memories are rewound, and devices then follow the server's rewound state instead of pushing back. See [server.md](./server.md#back-up). |
+| `sync restore --from <dir>` | Restores a backup into an empty data and config directory (it refuses a machine that already has stores, a registry or any file of the backup, before it writes anything; a `config.toml` that exists is kept). A checkout's `.engramdb/` is written back only into a checkout that is there and has none; one that has its own is not rewound or reindexed, unless you pass `--rewrite-checkouts` (for a machine that replaces the old one). A restore that stops partway leaves a partial copy: empty the data directory and delete the registry, then run it again. Then rebuilds every store's index from the memory files. A backup made by 0.11 holds the memory vectors, so nothing is embedded again; a 0.10 backup holds none, so that restore embeds every memory again. A restored server starts a new feed, so every device takes a full copy from it on its next sync and pushes back the changes the restored server lacks; a change only the server had is lost. `--until <time>` (RFC 3339) rewinds each store's memories to that time: the time must not be after the backup was taken nor before the last compaction of the backup's op logs, or the restore refuses before writing anything. Only memories are rewound, and devices then follow the server's rewound state instead of pushing back. See [server.md](./server.md#back-up). |
 
 The stores a device replicates are the global store, every group in its
 registry, and every registered project whose store is on this machine. A
@@ -1100,8 +1102,8 @@ where a transcript ended up cannot disturb a decision you recorded, and vice
 versa, without either side reading the file first. Reading folds the lines
 together in clock order (a hybrid logical clock, so a write made after a read wins even if the wall clock is behind), last write wins. A partial line left by a crash
 costs that line and nothing else. The file is also only ever read and written
-as a **plain file**: if `harvest_ledger.jsonl` is a symlink, a named pipe or
-anything else — which a repository you cloned can arrange, since `.engramdb/`
+as a **plain file** in plain folders: if `harvest_ledger.jsonl` is a symlink, a named pipe or
+anything else, or `.engramdb/state` is itself a symlink — which a repository you cloned can arrange, since `.engramdb/`
 is meant to be committed — every read folds as empty and every write is
 refused, each with a warning naming the path. Nothing is deleted for you;
 remove the planted path and the ledger works again. The file is rewritten from scratch once it
@@ -1172,6 +1174,10 @@ restored backup, or an eviction on another machine took away loses the
 reference, and with it the exemption, on the next harvest command.
 `harvest ledger rm` deletes one — it confirms first, since once Claude Code has pruned its own transcript the stored copy is the only one left; `--force` skips the prompt and is **required** under `--format json`, which never prompts. `harvest ledger export` restores one, verifying it against the SHA-256
 recorded when it was written.
+
+After an upgrade from 0.10 the store's old `lancedb/` folder still holds the
+first prompt and summary of every session indexed before it. No command changes
+that folder: `harvest ledger rm` names it, and deleting it is up to you.
 
 A conversation lives in **three** places, and `harvest ledger rm <id>` (without
 `--archive-only`) removes all three: the ledger entry, the transcript copy,

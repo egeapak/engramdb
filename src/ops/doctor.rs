@@ -108,19 +108,31 @@ pub async fn doctor(store: &MemoryStore) -> Result<DoctorResult> {
     let (drifted_entries, undetermined) = check_content_drift(store).await;
 
     let mut unparseable = Vec::new();
-    let probes = orphaned_files
+    let mut probed = std::collections::HashSet::new();
+    let probes = undetermined
         .iter()
+        .chain(&orphaned_files)
         .chain(drifted_entries.iter().flatten())
+        .filter(|id| probed.insert(id.as_str()))
         .take(MAX_PARSE_PROBES);
     for id in probes {
-        if let Ok(Some(bytes)) = store.read_memory_bytes(id).await {
-            let text = String::from_utf8_lossy(&bytes);
-            if let Err(e) = crate::storage::memory_file::parse_memory_file(&text) {
-                unparseable.push(UnparseableFile {
-                    id: id.clone(),
-                    error: e.to_string(),
-                });
-            }
+        let error = match store.read_memory_bytes(id).await {
+            Ok(None) => None,
+            // A byte that is not UTF-8 is why such a file is not indexed.
+            Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
+                Ok(text) => crate::storage::memory_file::parse_memory_file(text)
+                    .err()
+                    .map(|e| e.to_string()),
+                Err(e) => Some(e.to_string()),
+            },
+            // A link in the file's place, no permission, too large.
+            Err(e) => Some(format!("cannot be read: {e}")),
+        };
+        if let Some(error) = error {
+            unparseable.push(UnparseableFile {
+                id: id.clone(),
+                error,
+            });
         }
     }
 
@@ -264,6 +276,15 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
             e.src, e.kind, e.dst
         ));
     }
+    for (by, target) in health.open_superseded.iter().take(10) {
+        details.push(format!("still open: {target}, which {by} supersedes"));
+    }
+    if health.open_superseded.len() > 10 {
+        details.push(format!(
+            "… and {} more still open",
+            health.open_superseded.len() - 10
+        ));
+    }
     if health.unknown > 0 {
         details.push(format!(
             "unknown (target store not available here): {}",
@@ -276,8 +297,10 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
             health.unknown_kinds
         ));
     }
-    let warn =
-        !health.dangling.is_empty() || !health.personal_leaks.is_empty() || health.table_drift > 0;
+    let warn = !health.dangling.is_empty()
+        || !health.personal_leaks.is_empty()
+        || health.table_drift > 0
+        || !health.open_superseded.is_empty();
     let message = if warn {
         let mut parts = Vec::new();
         if health.table_drift > 0 {
@@ -290,6 +313,12 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
             parts.push(format!(
                 "{} naming a personal memory from a committed file",
                 health.personal_leaks.len()
+            ));
+        }
+        if !health.open_superseded.is_empty() {
+            parts.push(format!(
+                "{} superseded but still open",
+                health.open_superseded.len()
             ));
         }
         parts.join(", ")
@@ -306,9 +335,66 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
              git: unlink it and re-link from the personal side. An edges table out of step \
              with the files is rebuilt by `engramdb reindex`."
                 .to_string()
+                + if health.open_superseded.is_empty() {
+                    ""
+                } else {
+                    " A memory that is still open although another one supersedes it is closed \
+                     by `engramdb link <superseding> supersedes <open>`; if it is still true, \
+                     `engramdb unlink <superseding> supersedes <open>` keeps it open."
+                }
         }),
         details,
         status: warn.then_some(CheckStatus::Warn),
+    })
+}
+
+/// The "Memories without a file" check: live in sync, but git took the file
+/// out of this checkout and no delete was sent. `None` when there are none or
+/// sync is off. Normal on a branch that never had them, so Info: the point is
+/// that a removal the user meant is not lost without a word.
+async fn check_absent_memories(store: &MemoryStore) -> Option<EnvironmentCheck> {
+    const LISTED: usize = 10;
+    let absent = match store.absent_memories().await {
+        Ok(absent) => absent,
+        Err(e) => {
+            return Some(EnvironmentCheck {
+                name: "Memories without a file".to_string(),
+                passed: true,
+                message: format!("not checked: {e}"),
+                suggestion: None,
+                details: vec![],
+                status: Some(CheckStatus::Warn),
+            })
+        }
+    };
+    if absent.is_empty() {
+        return None;
+    }
+    let mut details: Vec<String> = absent
+        .iter()
+        .take(LISTED)
+        .map(|a| match &a.summary {
+            Some(summary) => format!("{} ({})", a.id, super::harvest::defang_metadata(summary)),
+            None => a.id.clone(),
+        })
+        .collect();
+    if absent.len() > LISTED {
+        details.push(format!("and {} more", absent.len() - LISTED));
+    }
+    Some(EnvironmentCheck {
+        name: "Memories without a file".to_string(),
+        passed: true,
+        message: format!(
+            "{} live in sync, but not in this checkout (git took the file away, for example \
+             with another branch)",
+            absent.len()
+        ),
+        suggestion: Some(
+            "If you meant to delete one: `engramdb delete <id>` deletes it on every device."
+                .to_string(),
+        ),
+        details,
+        status: Some(CheckStatus::Info),
     })
 }
 
@@ -668,6 +754,9 @@ pub async fn doctor_environment(
                 project_checks.push(check);
             }
             if let Some(check) = check_handoff_markers(s).await {
+                project_checks.push(check);
+            }
+            if let Some(check) = check_absent_memories(s).await {
                 project_checks.push(check);
             }
             if let Some(check) = check_cross_dir_duplicates(s).await {
@@ -1556,7 +1645,10 @@ fn collect_hooks_from(hooks: &serde_json::Value, source: &str, out: &mut Vec<Con
 
 /// Read a JSON file and harvest its top-level `hooks` object, if any.
 fn collect_hooks_from_file(path: &Path, source: &str, out: &mut Vec<ConfiguredHook>) {
-    let Ok(contents) = std::fs::read_to_string(path) else {
+    let Ok(contents) = crate::storage::bounded_read::read_text(
+        path,
+        crate::storage::bounded_read::MAX_CONFIG_BYTES,
+    ) else {
         return;
     };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&contents) else {
@@ -3058,7 +3150,7 @@ fn storage_migration_check(status: &crate::storage::StorageMigration) -> Environ
                 .read_at
                 .map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string());
             let state = match (t.failed, when) {
-                (false, None) if t.skipped.is_some() => {
+                (false, _) if t.skipped.is_some() => {
                     format!("not copied: {}", t.skipped.as_deref().unwrap_or_default())
                 }
                 (true, Some(when)) => format!("could not be read (last read {when})"),
@@ -3088,24 +3180,16 @@ fn storage_migration_check(status: &crate::storage::StorageMigration) -> Environ
 
     let name = "Storage migration".to_string();
     if !failed.is_empty() {
+        let names: Vec<&str> = failed.iter().map(|t| t.name.as_str()).collect();
         return EnvironmentCheck {
             name,
             passed: true,
             message: format!(
                 "{} LanceDB table(s) in lancedb/ could not be read: {}",
-                failed.len(),
-                failed
-                    .iter()
-                    .map(|t| t.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                names.len(),
+                names.join(", ")
             ),
-            suggestion: Some(
-                "A table is read again when it changes. Without its data the store still \
-                 works: `engramdb reindex --embeddings-only` embeds memories that have no \
-                 vectors; lost telemetry only resets usage counts"
-                    .to_string(),
-            ),
+            suggestion: Some(failed_tables_advice(&names)),
             details,
             status: Some(CheckStatus::Warn),
         };
@@ -3116,7 +3200,7 @@ fn storage_migration_check(status: &crate::storage::StorageMigration) -> Environ
             passed: true,
             message: format!(
                 "{} LanceDB table(s) in lancedb/ were not copied because their vector width \
-                 does not match: {}",
+                 or embedding model does not match: {}",
                 skipped.len(),
                 skipped
                     .iter()
@@ -3125,10 +3209,12 @@ fn storage_migration_check(status: &crate::storage::StorageMigration) -> Environ
                     .join(", ")
             ),
             suggestion: Some(
-                "To copy them, set `[embeddings].dimensions` back to their width. To go on \
-                 at the new width instead, run `engramdb reindex --embeddings-only` (embeds \
+                "To copy them, set `[embeddings]` back to their width or model and run \
+                 `engramdb reindex` (`--archive-only` for conversations). To go on with the \
+                 new one instead, run `engramdb reindex --embeddings-only` (embeds \
                  memories that have no vectors) and `engramdb reindex --archive-only` \
-                 (rebuilds the conversation index from the transcript copies); this note \
+                 (rebuilds the conversation index from the transcript copies). Do not delete \
+                 lancedb/ while it holds conversations you need; this note \
                  stays while lancedb/ holds them, and the \"Memory vectors\" check says \
                  whether memories still lack vectors"
                     .to_string(),
@@ -3191,6 +3277,35 @@ fn storage_migration_check(status: &crate::storage::StorageMigration) -> Environ
         details,
         status: Some(CheckStatus::Info),
     }
+}
+
+/// What to do about LanceDB tables that could not be read, and what is
+/// missing until they are.
+fn failed_tables_advice(failed: &[&str]) -> String {
+    let mut advice = "Run `engramdb reindex`: it reads them again (so does an ordinary command, \
+                      at most once an hour). Keep lancedb/ until they are copied; the store \
+                      works without them"
+        .to_string();
+    if failed.contains(&"chunks") {
+        advice.push_str(
+            ". chunks holds the memories' vectors: `reindex` embeds the memories that have none",
+        );
+    }
+    if failed.contains(&"conversations") {
+        advice.push_str(
+            ". conversations holds the harvest search index: until it is copied `harvest search` \
+             misses those sessions, and their curated summaries exist only in lancedb/ \
+             (`engramdb reindex --archive-only` rebuilds the sessions from the transcript copies, \
+             without the summaries)",
+        );
+    }
+    if failed
+        .iter()
+        .any(|t| !matches!(*t, "chunks" | "conversations"))
+    {
+        advice.push_str(". The rest is telemetry: without it only usage counts start again");
+    }
+    advice
 }
 
 /// Check for orphaned chunks (chunk memory_ids not in the memories table).
@@ -3265,7 +3380,10 @@ fn check_mcp_config_deep(dir: &Path) -> EnvironmentCheck {
 /// Claude Code plugin installed.
 fn check_mcp_config_deep_with(dir: &Path, plugin_installed: bool) -> EnvironmentCheck {
     let mcp_path = dir.join(".mcp.json");
-    let content = match std::fs::read_to_string(&mcp_path) {
+    let content = match crate::storage::bounded_read::read_text(
+        &mcp_path,
+        crate::storage::bounded_read::MAX_CONFIG_BYTES,
+    ) {
         Ok(c) => c,
         Err(_) => {
             // Advisory: a missing project `.mcp.json` just means the user
@@ -3698,7 +3816,10 @@ fn check_project_gitignore(dir: &Path) -> EnvironmentCheck {
         };
     }
 
-    let content = match std::fs::read_to_string(&gitignore_path) {
+    let content = match crate::storage::bounded_read::read_text(
+        &gitignore_path,
+        crate::storage::bounded_read::MAX_CONFIG_BYTES,
+    ) {
         Ok(c) => c,
         Err(_) => {
             return EnvironmentCheck {
@@ -3832,13 +3953,23 @@ mod tests {
             "1 LanceDB table(s) in lancedb/ could not be read: chunks"
         );
         assert_eq!(failed.details[0], "chunks: could not be read");
+        let advice = failed.suggestion.unwrap();
+        assert!(advice.contains("Run `engramdb reindex`"), "{advice}");
+        assert!(!advice.contains("conversations"), "{advice}");
         assert_eq!(
             done.details[0],
             "chunks: copied on 2025-12-17 19:33 UTC, 10 memories with vectors"
         );
 
-        // A failed read after a good one keeps the good one's time.
+        // A failed read after a good one keeps the good one's time. The
+        // conversations are named: their summaries are nowhere else.
         let again = migration(vec![table("conversations", true, true, true, 0)]);
+        let advice = again.suggestion.as_deref().unwrap();
+        assert!(
+            advice.contains("curated summaries exist only in lancedb/"),
+            "{advice}"
+        );
+        assert!(!advice.contains("telemetry"), "{advice}");
         assert_eq!(
             again.details[0],
             "conversations: could not be read (last read 2025-12-17 19:33 UTC), 10 rows"
@@ -3855,7 +3986,7 @@ mod tests {
         assert!(
             skipped
                 .message
-                .contains("vector width does not match: chunks"),
+                .contains("vector width or embedding model does not match: chunks"),
             "{}",
             skipped.message
         );
@@ -3926,6 +4057,26 @@ mod tests {
         let check = check_memory_edges(&store).await.expect("one edge remains");
         assert_ne!(check.status, Some(CheckStatus::Warn), "{check:?}");
         assert_eq!(check.message, "consistent");
+    }
+
+    #[tokio::test]
+    async fn the_memory_edges_check_names_a_superseded_memory_that_is_open() {
+        let temp_dir = TempDir::new().unwrap();
+        let store = MemoryStore::init(temp_dir.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        let old = Memory::new(MemoryType::Decision, "old", "c", Provenance::human());
+        let mut new = Memory::new(MemoryType::Decision, "new", "c", Provenance::human());
+        new.supersedes = vec![old.id.clone()];
+        store.create(&old).await.unwrap();
+        store.create(&new).await.unwrap();
+        let check = check_memory_edges(&store).await.expect("an open target");
+        assert_eq!(check.status, Some(CheckStatus::Warn), "{check:?}");
+        assert_eq!(check.message, "1 superseded but still open");
+        let line = format!("still open: {}, which {} supersedes", old.id, new.id);
+        assert!(check.details.contains(&line), "{check:?}");
+        let repair = check.suggestion.unwrap();
+        assert!(repair.contains("engramdb link <superseding>"), "{repair}");
     }
 
     /// Synthetic daemon check injected into `doctor_environment` in tests, so the
@@ -4093,6 +4244,20 @@ mod tests {
         assert_eq!(result.unparseable[0].id, id);
         assert!(!result.healthy);
         assert_eq!(async_fs::read_to_string(&path).await.unwrap(), conflicted);
+
+        // A link in the file's place is named with the reason, too, and is
+        // no stale entry.
+        #[cfg(unix)]
+        {
+            let real = temp_dir.path().join("real.md");
+            async_fs::write(&real, &clean).await.unwrap();
+            async_fs::remove_file(&path).await.unwrap();
+            std::os::unix::fs::symlink(&real, &path).unwrap();
+            let result = doctor(&store).await.unwrap();
+            assert!(!result.healthy && result.stale_entries.is_empty());
+            assert_eq!(result.unparseable.len(), 1, "{result:?}");
+            assert!(result.unparseable[0].error.contains("a link"));
+        }
     }
 
     #[tokio::test]

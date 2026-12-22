@@ -32,11 +32,14 @@ impl ErrorCode {
 }
 
 /// Format a structured error response for MCP tool results.
+///
+/// The message is defanged like a payload: a parse error quotes the line of
+/// the memory file it failed on, and that text is stored text.
 pub fn error_response(code: ErrorCode, message: &str) -> String {
     json!({
         "error": {
             "code": code.as_str(),
-            "message": message
+            "message": engramdb::ops::harvest::defang_memory_text(message)
         }
     })
     .to_string()

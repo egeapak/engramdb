@@ -222,3 +222,27 @@ fn details_file_nonexistent_fails() {
         .assert()
         .failure();
 }
+
+/// The error a command ends with quotes the file at fault, and `main` printed
+/// it past the formatter: a committed config could drive the terminal.
+#[test]
+fn a_quoted_config_line_never_carries_an_escape_to_the_terminal() {
+    let dir = TempDir::new().unwrap();
+    helpers::init_store(dir.path());
+    std::fs::write(
+        dir.path().join(".engramdb/config.toml"),
+        "[retrieval]\nmax_results = \"\u{1b}]0;PWN\u{7}\"\n",
+    )
+    .unwrap();
+
+    let output = helpers::cmd()
+        .args(["--dir", dir.path().to_str().unwrap(), "gc"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("\nError: "), "{stderr:?}");
+    assert!(stderr.contains("PWN"), "the line is quoted: {stderr:?}");
+    assert!(!stderr.contains(['\u{1b}', '\u{7}']), "{stderr:?}");
+}

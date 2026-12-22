@@ -367,6 +367,8 @@ async fn run_archive_reindex(
             summary_errors.push(format!("{session_id}: {e:#}"));
         }
     }
+    summary_errors
+        .extend(engramdb::ops::harvest_index::finish_lance_import(&scope, &index, &engine).await?);
 
     if formatter.is_json() {
         outln!(

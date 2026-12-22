@@ -63,7 +63,24 @@ impl MemoryStore {
         // used only when they exist, as before this file existed.
         let (state, _) =
             crate::index_state::seed(&path, &self.project_dir, &self.project_id, || async {
-                self.index.count().await.map_or(true, |n| n > 0)
+                if self.index.count().await.map_or(true, |n| n > 0) {
+                    return true;
+                }
+                // A store last opened by 0.9: the index was created by this
+                // open and its rows are rebuilt below, but its vectors came
+                // from the LanceDB tables, and the manifest names the model
+                // that made them.
+                #[cfg(feature = "store-lmdb")]
+                {
+                    crate::backend::lance::memories::LanceIndex::table_has_rows(
+                        &path.with_file_name("lancedb"),
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "store-lmdb"))]
+                {
+                    false
+                }
             })
             .await?;
         // Migrate only when the store is genuinely behind: a version at or ahead
@@ -93,7 +110,7 @@ impl MemoryStore {
         // table in turn — while the lock was released between the column
         // add, the rebuild and the stamp, so another writer could land
         // between any two of them.
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
         let (_, state) = self.index_state_for_update().await?;
         let stored = state.schema_version.clone();
         let stored_normalizer = state.normalizer.clone();
@@ -191,6 +208,111 @@ impl MemoryStore {
         self.reindex_with(false, safe).await
     }
 
+    /// Adds the rows of the memories whose file is new here or was edited
+    /// since its row was written, and removes nothing: what an older process
+    /// wrote after the upgrade, found by an ordinary open (a hook's too).
+    /// Returns how many rows it wrote.
+    ///
+    /// Unlike a reindex it deletes no row, vector, edge or file, renames no
+    /// file and runs no external-change scan, so it cannot take a file it
+    /// does not see (another clone's, another branch's, one that does not
+    /// parse) for a deleted memory. A row stays when it is newer than the
+    /// file: another clone that shares the index may have the newer one. With
+    /// sync on, so does the row of a file that differs from the op log: the
+    /// next scan finds a local edit by that row, and sends it. Declared: the
+    /// row of a memory an older process deleted stays until `reindex` (a
+    /// query leaves out a memory with no file).
+    #[cfg(feature = "store-lmdb")]
+    pub(super) async fn index_new_files(&self) -> Result<usize> {
+        #[cfg(test)]
+        ADDITIVE_PASSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _lock = self.write_lock().await?;
+        let mut shared = self
+            .scan_dir(&paths::memories_dir(&self.project_dir), Tidy::No)
+            .await?;
+        let mut personal = self
+            .scan_dir(&paths::personal_memories_dir(&self.project_id)?, Tidy::No)
+            .await?;
+        drop_shadowed(&mut shared, &mut personal);
+
+        let digests: HashMap<String, String> = self
+            .index
+            .list_digests()
+            .await
+            .map_err(StorageError::index("list_digests"))?
+            .into_iter()
+            .filter_map(|row| Some((row.memory_id, row.content_sha256?)))
+            .collect();
+        let mut differ: Vec<String> = Vec::new();
+        for side in [&mut shared, &mut personal] {
+            side.owned
+                .retain(|(id, _, digest)| digests.get(id) != Some(&digest.sha256));
+            differ.extend(side.owned.iter().map(|(id, _, _)| id.clone()));
+        }
+        let rows: HashMap<String, DateTime<Utc>> = self
+            .index
+            .snapshot_entries(&differ)
+            .await
+            .map_err(StorageError::index("snapshot"))?
+            .into_iter()
+            .map(|row| (row.id, row.updated_at))
+            .collect();
+        for side in [&mut shared, &mut personal] {
+            side.owned
+                .retain(|(id, memory, _)| rows.get(id).is_none_or(|row| memory.updated_at >= *row));
+        }
+        if let Some(sync) = &self.sync {
+            sync.with_fold(|cache| {
+                let state = cache.state();
+                for side in [&mut shared, &mut personal] {
+                    let mut keep = Vec::with_capacity(side.owned.len());
+                    for file in side.owned.drain(..) {
+                        let live = state.memories.get(&file.0).is_some_and(|m| m.exists())
+                            && !state.deleted.contains_key(&file.0);
+                        if !live || crate::oplog::convert::write_ops(state, &file.1)?.is_empty() {
+                            keep.push(file);
+                        }
+                    }
+                    side.owned = keep;
+                }
+                Ok(())
+            })?;
+        }
+        if shared.owned.is_empty() && personal.owned.is_empty() {
+            return Ok(0);
+        }
+
+        let chunk_ids: HashSet<String> = self
+            .index
+            .list_chunk_memory_ids()
+            .await
+            .map_err(StorageError::index("list_chunk_memory_ids"))?
+            .into_iter()
+            .collect();
+        let mut ids = Vec::new();
+        let mut edges = Vec::new();
+        for (side, visibility) in [
+            (&shared, Visibility::Shared),
+            (&personal, Visibility::Personal),
+        ] {
+            self.write_dir(
+                &side.owned,
+                visibility,
+                &chunk_ids,
+                &mut ids,
+                &HashMap::new(),
+                &mut edges,
+            )
+            .await?;
+        }
+        self.index
+            .edges_replace_owned(&ids, &edges)
+            .await
+            .map_err(StorageError::index("edges write"))?;
+        self.update_manifest_stats().await?;
+        Ok(ids.len())
+    }
+
     /// Whether row-level skipping may be trusted for this store.
     ///
     /// Both stamps must match this binary. `migrate_schema_if_needed` normally
@@ -225,9 +347,11 @@ impl MemoryStore {
     /// survive. A schema migration passes `true`: the memories table must be
     /// recreated with the current column set (upsert-only can't add columns and
     /// would fail on a schema mismatch), so the table is rebuilt from this
-    /// checkout's files even under a conflict. The other checkout's **vectors**
-    /// are still preserved (the chunks table is never dropped and orphan-pruning
-    /// stays skipped); its index rows are rebuilt when it runs its own migration.
+    /// checkout's files even under a conflict. A migration never removes what
+    /// it cannot derive: a memory with no file here may be another clone's,
+    /// even in the registered checkout, which sees no conflict (ST-1). No
+    /// vector is pruned, and on LMDB, whose rows carry no column set, no row
+    /// is cleared either. An explicit reindex prunes.
     ///
     /// `incremental` skips rewriting a row whose file still hashes to the
     /// digest that row records. It implies upsert-only mode — clearing the
@@ -254,7 +378,7 @@ impl MemoryStore {
                 tracing::warn!("external-change scan before reindex failed: {e}");
             }
         }
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
         self.reindex_locked(force_schema_reset, incremental).await
     }
 
@@ -308,26 +432,8 @@ impl MemoryStore {
         // parse decide which existing rows must survive the rebuild.
         let shared_dir = paths::memories_dir(&self.project_dir);
         let personal_dir = paths::personal_memories_dir(&self.project_id)?;
-        let mut shared = if shared_dir.exists() {
-            self.scan_dir(&shared_dir).await?
-        } else {
-            ScannedDir {
-                owned: Vec::new(),
-                paths: HashMap::new(),
-                unparseable: Vec::new(),
-                renamed: Vec::new(),
-            }
-        };
-        let mut personal = if personal_dir.exists() {
-            self.scan_dir(&personal_dir).await?
-        } else {
-            ScannedDir {
-                owned: Vec::new(),
-                paths: HashMap::new(),
-                unparseable: Vec::new(),
-                renamed: Vec::new(),
-            }
-        };
+        let mut shared = self.scan_dir(&shared_dir, Tidy::Yes).await?;
+        let mut personal = self.scan_dir(&personal_dir, Tidy::Yes).await?;
         // An id with a file in BOTH directories is one memory: index the
         // winner, keep and report the loser (see `ReindexCounts::shadowed`).
         // Writing both rows let whichever directory was written last win the
@@ -338,43 +444,7 @@ impl MemoryStore {
             .chain(personal.renamed.drain(..))
             .collect();
         renamed.sort();
-        let mut shadowed: Vec<(String, PathBuf)> = Vec::new();
-        {
-            let personal_updated: HashMap<&str, chrono::DateTime<chrono::Utc>> = personal
-                .owned
-                .iter()
-                .map(|(id, m, _)| (id.as_str(), m.updated_at))
-                .collect();
-            let mut drop_shared: HashSet<String> = HashSet::new();
-            let mut drop_personal: HashSet<String> = HashSet::new();
-            for (id, memory, _) in &shared.owned {
-                let Some(personal_at) = personal_updated.get(id.as_str()) else {
-                    continue;
-                };
-                match cross_dir_rule(Some(memory.updated_at), Some(*personal_at)) {
-                    CrossDirWinner::Shared => drop_personal.insert(id.clone()),
-                    CrossDirWinner::Personal => drop_shared.insert(id.clone()),
-                };
-            }
-            drop(personal_updated);
-            for (side, dropped) in [(&mut shared, drop_shared), (&mut personal, drop_personal)] {
-                if dropped.is_empty() {
-                    continue;
-                }
-                side.owned.retain(|(id, _, _)| !dropped.contains(id));
-                for id in dropped {
-                    let path = side.paths.remove(&id).unwrap_or_default();
-                    tracing::warn!(
-                        "memory {id} has a file in both the shared and the personal directory; \
-                         {} is the older copy and is not indexed (it is left on disk — update \
-                         or delete the memory to remove it)",
-                        path.display()
-                    );
-                    shadowed.push((id, path));
-                }
-            }
-            shadowed.sort();
-        }
+        let shadowed = drop_shadowed(&mut shared, &mut personal);
         let parsed_ids: std::collections::HashSet<&str> = shared
             .owned
             .iter()
@@ -398,7 +468,9 @@ impl MemoryStore {
         drop(parsed_ids);
 
         let foreign_checkout = self.checkout_conflict().await;
-        let will_clear = !incremental && (foreign_checkout.is_none() || force_schema_reset);
+        let keep_rows = force_schema_reset && cfg!(feature = "store-lmdb");
+        let will_clear =
+            !incremental && !keep_rows && (foreign_checkout.is_none() || force_schema_reset);
         let existing_kept: Vec<String> = if kept_ids.is_empty() {
             Vec::new()
         } else {
@@ -451,6 +523,8 @@ impl MemoryStore {
         if incremental {
             // No clear: the surviving rows ARE the result. Deletions are
             // reconciled after the dir passes below.
+        } else if keep_rows {
+            // Every row this checkout has a file for is written over below.
         } else if let Some(other) = &foreign_checkout {
             if force_schema_reset {
                 // Order matters in the shared-table case: the OTHER checkout's
@@ -580,8 +654,8 @@ impl MemoryStore {
         // preserved chunks table stays consistent with the rebuilt index.
         // Skipped under a checkout conflict: the other clone's memory files
         // are not visible from here, so its chunk rows would all look like
-        // orphans and be deleted.
-        if foreign_checkout.is_none() {
+        // orphans and be deleted. Skipped by a migration too (see above).
+        if foreign_checkout.is_none() && !force_schema_reset {
             let indexed_set: std::collections::HashSet<&str> =
                 indexed_ids.iter().map(|s| s.as_str()).collect();
             let orphans: Vec<String> = chunk_ids
@@ -602,7 +676,7 @@ impl MemoryStore {
         // the rows this checkout's memories own, like the upsert-only rows
         // above. That same per-owner path is also correct for an incremental
         // pass, whose removed ids were reconciled above; their rows go too.
-        let edge_result = if foreign_checkout.is_none() {
+        let edge_result = if foreign_checkout.is_none() && !keep_rows {
             self.index.edges_rebuild(&edges).await
         } else {
             self.index.edges_replace_owned(&indexed_ids, &edges).await
@@ -630,6 +704,47 @@ impl MemoryStore {
             renamed,
         })
     }
+}
+
+/// Leaves out of `shared` and `personal` the older file of a memory that has
+/// one in both, and returns those files (`ReindexCounts::shadowed`).
+fn drop_shadowed(shared: &mut ScannedDir, personal: &mut ScannedDir) -> Vec<(String, PathBuf)> {
+    let mut shadowed: Vec<(String, PathBuf)> = Vec::new();
+    let personal_updated: HashMap<&str, chrono::DateTime<chrono::Utc>> = personal
+        .owned
+        .iter()
+        .map(|(id, m, _)| (id.as_str(), m.updated_at))
+        .collect();
+    let mut drop_shared: HashSet<String> = HashSet::new();
+    let mut drop_personal: HashSet<String> = HashSet::new();
+    for (id, memory, _) in &shared.owned {
+        let Some(personal_at) = personal_updated.get(id.as_str()) else {
+            continue;
+        };
+        match cross_dir_rule(Some(memory.updated_at), Some(*personal_at)) {
+            CrossDirWinner::Shared => drop_personal.insert(id.clone()),
+            CrossDirWinner::Personal => drop_shared.insert(id.clone()),
+        };
+    }
+    drop(personal_updated);
+    for (side, dropped) in [(shared, drop_shared), (personal, drop_personal)] {
+        if dropped.is_empty() {
+            continue;
+        }
+        side.owned.retain(|(id, _, _)| !dropped.contains(id));
+        for id in dropped {
+            let path = side.paths.remove(&id).unwrap_or_default();
+            tracing::warn!(
+                "memory {id} has a file in both the shared and the personal directory; \
+                 {} is the older copy and is not indexed (it is left on disk — update \
+                 or delete the memory to remove it)",
+                path.display()
+            );
+            shadowed.push((id, path));
+        }
+    }
+    shadowed.sort();
+    shadowed
 }
 
 /// Whether a writable open must rebuild the memories table.

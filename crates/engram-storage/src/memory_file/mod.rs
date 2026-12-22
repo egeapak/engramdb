@@ -348,5 +348,14 @@ pub fn write_memory_file(memory: &Memory) -> Result<String> {
         )));
     }
     let writer = latest_writer();
-    writer.write(memory)
+    let text = writer.write(memory)?;
+    // What the bounded reader would refuse must not be saved.
+    if text.len() as u64 > crate::bounded_read::MAX_MEMORY_FILE_BYTES {
+        return Err(super::error::StorageError::Validation(format!(
+            "memory {} is larger than the {}-byte limit for a memory file",
+            memory.id,
+            crate::bounded_read::MAX_MEMORY_FILE_BYTES
+        )));
+    }
+    Ok(text)
 }
