@@ -1032,7 +1032,14 @@ async fn deleting_commits(
     not: Option<&str>,
 ) -> Option<HashMap<String, HashSet<String>>> {
     let fetched = std::fs::read(co.git_dir.join("FETCH_HEAD")).unwrap_or_default();
-    let fetched = String::from_utf8_lossy(&fetched);
+    // On stdin: a fetch of thousands of branches does not fit on a command
+    // line.
+    let fetched: String = String::from_utf8_lossy(&fetched)
+        .lines()
+        .filter_map(|l| l.split('\t').next())
+        .filter(|o| o.len() >= 40 && o.bytes().all(|b| b.is_ascii_hexdigit()))
+        .flat_map(|oid| [oid, "\n"])
+        .collect();
     let mut args = vec![
         "log",
         "-z",
@@ -1045,18 +1052,16 @@ async fn deleting_commits(
         "--exclude=refs/stash",
         "--all",
         "--reflog",
+        "--stdin",
     ];
-    args.extend(
-        fetched
-            .lines()
-            .filter_map(|l| l.split('\t').next())
-            .filter(|o| o.len() >= 40 && o.bytes().all(|b| b.is_ascii_hexdigit())),
-    );
     if let Some(not) = not.filter(|s| !is_null_oid(s)) {
         args.extend(["--not", not]);
     }
     args.extend(["--", co.rel]);
-    let out = run_git(probe, co, &args).await?;
+    let (code, out) = run_git_with(probe, co, &args, fetched.into_bytes()).await?;
+    if code != 0 {
+        return None;
+    }
     let out = String::from_utf8_lossy(&out);
 
     let mut deleting: HashMap<String, HashSet<String>> = HashMap::new();

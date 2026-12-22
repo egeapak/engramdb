@@ -2308,3 +2308,19 @@ async fn a_branchs_version_is_written_back_with_its_directory() {
     f.scan_sends_nothing(&ids, "gone").await;
     assert!(f.is_on_disk(&ids[0]).await && f.is_on_disk(&ids[1]).await);
 }
+
+/// `git fetch` of a server with very many branches: their commits in
+/// `FETCH_HEAD` do not fit on a command line.
+#[tokio::test]
+async fn a_very_long_fetch_head_does_not_stop_the_answer() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    let mut fetched = String::new();
+    for n in 1..=60_000u32 {
+        fetched.push_str(&format!("{n:040x}\tnot-for-merge\tbranch 'b{n}'\n"));
+    }
+    std::fs::write(f.git_file("FETCH_HEAD"), fetched).unwrap();
+    f.git(&["rm", "-q", f.path_of(&id).await.to_str().unwrap()]);
+    f.scan_deletes(&id).await;
+}
