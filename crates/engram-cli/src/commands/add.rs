@@ -530,8 +530,8 @@ async fn run_editor_mode(
             formatter.print_success(&format!("Created memory {id}"));
             Ok(())
         }
-        // Nothing the user wrote is in it.
-        Err(e) if file_contents == template => Err(e),
+        // Nothing the user wrote is in it: unchanged, or emptied to abort.
+        Err(e) if file_contents == template || file_contents.trim().is_empty() => Err(e),
         Err(e) => Err(keep_draft(draft, e)),
     }
 }

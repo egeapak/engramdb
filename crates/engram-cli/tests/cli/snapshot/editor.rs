@@ -288,19 +288,24 @@ fn add_editor_flags_prefill_template() {
 fn add_editor_missing_required_field_fails() {
     let f = Fixture::new();
     f.init();
-    let editor = saving_editor(
-        &f,
-        "drop-summary.sh",
-        "\
+    let text = "\
 # Type: convention
 # Title: no summary at all
 
-The summary line was deleted rather than filled in.",
-    );
-    insta::assert_snapshot!(
-        "add_editor_missing_required_field",
-        f.run_with_editor(&["add", "-e"], &editor_arg(&editor))
-    );
+The summary line was deleted rather than filled in.";
+    let (draft, out) = add_with_draft(&f, &["add", "-e"], text);
+    insta::assert_snapshot!("add_editor_missing_required_field", out);
+    std::fs::remove_file(&draft).unwrap();
+}
+
+/// Emptying the file is how an editor user aborts: nothing is kept.
+#[test]
+fn add_editor_keeps_no_emptied_draft() {
+    let f = Fixture::new();
+    f.init();
+    let (draft, out) = add_with_draft(&f, &["add", "-e"], "\n");
+    assert!(out.contains("Summary is required"), "{out}");
+    assert!(!draft.exists(), "{out}");
 }
 
 /// Quitting the editor with a failure abandons the add.
