@@ -182,12 +182,12 @@ impl StoreSync {
                 )));
             }
         }
-        // Before this device ever pushed, a memory the fold does not know
-        // is one found on disk (or written before the first sync): its ops
-        // are stamped at its `updated_at` (§6.11), so an old copy does not
-        // beat a newer edit of the same memory on another replica.
-        let stamp_initial =
-            self.log.keeps_unacked_local() && self.log.cursors()?.acked_local.is_none();
+        // Before this device ever pushed (or, on a server, before the feed
+        // took any op of its own), a memory the fold does not know is one
+        // found on disk (or written before the first sync): its ops are
+        // stamped at its `updated_at` (§6.11), so an old copy does not beat
+        // a newer edit of the same memory on another replica.
+        let stamp_initial = self.log.cursors()?.acked_local.is_none();
         self.with_fold(|cache| {
             let mut bodies: Vec<(Option<u64>, OpBody)> = Vec::new();
             // A batch may list one id twice (`create_batch`: the later

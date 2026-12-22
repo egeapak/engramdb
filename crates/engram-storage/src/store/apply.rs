@@ -137,6 +137,12 @@ impl MemoryStore {
         // this one's before/after comparison starts from files that match
         // the fold.
         let (lock, still) = self.lock_for_apply().await?;
+        // A file no scan has read yet (a server's own checkout, and a push
+        // that arrives before its start-up scan) becomes ops first, stamped
+        // at its `updated_at`: a received older copy would replace it.
+        if !self.owner_settled().await? && self.has_unscanned_file(&sync, &ops).await? {
+            self.settle_owner_locked().await?;
+        }
         // This device's own entries are already in its ledger.
         let me = sync.log().device();
         let patches = ledger_patches(ops.iter().filter(|op| op.device() != me).map(|op| &op.body));
@@ -231,17 +237,54 @@ impl MemoryStore {
     ///   left without vectors.
     pub(super) async fn lock_for_local_write(&self) -> Result<write_lock::WriteLockGuard> {
         let (lock, _) = self.lock_for_apply().await?;
-        if let Some(sync) = self.sync.clone() {
-            let dir = self.project_dir.clone();
-            let settled = tokio::task::spawn_blocking(move || sync.owner_settled(&dir))
-                .await
-                .map_err(|e| StorageError::Validation(format!("op log: {e}")))??;
-            if !settled {
-                self.scan_locked(&super::git_rule::GitProbe::default(), false)
-                    .await?;
+        self.settle_owner_locked().await?;
+        Ok(lock)
+    }
+
+    /// Run the external-change scan when this checkout's first one as the
+    /// log's owner has not completed. One stat otherwise. Caller holds the
+    /// write lock.
+    async fn settle_owner_locked(&self) -> Result<()> {
+        if !self.owner_settled().await? {
+            self.scan_locked(&super::git_rule::GitProbe::default(), false)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Whether this checkout's first scan as the log's owner has completed
+    /// (true with no log).
+    async fn owner_settled(&self) -> Result<bool> {
+        let Some(sync) = self.sync.clone() else {
+            return Ok(true);
+        };
+        let dir = self.project_dir.clone();
+        tokio::task::spawn_blocking(move || sync.owner_settled(&dir))
+            .await
+            .map_err(|e| StorageError::Validation(format!("op log: {e}")))?
+    }
+
+    /// Whether `ops` are about a memory the fold does not know that has a
+    /// file here.
+    async fn has_unscanned_file(&self, sync: &super::sync::StoreSync, ops: &[Op]) -> Result<bool> {
+        let fold = sync.fold_summary()?;
+        let unknown: std::collections::BTreeSet<&str> = ops
+            .iter()
+            .filter_map(|op| op.body.mem())
+            .filter(|id| !fold.live.contains_key(*id) && !fold.deleted.contains(*id))
+            .collect();
+        let mut listings = super::Listings::exact();
+        for dir in [
+            self.get_memories_dir(&Visibility::Shared)?,
+            self.get_memories_dir(&Visibility::Personal)?,
+        ] {
+            for id in &unknown {
+                if !listings.find(&dir, id).await?.is_empty() {
+                    return Ok(true);
+                }
             }
         }
-        Ok(lock)
+        Ok(false)
     }
 
     /// Finish an apply, re-bootstrap or rewind that stopped between making

@@ -1590,6 +1590,25 @@ fn acknowledging_by_id_never_skips_an_op_appended_with_an_older_hlc() {
     assert_eq!(log.unacked_local().unwrap(), after);
 }
 
+/// SY-4: the clock of a new log reads 0, and no wall time is before that.
+#[test]
+fn the_first_memory_of_a_new_log_is_stamped_in_the_past_too() {
+    let tmp = TempDir::new().unwrap();
+    let log = open(&tmp.path().join("oplog"), 1, small());
+    let ops = log
+        .append_local_stamped(vec![
+            (Some(T0 + 7), set_op("a", "summary", json!(1))),
+            (Some(T0), set_op("b", "summary", json!(2))),
+            (None, set_op("c", "summary", json!(3))),
+        ])
+        .unwrap();
+    assert_eq!(ops[0].hlc.physical_ms, T0 + 7);
+    assert_eq!(ops[1].hlc.physical_ms, T0);
+    let now = log.append_local(vec![set_op("a", "summary", json!(4))]);
+    assert!(ops[2].hlc > ops[0].hlc);
+    assert!(now.unwrap()[0].hlc > ops[2].hlc);
+}
+
 #[test]
 fn a_snapshot_that_carries_a_ledger_op_folds_it_on_read() {
     // An older binary carried `ledger` ops verbatim as an unknown kind.

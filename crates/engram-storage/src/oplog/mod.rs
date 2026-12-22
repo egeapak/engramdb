@@ -731,7 +731,8 @@ impl OpLog {
     /// `(ms, n, this device)` without moving the clock (`n` counts the
     /// stamped bodies of one millisecond in this call); any other body gets
     /// a fresh reading. A device's first sync uses it for memories found on
-    /// disk (§6.11 of the plan): a memory last edited long ago must not beat
+    /// disk (§6.11 of the plan), and so does a server's first scan of a store:
+    /// a memory last edited long ago must not beat
     /// a newer edit of the same memory elsewhere. Only safe before this
     /// device ever pushed: [`Self::unacked_local`] sends ops after the
     /// acknowledged mark, and a stamp below it would never be sent.
@@ -750,6 +751,12 @@ impl OpLog {
             let stamping = self.cursors_inner()?.acked_local.is_none();
             let mut clock = self.load_clock_locked()?;
             let now = now_ms();
+            // A new log's clock reads 0, which no wall time is before: move
+            // it to now, or the first memory of every log would be stamped
+            // as edited now. It also keeps the clock ahead of every op here.
+            if stamping {
+                tick(&mut clock, now)?;
+            }
             let mut counters: HashMap<u64, u16> = HashMap::new();
             let mut ops = Vec::with_capacity(bodies.len());
             for (stamp, body) in bodies {
