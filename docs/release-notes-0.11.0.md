@@ -106,6 +106,11 @@ breaking changes and what you can notice.
   manifest records the index backend. 0.11 restores a 0.10 backup: its
   tables are copied in by the same import as an upgrade. 0.10 refuses a
   0.11 backup.
+- **`sync restore` leaves checkouts alone.** A checkout that already has its
+  own `.engramdb/` is not rewound and not reindexed, so a backup can be tried
+  on the machine that made it. On a machine that replaces the old one, where
+  the repositories were cloned first, run `engramdb reindex` in the checkout or
+  restore with `--rewrite-checkouts`.
 - **Search scores change slightly.** Vectors are stored as 8-bit integers
   with a scale per chunk (392 bytes per chunk at 384 dimensions instead of
   1,536). A similarity score can differ from 0.10's in the second decimal,
@@ -221,14 +226,27 @@ write that failed is tried again on the next open. Neither stops the command.
   not UTF-8, without read permission or with an I/O error was taken for a
   deleted memory, and with sync on it was then deleted on every device. It is
   now reported, keeps its index row and vectors, and sends nothing.
+- **Sync sends fewer deletes.** A memory file that is missing from a git
+  checkout is sent as a delete only when git shows that you removed it: you
+  deleted the file by hand, or you committed its removal. Before, a commit
+  followed by a checkout, a reset, a stash or a rebase could delete the memory
+  on every device. When git gives no answer, no delete is sent and the command
+  warns. When git cannot tell who removed a file, the memory stays on your
+  other devices: delete it with `engramdb delete` on one that still has it.
+- **Other sync fixes.** The first sync stamps every memory with its own edit
+  time. An edit by hand in an ignored `.engramdb/` is sent after a checkout. A
+  removed conversation leaves no uploaded copy on the server.
 
 ## For contributors
 
 - `store-lmdb` is a default feature of the root crate and `engram-cli`.
   `--all-features` builds the same backend.
-- The LanceDB build is the default features without `store-lmdb`:
-  `--no-default-features --features
+- The LanceDB build is the default features without `store-lmdb`, for the
+  whole workspace: `cargo nextest run --workspace --no-default-features
+  --features
   engram-cli/ollama,engram-cli/burn,engram-cli/custom-models,engram-infer/parallel`.
+  With `-p`, cargo accepts `engram-infer/parallel` only when engram-infer is
+  among the packages; leave it out otherwise.
   CI's "Test (LanceDB backend)" job runs the whole suite on it, and
   `check-cross` runs its platform filter on it. Phase 4 (0.12) removes it.
 - The "Upgrade from 0.10.0" CI job runs `upgrade::` in engram-cli's tier 2

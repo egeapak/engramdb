@@ -55,6 +55,9 @@ Upgrade steps and the full detail of the index change:
 - `sync backup` writes backup format 2: tables as JSON Lines with zstd, and
   the memory vectors, so a restore embeds nothing again. 0.11 restores a
   0.10 backup; 0.10 refuses a 0.11 one (#260, #267).
+- `sync restore` no longer rewinds or reindexes a checkout that has its own
+  `.engramdb/`. `--rewrite-checkouts` does, for a machine that replaces the
+  old one.
 
 ### Added
 
@@ -83,6 +86,20 @@ Upgrade steps and the full detail of the index change:
 - A memory file that cannot be read (not UTF-8, no permission, an I/O error)
   is reported and kept. It was taken for a deleted memory, and sync deleted it
   on every device.
+- Sync: work in git (a commit, then a checkout, a reset, a stash, a rebase or
+  a deleted branch) no longer deletes memories on your other devices. A
+  missing file is sent as a delete only when git shows that you removed it.
+- Sync: the first sync of a store gives every memory its own edit time, so an
+  older copy no longer wins over a newer one from another device.
+- Sync: `sync restore` into another data directory no longer changes the live
+  stores of the machine that made the backup.
+- Sync: with `.engramdb/` in `.gitignore`, an edit by hand before a checkout
+  or a pull is sent.
+- Sync: `harvest ledger rm` deletes every uploaded copy of the conversation on
+  the server, not only the newest.
+- Sync: a received change whose file could not be written is no longer undone
+  by the next local edit, and a server feed that cannot be read after a failed
+  write no longer uses sequence numbers twice.
 - A conversation removed with `harvest ledger rm` does not come back from
   `lancedb/`.
 - `harvest ledger rm` says when the conversation can still be read in the
