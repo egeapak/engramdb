@@ -200,13 +200,13 @@ fn collect_free(
                 }
             };
             let count = u64_at(&list, 0).unwrap_or(0) as usize;
-            let ids = list.chunks_exact(8).skip(1);
+            let ids = list.as_chunks::<8>().0.iter().skip(1);
             if ids.len() < count {
                 return Ok(false);
             }
             free.extend(
                 ids.take(count)
-                    .filter_map(|b| u64_at(b, 0))
+                    .map(|b| u64::from_le_bytes(*b))
                     .filter(|page| *page >= from),
             );
         }
@@ -224,8 +224,10 @@ fn nodes_of(page: &[u8]) -> Option<Vec<usize>> {
     let table = page.get(PAGE_HEADER..lower)?;
     Some(
         table
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b) as usize)
             .collect(),
     )
 }
