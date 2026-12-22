@@ -9160,20 +9160,44 @@ async fn the_context_resource_decodes_its_path() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_signal_between_two_waits_is_heard() {
-    let send = |signal: &str| {
-        let status = std::process::Command::new("kill")
-            .args([signal, &std::process::id().to_string()])
-            .status()
-            .unwrap();
-        assert!(status.success());
-    };
     let limit = std::time::Duration::from_secs(20);
     let mut signals = super::ShutdownSignals::listen();
-    send("-TERM");
+    signal_self("-TERM");
     let first = tokio::time::timeout(limit, signals.recv()).await.unwrap();
     assert_eq!(first, 143);
-    send("-INT");
+    signal_self("-INT");
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let second = tokio::time::timeout(limit, signals.recv()).await.unwrap();
     assert_eq!(second, 130);
+}
+
+#[cfg(unix)]
+fn signal_self(signal: &str) {
+    let status = std::process::Command::new("kill")
+        .args([signal, &std::process::id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// SIGINT and SIGTERM in a row are one request to stop, on every transport;
+/// a later one, or the same signal again, is a second request.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_other_signal_right_after_the_first_is_not_a_second_one() {
+    let mut signals = super::ShutdownSignals::listen();
+    signal_self("-INT");
+    let first = signals.recv().await;
+    assert_eq!(first, 130);
+    signal_self("-TERM");
+    let short = std::time::Duration::from_millis(400);
+    {
+        let second = signals.recv_second(first);
+        tokio::pin!(second);
+        assert!(tokio::time::timeout(short, &mut second).await.is_err());
+        signal_self("-TERM");
+        assert_eq!(second.await, 143);
+    }
+    signal_self("-INT");
+    assert_eq!(signals.recv_second(130).await, 130);
 }

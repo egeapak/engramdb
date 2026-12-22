@@ -525,13 +525,10 @@ impl Server {
             let ct = ct.clone();
             let mut signals = engram_mcp::server::ShutdownSignals::listen();
             tokio::spawn(async move {
-                signals.recv().await;
+                let first = signals.recv().await;
                 tracing::info!("EngramDB: shutting down (a second Ctrl-C stops at once)");
                 ct.cancel();
-                // The handlers replaced the default action of the signal, so
-                // a second one must still be able to stop a shutdown that
-                // hangs.
-                std::process::exit(signals.recv().await);
+                std::process::exit(signals.recv_second(first).await);
             });
         }
         on_ready();

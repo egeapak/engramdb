@@ -10,7 +10,7 @@ impl MemoryStore {
     /// is about to follow (i.e. an embedding provider is confirmed
     /// available) — see [`Self::reindex`] for the vector-preserving path.
     pub async fn clear_chunks(&self) -> Result<()> {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
         self.index
             .clear_chunks()
             .await
@@ -21,7 +21,7 @@ impl MemoryStore {
     /// the memories in `keep` — the unparseable files of a forced re-embed
     /// under an unchanged model. See `LmdbIndex::clear_chunks_keeping`.
     pub async fn clear_chunks_keeping(&self, keep: &[String]) -> Result<()> {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
         self.index
             .clear_chunks_keeping(keep)
             .await
@@ -49,7 +49,7 @@ impl MemoryStore {
     /// [`Self::upsert_chunks_if`] and [`Self::upsert_chunks_batch_if`],
     /// which the retrieval engine drives.
     pub async fn upsert_chunks(&self, memory_id: &str, chunks: Vec<Vec<f32>>) -> Result<()> {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
         self.index
             .upsert_chunks(memory_id, chunks, None)
             .await
@@ -89,7 +89,7 @@ impl MemoryStore {
     where
         F: FnOnce(&Memory) -> bool + Send,
     {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
         match self.get(memory_id).await {
             Ok(current) if still_current(&current) => {}
             Ok(_) => {
@@ -129,7 +129,7 @@ impl MemoryStore {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
 
         let ids: Vec<&str> = entries.iter().map(|(id, _, _)| id.as_str()).collect();
         let current: HashMap<String, Memory> = self.get_batch(&ids).await?.into_iter().collect();
@@ -179,7 +179,7 @@ impl MemoryStore {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
 
         let ids: Vec<&str> = entries.iter().map(|(id, _, _, _)| id.as_str()).collect();
         let current: HashMap<String, Memory> = self.get_batch(&ids).await?.into_iter().collect();
@@ -344,7 +344,7 @@ impl MemoryStore {
 
     /// Delete all embedding chunks for a memory.
     pub async fn delete_chunks(&self, memory_id: &str) -> Result<()> {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
         self.index
             .delete_chunks(memory_id)
             .await

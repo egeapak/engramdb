@@ -493,7 +493,7 @@ async fn check_challenge_privacy(store: &MemoryStore, memory: &Memory) -> Result
         .collect();
     // The files of the memories a challenge names decide; a row only counts
     // for a memory with no file here.
-    let mut named: Vec<String> = store.local_file_ids().await?.into_iter().collect();
+    let mut named: Vec<String> = store.local_memory_ids().await?.into_iter().collect();
     named.retain(|id| {
         let quoted = |c: &crate::types::Challenge| c.evidence.contains(id.as_str());
         *id != memory.id && memory.challenges.iter().any(quoted)
@@ -568,7 +568,7 @@ async fn shared_file_naming(store: &MemoryStore, id: &str) -> Result<Option<Memo
         .filter(|e| e.visibility == Visibility::Personal)
         .map(|e| e.id)
         .collect();
-    let mut others: Vec<String> = store.local_file_ids().await?.into_iter().collect();
+    let mut others: Vec<String> = store.local_memory_ids().await?.into_iter().collect();
     others.retain(|other| other != id && !personal.contains(other));
     others.sort_unstable();
     let mut loaded = load_named(store, &others).await?;
@@ -3136,6 +3136,52 @@ mod tests {
         crate::ops::update_memory(&store, &d, to_personal, None, Surface::Cli)
             .await
             .unwrap();
+    }
+
+    /// A README among the memories names no memory: it blocks no visibility
+    /// change, nor does its name in a challenge. A broken file with a memory's
+    /// id and no index row does.
+    #[tokio::test]
+    async fn a_readme_among_the_memories_blocks_no_visibility_change() {
+        let (_t, store) = store().await;
+        let dir = crate::storage::paths::memories_dir(&store.project_dir);
+        std::fs::write(dir.join("README.md"), b"# Notes, caf\xe9\n").unwrap();
+        let m = mem(&store, "m", Visibility::Shared).await;
+        store
+            .update_with(&m, |m| {
+                m.add_challenge(crate::types::Challenge::new("see README".to_string()));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let change = |visibility| {
+            let params = crate::ops::UpdateParams {
+                visibility: Some(visibility),
+                ..upd()
+            };
+            crate::ops::update_memory(&store, &m, params, None, Surface::Cli)
+        };
+        change(Visibility::Personal).await.unwrap();
+        change(Visibility::Shared).await.unwrap();
+
+        let id = uuid::Uuid::now_v7().to_string();
+        let broken = dir.join(format!("broken_{id}.md"));
+        std::fs::write(&broken, "<<<<<<< HEAD\n").unwrap();
+        let err = change(Visibility::Personal).await.unwrap_err().to_string();
+        assert!(err.contains(&id) && err.contains("cannot be read"), "{err}");
+        // The other direction, with the id in a challenge.
+        std::fs::remove_file(&broken).unwrap();
+        change(Visibility::Personal).await.unwrap();
+        store
+            .update_with(&m, |m| {
+                m.add_challenge(crate::types::Challenge::new(format!("see {id}")));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        std::fs::write(&broken, "<<<<<<< HEAD\n").unwrap();
+        let err = change(Visibility::Shared).await.unwrap_err().to_string();
+        assert!(err.contains(&id) && err.contains("cannot be read"), "{err}");
     }
 
     /// A superseder whose file does not load still supersedes: deleting

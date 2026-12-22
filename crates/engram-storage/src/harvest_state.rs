@@ -1368,8 +1368,20 @@ pub fn adopt_ledger(sub_dir: &Path, root_dir: &Path) -> Result<()> {
     let legacy = ledger_path(sub_dir);
     let adopting = legacy.with_extension("jsonl.adopting");
     let adopted = legacy.with_extension("jsonl.adopted");
+    let unfinished = std::fs::symlink_metadata(&adopting).is_ok();
+    if !unfinished && !legacy.exists() {
+        return Ok(());
+    }
+    // The last move must be able to succeed before anything is appended (see
+    // above: a source that cannot be retired is appended again every time).
+    if adopted.is_dir() {
+        return Err(StorageError::Io(std::io::Error::other(format!(
+            "{} is a directory (move it away)",
+            adopted.display()
+        ))));
+    }
     // An earlier adoption that did not reach the root's ledger.
-    if std::fs::symlink_metadata(&adopting).is_ok() {
+    if unfinished {
         finish_adoption(&adopting, &adopted, root_dir)?;
     }
     if !legacy.exists() {
@@ -1390,14 +1402,6 @@ pub fn adopt_ledger(sub_dir: &Path, root_dir: &Path) -> Result<()> {
             ledger_path(root_dir)
         };
         return Err(crate::state_file::too_large(&larger, MAX_LOG_BYTES));
-    }
-    // The last move must be able to succeed before anything is appended (see
-    // above: a source that cannot be retired is appended again every time).
-    if adopted.is_dir() {
-        return Err(StorageError::Io(std::io::Error::other(format!(
-            "{} is a directory",
-            adopted.display()
-        ))));
     }
     crate::state_file::rename_state_file(&legacy, &adopting)?;
     finish_adoption(&adopting, &adopted, root_dir)
@@ -1435,7 +1439,31 @@ fn finish_adoption(adopting: &Path, adopted: &Path, root_dir: &Path) -> Result<(
         if !body.ends_with('\n') {
             body.push('\n');
         }
-        append_ledger(root_dir, &body)?;
+        if let Err(e) = append_ledger(root_dir, &body) {
+            if !crate::state_file::is_too_large(&e) {
+                return Err(e);
+            }
+            // The append only names the root's ledger. The larger of the two
+            // is the one in the way, and until it is moved no later adoption
+            // gets past this one.
+            let root = ledger_path(root_dir);
+            let root_len = std::fs::symlink_metadata(&root).map_or(0, |m| m.len());
+            let larger = if body.len() as u64 > root_len {
+                adopting
+            } else {
+                &root
+            };
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                format!(
+                    "{} does not fit into {}: together they are over the {MAX_LOG_BYTES}-byte \
+                     limit; move {} away",
+                    adopting.display(),
+                    root.display(),
+                    larger.display()
+                ),
+            )));
+        }
         replicate(root_dir, &parse_lines(&body));
         maybe_compact(root_dir);
     }
@@ -3015,6 +3043,28 @@ mod tests {
         );
     }
 
+    /// The same for a ledger an earlier adoption already moved aside.
+    #[test]
+    fn an_unfinished_adoption_that_cannot_be_retired_appends_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let (sub, root) = (tmp.path().join("child"), tmp.path().join("root"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        mark_harvested(&sub, "s1", &[], HarvestDecision::Skipped, None).unwrap();
+        let path = ledger_path(&sub);
+        std::fs::rename(&path, path.with_extension("jsonl.adopting")).unwrap();
+        let adopted = path.with_extension("jsonl.adopted");
+        std::fs::create_dir(&adopted).unwrap();
+        for _ in 0..2 {
+            let e = adopt_ledger(&sub, &root).unwrap_err().to_string();
+            assert!(e.contains(&adopted.display().to_string()), "{e}");
+            assert!(!ledger_path(&root).exists(), "lines were appended");
+        }
+        std::fs::remove_dir(&adopted).unwrap();
+        adopt_ledger(&sub, &root).unwrap();
+        assert!(is_harvested(&root, "s1"));
+    }
+
     /// The append can fail after the move aside (a full disk). Here the
     /// ledger's invalid bytes, each three long once replaced, take it over
     /// the size limit.
@@ -3030,9 +3080,14 @@ mod tests {
         bytes.resize(MAX_LOG_BYTES as usize / 3 + 1024, 0xff);
         std::fs::write(&path, &bytes).unwrap();
 
-        assert!(crate::state_file::is_too_large(
-            &adopt_ledger(&sub, &root).unwrap_err()
-        ));
+        let adopting = path.with_extension("jsonl.adopting");
+        // The second time it is the `.adopting` file that does not fit.
+        for _ in 0..2 {
+            let e = adopt_ledger(&sub, &root).unwrap_err();
+            assert!(crate::state_file::is_too_large(&e), "{e}");
+            let hint = format!("move {} away", adopting.display());
+            assert!(e.to_string().contains(&hint), "{e}");
+        }
         assert!(!ledger_path(&root).exists() || !is_harvested(&root, "s1"));
         assert!(!path.with_extension("jsonl.adopted").exists());
         let kept = std::fs::read(path.with_extension("jsonl.adopting")).unwrap();

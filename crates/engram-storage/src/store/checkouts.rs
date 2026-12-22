@@ -386,6 +386,42 @@ impl MemoryStore {
         Ok(ids)
     }
 
+    /// [`Self::local_file_ids`] without the files that are no memory: a
+    /// README or a note, which has no index row, does not parse and names no
+    /// memory id in its text or its name. A file that cannot be read at all
+    /// (a link, a device) stays in: what it is, is not known.
+    pub async fn local_memory_ids(&self) -> Result<HashSet<String>> {
+        let mut ids = self.local_file_ids().await?;
+        let rows: HashSet<String> = self
+            .index_digests()
+            .await?
+            .into_iter()
+            .map(|row| row.memory_id)
+            .collect();
+        let in_doubt: HashSet<String> = ids.difference(&rows).cloned().collect();
+        if in_doubt.is_empty() {
+            return Ok(ids);
+        }
+        let dirs = [
+            paths::memories_dir(&self.project_dir),
+            paths::personal_memories_dir(&self.project_id)?,
+        ];
+        let memories = blocking("reading memory files", move || {
+            let mut memories = HashSet::new();
+            for dir in &dirs {
+                for file in memory_files(dir)? {
+                    if in_doubt.contains(&file.id) && !is_no_memory(&file.path) {
+                        memories.insert(file.id);
+                    }
+                }
+            }
+            Ok::<_, StorageError>(memories)
+        })
+        .await??;
+        ids.retain(|id| rows.contains(id) || memories.contains(id));
+        Ok(ids)
+    }
+
     /// The other checkouts recorded in `state`, and the registered one.
     pub(super) async fn other_checkouts(&self, state: Option<&IndexState>) -> Result<Others> {
         let me = self.checkout_key();
@@ -465,7 +501,7 @@ impl MemoryStore {
     /// it again.
     pub async fn forget_checkout(&self, dir: &Path, release_now: bool) -> Result<Forgotten> {
         let refuse = |why: String| Err(StorageError::Validation(why));
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
         let (path, mut state) = self.index_state_for_update().await?;
         let canonical = {
             let probed = dir.to_path_buf();
@@ -608,7 +644,7 @@ impl MemoryStore {
     }
 
     async fn settle_checkout_now(&self, me: &str) -> Result<()> {
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
         let (_, state) = self.index_state_for_update().await?;
         if state.checkouts.get(me) == Some(&true) {
             return Ok(());
@@ -713,6 +749,20 @@ impl MemoryStore {
             .collect();
         links.extend(blocking("reading memory files", move || read_links(unsettled)).await??);
         Ok(links)
+    }
+}
+
+/// Whether the file at `path` is a README or a note among the memories. A
+/// file that is gone is none either.
+fn is_no_memory(path: &Path) -> bool {
+    match bounded_read::read_memory(path) {
+        // Any encoding: a README can be Latin-1.
+        Ok(bytes) => {
+            let parses = std::str::from_utf8(&bytes)
+                .is_ok_and(|t| memory_file::parse_memory_file(t).is_ok());
+            !parses && memory_file::recover_id(&String::from_utf8_lossy(&bytes), path).is_none()
+        }
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
 }
 

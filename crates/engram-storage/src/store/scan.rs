@@ -161,7 +161,7 @@ impl MemoryStore {
         if self.sync.is_none() {
             return Ok(ScanReport::default());
         }
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
         self.scan_locked(git, full).await
     }
 

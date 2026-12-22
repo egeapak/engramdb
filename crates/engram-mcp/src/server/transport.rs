@@ -438,22 +438,15 @@ pub struct HttpOptions {
 const SIGNAL_PAIR_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Watch for Ctrl-C and SIGTERM for the rest of the process: the first one
-/// puts its exit code in the channel, and the next one exits at once, unless
-/// it is the other signal within [`SIGNAL_PAIR_WINDOW`]. The handlers replace
-/// the signals' default action, so without the second part nothing but a
-/// SIGKILL could stop a shutdown that takes long.
+/// puts its exit code in the channel, and the next request to stop
+/// ([`ShutdownSignals::recv_second`]) exits at once.
 fn watch_signals() -> tokio::sync::watch::Receiver<Option<i32>> {
     let (tx, rx) = tokio::sync::watch::channel(None);
     let mut signals = ShutdownSignals::listen();
     tokio::spawn(async move {
         let first = signals.recv().await;
-        let at = tokio::time::Instant::now();
         let _ = tx.send(Some(first));
-        let mut code = signals.recv().await;
-        if code != first && at.elapsed() < SIGNAL_PAIR_WINDOW {
-            code = signals.recv().await;
-        }
-        std::process::exit(code);
+        std::process::exit(signals.recv_second(first).await);
     });
     rx
 }
@@ -505,6 +498,20 @@ impl ShutdownSignals {
         Self {
             ctrl_c: installed("Ctrl-C", tokio::signal::windows::ctrl_c()),
         }
+    }
+
+    /// Resolves on the next request to stop, called right after `first` came:
+    /// the other signal within [`SIGNAL_PAIR_WINDOW`] still belongs to that
+    /// one. The handlers replace the signals' default action, so a server
+    /// must exit on this one, or only a SIGKILL could stop a shutdown that
+    /// hangs.
+    pub async fn recv_second(&mut self, first: i32) -> i32 {
+        let at = tokio::time::Instant::now();
+        let code = self.recv().await;
+        if code != first && at.elapsed() < SIGNAL_PAIR_WINDOW {
+            return self.recv().await;
+        }
+        code
     }
 
     /// Resolves on the next signal with the exit code a shell gives a process
@@ -657,12 +664,10 @@ pub async fn run_http(
         let ct = ct.clone();
         let mut signals = ShutdownSignals::listen();
         tokio::spawn(async move {
-            signals.recv().await;
+            let first = signals.recv().await;
             tracing::info!("EngramDB: shutting down (a second Ctrl-C stops at once)");
             ct.cancel();
-            // The handlers replaced the default action of the signal, so a
-            // second one must still be able to stop a shutdown that hangs.
-            std::process::exit(signals.recv().await);
+            std::process::exit(signals.recv_second(first).await);
         });
     }
     on_ready();

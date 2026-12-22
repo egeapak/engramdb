@@ -214,7 +214,7 @@ impl MemoryStore {
     pub(super) async fn lock_for_apply(
         &self,
     ) -> Result<(write_lock::WriteLockGuard, HashSet<String>)> {
-        let lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let lock = self.write_lock().await?;
         let still = self.materialize_pending_locked().await?;
         Ok((lock, still))
     }

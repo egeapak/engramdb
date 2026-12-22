@@ -74,7 +74,7 @@ impl MemoryStore {
             // Or not finished yet: another open is creating the store (the
             // global and group stores are created on first use) and holds the
             // write lock until it is whole. Look again when it is done.
-            drop(write_lock::acquire_write_lock(&self.project_id).await?);
+            drop(self.write_lock().await?);
             if let Some(e) = missing(&manifest_path).await {
                 return Err(StorageError::Io(e));
             }
@@ -116,7 +116,7 @@ impl MemoryStore {
         // table in turn — while the lock was released between the column
         // add, the rebuild and the stamp, so another writer could land
         // between any two of them.
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
         let (_, state) = self.index_state_for_update().await?;
         let stored = state.schema_version.clone();
         let stored_normalizer = state.normalizer.clone();
@@ -213,7 +213,7 @@ impl MemoryStore {
             return;
         }
         let saved = async {
-            let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+            let _lock = self.write_lock().await?;
             let (path, mut state) = self.index_state_for_update().await?;
             state.lance_import = stamp.map(str::to_owned);
             crate::index_state::save(&path, &state).await
@@ -339,7 +339,7 @@ impl MemoryStore {
                 tracing::warn!("external-change scan before reindex failed: {e}");
             }
         }
-        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let _lock = self.write_lock().await?;
         let pass = if incremental {
             Pass::Incremental
         } else {
