@@ -780,6 +780,24 @@ impl RetrievalEngine {
         memory: Memory,
         follow_up: Option<IngestFollowUp>,
     ) -> Option<tokio::task::JoinHandle<()>> {
+        self.spawn_ingest_task(memory, follow_up, true)
+    }
+
+    /// [`Self::spawn_ingest`] without its search for contradictions and
+    /// neighbours: for an update that left the memory's summary and content
+    /// as they were (a new tag still changes the metadata vector). Such an
+    /// edit claims nothing new, and a second look at the old claim would only
+    /// bring back what a reviewer already settled.
+    pub fn spawn_embed(&self, memory: Memory) -> Option<tokio::task::JoinHandle<()>> {
+        self.spawn_ingest_task(memory, None, false)
+    }
+
+    fn spawn_ingest_task(
+        &self,
+        memory: Memory,
+        follow_up: Option<IngestFollowUp>,
+        look_for_findings: bool,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         let provider = Arc::clone(self.embedding_provider.as_ref()?);
         let chunk_tokens =
             effective_chunk_tokens(self.config.embeddings.max_tokens, provider.max_tokens());
@@ -822,6 +840,9 @@ impl RetrievalEngine {
                     return;
                 }
             };
+            if !look_for_findings {
+                return;
+            }
 
             let findings = ingest_findings_with(
                 nli_provider.as_deref(),
@@ -3010,7 +3031,12 @@ async fn ingest_findings_with(
     // Handoffs are neither proposed from nor to (plan D7): successive
     // handoffs are near-duplicates and would fill the edges table and use up
     // `max_proposals_per_memory` on real memories.
-    if (nli.is_none() && !want_similar) || memory.type_.keeps_own_lifecycle() {
+    // An invalidated memory is history: it contradicts what replaced it by
+    // design, and must not flag it.
+    if (nli.is_none() && !want_similar)
+        || memory.type_.keeps_own_lifecycle()
+        || memory.is_invalidated()
+    {
         return IngestFindings::default();
     }
     // Neighbours are filtered after the search (the memory itself, then

@@ -9,7 +9,8 @@
 //! pair — measured at a few percent of a CLI `add` (see `docs/users/links.md`).
 //! They never run on a hook path — hooks do not create memories. They run on
 //! `create` (the MCP background ingest and the CLI's inline one) and on an
-//! MCP `update`, which is exactly where NLI already runs.
+//! `update` (or `resolve` with an update) that changes the summary or the
+//! content, which is exactly where NLI already runs.
 //!
 //! Every proposal goes through [`super::links::link`] with `status:
 //! proposed`, so it inherits the edge rules there — the personal-id rule
