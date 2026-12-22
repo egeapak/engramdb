@@ -88,9 +88,26 @@ pub async fn run_update(
 
     // Handle editor flag first if present
     if params.editor {
+        // The store opens only after an edit, so the editor must not get a
+        // file that the open would refuse to work on.
+        if group_id.is_none() && !global {
+            engramdb::storage::store::refuse_linked_store(&store_dir)?;
+        }
         let memory_file_path = memory_path(&store_dir, &params.id)
             .await
             .with_context(|| format!("Memory {} not found", params.id))?;
+        // An editor writes through a link, and a repository can commit one
+        // that leads anywhere.
+        if tokio::fs::symlink_metadata(&memory_file_path)
+            .await?
+            .is_symlink()
+        {
+            anyhow::bail!(
+                "{} is a symlink, so it is not opened in an editor: the edit would change the \
+                 file it points to. Replace the link with a real file first.",
+                memory_file_path.display()
+            );
+        }
 
         let editor_raw = std::env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
         let editor_parts = shell_words::split(&editor_raw)
@@ -143,7 +160,7 @@ pub async fn run_update(
                         || was == Some(engramdb::types::MemoryType::Handoff));
                 if handoff_change {
                     if let Some(original) = &before {
-                        tokio::fs::write(&memory_file_path, original).await?;
+                        put_back(&memory_file_path, original).await?;
                     }
                     anyhow::bail!(
                         "A memory's type cannot be changed to or from handoff. The edit was not kept."
@@ -151,7 +168,7 @@ pub async fn run_update(
                 }
                 if !t.is_known() && was != Some(t) {
                     if let Some(original) = &before {
-                        tokio::fs::write(&memory_file_path, original).await?;
+                        put_back(&memory_file_path, original).await?;
                     }
                     anyhow::bail!(
                         "Invalid memory type: {}. Valid types: decision, convention, hazard, \
@@ -382,6 +399,22 @@ pub async fn run_update(
 
     formatter.print_success(&format!("Updated memory {}", params.id));
     Ok(())
+}
+
+/// Undo an edit that is refused. The file is replaced, never written
+/// through: the editor ran in between and may have left a link here.
+async fn put_back(path: &std::path::Path, original: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let (path, original) = (path.to_path_buf(), original.to_vec());
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let dir = path.parent().context("a memory file has a folder")?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(&original)?;
+        tmp.as_file().sync_all()?;
+        engramdb::storage::replace_file::persist_replacing(tmp, &path)?;
+        Ok(())
+    })
+    .await?
 }
 
 #[cfg(test)]
