@@ -34,7 +34,7 @@ function standsAlone(text, at, marked, content) {
  * Whether the `**` pair `marked` at `at` in `text` is bold. Not when its
  * content starts or ends with a space or ends in an opening bracket
  * (`f(**a) and g(**b)`), when it sits inside one word or expression
- * (`x**2 + y**2`), or when a slash says that both marks are path segments:
+ * (`x**2 + (y)**2`) or among arguments (`f(**a,**b)`), or when a slash says that both marks are path segments:
  * on the two sides of one mark (`a/**` + `/b`), or on the path side of each
  * (`src/**,tests/**`).
  */
@@ -42,7 +42,8 @@ function isBold(text, at, marked, content) {
   const before = text[at - 1] || '';
   const after = text[at + marked.length] || '';
   if (/^\s|[\s([{]$/.test(content)) return false;
-  if (/\w/.test(before) && /\w/.test(after)) return false;
+  if (/[\w)\]}]/.test(before) && /[\w([{]/.test(after)) return false;
+  if (/[([{,]/.test(before) && /,$/.test(content) && /\w/.test(after)) return false;
   const pre = before === '/';
   const post = after === '/';
   const lead = content.startsWith('/');

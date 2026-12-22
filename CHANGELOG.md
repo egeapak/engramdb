@@ -61,6 +61,9 @@ Upgrade steps and the full detail:
   reports one that got there by hand or by sync.
 - `doctor` says when the plugin is disabled, or installed for another project
   only, instead of "not found".
+- `delete` removes a memory whose file does not parse, as the MCP tool does.
+- Opening a store while another process creates it waits for it instead of
+  failing with "No such file or directory".
 - MCP `get` and `update` answer a blank id with `VALIDATION_ERROR`.
 - `update -e` applies every flag when the file did not change, `add -e` and
   `add -i` apply `--supersedes` and the decay flags, and
