@@ -474,7 +474,8 @@ A store key that is not `global`, `p:<canonical project id>` or
   process's life, so a second server on one data dir fails to open it.
   A `floor` file that does not parse is an error, never 0. A failed append
   re-reads the directory, so the next append numbers after any lines that
-  reached the disk. A plain segment that a closed segment already starts at
+  reached the disk; when that read fails too, the feed keeps its head and
+  numbers nothing until a read succeeds. A plain segment that a closed segment already starts at
   (a crash inside a rotation) is removed when the feed opens.
 - **The epoch.** `feed/epoch` holds a random id made when the feed is
   created. Heads, pulls and snapshots carry it. A device keeps it with its
