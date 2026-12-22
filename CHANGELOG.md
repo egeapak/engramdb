@@ -53,6 +53,13 @@ Upgrade steps and the full detail of the index change:
   memories.
 - A store upgraded from 0.9 straight to 0.11 keeps the record of the model
   that made its vectors.
+- A table that could not be read from `lancedb/` is tried again, at once by
+  `engramdb reindex` and at most once an hour by other commands. Before, it
+  was left out for good. `doctor` names what is missing.
+- Conversations that another embedding model made are reported as not copied,
+  and their summaries are kept for the sessions that are indexed here.
+- Memories that an older process creates, edits or deletes after the upgrade
+  are indexed by the next command.
 - `harvest ledger rm` says when the conversation can still be read in the
   `lancedb/` folder of 0.10, which no command changes.
 

@@ -98,8 +98,7 @@ writable open, 0.11:
 
 The copy is recorded in the new index, per table. A table that could not be
 read is reported by `doctor`, which names what is missing. `engramdb reindex`
-reads it again (`engramdb reindex --archive-only` does so for the
-conversations), and so does an ordinary command, at most once an hour. A
+reads it again, and so does an ordinary command, at most once an hour. A
 write that failed is tried again on the next open. Neither stops the command.
 
 ## Mixed versions
@@ -107,11 +106,11 @@ write that failed is tried again on the next open. Neither stops the command.
 - **An older process still running** (an MCP server of a session opened
   before the upgrade) keeps writing to `lancedb/`. Each later writable open
   of 0.11 copies what is new there: the vectors of memories created since
-  the last copy, conversations indexed since, and new telemetry rows. It
-  also indexes the memories that process created, edited or deleted. Until
-  that open, which any command or new MCP session does, 0.11 does not
-  see them; an MCP server that is already running does not look again.
-  `doctor` counts those as `copied later`. A later copy takes no vectors
+  the last copy, conversations indexed since, and new telemetry rows.
+  `doctor` counts those as `copied later`. The same open indexes the
+  memories that the older process created, edited or deleted. Any command or
+  MCP call opens the store; until then queries and hooks of 0.11 do not see
+  them. A later copy takes no vectors
   of a memory that existed at the first copy: one the older process embeds
   again keeps its 0.11 vectors, and `engramdb reindex` brings it up to
   date.
@@ -128,6 +127,16 @@ write that failed is tried again on the next open. Neither stops the command.
   `lancedb/` once `doctor` says that everything is copied.
 - **Sync** between 0.10 and 0.11 devices and servers works as before. The
   op log and the protocol did not change.
+
+## Known limit
+
+- **A network server with more than about 250 stores needs a higher limit on
+  open files.** Each open store takes 4 file descriptors, 8 when it has
+  telemetry (which halves the number of stores), and a systemd service gets
+  1,024 by default. Over the limit, queries leave stores out and name them in
+  `stores_unreadable`. Set `LimitNOFILE=65536` in the service unit, or
+  `ulimit -n 65536` in the shell that starts `serve --listen`. macOS allows
+  only 256 by default, which is enough for about 60 stores.
 
 ## Other changes you may notice
 
