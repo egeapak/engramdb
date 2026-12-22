@@ -18,6 +18,8 @@
 // Per view and style it checks:
 //   a11y_list      one focusable element per drawn memory, with the SVG `<g>`'s
 //                  aria label (the canvas's list against Grid's SVG, in order)
+//   banner_total   a graph cut at its limit gives the store's total of proposed
+//                  contradictions beside the number drawn
 //   canvas_role    a canvas surface's picture has role="img" and a label
 //   keyboard       ] walks memories top to bottom (roving focus; from the graph
 //                  box the first ] lands on the topmost memory, the first [
@@ -317,6 +319,17 @@ async function check(browser, url, size, view, style) {
   });
   const shownN = Number((shown.split(' of ')[0] || '').replace(/[^0-9]/g, ''));
   ok('a11y_list', mems.length > 0 && mems.length === shownN && mems.every((m, k) => m.i === k && m.label && / relations?\)$/.test(m.label)), { elements: mems.length, card: shown });
+  // A banner that counts fewer than the store's proposed contradictions says
+  // so. The total here is the Relations API's, not the graph's own.
+  const banner = await p.evaluate(async () => {
+    const headers = { Authorization: `Bearer ${sessionStorage.getItem('engramdb.dashboard.token')}` };
+    const url = `/api/projects/${location.hash.split('/')[2]}/relations?kind=contradicts&status=proposed&limit=1`;
+    const { total } = await (await fetch(url, { headers })).json();
+    const text = (document.querySelector('.alert-banner') || {}).textContent || '';
+    const num = (re) => Number(((text.match(re) || [])[1] || '').replace(/,/g, ''));
+    return { total, text, of: num(/ of ([\d,]+) proposed contradiction/), plain: num(/([\d,]+) proposed contradiction/) };
+  });
+  ok('banner_total', !banner.text || (Number.isInteger(banner.total) && (banner.of || banner.plain) === banner.total), banner);
   if (canvas) {
     // On an element that is never hidden (the layers swap under a focus).
     const role = await p.evaluate(() => {
