@@ -152,6 +152,62 @@ fn add_editor_removes_the_draft_when_the_editor_fails() {
     );
 }
 
+/// Run `add -e` with an editor that saves `text`; the draft's path and
+/// what `add` printed.
+fn add_with_draft(f: &Fixture, args: &[&str], text: &str) -> (PathBuf, String) {
+    let marker = f.path().join("draft-path.txt");
+    let filled = f.path().join("filled.txt");
+    std::fs::write(&filled, text).unwrap();
+    let editor = f.fake_editor(
+        "marking-editor.sh",
+        &format!(
+            "printf '%s' \"$1\" > '{}'\ncat '{}' > \"$1\"\n",
+            marker.display(),
+            filled.display()
+        ),
+    );
+    let out = f.run_with_editor(args, &editor_arg(&editor));
+    let draft = std::fs::read_to_string(&marker).expect("the editor ran");
+    (PathBuf::from(draft), out)
+}
+
+/// Text written in the editor survives a refusal that only its header could
+/// cause: the draft stays, still private, and the error says where.
+#[test]
+fn add_editor_keeps_the_draft_when_the_memory_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new();
+    f.init();
+    let shared = add_one(&f);
+    let text = "# Type: hazard\n# Summary: Replaces it\n# Visibility: personal\n\nLong text.\n";
+    let (draft, out) = add_with_draft(&f, &["add", "-e", "--supersedes", &shared], text);
+    insta::assert_snapshot!("add_editor_refused_keeps_the_draft", out);
+    assert_eq!(std::fs::read_to_string(&draft).unwrap(), text);
+    let mode = std::fs::metadata(&draft).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    std::fs::remove_file(&draft).unwrap();
+}
+
+/// A flag no edit can repair is refused before the editor opens.
+#[test]
+fn add_refuses_bad_flags_before_the_editor_opens() {
+    let f = Fixture::new();
+    f.init();
+    let marker = f.path().join("ran");
+    let editor = f.fake_editor("marker.sh", &format!("touch '{}'\n", marker.display()));
+    for flags in [
+        ["--decay-ttl", "99999999999999"],
+        ["--decay-half-life", "99999999999999"],
+        ["--epistemic", "nonsense"],
+        ["--generality", "nonsense"],
+        ["--valid-from", "yesterday"],
+        ["--visibility", "nonsense"],
+    ] {
+        let out = f.run_with_editor(&["add", "-e", flags[0], flags[1]], &editor_arg(&editor));
+        assert!(!marker.exists(), "{flags:?} opened the editor: {out}");
+    }
+}
+
 /// The whole happy path: template written, editor fills it in, memory created.
 #[test]
 fn add_editor_saves_a_filled_in_template() {

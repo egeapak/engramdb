@@ -164,8 +164,29 @@ pub async fn run_add(
         engramdb::ops::validate_summary(summary, summary_max_chars)?;
     }
 
-    // The same for the decay flags, in every mode: refused after an editor or
+    // The same for every other flag, in every mode: refused after an editor or
     // interactive session, they would cost the user the text just written.
+    if let Some(type_) = params.type_str.as_deref() {
+        parse_memory_type(type_)?;
+    }
+    if let Some(visibility) = params.visibility_str.as_deref() {
+        parse_visibility(visibility)?;
+    }
+    if let Some(criticality) = params.criticality {
+        validate_score(criticality, "criticality")?;
+    }
+    validate_score(params.confidence, "confidence")?;
+    parse_epistemic_flags(
+        params.epistemic.as_deref(),
+        params.generality.as_deref(),
+        params.valid_from.as_deref(),
+    )?;
+    if let Some(secs) = params.decay_half_life {
+        engramdb::ops::decay_seconds("decay_half_life", secs)?;
+    }
+    if let Some(secs) = params.decay_ttl {
+        engramdb::ops::decay_seconds("decay_ttl", secs)?;
+    }
     if let Some(floor) = params.decay_floor {
         validate_score(floor, "decay-floor")?;
     }
@@ -396,7 +417,19 @@ async fn run_interactive_mode(
         params.valid_from.as_deref(),
     )?;
 
-    let result = create_memory(
+    // What the prompts collected, for `keep_draft`.
+    let typed = editor_template(
+        type_.as_str(),
+        &summary,
+        params.title.as_deref().unwrap_or(""),
+        &tags,
+        &physical,
+        &logical,
+        criticality,
+        visibility.as_str(),
+        &content,
+    );
+    let created = create_memory(
         store,
         CreateParams {
             type_,
@@ -429,7 +462,16 @@ async fn run_interactive_mode(
         Some(engine),
         engramdb::ops::Surface::Cli,
     )
-    .await?;
+    .await;
+    let result = match created {
+        Ok(result) => result,
+        Err(e) => {
+            return Err(match write_draft(&typed) {
+                Ok(draft) => keep_draft(draft, e),
+                Err(_) => e,
+            })
+        }
+    };
 
     formatter.print_success(&format!("Created memory {}", result.id));
     Ok(())
@@ -443,48 +485,23 @@ async fn run_editor_mode(
     formatter: &OutputFormatter,
     engine: &engramdb::retrieval::engine::RetrievalEngine,
 ) -> Result<()> {
-    // The draft is private (0600, created with O_EXCL) and deleted when the
-    // guard drops, on every exit path: a failed editor or a parse error used
-    // to leave it behind in a world-readable temp directory.
-    let mut draft = tempfile::Builder::new()
-        .prefix("engramdb-add-")
-        .suffix(".txt")
-        .tempfile()
-        .context("Failed to create the draft file")?;
-    let temp_file = draft.path().to_path_buf();
-
-    let template = format!(
-        "# Type: {} (decision, convention, hazard, context, intent, relationship, debug, preference)
-# Summary: {}
-# Title: {} (short title for filename, a few words)
-# Tags: {}
-# Physical: {}
-# Logical: {}
-# Criticality: {}
-# Visibility: {} (shared, personal)
-
-{}",
+    let template = editor_template(
         params.type_str.as_deref().unwrap_or("convention"),
         params.summary.as_deref().unwrap_or(""),
         params.title.as_deref().unwrap_or(""),
-        params.tags.join(", "),
-        params.physical.join(", "),
-        params.logical.join(", "),
-        params
-            .criticality
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "0.7".to_string()),
+        &params.tags,
+        &params.physical,
+        &params.logical,
+        params.criticality.unwrap_or(0.7),
         params.visibility_str.as_deref().unwrap_or("shared"),
-        params.content.as_deref().unwrap_or("")
+        params.content.as_deref().unwrap_or(""),
     );
 
-    {
-        use std::io::Write as _;
-        draft
-            .write_all(template.as_bytes())
-            .and_then(|()| draft.flush())
-            .context("Failed to write template file")?;
-    }
+    // Private (0600, created with O_EXCL) and deleted when the guard drops.
+    // Only one the user edited and that could not be saved outlives this
+    // command, see `keep_draft`.
+    let draft = write_draft(&template)?;
+    let temp_file = draft.path().to_path_buf();
 
     // Get editor from environment and split into command + args
     let editor_raw = env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
@@ -507,10 +524,27 @@ async fn run_editor_mode(
 
     // Read back by path: an editor may have replaced the file by rename.
     let file_contents = fs::read_to_string(&temp_file).context("Failed to read edited file")?;
-    drop(draft);
 
-    // Parse the file
-    let parsed = parse_editor_template(&file_contents)?;
+    match create_from_draft(store, params, final_details, &file_contents, engine).await {
+        Ok(id) => {
+            formatter.print_success(&format!("Created memory {id}"));
+            Ok(())
+        }
+        // Nothing the user wrote is in it.
+        Err(e) if file_contents == template => Err(e),
+        Err(e) => Err(keep_draft(draft, e)),
+    }
+}
+
+/// Create the memory an edited template describes; returns its id.
+async fn create_from_draft(
+    store: &MemoryStore,
+    params: AddParams,
+    final_details: Option<String>,
+    file_contents: &str,
+    engine: &engramdb::retrieval::engine::RetrievalEngine,
+) -> Result<String> {
+    let parsed = parse_editor_template(file_contents)?;
 
     let (parsed_epistemic, parsed_generality, parsed_valid_from) = parse_epistemic_flags(
         params.epistemic.as_deref(),
@@ -553,8 +587,64 @@ async fn run_editor_mode(
     )
     .await?;
 
-    formatter.print_success(&format!("Created memory {}", result.id));
-    Ok(())
+    Ok(result.id)
+}
+
+/// The file `add -e` opens, and the form a kept draft has.
+#[allow(clippy::too_many_arguments)]
+fn editor_template(
+    type_: &str,
+    summary: &str,
+    title: &str,
+    tags: &[String],
+    physical: &[String],
+    logical: &[String],
+    criticality: f64,
+    visibility: &str,
+    content: &str,
+) -> String {
+    format!(
+        "# Type: {type_} (decision, convention, hazard, context, intent, relationship, debug, preference)
+# Summary: {summary}
+# Title: {title} (short title for filename, a few words)
+# Tags: {}
+# Physical: {}
+# Logical: {}
+# Criticality: {criticality}
+# Visibility: {visibility} (shared, personal)
+
+{content}",
+        tags.join(", "),
+        physical.join(", "),
+        logical.join(", "),
+    )
+}
+
+/// A private temporary file with `text`, deleted when dropped.
+fn write_draft(text: &str) -> Result<tempfile::NamedTempFile> {
+    use std::io::Write as _;
+    let mut draft = tempfile::Builder::new()
+        .prefix("engramdb-add-")
+        .suffix(".txt")
+        .tempfile()
+        .context("Failed to create the draft file")?;
+    draft
+        .write_all(text.as_bytes())
+        .and_then(|()| draft.flush())
+        .context("Failed to write template file")?;
+    Ok(draft)
+}
+
+/// Leave `draft` on disk and say where, on top of the error that kept its
+/// text from being saved.
+fn keep_draft(draft: tempfile::NamedTempFile, error: anyhow::Error) -> anyhow::Error {
+    match draft.into_temp_path().keep() {
+        Ok(path) => error.context(format!(
+            "The memory was not saved; your text is kept in {}",
+            path.display()
+        )),
+        Err(_) => error,
+    }
 }
 
 /// Parsed template data from editor mode.
@@ -897,6 +987,72 @@ mod tests {
         assert_eq!(new.supersedes, ["old-1"]);
         let decay = new.decay.expect("the decay flags are applied");
         assert_eq!(decay.strategy, engramdb::types::DecayStrategy::Linear);
+    }
+
+    /// What was typed at the prompts survives a refusal, as a file `add -e`
+    /// can read.
+    #[tokio::test]
+    async fn interactive_add_keeps_the_typed_text_when_the_memory_is_refused() {
+        let temp_dir = TempDir::new().unwrap();
+        let registry = InMemoryRegistry::new();
+        let (store, engine) = test_store_and_engine(temp_dir.path(), &registry).await;
+        let mut old =
+            engramdb::types::Memory::new(MemoryType::Hazard, "old", "old", Provenance::human());
+        old.id = "old-1".into();
+        old.visibility = Visibility::Shared;
+        store.create(&old).await.unwrap();
+        let formatter = crate::output::OutputFormatter::new(None, false, true);
+        let prompter = MockPrompter::new(vec![
+            "hazard",
+            "Typed summary",
+            "Typed content",
+            "src/**",
+            "",
+            "one, two",
+            "0.9",
+            "personal",
+        ]);
+        let params = AddParams {
+            type_str: None,
+            content: None,
+            summary: None,
+            title: None,
+            physical: vec![],
+            logical: vec![],
+            tags: vec![],
+            criticality: None,
+            confidence: 0.8,
+            details: None,
+            visibility_str: None,
+            supersedes: Some("old-1".into()),
+            audience: vec![],
+            epistemic: None,
+            premise: None,
+            invalidated_by: vec![],
+            origin_task: None,
+            generality: None,
+            valid_from: None,
+            decay_strategy: None,
+            decay_half_life: None,
+            decay_ttl: None,
+            decay_floor: None,
+            interactive: true,
+            editor: false,
+            details_file: None,
+        };
+        let error = run_interactive_mode(&store, params, None, &formatter, &engine, &prompter)
+            .await
+            .unwrap_err()
+            .to_string();
+        let (_, path) = error.split_once("your text is kept in ").expect(&error);
+        let kept = parse_editor_template(&fs::read_to_string(path).unwrap()).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(kept.type_, MemoryType::Hazard);
+        assert_eq!(kept.summary, "Typed summary");
+        assert_eq!(kept.content, "Typed content");
+        assert_eq!(kept.tags, ["one", "two"]);
+        assert_eq!(kept.physical, ["src/**"]);
+        assert_eq!(kept.visibility, Visibility::Personal);
     }
 
     #[tokio::test]
