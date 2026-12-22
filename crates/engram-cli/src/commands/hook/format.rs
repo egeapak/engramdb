@@ -26,7 +26,10 @@ fn source_marker(m: &engramdb::types::Memory) -> String {
 /// printed, not `short_id`: for UUIDv7 the 13-char short form is exactly the
 /// millisecond timestamp, so two memories created in one millisecond share it.
 fn id_marker(m: &engramdb::types::Memory) -> Option<&str> {
-    let id = m.id.as_str();
+    plain_id(&m.id)
+}
+
+fn plain_id(id: &str) -> Option<&str> {
     let bytes = id.as_bytes();
     let safe = !bytes.is_empty()
         && bytes.len() <= 64
@@ -66,6 +69,34 @@ pub(super) fn watch_warning(m: &engramdb::types::Memory) -> String {
     format!(
         "⚠ this edit may invalidate {id} ('{}') — verify it or update/invalidate it",
         engramdb::ops::harvest::defang_one_line(&m.summary, WATCH_SUMMARY_CHARS)
+    )
+}
+
+/// Ids the line below names; the count covers all of them.
+const MAX_WATCHERS_NAMED: usize = 10;
+
+/// The PostToolUse line for the memories that watch the edited path but are
+/// not shown. It names their ids, which `get` takes: no query finds a memory
+/// by the path it watches.
+pub(super) fn more_watchers(ids: &[&str]) -> String {
+    let named: Vec<&str> = ids
+        .iter()
+        .filter_map(|id| plain_id(id).map(crate::output::short_id))
+        .take(MAX_WATCHERS_NAMED)
+        .collect();
+    let cut = if named.len() < ids.len() { ", …" } else { "" };
+    let noun = if ids.len() == 1 {
+        "memory watches"
+    } else {
+        "memories watch"
+    };
+    if named.is_empty() {
+        return format!("({} more {noun} this path)", ids.len());
+    }
+    format!(
+        "({} more {noun} this path: {}{cut})",
+        ids.len(),
+        named.join(", ")
     )
 }
 
