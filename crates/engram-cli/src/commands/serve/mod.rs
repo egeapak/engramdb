@@ -88,7 +88,10 @@ pub async fn run_serve(
                 flusher.abort();
                 engramdb::sync::agent::flush_hints(engramdb::sync::agent::HINT_TIMEOUT).await;
             }
-            result?;
+            if let Some(code) = result? {
+                // Ended by a signal, with stdin still open (see `run_stdio`).
+                std::process::exit(code);
+            }
             return Ok(());
         }
         ServeMode::LegacySse(port) => {

@@ -33,7 +33,13 @@ impl Server {
     /// `engramdb serve --dir .` started in `project`, as the shipped MCP
     /// entry runs it.
     fn start(project: &std::path::Path) -> Self {
+        Self::start_with(project, &[])
+    }
+
+    /// [`Self::start`] with extra environment variables.
+    fn start_with(project: &std::path::Path, env: &[(&str, &str)]) -> Self {
         let mut c = std_cmd();
+        c.envs(env.iter().copied());
         c.current_dir(project)
             .args(["serve", "--dir", "."])
             // Startup's model check must not try a download.
@@ -331,4 +337,111 @@ fn serve_transport_sse_is_a_deprecated_alias() {
     let (s, out) = start_listening(project.path(), &["--transport", "sse", "--port", "0"], &[]);
     s.stderr_line("deprecated");
     assert!(s.urls[0].starts_with("http://127.0.0.1:"), "{out}");
+}
+
+/// An Ollama stand-in that answers every embed request after `delay`, with
+/// one 384-wide vector per input.
+#[cfg(unix)]
+fn slow_ollama(delay: Duration) -> (String, Receiver<()>) {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (asked, requests) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let asked = asked.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let embed = line.contains("/api/embed");
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) <= 2 {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let answer = if embed {
+                    let _ = asked.send(());
+                    std::thread::sleep(delay);
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let n = request["input"].as_array().unwrap().len();
+                    serde_json::json!({ "embeddings": vec![vec![0.5; 384]; n] })
+                } else {
+                    serde_json::json!({ "models": [{ "name": "all-minilm:latest" }] })
+                }
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+            });
+        }
+    });
+    (url, requests)
+}
+
+/// A SIGTERM right after `create` lets the memory's embed finish, although
+/// stdin is still open: the memory keeps its vectors, and the process ends by
+/// itself with the signal's exit code.
+#[cfg(unix)]
+#[test]
+fn serve_finishes_the_embed_of_a_new_memory_when_it_is_terminated() {
+    let project = project();
+    std::fs::write(
+        project.path().join(".engramdb/config.toml"),
+        "[embeddings]\nbackend = \"ollama\"\nprovider = \"all-minilm\"\n\
+         [title]\nstrategy = \"keyword\"\n",
+    )
+    .unwrap();
+    let (url, requests) = slow_ollama(Duration::from_millis(1500));
+    let mut s = Server::start_with(
+        project.path(),
+        &[("OLLAMA_HOST", &url), ("ENGRAMDB_DAEMON_ENABLED", "false")],
+    );
+    s.send(INITIALIZE);
+    s.response(serde_json::json!(0));
+    s.send(INITIALIZED);
+    s.send(
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create","arguments":{"type":"decision","summary":"Kept","content":"Embedded slowly"}}}"#,
+    );
+    let created = s.response(serde_json::json!(3));
+    assert!(created["result"]["isError"] != true, "{created}");
+    requests.recv_timeout(DEADLINE).expect("the embed started");
+
+    let pid = s.child.id().to_string();
+    let kill = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    let status = loop {
+        if let Some(status) = s.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < s.deadline, "serve did not end on SIGTERM");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(143), "{status:?}");
+
+    let doctor = crate::helpers::cmd()
+        .env("ENGRAMDB_OFFLINE", "1")
+        .env("OLLAMA_HOST", &url)
+        .args(["--dir", project.path().to_str().unwrap(), "doctor"])
+        .output()
+        .unwrap();
+    let doctor = String::from_utf8_lossy(&doctor.stdout).into_owned();
+    assert!(
+        doctor.contains("all 1 live memories have vectors"),
+        "{doctor}"
+    );
 }
