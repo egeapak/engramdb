@@ -6,7 +6,7 @@
 //
 // A value is a string or a function of the arguments the call site passes.
 
-import { plural } from '../format.js';
+import { fmt, plural } from '../format.js';
 
 export const CORE = {
   /** The header's light/dark button, by whether the page is dark now. */
@@ -119,6 +119,9 @@ export const CORE = {
   reviewMoved: 'The other memory of that relation is now superseded, so it is hidden here (turn on Invalidated to see it); this one is selected instead.',
   panelKeys: '] and [ step through these relations, Enter selects the memory (or opens the scope), Escape clears the selection and returns to the graph.',
   panelSelectAria: (summary) => `Select ${summary}`,
+  // The banner above the graph: `n` drawn of the store's `total`.
+  alertContradictions: (n, total) =>
+    n < total ? `${fmt(n)} of ${plural(total, 'proposed contradiction')} awaiting review are shown here.` : `${plural(n, 'proposed contradiction')} awaiting review.`,
   // Notes above the graph: a style that marks these ends says how.
   noteDangling: (n) => `${plural(n, 'relation')} to a deleted memory`,
   noteUnknown: (n) => `${plural(n, 'relation')} into a store that cannot be checked here`,

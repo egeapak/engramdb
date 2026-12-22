@@ -538,6 +538,10 @@ export async function renderGraph(main, ctx) {
     buildFilters(filterBox, ctx, f, g, theme, setFilters);
   }
 
+  // Every proposed contradiction between the memories the status filters
+  // admit, drawn or not (the limit, an opened scope).
+  const allContradictions = (g.scope_edges || []).reduce((n, row) => n + (((row.kinds || {}).contradicts || {}).proposed || 0), 0);
+
   function renderNotes(ks) {
     const shown = ks.map((k) => g.edges[k]);
     const contradictions = ks.filter((k) => g.edges[k].kind === 'contradicts' && g.edges[k].status === 'proposed');
@@ -546,7 +550,7 @@ export async function renderGraph(main, ctx) {
       contradictions.length
         ? alertBanner(
             'Attention',
-            `${plural(contradictions.length, 'proposed contradiction')} awaiting review.`,
+            t('alertContradictions', contradictions.length, allContradictions),
             null,
             h('button', { type: 'button', class: 'btn sm solid', onclick: () => ctl.pinEdge(contradictions[0], true) }, 'Review first'),
           )
