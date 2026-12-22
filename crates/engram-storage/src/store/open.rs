@@ -2,6 +2,43 @@
 
 use super::*;
 
+/// Refuse a project store whose `.engramdb` or `.engramdb/memories` is a
+/// link (on Windows also a junction).
+///
+/// Both are committed with a repository, so a clone could name another
+/// project's directory there: this project's queries would return that
+/// project's memories, and `update`, `delete` and `gc` would change its
+/// files, with no cross-project gate in the way because the caller named no
+/// other project. Links above `.engramdb` (a linked checkout, a linked
+/// `hosted/<id>`) are the user's own and stay fine. The global and group
+/// stores are not checked: nothing under the data directory comes from a
+/// repository.
+///
+/// Checked by path at every project open. Declared limits: a link put there
+/// after the open is seen by the next open only (the daemon asks again
+/// before it reuses a cached store), and a single linked memory *file* is
+/// still read through its link (a delete removes the link, not its target).
+pub fn refuse_linked_store(project_dir: &Path) -> Result<()> {
+    for dir in [
+        paths::project_dir(project_dir),
+        paths::memories_dir(project_dir),
+    ] {
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if crate::state_file::is_link(&meta) => {
+                return Err(StorageError::Validation(format!(
+                    "{} is a link, so this store is not opened: a repository can commit a \
+                     link that leads to another project's memories. Replace the link with a \
+                     real directory; to share memories between projects, use \
+                     `engramdb groups subscribe` or `engramdb projects link`",
+                    dir.display()
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl MemoryStore {
     /// Initialize a new EngramDB store in the given directory.
     ///
@@ -12,6 +49,7 @@ impl MemoryStore {
     /// missing pieces are created.
     pub async fn init(dir: &Path, registry: &dyn RegistryBackend) -> Result<Self> {
         let engramdb_dir = paths::project_dir(dir);
+        refuse_linked_store(dir)?;
 
         // Compute the project ID up front so concurrent inits serialize on
         // the per-project advisory write lock. The lock file lives under the
@@ -287,6 +325,7 @@ impl MemoryStore {
         if !engramdb_dir.exists() {
             return Err(StorageError::NotInitialized);
         }
+        refuse_linked_store(dir)?;
 
         // Backfill on open, not just on init: every store created before the
         // `.gitignore` existed would otherwise keep `state/` tracked forever,
@@ -501,6 +540,7 @@ impl MemoryStore {
         if !engramdb_dir.is_dir() {
             return Err(StorageError::NotInitialized);
         }
+        refuse_linked_store(dir)?;
         let project_id = project_id::compute_project_id(dir);
         let lance_path = paths::lancedb_dir(&project_id)?;
         Self::open_read_only_at(dir.to_path_buf(), project_id, &lance_path).await

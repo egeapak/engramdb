@@ -46,6 +46,7 @@ Upgrade steps and the full detail:
 - Hooks no longer read, write or delete anything through a symlink at `.engramdb`, `.engramdb/state` or a folder in it. SessionEnd deleted files older than two days in whatever directory a cloned repository linked there.
 - The PostToolUse warning shows a memory's summary defanged, on one line of at most 200 characters, under a trust note, and names at most five memories.
 - `config.toml`, `manifest.toml` and memory files are read only when they are regular files, up to 1 MiB (settings) or 64 MiB (memories). A link to `/dev/zero` in a cloned repository made every hook read until memory ran out.
+- A project store whose `.engramdb` or `.engramdb/memories` is a symlink is refused. A cloned repository could link another project's memories there, and `query` and `delete` then worked on them. A git worktree with such a link still uses the main checkout's store.
 
 ## [0.11.0] - 2026-12-21
 

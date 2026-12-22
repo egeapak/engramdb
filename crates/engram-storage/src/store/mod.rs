@@ -46,6 +46,7 @@ pub mod scan;
 mod staleness;
 pub mod sync;
 mod write;
+pub use open::refuse_linked_store;
 pub use write::SuccessorView;
 
 /// How many memory-file reads may be in flight at once.

@@ -69,7 +69,7 @@ use std::path::{Path, PathBuf};
 /// Whether `meta` (from `symlink_metadata`) is a link to somewhere else: a
 /// symlink, and on Windows also a junction, which needs no privilege to
 /// create (`is_symlink` answers for every name-surrogate reparse point).
-fn is_link(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_link(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 

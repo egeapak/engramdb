@@ -3817,6 +3817,22 @@ mod daemon_executor_tests {
         );
     }
 
+    /// SEC-F4: a store that is cached when its checkout turns `memories`
+    /// into a link is not served from the cache.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn store_cache_refuses_a_store_that_became_a_link() {
+        let (tmp, _store) = setup_store_with_memories().await;
+        let (other, _other_store) = setup_store_with_memories().await;
+        let cache = StoreCache::default();
+        cache.get_or_open(tmp.path()).await.unwrap();
+        let memories = tmp.path().join(".engramdb/memories");
+        std::fs::remove_dir_all(&memories).unwrap();
+        std::os::unix::fs::symlink(other.path().join(".engramdb/memories"), &memories).unwrap();
+        assert!(cache.get_or_open(tmp.path()).await.is_err());
+        assert!(cache.is_empty().await);
+    }
+
     #[tokio::test]
     async fn daemon_executor_reports_a_project_only_when_initialized() {
         let exec = DaemonHookExecutor::new().unwrap();
