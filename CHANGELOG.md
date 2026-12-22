@@ -4,7 +4,7 @@ This file lists the notable changes of each release. Each release also has a
 page with the upgrade steps and the full detail. Numbers in parentheses are
 pull requests.
 
-## [0.11.0] - 2026-12-21
+## [0.11.0] - 2026-12-22
 
 Upgrade steps and the full detail of the index change:
 [docs/release-notes-0.11.0.md](./docs/release-notes-0.11.0.md).
