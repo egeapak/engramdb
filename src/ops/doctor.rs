@@ -324,6 +324,56 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
     })
 }
 
+/// The "Memories without a file" check: live in sync, but git took the file
+/// out of this checkout and no delete was sent. `None` when there are none or
+/// sync is off. Normal on a branch that never had them, so Info: the point is
+/// that a removal the user meant is not lost without a word.
+async fn check_absent_memories(store: &MemoryStore) -> Option<EnvironmentCheck> {
+    const LISTED: usize = 10;
+    let absent = match store.absent_memories().await {
+        Ok(absent) => absent,
+        Err(e) => {
+            return Some(EnvironmentCheck {
+                name: "Memories without a file".to_string(),
+                passed: true,
+                message: format!("not checked: {e}"),
+                suggestion: None,
+                details: vec![],
+                status: Some(CheckStatus::Warn),
+            })
+        }
+    };
+    if absent.is_empty() {
+        return None;
+    }
+    let mut details: Vec<String> = absent
+        .iter()
+        .take(LISTED)
+        .map(|a| match &a.summary {
+            Some(summary) => format!("{} ({})", a.id, super::harvest::defang_metadata(summary)),
+            None => a.id.clone(),
+        })
+        .collect();
+    if absent.len() > LISTED {
+        details.push(format!("and {} more", absent.len() - LISTED));
+    }
+    Some(EnvironmentCheck {
+        name: "Memories without a file".to_string(),
+        passed: true,
+        message: format!(
+            "{} live in sync, but not in this checkout (git took the file away, for example \
+             with another branch)",
+            absent.len()
+        ),
+        suggestion: Some(
+            "If you meant to delete one: `engramdb delete <id>` deletes it on every device."
+                .to_string(),
+        ),
+        details,
+        status: Some(CheckStatus::Info),
+    })
+}
+
 /// The "Handoff links" check (plan D16). `None` for a store with no
 /// handoffs. A Warn, never a failure: a missing marker shows a continued
 /// handoff as open, a stale one hides an open handoff; `doctor --fix`
@@ -680,6 +730,9 @@ pub async fn doctor_environment(
                 project_checks.push(check);
             }
             if let Some(check) = check_handoff_markers(s).await {
+                project_checks.push(check);
+            }
+            if let Some(check) = check_absent_memories(s).await {
                 project_checks.push(check);
             }
             if let Some(check) = check_cross_dir_duplicates(s).await {

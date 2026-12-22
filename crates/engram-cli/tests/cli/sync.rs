@@ -656,6 +656,75 @@ fn branch_work_on_one_device_deletes_nothing_on_the_other() {
     assert!(has_memory_file(&memories_b, &kept));
 }
 
+/// A memory a checkout took away on one device is named there by `sync
+/// status` and `doctor`, and `delete` deletes it on every device.
+#[test]
+fn a_memory_with_no_file_here_is_named_and_deleted_everywhere() {
+    let server = start_server();
+    let a = Machine::new();
+    let b = Machine::new();
+    let repo_a = checkout(&a);
+    let repo_b = checkout(&b);
+    let memories_b = repo_b.join(".engramdb").join("memories");
+    git(&repo_a, &["checkout", "-q", "-b", "main"]);
+    let base = add(&a, &repo_a, "On main");
+    git(&repo_a, &["add", "-A"]);
+    git(&repo_a, &["commit", "-q", "-m", "init"]);
+    a.json(&repo_a, &["remote", "attach", &server.url]);
+    b.json(&repo_b, &["remote", "attach", &server.url]);
+    git(&repo_a, &["checkout", "-q", "-b", "feature"]);
+    let gone = add(&a, &repo_a, "Only on the feature branch");
+    git(&repo_a, &["add", "-A"]);
+    git(&repo_a, &["commit", "-q", "-m", "memory"]);
+    a.json(&repo_a, &["sync"]);
+    b.json(&repo_b, &["sync"]);
+    let clean = a.run(&repo_a, &["--format", "plain", "sync", "status"]);
+    assert!(!clean.contains("not in this checkout"), "{clean}");
+
+    git(&repo_a, &["checkout", "-q", "main"]);
+    a.json(&repo_a, &["sync"]);
+    let line = format!("{gone} (Only on the feature branch)");
+    let status = a.run(&repo_a, &["--format", "plain", "sync", "status"]);
+    assert!(status.contains("1 live in sync, but not in"), "{status}");
+    assert!(status.contains(&line), "{status}");
+    assert!(status.contains("`engramdb delete <id>`"), "{status}");
+    let status = a.json(&repo_a, &["sync", "status"]);
+    let stores = status["stores"].as_array().unwrap();
+    let store = stores.iter().find(|s| s["absent"] == 1).expect("a store");
+    assert_eq!(store["absent_memories"][0]["id"], gone.as_str());
+    let out = a
+        .cmd()
+        .arg("--dir")
+        .arg(&repo_a)
+        .args(["--format", "plain", "doctor"])
+        .output()
+        .unwrap();
+    let doctor = String::from_utf8_lossy(&out.stdout);
+    assert!(doctor.contains("Memories without a file"), "{doctor}");
+    assert!(doctor.contains(&line), "{doctor}");
+
+    // Not without an answer, and the question says what it is about.
+    let out = a
+        .cmd()
+        .arg("--dir")
+        .arg(&repo_a)
+        .args(["--format", "plain", "delete", &gone])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let asked = String::from_utf8_lossy(&out.stderr);
+    assert!(asked.contains("has no file here"), "{asked}");
+
+    a.run(&repo_a, &["delete", "--force", &gone]);
+    a.json(&repo_a, &["sync"]);
+    b.json(&repo_b, &["sync"]);
+    assert!(!has_memory_file(&memories_b, &gone));
+    assert!(has_memory_file(&memories_b, &base));
+    let status = a.run(&repo_a, &["--format", "plain", "sync", "status"]);
+    assert!(!status.contains("not in this checkout"), "{status}");
+}
+
 /// A plain folder synced from two machines has two project ids, so two
 /// stores on the server. `projects alias` on one machine makes the server
 /// merge them, and from then on both machines share one memory set.
