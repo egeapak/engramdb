@@ -535,9 +535,10 @@ impl T5 {
     }
 }
 
-/// `h = rms(x) · w · scale` for rows `r0..r1`.
+/// `h = rms(x) · w · scale` for rows `r0..r1`. Reads only these rows of `x`:
+/// another member may still be in [`add_rows`] on its own.
 unsafe fn rms_rows(b: &Bufs, r0: usize, r1: usize, d: usize, w: &[f32], eps: f32, scale: f32) {
-    let x = &b.x.get()[r0 * d..r1 * d];
+    let x = b.x.range(r0 * d, r1 * d);
     let h = b.h.part(r0 * d, r1 * d);
     for (xr, hr) in x.chunks_exact(d).zip(h.chunks_exact_mut(d)) {
         rms_norm(xr, w, eps, scale, hr);

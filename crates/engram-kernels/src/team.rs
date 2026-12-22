@@ -271,6 +271,21 @@ impl<T> Shared<T> {
         std::slice::from_raw_parts(self.ptr, self.len)
     }
 
+    /// Elements `[start, end)`, read-only, for a step in which other members
+    /// write other parts of the buffer (where [`Shared::get`] would alias
+    /// their writes).
+    ///
+    /// # Safety
+    ///
+    /// The buffer the `Shared` was made from is still alive (`Shared`
+    /// keeps no borrow of it), and no member writes these elements while the
+    /// slice is in use.
+    #[inline]
+    pub unsafe fn range(&self, start: usize, end: usize) -> &[T] {
+        assert!(start <= end && end <= self.len, "range out of bounds");
+        std::slice::from_raw_parts(self.ptr.add(start), end - start)
+    }
+
     /// Elements `[start, end)`, writable.
     ///
     /// # Safety
@@ -310,6 +325,28 @@ mod tests {
             });
             assert!(v.iter().enumerate().all(|(i, &x)| x == i / n + 1));
         }
+    }
+
+    /// A member updates its own part and reads it back in the same step,
+    /// while the others do the same with theirs (T5's residual add, then its
+    /// norm). `get` in place of `range` would alias their
+    /// writes, which only Miri can see.
+    #[test]
+    fn a_member_reads_its_range_while_others_write_theirs() {
+        let team = Team::new(2);
+        let n = team.threads();
+        let mut v = vec![1usize; n * 8];
+        let mut sums = vec![0usize; n];
+        let (buf, out) = (Shared::new(&mut v), Shared::new(&mut sums));
+        team.run(|m| {
+            let (a, b) = (m.id * 8, (m.id + 1) * 8);
+            // SAFETY: each member writes and reads only its own elements.
+            unsafe {
+                buf.part(a, b).iter_mut().for_each(|x| *x += m.id);
+                out.part(m.id, m.id + 1)[0] = buf.range(a, b).iter().sum();
+            }
+        });
+        assert!(sums.iter().enumerate().all(|(id, &s)| s == 8 * (1 + id)));
     }
 
     #[test]
