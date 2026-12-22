@@ -267,6 +267,15 @@ async fn the_pin_check_reads_the_files_the_index_does_not_describe() {
     store.index_for_test().delete(A_ID).await.unwrap();
     let err = store.list_source_session_links().await.unwrap_err();
     assert!(err.to_string().contains(A_ID), "{err}");
+
+    // The same for a link in a memory file's place, whatever it leads to.
+    #[cfg(unix)]
+    for target in ["nowhere", "/dev/null"] {
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(target, &file).unwrap();
+        let err = store.list_source_session_links().await.unwrap_err();
+        assert!(err.to_string().contains("a link"), "{err}");
+    }
 }
 
 /// Puts the schema stamp behind, so the next writable open migrates.

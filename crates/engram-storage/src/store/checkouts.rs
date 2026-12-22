@@ -120,9 +120,11 @@ fn memory_files(dir: &Path) -> std::io::Result<Vec<FileOnDisk>> {
             continue;
         };
         let id = memory_file::extract_id_from_stem(stem).to_string();
-        let len = match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => meta.len(),
-            Ok(_) => continue,
+        let len = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => continue,
+            // A link or a device too: it does not read, which is not "no
+            // memory".
+            Ok(meta) => meta.len(),
             // Deleted or renamed since the listing.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
@@ -719,7 +721,7 @@ fn read_links(files: Vec<(FileOnDisk, bool)>) -> Result<Vec<SourceSessionLink>> 
     let mut links = Vec::new();
     for (file, has_row) in files {
         // Any encoding: a README can be Latin-1.
-        let read = match bounded_read::read(&file.path, bounded_read::MAX_MEMORY_FILE_BYTES) {
+        let read = match bounded_read::read_memory(&file.path) {
             Ok(bytes) => {
                 let parsed = match std::str::from_utf8(&bytes) {
                     Ok(text) => memory_file::parse_memory_file(text).map_err(|e| e.to_string()),

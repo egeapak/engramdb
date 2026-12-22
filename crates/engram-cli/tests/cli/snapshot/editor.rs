@@ -485,25 +485,32 @@ fn update_editor_refuses_a_linked_memory() {
 }
 
 /// An editor may leave a link at the path. The refused edit is undone by
-/// replacing it; writing the old text would have gone into its target.
+/// replacing it; writing the old text would have gone into its target. A
+/// valid edit is refused as well: a linked memory file is not read.
 #[test]
 fn update_editor_never_restores_through_a_link() {
     let f = Fixture::new();
     f.init();
     let id = add_one(&f);
     let victim = f.path().join("victim.txt");
-    let editor = f.fake_editor(
-        "relink.sh",
-        &format!(
-            "sed 's/^type: convention$/type: conventoin/' \"$1\" > '{0}'\n\
-             ln -sf '{0}' \"$1\"\n",
-            victim.display()
-        ),
-    );
-    let out = f.run_with_editor(&["update", &id, "-e"], &editor_arg(&editor));
-    assert!(out.contains("Invalid memory type: conventoin"), "{out}");
-    let left = std::fs::read_to_string(&victim).unwrap();
-    assert!(left.contains("type: conventoin"), "the target was written");
-    let get = f.run(&["get", &id]);
-    assert!(get.contains("convention"), "{get}");
+    for new_type in ["conventoin", "hazard"] {
+        let editor = f.fake_editor(
+            "relink.sh",
+            &format!(
+                "sed 's/^type: convention$/type: {new_type}/' \"$1\" > '{0}'\n\
+                 ln -sf '{0}' \"$1\"\n",
+                victim.display()
+            ),
+        );
+        let out = f.run_with_editor(&["update", &id, "-e"], &editor_arg(&editor));
+        assert!(out.contains("The editor left a symlink"), "{out}");
+        assert!(!out.contains("Edited memory"), "{out}");
+        let left = std::fs::read_to_string(&victim).unwrap();
+        assert!(
+            left.contains(&format!("type: {new_type}")),
+            "the target was written"
+        );
+        let get = f.run(&["get", &id]);
+        assert!(get.contains("convention"), "{get}");
+    }
 }

@@ -133,6 +133,22 @@ pub async fn run_update(
             anyhow::bail!("Editor exited with non-zero status");
         }
 
+        // A linked memory file is never read, so the memory would be lost to
+        // every reader until someone replaced the link.
+        if let (true, Some(original)) = (
+            tokio::fs::symlink_metadata(&memory_file_path)
+                .await
+                .is_ok_and(|m| m.is_symlink()),
+            &before,
+        ) {
+            put_back(&memory_file_path, original).await?;
+            anyhow::bail!(
+                "The editor left a symlink at {}, and a linked memory file is not read. The \
+                 memory is as it was; the edit is in the file the link led to.",
+                memory_file_path.display()
+            );
+        }
+
         formatter.print_success(&format!("Edited memory {} with {}", params.id, editor_cmd));
 
         let after = engramdb::storage::bounded_read::read_memory_file_bytes(&memory_file_path)

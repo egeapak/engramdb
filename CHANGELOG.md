@@ -112,6 +112,7 @@ Upgrade steps and the full detail:
 - MCP `doctor`, `projects_info`, `reindex` and `gc` mark their payload as stored text (`trust` first) and escape it, and so do `projects_list` paths and every error message.
 - CLI output neutralizes terminal escapes in stored text (summary, content, tags, challenges, …) and in error messages. Text in any script and emoji sequences are printed as written. `get --raw` still writes the exact file when its output is not a terminal. JSON is unchanged when piped; on a terminal the same characters are written as `\uXXXX`. Prompts, progress bars and log lines go through the same filter.
 - Opening a store no longer creates a file through a dangling link at `.engramdb/.gitignore` or `config.toml`, and `init --template` replaces a linked `config.toml` instead of writing to its target.
+- A memory file that is a symlink is no longer read. It counts as a file that does not parse: its index row and vectors stay, sync sends no delete, and `reindex` and `doctor` name it. Before, a cloned repository could link any file of yours into its memories.
 - `update -e` no longer opens a memory file that is a symlink, or a file of a linked store, in the editor.
 - A device reads the sync server's answers only up to a size limit.
 

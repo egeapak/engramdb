@@ -1157,9 +1157,9 @@ async fn find_memory_files(dir: &Path, id: &str) -> Result<Vec<PathBuf>> {
 }
 
 /// Modification time of a file; `UNIX_EPOCH` when unavailable, so a file we
-/// cannot stat loses any newest-wins comparison.
+/// cannot stat loses any newest-wins comparison. Of a link, its own time.
 async fn file_mtime(path: &Path) -> std::time::SystemTime {
-    match async_fs::metadata(path).await {
+    match async_fs::symlink_metadata(path).await {
         Ok(meta) => meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
         Err(_) => std::time::SystemTime::UNIX_EPOCH,
     }
@@ -1393,8 +1393,8 @@ struct ScannedDir {
 ///
 /// Its row and vectors are kept as they were (`preserved`) rather than
 /// dropped: the file still exists, it is just unreadable right now — most
-/// often an unresolved merge conflict, a byte that is not UTF-8, or too large
-/// ([`within_scan_budget`]) — and dropping the row would delete the
+/// often an unresolved merge conflict, a byte that is not UTF-8, a link in
+/// the file's place, or too large ([`within_scan_budget`]) — and dropping the row would delete the
 /// memory from every query until someone noticed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct UnparseableMemoryFile {
@@ -1443,11 +1443,12 @@ async fn within_scan_budget(
     mut paths: Vec<PathBuf>,
     budget: u64,
 ) -> Result<(Vec<PathBuf>, Vec<UnparseableMemoryFile>)> {
-    use crate::bounded_read::{read_start, MAX_MEMORY_FILE_BYTES};
+    use crate::bounded_read::{read_memory_start, MAX_MEMORY_FILE_BYTES};
     const FRONTMATTER: u64 = 64 << 10;
 
     tokio::task::spawn_blocking(move || {
-        let size = |p: &PathBuf| std::fs::metadata(p).map_or(0, |m| m.len());
+        // Of a link, its own size: what it points to is not read.
+        let size = |p: &PathBuf| std::fs::symlink_metadata(p).map_or(0, |m| m.len());
         let sizes: Vec<u64> = paths.iter().map(size).collect();
         let largest = sizes.iter().max().copied().unwrap_or(0);
         let total = sizes.iter().fold(0u64, |a, b| a.saturating_add(*b));
@@ -1463,7 +1464,7 @@ async fn within_scan_budget(
             if held <= budget && sizes[i] <= MAX_MEMORY_FILE_BYTES {
                 continue;
             }
-            let start = read_start(&paths[i], FRONTMATTER).unwrap_or_default();
+            let start = read_memory_start(&paths[i], FRONTMATTER).unwrap_or_default();
             let file = UnparseableMemoryFile {
                 id: memory_file::recover_id(&String::from_utf8_lossy(&start), &paths[i]),
                 path: paths[i].clone(),
@@ -1609,7 +1610,7 @@ fn scan_dir_to_map_blocking(dir: &Path, wanted: &HashSet<String>) -> HashMap<Str
 
 /// [`file_mtime`] on the calling thread.
 fn file_mtime_blocking(path: &Path) -> std::time::SystemTime {
-    match std::fs::metadata(path) {
+    match std::fs::symlink_metadata(path) {
         Ok(meta) => meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
         Err(_) => std::time::SystemTime::UNIX_EPOCH,
     }
