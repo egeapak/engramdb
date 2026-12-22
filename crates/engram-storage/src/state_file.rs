@@ -218,6 +218,22 @@ pub(crate) fn remove_state_file(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// Undo a [`rename_state_file`]: give `aside` its old name `path` back.
+/// Refused when something is at `path` again, which a plain rename would
+/// replace.
+pub(crate) fn restore_state_file(aside: &Path, path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        refuse_linked_dirs(parent)?;
+    }
+    match std::fs::hard_link(aside, path) {
+        Ok(()) => std::fs::remove_file(aside),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        // A file system with no hard links.
+        Err(_) if std::fs::symlink_metadata(path).is_err() => std::fs::rename(aside, path),
+        Err(e) => Err(e),
+    }
+}
+
 /// Rename a state file within `state/`. `rename` never dereferences either
 /// end itself, so only the directories need the check.
 pub(crate) fn rename_state_file(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -1320,6 +1336,22 @@ pub(crate) mod link_tests {
             assert!(append_state_file(&path, "x").is_err(), "{}", path.display());
             assert!(!target.join("state/seen").exists());
         }
+    }
+
+    #[test]
+    fn a_restored_file_never_replaces_a_newer_one() {
+        let tmp = TempDir::new().unwrap();
+        let (aside, path) = (tmp.path().join("log.adopted"), tmp.path().join("log"));
+        std::fs::write(&aside, "old").unwrap();
+        restore_state_file(&aside, &path).unwrap();
+        assert!(!aside.exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+
+        std::fs::rename(&path, &aside).unwrap();
+        std::fs::write(&path, "new").unwrap();
+        assert!(restore_state_file(&aside, &path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "old");
     }
 
     /// `std::fs` on a path under `state/` skips every check above, so the
