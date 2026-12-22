@@ -170,7 +170,12 @@ pub(super) fn replay(
         r.fate = if took(&e.new) { Fate::Git } else { next };
         match (&r.fate, step) {
             (Fate::Here | Fate::Git, _) => r.commits.clear(),
-            (_, Step::Own | Step::Rebase) => {
+            // The commit a rebase starts from is someone else's, and a pick
+            // that takes the file out is the user's commit again.
+            (_, Step::Own) => {
+                r.commits.insert(e.new.clone());
+            }
+            (_, Step::Rebase) if had && !has => {
                 r.commits.insert(e.new.clone());
             }
             _ => {}
