@@ -56,6 +56,9 @@ Upgrade steps and the full detail:
   such a project as skipped.
 - A command in a second container on the server's data volume says why it is
   refused ("Resource temporarily unavailable" before) and names `docker exec`.
+- `serve --listen`, the daemon and the dashboard raise their limit of open
+  files, and the systemd unit sets `LimitNOFILE`. A server with more than
+  about 250 stores (60 on macOS) could not open the rest.
 
 ## [0.11.0] - 2026-12-21
 

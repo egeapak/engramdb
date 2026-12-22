@@ -236,6 +236,13 @@ secret out of any repository.
 - Stopping takes a second or two. Every step is bounded: requests get 15 s,
   each background task 15 s, embeddings that are still running 10 s.
 
+**Open files.** An open store takes 4 file descriptors (8 with its usage
+statistics), and a query over every store opens them all for 30 seconds. The
+server raises its own soft limit to the hard limit when it starts. The
+systemd unit sets both to 65536. By hand or in a container, a hard limit
+(`ulimit -Hn`) of 8 times the number of stores and some spare is enough; over
+it, a query names the stores it could not open in `stores_unreadable`.
+
 ## Back up
 
 Every device holds a full copy of what it replicates, and the server holds
