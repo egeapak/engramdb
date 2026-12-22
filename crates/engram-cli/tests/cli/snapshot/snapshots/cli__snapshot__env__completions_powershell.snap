@@ -1844,6 +1844,7 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             [CompletionResult]::new('--format', '--format', [CompletionResultType]::ParameterName, 'Output format')
             [CompletionResult]::new('--dir', '--dir', [CompletionResultType]::ParameterName, 'Working directory (default: current directory)')
             [CompletionResult]::new('--embedding-backend', '--embedding-backend', [CompletionResultType]::ParameterName, 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)')
+            [CompletionResult]::new('--rewrite-checkouts', '--rewrite-checkouts', [CompletionResultType]::ParameterName, 'Also reindex (and with --until rewind) a checkout that already has its own .engramdb/. Only on a machine that replaces the old one: it changes the memory files of that checkout')
             [CompletionResult]::new('--sync', '--sync', [CompletionResultType]::ParameterName, 'Turn sync on [config: sync.enabled; default: on when remote.url is set]')
             [CompletionResult]::new('--no-sync', '--no-sync', [CompletionResultType]::ParameterName, 'Turn sync off')
             [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Output as JSON')

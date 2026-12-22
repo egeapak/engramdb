@@ -116,11 +116,17 @@ pub async fn doctor(store: &MemoryStore) -> Result<DoctorResult> {
         .take(MAX_PARSE_PROBES);
     for id in probes {
         if let Ok(Some(bytes)) = store.read_memory_bytes(id).await {
-            let text = String::from_utf8_lossy(&bytes);
-            if let Err(e) = crate::storage::memory_file::parse_memory_file(&text) {
+            // A byte that is not UTF-8 is why such a file is not indexed.
+            let error = match std::str::from_utf8(&bytes) {
+                Ok(text) => crate::storage::memory_file::parse_memory_file(text)
+                    .err()
+                    .map(|e| e.to_string()),
+                Err(e) => Some(e.to_string()),
+            };
+            if let Some(error) = error {
                 unparseable.push(UnparseableFile {
                     id: id.clone(),
-                    error: e.to_string(),
+                    error,
                 });
             }
         }

@@ -11,14 +11,17 @@
 //!   of record) and installs each announced copy into its own transcript
 //!   directory as the push is applied ([`materialize_from_blobs`]), so its
 //!   own conversation search can index it. Declared: the server holds each
-//!   copy twice.
+//!   copy twice. A removal deletes every blob the session's records ever
+//!   named, which `sync_blobs/sessions/<project>/<session>` lists
+//!   ([`note_blobs`]).
 //! - **A device** fetches a copy it lacks either when a record arrives
 //!   (`[sync] transcripts_fetch = "eager"`) or when a harvest command needs
 //!   it (lazy, the default: [`install_fetcher`]).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use engram_types::sync::{Op, OpBody, StoreKey};
+use engram_types::sync::{Family, Op, OpBody, StoreKey};
 
 use super::client::RemoteClient;
 use crate::storage::transcript_archive;
@@ -53,17 +56,103 @@ pub fn store_blob(sha256: &str, bytes: &[u8]) -> anyhow::Result<bool> {
     if path.exists() {
         return Ok(false);
     }
+    write_private(&path, bytes)?;
+    Ok(true)
+}
+
+/// Write `path` atomically, mode 0600, in its existing directory.
+fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut tmp = tempfile::Builder::new().prefix(".blob.").tempfile_in(dir)?;
     std::io::Write::write_all(tmp.as_file_mut(), bytes)?;
     tmp.as_file().sync_all()?;
-    crate::storage::replace_file::persist_replacing(tmp, &path).map_err(|e| e.error)?;
+    crate::storage::replace_file::persist_replacing(tmp, path).map_err(|e| e.error)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
-    Ok(true)
+    Ok(())
+}
+
+/// The file that lists the blobs a session's records named, one per line.
+fn note_path(project_id: &str, session_id: &str) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(
+        crate::storage::transcripts::is_valid_session_id(session_id),
+        "not a session id: {session_id:?}"
+    );
+    let dir = blob_dir()?.join("sessions").join(project_id);
+    crate::storage::paths::ensure_private_dir(&dir)?;
+    Ok(dir.join(session_id))
+}
+
+fn noted_blobs(path: &Path) -> anyhow::Result<BTreeSet<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(t.lines().map(str::to_string).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// On the server, before `ops` are applied: list the blobs their transcript
+/// records name, by session. A session that ended more than once has a blob
+/// per copy; the fold keeps only the last one's name, a removal takes that
+/// too, and compaction drops the ops. For a session `ops` remove, the names
+/// the fold and the op log still hold are added (a server from before this
+/// list). Best-effort: a failure is warned.
+pub async fn note_blobs(store: &MemoryStore, ops: &[Op]) {
+    let received = transcript_sync::received(ops);
+    if received.is_empty() || !is_project(store) {
+        return;
+    }
+    let store = store.clone();
+    let run = move || -> anyhow::Result<()> {
+        let mut named: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut removed = BTreeSet::new();
+        for (session, r) in received {
+            match r {
+                Some(r) => {
+                    named.entry(session).or_default().insert(r.blob);
+                }
+                None => {
+                    removed.insert(session);
+                }
+            }
+        }
+        if !removed.is_empty() {
+            for s in &removed {
+                if let Some(r) = transcript_sync::lookup(&store.project_id, s)? {
+                    named.entry(s.clone()).or_default().insert(r.blob);
+                }
+            }
+            if let Some(sync) = store.sync() {
+                let kept = sync.log().read_family(Family::Memory)?.ops;
+                for (session, r) in transcript_sync::received(&kept) {
+                    if let (true, Some(r)) = (removed.contains(&session), r) {
+                        named.entry(session).or_default().insert(r.blob);
+                    }
+                }
+            }
+        }
+        for (session, mut blobs) in named {
+            // An op's key is whatever the device sent.
+            let Ok(path) = note_path(&store.project_id, &session) else {
+                continue;
+            };
+            let before = noted_blobs(&path)?;
+            blobs.extend(before.iter().cloned());
+            if blobs != before {
+                let text: String = blobs.iter().map(|b| format!("{b}\n")).collect();
+                write_private(&path, text.as_bytes())?;
+            }
+        }
+        Ok(())
+    };
+    match tokio::task::spawn_blocking(run).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!("sync: the names of received copies were not listed ({e})"),
+        Err(e) => tracing::warn!("sync: the names of received copies were not listed ({e})"),
+    }
 }
 
 /// A blob the server holds.
@@ -160,7 +249,7 @@ async fn wanted(store: &MemoryStore, ops: &[Op]) -> (Vec<(String, TranscriptRef)
     if !is_project(store) {
         return Default::default();
     }
-    let sessions: std::collections::BTreeSet<String> = transcript_sync::received(ops)
+    let sessions: BTreeSet<String> = transcript_sync::received(ops)
         .into_iter()
         .map(|(s, _)| s)
         .collect();
@@ -188,24 +277,52 @@ async fn wanted(store: &MemoryStore, ops: &[Op]) -> (Vec<(String, TranscriptRef)
 }
 
 /// The server's side of a removal: its copy, the ledger's reference to it,
-/// and the blob. Best-effort.
+/// and every blob the session's records named ([`note_blobs`]), also when
+/// retention evicted the copy before. Best-effort; the list of names stays
+/// while a blob it names could not be deleted.
 fn retract(project_id: &str, project_dir: &Path, sessions: &[String]) {
     for s in sessions {
-        let Ok(path) = transcript_archive::archive_path(project_id, s) else {
+        let (Ok(copy), Ok(note)) = (
+            transcript_archive::archive_path(project_id, s),
+            note_path(project_id, s),
+        ) else {
             continue;
         };
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let blob = transcript_archive::sha256_hex(&bytes);
-        if let Err(e) = transcript_archive::remove_archive(project_id, s) {
-            tracing::warn!("sync: the removed copy of session {s} was not deleted ({e})");
-            continue;
+        let mut blobs = noted_blobs(&note).unwrap_or_else(|e| {
+            tracing::warn!("sync: the uploaded copies of session {s} are not known ({e})");
+            BTreeSet::new()
+        });
+        if let Ok(bytes) = std::fs::read(&copy) {
+            blobs.insert(transcript_archive::sha256_hex(&bytes));
+            match transcript_archive::remove_archive(project_id, s) {
+                Ok(_) => {
+                    let _ = crate::storage::harvest_state::clear_archive_refs(
+                        project_dir,
+                        std::slice::from_ref(s),
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!("sync: the removed copy of session {s} was not deleted ({e})")
+                }
+            }
         }
-        let _ =
-            crate::storage::harvest_state::clear_archive_refs(project_dir, std::slice::from_ref(s));
-        if let Ok(p) = blob_path(&blob) {
-            let _ = std::fs::remove_file(p);
+        let mut all = true;
+        for path in blobs.iter().filter_map(|b| blob_path(b).ok()) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    all = false;
+                    tracing::warn!(
+                        "sync: an uploaded copy of the removed session {s} was not deleted: \
+                         {} ({e})",
+                        path.display()
+                    );
+                }
+            }
+        }
+        if all {
+            let _ = std::fs::remove_file(&note);
         }
     }
 }
@@ -216,13 +333,15 @@ fn is_project(store: &MemoryStore) -> bool {
 }
 
 /// On the server: install every announced copy whose blob was uploaded,
-/// and retract every removed one (its copy, ledger reference and blob).
+/// and retract every removed one (its copy, ledger reference and blobs).
+/// `[sync] transcripts = false` stops the installs only: a removal still
+/// deletes what was kept while it was on.
 pub async fn materialize_from_blobs(store: &MemoryStore, ops: &[Op]) {
     let global = crate::storage::config::load_global_config_or_default().await;
+    let (mut install_these, removed) = wanted(store, ops).await;
     if !global.sync.transcripts {
-        return;
+        install_these.clear();
     }
-    let (install_these, removed) = wanted(store, ops).await;
     if !removed.is_empty() {
         let (pid, dir) = (store.project_id.clone(), store.project_dir.clone());
         if let Err(e) = tokio::task::spawn_blocking(move || retract(&pid, &dir, &removed)).await {

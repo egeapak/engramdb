@@ -183,7 +183,10 @@ transcripts = false
 ```
 
 `engramdb sync status` shows what is not sent yet; `engramdb sync verify` compares every store with
-the server's copy. A project that has no checkout on this machine can be
+the server's copy. In a git checkout, a memory file you deleted is sent as a
+delete only after git has answered: while git is missing, too slow or in the
+middle of a merge or a rebase, the delete waits, the command warns, and the next
+sync looks again. A project that has no checkout on this machine can be
 replicated with `engramdb sync attach-project <id>`.
 
 Two clones of one repository on the same machine share one project id.
@@ -291,6 +294,17 @@ A checkout's `.engramdb/` is written back only into a checkout that is on the
 machine. For a checkout that is not (not cloned yet, or another home
 directory), the report names the copy under `checkouts/` to put back after
 you clone it.
+
+A checkout that already has its own `.engramdb/` is left as it is: the restore
+does not rewind it, does not reindex it and says so. So you can try a backup on
+the machine that made it: set `ENGRAMDB_DATA_DIR` and `ENGRAMDB_CONFIG_DIR` to
+new directories, and the live checkouts and the live server's stores do not
+change. A hosted project is restored into the new data directory, and the
+restored registry names it there. On a machine that replaces the old one, where
+you cloned a repository with committed memories before the restore, either run
+`engramdb reindex` in that checkout after the restore, or restore with
+`--rewrite-checkouts`, which also reindexes such checkouts and, with `--until`,
+rewinds their memory files.
 
 The backup holds the machine's sync device id. Restore it onto the machine
 it came from, or onto a new server that replaces the old one. Do not restore

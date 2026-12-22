@@ -102,6 +102,43 @@ fn check_private_file(_path: &Path) -> anyhow::Result<()> {
 /// request's `[remote] request_timeout_secs`.
 const BLOB_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// The largest answers this device reads, by call. A server that is broken
+/// or not the user's must not fill the memory of the device's daemon.
+/// Acknowledgements, heads and the greeting:
+const MAX_REPLY_BYTES: u64 = 16 * 1024 * 1024;
+/// A page of ops: what a whole segment of the op log may hold.
+const MAX_PULL_BYTES: u64 = engram_storage::oplog::MAX_SEGMENT_BYTES;
+/// A snapshot: what this device reads of its own.
+const MAX_SNAPSHOT_BYTES: u64 = engram_storage::oplog::MAX_SNAPSHOT_BYTES;
+/// The body of a refusal: a code and a message.
+const MAX_ERROR_BYTES: u64 = 64 * 1024;
+
+/// Read a body up to `max` bytes. `Err` holds what was read when there is
+/// more, and the rest is never received.
+async fn read_body(
+    mut resp: reqwest::Response,
+    max: u64,
+) -> Result<Result<Vec<u8>, Vec<u8>>, CallError> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| CallError::Transport(e.without_url().to_string()))?
+    {
+        let room = usize::try_from(max).unwrap_or(usize::MAX) - out.len();
+        if chunk.len() > room {
+            out.extend_from_slice(&chunk[..room]);
+            return Ok(Err(out));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Ok(out))
+}
+
+fn too_large(what: &str, max: u64) -> CallError {
+    CallError::Transport(format!("{what} is larger than {max} bytes"))
+}
+
 impl RemoteClient {
     /// A client for `[remote]`. Errors when no URL is set or the headers
     /// file is not private.
@@ -168,21 +205,24 @@ impl RemoteClient {
     async fn send<T: serde::de::DeserializeOwned>(
         &self,
         req: reqwest::RequestBuilder,
+        max_bytes: u64,
     ) -> Result<T, CallError> {
         let resp = req
             .send()
             .await
             .map_err(|e| CallError::Transport(e.without_url().to_string()))?;
         let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| CallError::Transport(e.without_url().to_string()))?;
         if status.is_success() {
+            let bytes = read_body(resp, max_bytes)
+                .await?
+                .map_err(|_| too_large("the answer", max_bytes))?;
             return serde_json::from_slice(&bytes).map_err(|e| {
                 CallError::Transport(format!("the answer is not what was expected: {e}"))
             });
         }
+        let bytes = read_body(resp, MAX_ERROR_BYTES)
+            .await?
+            .unwrap_or_else(|part| part);
         let err: SyncError = serde_json::from_slice(&bytes).unwrap_or_else(|_| SyncError {
             error: "http".into(),
             message: String::from_utf8_lossy(&bytes).chars().take(300).collect(),
@@ -207,13 +247,17 @@ impl RemoteClient {
             self.http
                 .post(self.url_of(&format!("{SYNC_PREFIX}/hello")))
                 .json(hello),
+            MAX_REPLY_BYTES,
         )
         .await
     }
 
     pub async fn heads(&self) -> Result<Heads, CallError> {
-        self.send(self.http.get(self.url_of(&format!("{SYNC_PREFIX}/heads"))))
-            .await
+        self.send(
+            self.http.get(self.url_of(&format!("{SYNC_PREFIX}/heads"))),
+            MAX_REPLY_BYTES,
+        )
+        .await
     }
 
     pub async fn push(&self, store: &StoreKey, ops: &[Op]) -> Result<PushReply, CallError> {
@@ -226,6 +270,7 @@ impl RemoteClient {
             self.http
                 .post(self.url_of(&format!("{}/ops", store_path(store))))
                 .json(&Body { ops }),
+            MAX_REPLY_BYTES,
         )
         .await
     }
@@ -236,10 +281,13 @@ impl RemoteClient {
         after: u64,
         limit: usize,
     ) -> Result<PullReply, CallError> {
-        self.send(self.http.get(self.url_of(&format!(
-            "{}/ops?after={after}&limit={limit}",
-            store_path(store)
-        ))))
+        self.send(
+            self.http.get(self.url_of(&format!(
+                "{}/ops?after={after}&limit={limit}",
+                store_path(store)
+            ))),
+            MAX_PULL_BYTES,
+        )
         .await
     }
 
@@ -253,6 +301,7 @@ impl RemoteClient {
                     .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
                     .timeout(BLOB_TIMEOUT)
                     .body(bytes),
+                MAX_REPLY_BYTES,
             )
             .await?;
         Ok(())
@@ -284,26 +333,19 @@ impl RemoteClient {
             });
         }
         if resp.content_length().is_some_and(|n| n > max_bytes) {
-            return Err(CallError::Transport(format!(
-                "the blob is larger than {max_bytes} bytes"
-            )));
+            return Err(too_large("the blob", max_bytes));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| CallError::Transport(e.without_url().to_string()))?;
-        if bytes.len() as u64 > max_bytes {
-            return Err(CallError::Transport(format!(
-                "the blob is larger than {max_bytes} bytes"
-            )));
-        }
-        Ok(Some(bytes.to_vec()))
+        let bytes = read_body(resp, max_bytes)
+            .await?
+            .map_err(|_| too_large("the blob", max_bytes))?;
+        Ok(Some(bytes))
     }
 
     pub async fn snapshot(&self, store: &StoreKey) -> Result<SnapshotReply<Snapshot>, CallError> {
         self.send(
             self.http
                 .get(self.url_of(&format!("{}/snapshot", store_path(store)))),
+            MAX_SNAPSHOT_BYTES,
         )
         .await
     }
@@ -336,6 +378,58 @@ mod tests {
 
         std::fs::write(&path, "no colon here\n").unwrap();
         assert!(read_headers_file(&path).is_err());
+    }
+
+    /// A server that sends 32 MiB with no length, then neither more nor the
+    /// end.
+    async fn a_server_that_never_ends(status: &'static str) -> RemoteClient {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let _ = c.read(&mut request).await;
+                    let head = format!("HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\n");
+                    let _ = c.write_all(head.as_bytes()).await;
+                    let mut chunk = b"100000\r\n".to_vec();
+                    chunk.resize(chunk.len() + (1 << 20), b' ');
+                    chunk.extend_from_slice(b"\r\n");
+                    for _ in 0..32 {
+                        if c.write_all(&chunk).await.is_err() {
+                            return;
+                        }
+                    }
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        RemoteClient::new(&url, HeaderMap::new(), Duration::from_secs(60)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_read_only_up_to_its_limit() {
+        let limit = Duration::from_secs(20);
+        let c = a_server_that_never_ends("200 OK").await;
+        let err = tokio::time::timeout(limit, c.heads())
+            .await
+            .expect("the read stops at the limit")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("larger than 16777216 bytes"), "{err}");
+        let err = tokio::time::timeout(limit, c.get_blob(&"a".repeat(64), 1000))
+            .await
+            .expect("the read stops at the limit")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("larger than 1000 bytes"), "{err}");
+
+        let c = a_server_that_never_ends("500 Internal Server Error").await;
+        match tokio::time::timeout(limit, c.heads()).await {
+            Ok(Err(CallError::Server { status: 500, .. })) => {}
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

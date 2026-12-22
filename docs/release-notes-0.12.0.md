@@ -121,6 +121,26 @@ then reports the folder as not copied and never deletes it.
   `query` and daemon-served hook. LMDB's own compaction (`optimize`, run by
   the maintenance pass) is unchanged.
 
+- **Sync sends fewer deletes.** A memory file that is missing from a git
+  checkout is sent as a delete only when git shows that you removed it: you
+  deleted the file by hand, or you committed its removal. Before, a commit
+  followed by a checkout, a reset, a stash or a rebase could delete the memory
+  on every device. When git gives no answer, no delete is sent and the command
+  warns. When git cannot tell who removed a file, the memory stays on your
+  other devices: delete it with `engramdb delete` on one that still has it.
+- **An unreadable memory file is kept.** Sync and `reindex` no longer take a
+  file they cannot read, or one that is not UTF-8, for a deleted memory.
+  `doctor` names such files.
+- **`sync restore` leaves checkouts alone.** A checkout that already has its own
+  `.engramdb/` is not rewound and not reindexed, so a backup can be tried on
+  the machine that made it. On a machine that replaces the old one, where the
+  repositories were cloned first, run `engramdb reindex` in the checkout or
+  restore with `--rewrite-checkouts`.
+- **Other sync fixes.** The first sync stamps every memory with its own edit
+  time. An edit by hand in an ignored `.engramdb/` is sent after a checkout. A
+  removed conversation leaves no uploaded copy on the server. A device limits
+  how much it reads from the server.
+
 ## Security fixes
 
 - **Linked state folders.** A cloned repository could commit `.engramdb/state/bash_retry` (or `hook_seen`, `handoff`, `state` itself) as a symlink to any directory; the SessionEnd hook then deleted the files older than two days in it. Nothing under `.engramdb/state/` is reached through a link any more: the hooks warn and leave it alone. Remove the link to get session records back.
@@ -129,7 +149,7 @@ then reports the folder as not copied and never deletes it.
 - **Oversized files.** A few megabytes in git can check out as gigabytes, and hooks read the files under `.engramdb/state/` on every tool call. Session records are now read up to 4 MiB, the harvest ledger and the stats logs up to 32 MiB; a larger ledger reads as empty and refuses new entries, and a larger stats log is moved aside as `too_large.*`. An index rebuild reads at most 256 MiB of memory files per directory, smallest first; `reindex` lists the files it left out, and their index rows and vectors are kept.
 - **Linked stores.** A project whose `.engramdb` or `.engramdb/memories` is a symlink (on Windows also a junction) is no longer opened: a cloned repository could point it at another project's memories, and queries, updates and deletes then worked on that project. If you made such a link yourself, replace it with a real directory, and share memories with `engramdb groups subscribe` or `engramdb projects link`. A link above `.engramdb` (a linked checkout) still works, and a git worktree with such a link keeps using the main checkout's store. `engramdb doctor` fails and names the link (as it now does for any store that exists and does not open), and the SessionStart hook tells the agent once per session.
 - **MCP maintenance tools.** `doctor`, `projects_info`, `reindex` and `gc` returned stored text (memory summaries, the committed project name, quoted parse errors) as it was. They now start with a `trust` field and escape harness tags, and so do `projects_list` paths and all error messages.
-- **Terminal escapes.** `engramdb get`, `list`, `query`, `review` and the other commands printed control sequences found in a memory file, so a cloned repository could clear the screen or set the window title. Such characters, and the ones that reverse the order of the text around them, are now shown as `�`, also in error messages. Joiners, direction marks and emoji selectors stay, so text in any script is printed as written. `get --raw` writes the exact file when its output is redirected; JSON output is unchanged.
+- **Terminal escapes.** `engramdb get`, `list`, `query`, `review` and the other commands printed control sequences found in a memory file, so a cloned repository could clear the screen or set the window title. Such characters, and the ones that reverse the order of the text around them, are now shown as `�`, also in error messages. Joiners, direction marks and emoji selectors stay, so text in any script is printed as written. `get --raw` writes the exact file when its output is redirected. Piped JSON is unchanged; on a terminal it holds these characters as `\uXXXX`.
 - **Files made through links.** Opening a store could create a small file wherever a dangling `.engramdb/.gitignore` or `config.toml` link pointed. It no longer does. `update -e` refuses a memory file that is a symlink, because the editor would have changed the file it points to.
 
 ## For contributors

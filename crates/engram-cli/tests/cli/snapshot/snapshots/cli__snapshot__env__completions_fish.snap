@@ -1266,6 +1266,7 @@ json\t'JSON output for programmatic parsing'
 plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand sync; and __fish_seen_subcommand_from restore" -l dir -d 'Working directory (default: current directory)' -r -F
 complete -c engramdb -n "__fish_engramdb_using_subcommand sync; and __fish_seen_subcommand_from restore" -l embedding-backend -d 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand sync; and __fish_seen_subcommand_from restore" -l rewrite-checkouts -d 'Also reindex (and with --until rewind) a checkout that already has its own .engramdb/. Only on a machine that replaces the old one: it changes the memory files of that checkout'
 complete -c engramdb -n "__fish_engramdb_using_subcommand sync; and __fish_seen_subcommand_from restore" -l sync -d 'Turn sync on [config: sync.enabled; default: on when remote.url is set]'
 complete -c engramdb -n "__fish_engramdb_using_subcommand sync; and __fish_seen_subcommand_from restore" -l no-sync -d 'Turn sync off'
 complete -c engramdb -n "__fish_engramdb_using_subcommand sync; and __fish_seen_subcommand_from restore" -l json -d 'Output as JSON'

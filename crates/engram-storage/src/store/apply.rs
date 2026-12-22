@@ -137,6 +137,12 @@ impl MemoryStore {
         // this one's before/after comparison starts from files that match
         // the fold.
         let (lock, still) = self.lock_for_apply().await?;
+        // A file no scan has read yet (a server's own checkout, and a push
+        // that arrives before its start-up scan) becomes ops first, stamped
+        // at its `updated_at`: a received older copy would replace it.
+        if !self.owner_settled().await? && self.has_unscanned_file(&sync, &ops).await? {
+            self.settle_owner_locked().await?;
+        }
         // This device's own entries are already in its ledger.
         let me = sync.log().device();
         let patches = ledger_patches(ops.iter().filter(|op| op.device() != me).map(|op| &op.body));
@@ -231,17 +237,54 @@ impl MemoryStore {
     ///   left without vectors.
     pub(super) async fn lock_for_local_write(&self) -> Result<write_lock::WriteLockGuard> {
         let (lock, _) = self.lock_for_apply().await?;
-        if let Some(sync) = self.sync.clone() {
-            let dir = self.project_dir.clone();
-            let settled = tokio::task::spawn_blocking(move || sync.owner_settled(&dir))
-                .await
-                .map_err(|e| StorageError::Validation(format!("op log: {e}")))??;
-            if !settled {
-                self.scan_locked(&super::git_rule::GitProbe::default(), false)
-                    .await?;
+        self.settle_owner_locked().await?;
+        Ok(lock)
+    }
+
+    /// Run the external-change scan when this checkout's first one as the
+    /// log's owner has not completed. One stat otherwise. Caller holds the
+    /// write lock.
+    async fn settle_owner_locked(&self) -> Result<()> {
+        if !self.owner_settled().await? {
+            self.scan_locked(&super::git_rule::GitProbe::default(), false)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Whether this checkout's first scan as the log's owner has completed
+    /// (true with no log).
+    async fn owner_settled(&self) -> Result<bool> {
+        let Some(sync) = self.sync.clone() else {
+            return Ok(true);
+        };
+        let dir = self.project_dir.clone();
+        tokio::task::spawn_blocking(move || sync.owner_settled(&dir))
+            .await
+            .map_err(|e| StorageError::Validation(format!("op log: {e}")))?
+    }
+
+    /// Whether `ops` are about a memory the fold does not know that has a
+    /// file here.
+    async fn has_unscanned_file(&self, sync: &super::sync::StoreSync, ops: &[Op]) -> Result<bool> {
+        let fold = sync.fold_summary()?;
+        let unknown: std::collections::BTreeSet<&str> = ops
+            .iter()
+            .filter_map(|op| op.body.mem())
+            .filter(|id| !fold.live.contains_key(*id) && !fold.deleted.contains(*id))
+            .collect();
+        let mut listings = super::Listings::exact();
+        for dir in [
+            self.get_memories_dir(&Visibility::Shared)?,
+            self.get_memories_dir(&Visibility::Personal)?,
+        ] {
+            for id in &unknown {
+                if !listings.find(&dir, id).await?.is_empty() {
+                    return Ok(true);
+                }
             }
         }
-        Ok(lock)
+        Ok(false)
     }
 
     /// Finish an apply, re-bootstrap or rewind that stopped between making
@@ -285,6 +328,7 @@ impl MemoryStore {
         let Some((bases, mut applied)) = found else {
             return Ok(HashSet::new());
         };
+        let mut failed: Vec<String> = Vec::new();
         if !applied.is_empty() {
             let rows: HashMap<String, Option<String>> = self
                 .index
@@ -300,12 +344,25 @@ impl MemoryStore {
             ];
             let mut listings = super::Listings::exact();
             let mut keep = Vec::with_capacity(applied.len());
+            let mut unread: Vec<String> = Vec::new();
             'next: for a in applied {
                 for dir in &dirs {
                     for path in listings.find(dir, &a.id).await? {
-                        let Ok(bytes) = crate::bounded_read::read_memory_file_bytes(&path).await
-                        else {
-                            continue;
+                        let bytes = match crate::bounded_read::read_memory_file_bytes(&path).await {
+                            Ok(bytes) => bytes,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            // It may hold an edit made by hand: never
+                            // replaced unseen, tried again next time.
+                            Err(e) => {
+                                tracing::warn!(
+                                    "memory {}: {} cannot be read ({e}); a received change \
+                                     to it stays pending",
+                                    a.id,
+                                    path.display()
+                                );
+                                unread.push(a.id);
+                                continue 'next;
+                            }
                         };
                         let digest = crate::digest::FileDigest::of(&bytes);
                         let row = rows.get(&a.id).cloned().flatten();
@@ -326,6 +383,7 @@ impl MemoryStore {
                 keep.push(a);
             }
             applied = keep;
+            failed = unread;
         }
         tracing::warn!(
             "{}: an earlier sync apply stopped before writing its files; writing {} \
@@ -333,7 +391,8 @@ impl MemoryStore {
             self.project_id,
             applied.len()
         );
-        let outcome = self.write_applied_locked(applied).await?;
+        let mut outcome = self.write_applied_locked(applied).await?;
+        outcome.failed.extend(failed);
         sync_finish_pending(&Some(sync), &outcome, &HashSet::new()).await?;
         Ok(outcome.failed.into_iter().collect())
     }
@@ -421,6 +480,11 @@ impl MemoryStore {
                 Some(sync) => sync.baseline(&a.id)?,
                 None => None,
             };
+            // Saved once the file holds it: a baseline the file never had
+            // would make the next local write send the file's old values as
+            // an edit. Without it the file lacks this change until the next
+            // one to the memory, and nothing is reverted.
+            let mut new_baseline: Option<Baseline> = None;
             let memory = match (a.memory, baseline) {
                 // A git-baselined file (§6.7) keeps the branch's content:
                 // only the fields this change touched are patched in, and
@@ -428,9 +492,7 @@ impl MemoryStore {
                 (Some(after), Some(Baseline::File(_))) => match self.get(&a.id).await {
                     Ok(current) => {
                         let patched = rebase_edit(a.before.as_ref(), &after, &current)?;
-                        if let Some(sync) = &sync {
-                            sync.set_baseline(&a.id, &Baseline::File(Box::new(patched.clone())))?;
-                        }
+                        new_baseline = Some(Baseline::File(Box::new(patched.clone())));
                         Some(patched)
                     }
                     Err(StorageError::NotFound(_)) => {
@@ -485,6 +547,9 @@ impl MemoryStore {
                     };
                     match written {
                         Ok(digest) => {
+                            if let (Some(sync), Some(b)) = (&sync, &new_baseline) {
+                                sync.set_baseline(&a.id, b)?;
+                            }
                             digests.insert(a.id.clone(), digest);
                             out.written.push(memory);
                         }
