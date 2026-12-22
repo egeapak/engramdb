@@ -32,30 +32,46 @@ pub(super) async fn delete_memory_unrecorded(store: &MemoryStore, id: &str) -> R
     // What the memory supersedes, read before it is gone: a deleted
     // superseder must not leave its targets naming a memory that no longer
     // exists (hidden from every default query, and purged by gc once
-    // `invalidated_retention_days` pass). A file that does not parse has no
-    // list to read, and is deleted all the same.
-    let (full, heir) = match store.get(id).await {
+    // `invalidated_retention_days` pass). A file that does not parse is
+    // deleted all the same; its edge rows still say what it superseded.
+    //
+    // Declared: the delete and the writes to its targets are separate writes.
+    // A crash between them, or two memories of one chain deleted at the same
+    // moment, can leave a target closed; nothing is lost, and
+    // `update <id> --clear-invalidated` reopens it.
+    let (full, targets, heir) = match store.get(id).await {
         Ok(memory) => {
             let heir = super::links::heir_of(store, &memory).await;
-            (memory.id.clone(), Some((memory, heir)))
+            (memory.id, memory.supersedes, heir)
         }
-        Err(_) => (store.resolve_id(id).await?, None),
+        Err(_) => {
+            let full = store.resolve_id(id).await?;
+            let (targets, heir) = super::links::superseded_by_rows(store, &full)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(
+                        "the file of {full} does not parse and its edges cannot be read ({e:#}): \
+                         a memory it superseded stays closed (reopen one with `engramdb update \
+                         <id> --clear-invalidated`)"
+                    );
+                    (Vec::new(), super::links::Heir::StayClosed)
+                });
+            (full, targets, heir)
+        }
     };
     store.delete(id).await?;
-    if let Some((memory, heir)) = heir {
-        for target in &memory.supersedes {
-            match super::links::release_from_deleted(store, &full, target, &heir).await {
-                Ok(_) => {}
-                // A target that is already gone has nothing to reopen.
-                Err(e) if store.get(target).await.is_err() => {
-                    tracing::debug!("supersession target {target} of deleted {full}: {e}");
-                }
-                Err(e) => tracing::warn!(
-                    "deleted {full}, but could not update {target}, which it superseded: {e} \
+    for target in &targets {
+        match super::links::release_from_deleted(store, &full, target, &heir).await {
+            Ok(_) => {}
+            // A target that is already gone has nothing to reopen.
+            Err(e) if store.get(target).await.is_err() => {
+                tracing::debug!("supersession target {target} of deleted {full}: {e}");
+            }
+            Err(e) => tracing::warn!(
+                "deleted {full}, but could not update {target}, which it superseded: {e} \
                      (if {target} is current again, run `engramdb update {target} \
                      --clear-invalidated`)"
-                ),
-            }
+            ),
         }
     }
     Ok(full)
@@ -270,6 +286,23 @@ mod tests {
         delete(&store, "b-1").await;
         assert_eq!(state(&store, "a-1").await, (true, None));
         assert!(store.get("c-1").await.unwrap().supersedes.is_empty());
+    }
+
+    /// A superseder whose file no longer parses still gives its target back.
+    #[tokio::test]
+    async fn deleting_an_unparseable_superseder_reopens_its_target() {
+        let (tmp, store) = chain(&["a-1", "b-1"]).await;
+        let dir = tmp.path().join(".engramdb/memories");
+        let file = crate::storage::paths::find_memory_in_dir(&dir, "b-1")
+            .await
+            .unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let broken = text.replace("<!-- engramdb", "<!-- engramdb\n<<<<<<< HEAD");
+        assert_ne!(text, broken);
+        std::fs::write(&file, broken).unwrap();
+        assert!(store.get("b-1").await.is_err(), "the file does not parse");
+        delete(&store, "b-1").await;
+        assert_eq!(state(&store, "a-1").await, (false, None));
     }
 
     /// `resolve`'s delete is the same delete.

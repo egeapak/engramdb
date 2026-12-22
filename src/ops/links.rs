@@ -30,6 +30,9 @@
 //!   - in every case another memory that also lists the target keeps it closed;
 //!   - `unlink B supersedes A`, and an update that drops A from B's list, say
 //!     that B never replaced A, so they reopen A whatever B's own state is;
+//!   - the delete and the write to its target are two writes. Two deletes in
+//!     one chain at the same moment, or a crash between the writes, can
+//!     leave the target closed (nothing is lost);
 //!   - gc reopens nothing. `--clear-invalidated` reopens a memory by hand.
 //! - **No personal id in a committed file.** A project's shared memories are
 //!   committed to git; a personal memory's id written into one leaks into the
@@ -1092,14 +1095,62 @@ pub(crate) enum Heir {
 /// The [`Heir`] of `memory`'s supersession targets. Call it before `memory`
 /// is deleted.
 pub(crate) async fn heir_of(store: &MemoryStore, memory: &Memory) -> Heir {
-    if !memory.is_invalidated() {
+    heir_from(
+        store,
+        &memory.id,
+        memory.is_invalidated(),
+        memory.superseded_by.as_deref(),
+    )
+    .await
+}
+
+/// What the edge rows say `id` supersedes, and the [`Heir`] of it: for a
+/// memory whose file does not parse. The rows are the ones its last readable
+/// version left. Call it before `id` is deleted.
+pub(crate) async fn superseded_by_rows(
+    store: &MemoryStore,
+    id: &str,
+) -> Result<(Vec<String>, Heir)> {
+    let rows = store.list_edge_rows_touching(id).await?;
+    let mut targets: Vec<String> = Vec::new();
+    let mut by = None;
+    // Whether its own rows say it is closed; `None` when it has none left.
+    let mut own: Option<bool> = None;
+    for r in rows
+        .into_iter()
+        .filter(|r| r.kind == LinkKind::Supersedes && r.dst_store.is_none())
+    {
+        if r.src_id == id {
+            // The target's mirror row does not know it.
+            if r.owner_id == id {
+                own = Some(r.src_invalidated);
+            }
+            if !targets.contains(&r.dst_id) {
+                targets.push(r.dst_id);
+            }
+        } else {
+            by = Some(r.src_id);
+        }
+    }
+    let closed = own.unwrap_or(by.is_some());
+    let heir = heir_from(store, id, closed, by.as_deref()).await;
+    Ok((targets, heir))
+}
+
+async fn heir_from(
+    store: &MemoryStore,
+    memory_id: &str,
+    invalidated: bool,
+    superseded_by: Option<&str>,
+) -> Heir {
+    if !invalidated {
         return Heir::Reopen;
     }
-    if let Some(by) = memory.superseded_by.as_deref() {
+    if let Some(by) = superseded_by {
         match store.get(by).await {
             Ok(m) => {
                 return Heir::Successor {
-                    listed: m.supersedes.contains(&memory.id),
+                    listed: m.supersedes.iter().any(|s| s == memory_id),
                     id: m.id,
                 }
             }
@@ -1113,7 +1164,7 @@ pub(crate) async fn heir_of(store: &MemoryStore, memory: &Memory) -> Heir {
             }
         }
     }
-    match other_superseder(store, &memory.id, None).await {
+    match other_superseder(store, memory_id, None).await {
         Ok(Some(id)) => Heir::Successor { id, listed: true },
         _ => Heir::StayClosed,
     }
