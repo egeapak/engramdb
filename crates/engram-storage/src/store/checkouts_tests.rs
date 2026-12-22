@@ -361,6 +361,13 @@ async fn a_stray_file_does_not_stop_the_pin_check() {
     std::fs::write(dir.join("README.md"), "# Our memories\n").unwrap();
     assert_eq!(store.list_source_session_links().await.unwrap().len(), 1);
 
+    std::fs::write(dir.join("LISEZMOI.md"), b"# M\xe9moires\n").unwrap();
+    assert_eq!(store.list_source_session_links().await.unwrap().len(), 1);
+    let latin1 = dir.join(format!("caf_{B_ID}.md"));
+    std::fs::write(&latin1, b"M\xe9moire\n").unwrap();
+    assert!(store.list_source_session_links().await.is_err());
+    std::fs::remove_file(latin1).unwrap();
+
     // The id is only in the text.
     std::fs::write(
         dir.join("renamed.md"),
@@ -452,7 +459,7 @@ async fn a_forgotten_checkout_no_longer_holds_the_index() {
         (&a, "in use"),
         (&b, "can be read"),
     ] {
-        let err = store.forget_checkout(path).await.unwrap_err();
+        let err = store.forget_checkout(path, true).await.unwrap_err();
         assert!(err.to_string().contains(why), "{err}");
     }
     let err = store.list_source_session_links().await.unwrap_err();
@@ -462,7 +469,14 @@ async fn a_forgotten_checkout_no_longer_holds_the_index() {
         "{err}"
     );
 
-    store.forget_checkout(Path::new(unplugged)).await.unwrap();
+    // Not all its memories are in the index: the refusal above was the only
+    // thing that kept the copies they cite.
+    let gone = Path::new(unplugged);
+    let asked = store.forget_checkout(gone, false).await.unwrap();
+    assert_eq!(asked, Forgotten::NeedsConsent);
+    assert!(store.list_source_session_links().await.is_err());
+    let done = store.forget_checkout(gone, true).await.unwrap();
+    assert_eq!(done, Forgotten::Done);
     assert_whole(&store, true, "nothing is removed yet").await;
     let after = crate::index_state::load(&state_path)
         .await
@@ -495,4 +509,48 @@ async fn a_hanging_checkout_does_not_block_a_read() {
     assert!(again.elapsed() < PROBE_WAIT, "{:?}", again.elapsed());
     assert!(store.held_elsewhere().await.unwrap().covers("any"));
     *HANGING_DIR.lock().unwrap() = None;
+}
+
+/// The pin check asks for the size of every file, which can take longer than
+/// a read may wait.
+#[tokio::test]
+async fn the_pin_check_waits_for_a_slow_listing() {
+    let tmp = TempDir::new().unwrap();
+    let (a, b, _) = two_clones(&tmp).await;
+    let store = MemoryStore::open(&a).await.unwrap();
+    let slow = paths::memories_dir(&std::fs::canonicalize(&b).unwrap());
+    *HANGING_DIR.lock().unwrap() = Some(slow);
+    std::thread::spawn(|| {
+        std::thread::sleep(PROBE_WAIT + Duration::from_millis(500));
+        *HANGING_DIR.lock().unwrap() = None;
+    });
+    assert_eq!(store.list_source_session_links().await.unwrap().len(), 2);
+}
+
+/// A slow look at the only clone must not make it another checkout.
+#[tokio::test]
+async fn a_store_is_never_its_own_other_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let a = clone_dir(tmp.path(), "a");
+    let store = MemoryStore::init(&a, &registry::FileRegistry::global().unwrap())
+        .await
+        .unwrap();
+    *HANGING_DIR.lock().unwrap() = Some(std::fs::canonicalize(&a).unwrap());
+    let conflict = store.checkout_conflict().await;
+    *HANGING_DIR.lock().unwrap() = None;
+    assert_eq!(conflict, None);
+}
+
+/// "No file here" decides what a query leaves out.
+#[tokio::test]
+async fn a_memory_directory_that_does_not_list_is_an_error() {
+    let tmp = TempDir::new().unwrap();
+    let store = MemoryStore::init(tmp.path(), &registry::InMemoryRegistry::new())
+        .await
+        .unwrap();
+    let dir = paths::memories_dir(tmp.path());
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(store.local_file_ids().await.unwrap().is_empty());
+    std::fs::write(&dir, "not a directory").unwrap();
+    assert!(store.local_file_ids().await.is_err());
 }

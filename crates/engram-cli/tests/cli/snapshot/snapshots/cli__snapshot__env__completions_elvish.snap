@@ -943,6 +943,8 @@ set edit:completion:arg-completer[engramdb] = {|@words|
             cand --format 'Output format'
             cand --dir 'Working directory (default: current directory)'
             cand --embedding-backend 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)'
+            cand -y 'Do not ask when conversation copies can be deleted at once (required in JSON mode then)'
+            cand --yes 'Do not ask when conversation copies can be deleted at once (required in JSON mode then)'
             cand --json 'Output as JSON'
             cand -q 'Suppress non-essential output'
             cand --quiet 'Suppress non-essential output'

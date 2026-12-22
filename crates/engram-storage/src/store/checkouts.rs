@@ -84,6 +84,16 @@ impl HeldElsewhere {
     }
 }
 
+/// What [`MemoryStore::forget_checkout`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Forgotten {
+    Done,
+    /// Nothing: its memories are not all in the index, so forgetting it
+    /// releases the transcript copies they cite at once.
+    NeedsConsent,
+}
+
 /// One `.md` file of a memory directory.
 struct FileOnDisk {
     path: PathBuf,
@@ -197,6 +207,10 @@ fn key_path(key: &str) -> PathBuf {
 /// counts as unreadable, which removes nothing and warns about nothing.
 const PROBE_WAIT: Duration = Duration::from_secs(2);
 
+/// The same for the pin check, which asks for the size of every file and is
+/// never on a read's way.
+const LIST_WAIT: Duration = Duration::from_secs(30);
+
 /// The looks at other checkouts that run now, by directory and start.
 static PROBES: Mutex<Vec<(PathBuf, Instant)>> = Mutex::new(Vec::new());
 
@@ -204,11 +218,20 @@ static PROBES: Mutex<Vec<(PathBuf, Instant)>> = Mutex::new(Vec::new());
 #[cfg(test)]
 static HANGING_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// Runs `look`, which reads `dir` of another checkout, for at most
-/// [`PROBE_WAIT`]; `None` past it, and at once while an earlier look at
+/// [`bounded_for`] at most [`PROBE_WAIT`].
+pub(super) async fn bounded<T: Send + 'static>(
+    dir: &Path,
+    look: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    bounded_for(PROBE_WAIT, dir, look).await
+}
+
+/// Runs `look`, which reads `dir` of another checkout, for at most `wait`;
+/// `None` past it, and at once while an earlier look at
 /// `dir` is stuck. On a thread of its own: the end of a runtime waits for
 /// its blocking pool, so a command would hang at exit instead.
-pub(super) async fn bounded<T: Send + 'static>(
+async fn bounded_for<T: Send + 'static>(
+    wait: Duration,
     dir: &Path,
     look: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
@@ -225,7 +248,7 @@ pub(super) async fn bounded<T: Send + 'static>(
         let mut running = PROBES.lock().unwrap_or_else(|e| e.into_inner());
         if running
             .iter()
-            .any(|(d, start)| d == dir && start.elapsed() > PROBE_WAIT)
+            .any(|(d, start)| d == dir && start.elapsed() > wait)
         {
             return None;
         }
@@ -246,7 +269,7 @@ pub(super) async fn bounded<T: Send + 'static>(
             let _ = tx.send(found);
         })
         .ok()?;
-    tokio::time::timeout(PROBE_WAIT, rx).await.ok()?.ok()
+    tokio::time::timeout(wait, rx).await.ok()?.ok()
 }
 
 enum CheckoutState {
@@ -346,11 +369,12 @@ impl MemoryStore {
     }
 
     /// The ids that have a file here, in the shared or the personal
-    /// directory. One listing of each.
+    /// directory. One listing of each; a directory that is there and does
+    /// not list is an error, not "no files".
     pub async fn local_file_ids(&self) -> Result<HashSet<String>> {
         let mut ids = HashSet::new();
-        collect_stems(&paths::memories_dir(&self.project_dir), &mut ids).await;
-        collect_stems(&paths::personal_memories_dir(&self.project_id)?, &mut ids).await;
+        collect_stems(&paths::memories_dir(&self.project_dir), &mut ids).await?;
+        collect_stems(&paths::personal_memories_dir(&self.project_id)?, &mut ids).await?;
         Ok(ids)
     }
 
@@ -418,14 +442,20 @@ impl MemoryStore {
     /// Forgets that the checkout at `dir` shares this index
     /// (`engramdb projects forget-checkout`): for one that was deleted from
     /// a path that looks like an unmounted drive, which is never forgotten
-    /// on its own. Changes only the index state. The next explicit reindex
-    /// then removes the rows no other checkout has a file for, and with them
-    /// the pins of the transcript copies they cite.
+    /// on its own. Changes only the index state.
+    ///
+    /// The transcript copies that only this checkout's memories cite can be
+    /// deleted afterwards. When its rows are all in the index, they keep the
+    /// copies pinned until an explicit reindex removes the rows. When they
+    /// are not, the pin check that refuses to answer is the only protection,
+    /// and the next retention sweep deletes the copies: then nothing is
+    /// changed and the answer is [`Forgotten::NeedsConsent`], unless
+    /// `release_now`.
     ///
     /// Refused for a path that is not recorded, for this checkout, and for
     /// one that can be read: it is not gone, and its next open would record
     /// it again.
-    pub async fn forget_checkout(&self, dir: &Path) -> Result<()> {
+    pub async fn forget_checkout(&self, dir: &Path, release_now: bool) -> Result<Forgotten> {
         let refuse = |why: String| Err(StorageError::Validation(why));
         let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
         let (path, mut state) = self.index_state_for_update().await?;
@@ -475,8 +505,12 @@ impl MemoryStore {
                 dir.display()
             ));
         }
+        if state.checkouts.get(&key) != Some(&true) && !release_now {
+            return Ok(Forgotten::NeedsConsent);
+        }
         state.checkouts.remove(&key);
-        crate::index_state::save(&path, &state).await
+        crate::index_state::save(&path, &state).await?;
+        Ok(Forgotten::Done)
     }
 
     /// What a reindex keeps of the rows it has no file for: `unparseable`,
@@ -642,10 +676,12 @@ impl MemoryStore {
         for dir in &others.live {
             let memories = paths::memories_dir(dir);
             files.extend(
-                bounded(dir, move || memory_files(&memories))
-                    .await
-                    .ok_or_else(|| does_not_read(dir, "no answer"))?
-                    .map_err(|e| does_not_read(dir, &e.to_string()))?,
+                bounded_for(LIST_WAIT, &memories.clone(), move || {
+                    memory_files(&memories)
+                })
+                .await
+                .ok_or_else(|| does_not_read(dir, "no answer"))?
+                .map_err(|e| does_not_read(dir, &e.to_string()))?,
             );
         }
         let mut links = self
@@ -676,13 +712,21 @@ impl MemoryStore {
 fn read_links(files: Vec<(FileOnDisk, bool)>) -> Result<Vec<SourceSessionLink>> {
     let mut links = Vec::new();
     for (file, has_row) in files {
-        let read = match std::fs::read_to_string(&file.path) {
-            Ok(text) => match memory_file::parse_memory_file(&text) {
+        // Any encoding: a README can be Latin-1.
+        let read = match std::fs::read(&file.path) {
+            Ok(bytes) => {
+                let parsed = match std::str::from_utf8(&bytes) {
+                    Ok(text) => memory_file::parse_memory_file(text).map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
                 // No memory: a README, a note. One that names a memory, in
                 // its text or its name, is broken and must stop the caller.
-                Err(_) if memory_file::recover_id(&text, &file.path).is_none() => continue,
-                parsed => parsed.map_err(|e| e.to_string()),
-            },
+                let text = String::from_utf8_lossy(&bytes);
+                if parsed.is_err() && memory_file::recover_id(&text, &file.path).is_none() {
+                    continue;
+                }
+                parsed
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => Err(e.to_string()),
         };

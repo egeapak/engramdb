@@ -32,6 +32,11 @@ impl MemoryStore {
                 .find(|e| e.project_id == self.project_id)?
                 .project_path,
         );
+        // The usual store. Asked first: a look at itself that times out must
+        // not make the only clone its own other checkout.
+        if std::fs::canonicalize(&self.project_dir).is_ok_and(|me| me == registered) {
+            return None;
+        }
         let (id, dir) = (self.project_id.clone(), self.project_dir.clone());
         // One on a mount that hangs counts as another checkout: nothing is
         // removed, and no read waits for it.

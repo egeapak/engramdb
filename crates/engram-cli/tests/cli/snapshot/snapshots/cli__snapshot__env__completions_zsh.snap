@@ -1163,6 +1163,8 @@ json\:"JSON output for programmatic parsing"
 plain\:"Plain text output without colors"))' \
 '--dir=[Working directory (default\: current directory)]:DIR:_files' \
 '--embedding-backend=[Embedding backend\: auto, burn, or ollama ("onnx" is an alias of burn)]:EMBEDDING_BACKEND:_default' \
+'-y[Do not ask when conversation copies can be deleted at once (required in JSON mode then)]' \
+'--yes[Do not ask when conversation copies can be deleted at once (required in JSON mode then)]' \
 '--json[Output as JSON]' \
 '-q[Suppress non-essential output]' \
 '--quiet[Suppress non-essential output]' \

@@ -1431,9 +1431,15 @@ impl RetrievalEngine {
         // here from one that can. One clone lists nothing.
         let local_only = self.store.index_may_be_shared();
         let all_entries = if local_only {
-            let local = self.store.local_file_ids().await?;
             let mut rows = all_entries;
-            rows.retain(|row| local.contains(&row.id));
+            match self.store.local_file_ids().await {
+                Ok(local) => rows.retain(|row| local.contains(&row.id)),
+                // Which rows are ours is unknown: keep them all.
+                Err(e) => tracing::warn!(
+                    "the memory files do not list ({e}): this query can miss memories of this \
+                     project"
+                ),
+            }
             rows
         } else {
             all_entries
@@ -1843,7 +1849,7 @@ impl RetrievalEngine {
             .map(|c| c.id.as_str())
             .filter(|id| !skipped(id) && !memory_map.contains_key(*id))
             .collect();
-        if self.found_row_without_file(local_only, &absent).await? {
+        if self.found_row_without_file(local_only, &absent).await {
             return Box::pin(self.query_expanding_from(query, expansion_parents)).await;
         }
         let missing = absent.len();
@@ -2052,15 +2058,21 @@ impl RetrievalEngine {
     /// Whether one of `absent`, survivors that did not load, has no file here
     /// at all, in a query that had not left such rows out (`local_only`).
     /// From then on this store's queries do.
-    async fn found_row_without_file(&self, local_only: bool, absent: &[&str]) -> Result<bool> {
+    async fn found_row_without_file(&self, local_only: bool, absent: &[&str]) -> bool {
         if local_only || absent.is_empty() {
-            return Ok(false);
+            return false;
         }
-        let found = self.store.batch_exists(absent).await?.len() < absent.len();
+        let found = match self.store.batch_exists(absent).await {
+            Ok(here) => here.len() < absent.len(),
+            Err(e) => {
+                tracing::warn!("the memory files do not list ({e}): this query can miss some");
+                false
+            }
+        };
         if found {
             self.store.note_row_without_file();
         }
-        Ok(found)
+        found
     }
 
     /// Rank mode's relevance cut, on candidates already sorted by score.
@@ -2207,7 +2219,7 @@ impl RetrievalEngine {
             .into_iter()
             .filter(|id| !loaded.contains_key(*id))
             .collect();
-        if self.found_row_without_file(local_only, &absent).await? {
+        if self.found_row_without_file(local_only, &absent).await {
             return Box::pin(self.query_expanding_from(query, expansion_parents)).await;
         }
         let mut scored_memories: Vec<ScoredMemory> = candidates

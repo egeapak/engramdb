@@ -47,7 +47,7 @@ pub mod scan;
 mod staleness;
 pub mod sync;
 mod write;
-pub use checkouts::HeldElsewhere;
+pub use checkouts::{Forgotten, HeldElsewhere};
 use reindex::Pass;
 pub use write::SuccessorView;
 
@@ -1486,14 +1486,13 @@ fn file_mtime_blocking(path: &Path) -> std::time::SystemTime {
 
 /// Collect memory IDs from `.md` filenames in a directory into a `HashSet`.
 /// Handles both old (`<uuid>.md`) and new (`<slug>_<uuid>.md`) formats.
-async fn collect_stems(dir: &Path, stems: &mut HashSet<String>) {
-    if !dir.exists() {
-        return;
-    }
-    let Ok(mut entries) = async_fs::read_dir(dir).await else {
-        return;
+async fn collect_stems(dir: &Path, stems: &mut HashSet<String>) -> std::io::Result<()> {
+    let mut entries = match async_fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
-    while let Ok(Some(entry)) = entries.next_entry().await {
+    while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("md") {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -1502,6 +1501,7 @@ async fn collect_stems(dir: &Path, stems: &mut HashSet<String>) {
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

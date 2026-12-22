@@ -158,9 +158,21 @@ fn forget_checkout_removes_the_record() {
         .assert()
         .success()
         .stderr(predicate::str::contains("projects forget-checkout"));
+    // Its memories are not all in the index: not without a yes.
+    for json in [&[][..], &["--json"]] {
+        helpers::cmd()
+            .args(["--dir", path])
+            .args(json)
+            .args(["projects", "forget-checkout", gone])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("--yes"));
+    }
+    assert!(std::fs::read_to_string(&state).unwrap().contains(gone));
     helpers::cmd()
-        .args(["--dir", path, "projects", "forget-checkout", gone])
+        .args(["--dir", path, "projects", "forget-checkout", gone, "--yes"])
         .assert()
-        .success();
+        .success()
+        .stdout(predicate::str::contains("can be deleted from now on"));
     assert!(!std::fs::read_to_string(&state).unwrap().contains(gone));
 }
