@@ -852,7 +852,7 @@ jobs:
           restore-keys: |
             models-v1-
 
-      - name: Download the released binary
+      - name: Download the released binaries
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1202,14 +1202,7 @@ jobs:
 
       # A snapshot whose test was renamed or deleted still looks like a pinned
       # contract and pins nothing. See the script's header.
-      #
-      # NOT BLOCKING YET (`continue-on-error`): this comparison has never run,
-      # so the tree may hold dead snapshots today, and it is not yet confirmed
-      # that the references file is written under `cargo llvm-cov nextest`.
-      # A failure shows as annotations naming each file. After the first green
-      # run of this step, remove `continue-on-error`.
-      - name: Every committed snapshot was asserted by a test (not blocking yet)
-        continue-on-error: true
+      - name: Every committed snapshot was asserted by a test
         env:
           REFS: ${{ runner.temp }}/insta-snapshot-references.txt
         run: bash .github/scripts/check_unreferenced_snapshots.sh "$REFS"
@@ -1243,25 +1236,34 @@ jobs:
         # Exclude integration-test harness files and the test-isolation crate
         # from the denominator so the percentage tracks production code.
         #
-        # No `--fail-under-lines` floor, deliberately, for now. The lcov
-        # artifacts of recent runs list only the core crate's files (52 files
-        # under src/, none under crates/), about 94.5 % of their lines. A
-        # floor on that figure would guard 52 of about 190 source files and
-        # read as if it guarded all of them. First make the report cover the workspace
-        # (confirm what these two `report` calls need for that), read the
-        # real figure from a master run, then add a floor a couple of points
-        # under it.
+        # `--workspace`: without it `report` keeps only the files of the
+        # package in the current directory, the core, and leaves out all of
+        # crates/. The second step fails if that comes back.
+        #
+        # No `--fail-under-lines` floor yet: read the workspace's figure from
+        # a master run first, then add one a couple of points under it.
         env:
           IGNORE: '(/tests?/|test_support|engram-test-support|/benches/|/examples/|/fuzz/)'
         run: |
-          cargo llvm-cov report --lcov --output-path lcov.info --ignore-filename-regex "$IGNORE"
+          cargo llvm-cov report --workspace --lcov --output-path lcov.info --ignore-filename-regex "$IGNORE"
           {
             echo '## Coverage summary'
             echo ''
             echo '```'
-            cargo llvm-cov report --summary-only --ignore-filename-regex "$IGNORE"
+            cargo llvm-cov report --workspace --summary-only --ignore-filename-regex "$IGNORE"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: The report covers every crate of the product
+        run: |
+          set -euo pipefail
+          fail=0
+          for dir in src crates/*/src; do
+            case "$dir" in crates/engram-test-support/src) continue ;; esac
+            grep -q "^SF:$GITHUB_WORKSPACE/$dir/" lcov.info ||
+              { echo "::error::lcov.info has no file of $dir"; fail=1; }
+          done
+          exit $fail
 
       - name: Upload lcov report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
