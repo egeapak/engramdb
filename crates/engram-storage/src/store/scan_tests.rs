@@ -2424,6 +2424,6 @@ async fn a_delete_never_takes_a_neighbour_of_an_absent_memory() {
     // An empty id is a prefix of the only memory left.
     assert!(matches!(
         f.store.delete("").await,
-        Err(StorageError::Validation(_))
+        Err(StorageError::BlankId { .. })
     ));
 }

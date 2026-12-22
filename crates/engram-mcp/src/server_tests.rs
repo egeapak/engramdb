@@ -9005,3 +9005,57 @@ async fn get_prompt_handoff_carries_the_focus() {
     client.cancel().await.ok();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
 }
+
+/// A blank id names nothing. As a prefix it matched the store's only memory,
+/// so `delete` with an empty `id` deleted it.
+#[tokio::test]
+async fn a_blank_id_is_refused_by_every_write() {
+    let (_dir, server) = setup().await;
+    let id = create_and_get_id(&server, "decision", "The only one", "Content").await;
+    let blank = " ".to_string();
+    let deleted = server
+        .memory_delete(Parameters(DeleteInput {
+            id: String::new(),
+            project: None,
+        }))
+        .await;
+    assert_eq!(parse_err(&deleted)["error"]["code"], "VALIDATION_ERROR");
+    let got = server
+        .memory_get(Parameters(GetInput {
+            id: blank.clone(),
+            project: None,
+        }))
+        .await;
+    assert_eq!(parse_err(&got)["error"]["code"], "VALIDATION_ERROR");
+    let update: UpdateInput =
+        serde_json::from_value(serde_json::json!({ "id": blank, "summary": "Changed" })).unwrap();
+    let updated = server.memory_update(Parameters(update)).await;
+    assert_eq!(parse_err(&updated)["error"]["code"], "VALIDATION_ERROR");
+    for action in ["delete", "keep", "update", "invalidate"] {
+        let resolved = server
+            .memory_resolve(Parameters(ResolveInput {
+                superseded_by: None,
+                id: blank.clone(),
+                action: action.to_string(),
+                updated_content: None,
+                updated_summary: None,
+                project: None,
+            }))
+            .await;
+        assert_eq!(
+            parse_err(&resolved)["error"]["code"],
+            "VALIDATION_ERROR",
+            "{action}"
+        );
+    }
+    let mut clearing = mark_input("", None);
+    clearing.clear = Some(true);
+    let cleared = server.harvest_mark(Parameters(clearing)).await;
+    assert_eq!(parse_err(&cleared)["error"]["code"], "VALIDATION_ERROR");
+    let got = server
+        .memory_get(Parameters(GetInput { id, project: None }))
+        .await;
+    let got = parse_ok(&got);
+    assert_eq!(got["status"], "active");
+    assert_eq!(got["summary"], "The only one");
+}

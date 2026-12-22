@@ -103,10 +103,7 @@ impl MemoryStore {
     /// names one memory here and one that is absent is ambiguous, since a
     /// delete is final on every device.
     pub async fn resolve_for_delete(&self, id: &str) -> Result<DeleteTarget> {
-        // It is a prefix of every id, so it would name the only memory.
-        if id.trim().is_empty() {
-            return Err(StorageError::Validation("the memory id is empty".into()));
-        }
+        StorageError::refuse_blank_id("memory", id)?;
         let mut ids: std::collections::BTreeSet<String> = self
             .index
             .find_ids_by_prefix(id)

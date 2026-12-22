@@ -98,6 +98,9 @@ Upgrade steps and the full detail of the index change:
   what it replaced to its successor: A stays closed, now replaced by C.
   Deleting a memory that was invalidated with no successor reopens nothing.
   `resolve` with `delete` follows the same rules.
+- An empty memory or session id is refused everywhere (CLI and MCP). It
+  matched the only memory of a store, or the only session of the ledger, so
+  `delete ''` and `harvest ledger rm '' --force` deleted it.
 - Sync: the first sync of a store gives every memory its own edit time, so an
   older copy no longer wins over a newer one from another device.
 - Sync: `sync restore` into another data directory no longer changes the live
