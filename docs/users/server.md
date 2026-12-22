@@ -91,7 +91,10 @@ Or with Compose: [`packaging/docker/compose.yaml`](../../packaging/docker/compos
 - The image runs as uid 10001, not root. It is distroless
   (`gcr.io/distroless/cc-debian13`): it holds the `engramdb` binary, glibc
   and CA certificates, and no shell or package manager. Run any command
-  without a shell: `docker exec engramdb engramdb doctor`.
+  without a shell: `docker exec engramdb engramdb doctor`. Do not run it in a
+  second container on the same volumes (`docker run --rm -v …`): every
+  container's first process has the same process id, which the index's locks
+  tell processes apart by, so the second container's reads are refused.
 - Three volumes: `/data` (every store, op log and transcript copy), `/config`
   (the registry `registry.json`, which the server writes, and the optional
   global `config.toml`) and `/models` (the model cache, so a new container

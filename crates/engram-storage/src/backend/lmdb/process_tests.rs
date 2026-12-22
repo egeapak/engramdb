@@ -155,6 +155,30 @@ fn child() {
                 }
             });
         }
+        // Holds the lock a reader of process id [`TAG`] takes, as a process
+        // with that id in another PID namespace does.
+        #[cfg(target_os = "linux")]
+        "pid-holder" => {
+            use std::os::fd::AsRawFd;
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(db.join("telemetry/lock.mdb"))
+                .unwrap();
+            // SAFETY: an all-zero `flock` is valid; the fields are set below.
+            let mut range: libc::flock = unsafe { std::mem::zeroed() };
+            range.l_type = libc::F_WRLCK as _;
+            range.l_whence = libc::SEEK_SET as _;
+            range.l_start = std::env::var(TAG).unwrap().parse().unwrap();
+            range.l_len = 1;
+            // SAFETY: the descriptor is open and `range` outlives the call.
+            assert_eq!(
+                unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETLK, &range) },
+                0
+            );
+            say(READY);
+            std::thread::sleep(Duration::from_secs(600));
+        }
         other => panic!("unknown child role {other}"),
     }
 }
@@ -372,6 +396,32 @@ fn no_compaction_while_another_process_has_the_environment_open_without_the_open
     }
     assert!(data_len(&db) * 4 < before);
     assert!(!marker.exists());
+}
+
+/// LM-6: two containers on one volume, both process 1. The second one's
+/// reads are refused; the error says why and what to do.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reader_with_a_process_id_already_in_use_is_told_why() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    // Made by a child: this process must not have read the environment yet.
+    let (child, mut out) = spawn("writer", &db, SMALL_MAP, "a");
+    wait_for(&mut out, DONE);
+    finish(child);
+    let (child, mut out) = spawn(
+        "pid-holder",
+        &db,
+        SMALL_MAP,
+        &std::process::id().to_string(),
+    );
+    wait_for(&mut out, READY);
+    let err = LmdbEnv::open_read_only_with(&db, &TELEMETRY, &small())
+        .map(|_| ())
+        .unwrap_err();
+    let text = format!("{:#}", anyhow::Error::new(err));
+    assert!(text.contains("docker exec"), "{text}");
+    kill(child);
 }
 
 const CRASH_DIMS: usize = 8;

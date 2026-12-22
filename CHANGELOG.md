@@ -54,6 +54,8 @@ Upgrade steps and the full detail:
 - `sync backup` fails when a conversation index does not read. It left the
   curated summaries out without a word. A machine-wide harvest search names
   such a project as skipped.
+- A command in a second container on the server's data volume says why it is
+  refused ("Resource temporarily unavailable" before) and names `docker exec`.
 
 ## [0.11.0] - 2026-12-21
 

@@ -190,7 +190,8 @@ impl DamagedEnv {
 }
 
 /// The [`StorageError`] of a failed LMDB call on the environment at `dir`:
-/// damage names the file and the way out.
+/// damage names the file and the way out, and a reader-slot refusal its
+/// cause.
 fn env_error(
     op: &'static str,
     spec: &'static EnvSpec,
@@ -210,6 +211,21 @@ fn env_error(
             class: spec.class,
             cause: err.to_string(),
         });
+    }
+    #[cfg(unix)]
+    if let heed::Error::Io(io) = &err {
+        // A reader marks its slot with a lock at the offset of its PID
+        // (`mdb_reader_pid`). The only other holder of that lock is a
+        // process with the same PID in another PID namespace (LM-6).
+        if io.raw_os_error() == Some(libc::EAGAIN) {
+            return StorageError::index(op)(anyhow::Error::new(err).context(format!(
+                "another process with this one's process id ({}) has {} open, which happens \
+                 when two containers share one data volume; run the command inside the \
+                 container that is already running (`docker exec`)",
+                std::process::id(),
+                dir.display()
+            )));
+        }
     }
     StorageError::index(op)(err)
 }
