@@ -155,13 +155,38 @@ fn refuse_linked_dirs(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether `state` belongs to a store in the data directory (`global/`,
-/// `groups/<id>/`, `hosted/<id>/`). No repository can put a link there, and
-/// a user who moved one of those directories elsewhere may have. Both paths
-/// are built from [`crate::paths::global_data_dir`], so comparing them as
-/// text is enough; another spelling only keeps the check on.
+/// Whether `state` belongs to a store in the data directory: exactly
+/// `global/`, `groups/<id>/` or `hosted/<id>/`. No repository can put a link
+/// there, and a user who moved one of those directories elsewhere may have.
+/// A checkout that happens to lie under the data directory is not one, and
+/// neither is a path that leaves it again through `..`. Both paths are built
+/// from [`crate::paths::global_data_dir`], so comparing them as text is
+/// enough; another spelling only keeps the check on.
 fn in_data_dir(state: &Path) -> bool {
-    crate::paths::global_data_dir().is_ok_and(|data| data.is_absolute() && state.starts_with(data))
+    let Ok(data) = crate::paths::global_data_dir() else {
+        return false;
+    };
+    let Some(rest) = state
+        .strip_prefix(&data)
+        .ok()
+        .filter(|_| data.is_absolute())
+    else {
+        return false;
+    };
+    let names: Option<Vec<&str>> = rest
+        .components()
+        .map(|c| match c {
+            std::path::Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect();
+    match names.as_deref() {
+        Some(["global", ".engramdb", "state"]) => true,
+        Some([kind, _, ".engramdb", "state"]) => {
+            *kind == "groups" || *kind == crate::project_id::HOSTED_DIR_NAME
+        }
+        _ => false,
+    }
 }
 
 fn link_refused(path: &Path) -> std::io::Error {
@@ -1266,6 +1291,34 @@ pub(crate) mod link_tests {
             assert_eq!(read_state_file(&path).unwrap().as_deref(), Some("one\n"));
             assert_eq!(prune_state_dir(path.parent().unwrap(), |_| None), 0);
             assert!(remove_state_file(&path).unwrap());
+        }
+    }
+
+    /// Only those stores: a checkout that lies under the data directory, or
+    /// a path that leaves it through `..`, keeps the check.
+    #[test]
+    fn a_linked_checkout_under_the_data_directory_is_refused() {
+        let elsewhere = TempDir::new().unwrap();
+        let data = crate::paths::global_data_dir().unwrap();
+        for (n, project) in [
+            "checkouts/repo",
+            "projects/00000000000000ab",
+            "groups/__g_x/repo",
+            "global/repo",
+            "global/../sideways",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            std::fs::create_dir_all(data.join("global")).unwrap();
+            let project = data.join(project);
+            std::fs::create_dir_all(&project).unwrap();
+            let target = elsewhere.path().join(n.to_string());
+            std::fs::create_dir_all(target.join("state")).unwrap();
+            link_dir(&target, &project.join(".engramdb"));
+            let path = project.join(".engramdb/state/seen");
+            assert!(append_state_file(&path, "x").is_err(), "{}", path.display());
+            assert!(!target.join("state/seen").exists());
         }
     }
 
