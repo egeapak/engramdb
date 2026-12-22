@@ -1702,3 +1702,30 @@ async fn a_staged_removal_of_the_last_memory_file_replicates() {
     assert!(f.scan().await.deleted.is_empty());
     assert!(!f.deleted_in_log(&id));
 }
+
+/// `merge --squash` stages what it removes: held until it is committed. A
+/// restore undoes the merge and leaves its message, which holds nothing.
+#[tokio::test]
+async fn a_squash_merge_holds_deletes_only_while_it_is_staged() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    let kept = untracked(&f, "kept").await;
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "two"]);
+    let path = f.path_of(&id).await;
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    f.git(&["rm", "-q", path.to_str().unwrap()]);
+    f.git(&["commit", "-q", "-m", "drop"]);
+    f.git(&["checkout", "-q", "main"]);
+    f.scan().await;
+    f.git(&["merge", "-q", "--squash", "feature"]);
+    assert_eq!(f.scan().await.held, vec![id.clone()]);
+
+    f.git(&["restore", "-q", "--staged", "--worktree", "."]);
+    assert!(f.git_file("SQUASH_MSG").exists());
+    f.scan().await;
+    std::fs::remove_file(f.path_of(&kept).await).unwrap();
+    f.scan_deletes(&kept).await;
+    assert!(!f.deleted_in_log(&id));
+}
