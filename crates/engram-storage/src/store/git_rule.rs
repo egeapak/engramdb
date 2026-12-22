@@ -461,6 +461,11 @@ pub struct Status {
     pub unclean: HashSet<String>,
     /// Those of them that HEAD or the index holds.
     pub tracked: HashSet<String>,
+    /// Those of them that HEAD holds and the index no longer does: their
+    /// removal is staged.
+    pub removal_staged: HashSet<String>,
+    /// Whether the index differs from HEAD for a memory file.
+    pub staged: bool,
     /// Whether a memory file has an unresolved conflict.
     pub conflict: bool,
     /// Git lists the whole directory as ignored or untracked, in one line
@@ -522,14 +527,31 @@ fn parse_status(out: &[u8], rel: &str) -> Status {
                 st.unclean.insert(id);
             }
         };
+        // `X` of the `XY` of a tracked entry: the index against HEAD.
+        let index = match f.as_bytes() {
+            [b'1' | b'2' | b'u', b' ', x, ..] => *x,
+            _ => b'.',
+        };
+        st.staged |= index != b'.';
+        let removed = |path: Option<&str>| path.and_then(memory_id_of);
         match f.as_bytes().first() {
             // `1 XY sub mH mI mW hH hI path`
-            Some(b'1') => add(f.splitn(9, ' ').nth(8), true),
+            Some(b'1') => {
+                let path = f.splitn(9, ' ').nth(8);
+                add(path, true);
+                if index == b'D' {
+                    st.removal_staged.extend(removed(path));
+                }
+            }
             // `2 XY sub mH mI mW hH hI Xscore path`, then the original path.
             Some(b'2') => {
                 add(f.splitn(10, ' ').nth(9), true);
                 if let Some(orig) = fields.next() {
-                    add(Some(&String::from_utf8_lossy(orig)), true);
+                    let orig = String::from_utf8_lossy(orig);
+                    add(Some(&orig), true);
+                    if index == b'R' {
+                        st.removal_staged.extend(removed(Some(&orig)));
+                    }
                 }
             }
             // `u XY sub m1 m2 m3 mW h1 h2 h3 path`
@@ -557,6 +579,8 @@ fn parse_status(out: &[u8], rel: &str) -> Status {
 pub enum Removal {
     /// The user committed its removal.
     Committed,
+    /// The user staged its removal (`git rm`) and has not committed it yet.
+    Staged,
     /// The user removed the file: it is still in HEAD or the index, or git
     /// never held it and did nothing since the last scan that removes such
     /// a file.
@@ -826,6 +850,8 @@ async fn judge(
                 });
             let verdict = if without_files {
                 Removal::Unclear
+            } else if status.removal_staged.contains(id) {
+                Removal::Staged
             } else {
                 Removal::ByHand
             };
