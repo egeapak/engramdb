@@ -711,11 +711,21 @@ async fn list_trees(
     Some(trees)
 }
 
+/// What happened in git since the last scan.
+#[derive(Debug, Clone, Copy)]
+pub struct Window<'a> {
+    /// The position that scan recorded, and the reflog read from it.
+    pub since: Option<&'a str>,
+    pub check: &'a ReflogCheck,
+    /// The stashes there were then; `None`: not recorded.
+    pub old_stashes: Option<&'a HashSet<String>>,
+}
+
 /// Judge the shared memory files `ids`, which the op log holds live and
-/// which are gone from the working tree. `since` is the position the last
-/// scan recorded, `check` the reflog read from it, `old_stashes` the stashes
-/// there were then (`None`: not recorded), `status` what [`memory_status`]
-/// answered.
+/// which are gone from the working tree. `absent` are more of them that
+/// were gone, by git, at the last scan too: their files can have come back
+/// and gone again in the window, and only [`Removal::Committed`] says
+/// something about them. `status` is what [`memory_status`] answered.
 ///
 /// A file goes out of the working tree through git in more ways than HEAD
 /// moving, so the evidence is: the files every commit in the new reflog
@@ -726,13 +736,12 @@ async fn list_trees(
 pub async fn judge_removals(
     probe: &GitProbe,
     co: &Checkout,
-    since: Option<&str>,
-    check: &ReflogCheck,
-    old_stashes: Option<&HashSet<String>>,
+    window: Window<'_>,
     status: Option<&Status>,
     ids: &[String],
+    absent: &HashSet<String>,
 ) -> Removals {
-    match judge(probe, co, since, check, old_stashes, status, ids).await {
+    match judge(probe, co, window, status, ids, absent).await {
         Ok(judged) => Removals::Judged(judged),
         Err(why) => Removals::Hold(why),
     }
@@ -741,12 +750,16 @@ pub async fn judge_removals(
 async fn judge(
     probe: &GitProbe,
     co: &Checkout,
-    since: Option<&str>,
-    check: &ReflogCheck,
-    old_stashes: Option<&HashSet<String>>,
+    window: Window<'_>,
     status: Option<&Status>,
     ids: &[String],
+    absent: &HashSet<String>,
 ) -> Result<HashMap<String, Removal>, String> {
+    let Window {
+        since,
+        check,
+        old_stashes,
+    } = window;
     let no_answer = |what: &str| format!("`git {what}` gave no answer");
     let busy = |what: &str| format!("a git operation is under way ({what} exists)");
     if let Some(what) = operation_in_progress(&co.git_dir) {
@@ -846,8 +859,8 @@ async fn judge(
     let mut unheld: Vec<&String> = Vec::new();
     // Files git took out after a commit of the user removed them too.
     let mut removed_before: Vec<(&String, String)> = Vec::new();
-    'ids: for id in ids {
-        let by_user = committed_removal(&entries, |oid| holds(oid, id));
+    'ids: for id in ids.iter().chain(absent) {
+        let by_user = committed_removal(&entries, !absent.contains(id), |oid| holds(oid, id));
         if status.tracked.contains(id) {
             // Still in HEAD or the index, so git did not take it, unless
             // HEAD came to hold it by a reset that writes no files.
@@ -888,7 +901,14 @@ async fn judge(
         for e in entries.iter().rev() {
             match (holds(&e.old, id), holds(&e.new, id)) {
                 (Some(true), Some(false)) if e.is_own_commit() => {
-                    judged.insert(id.clone(), Removal::Committed);
+                    // Without a file here the commit is no sign of what the
+                    // user wanted (a `reset --soft` onto a branch that has
+                    // the memory, then a commit).
+                    let verdict = match by_user {
+                        Some(_) => Removal::Committed,
+                        None => Removal::Unclear,
+                    };
+                    judged.insert(id.clone(), verdict);
                     continue 'ids;
                 }
                 (Some(true), _) | (_, Some(true)) => {
@@ -904,7 +924,7 @@ async fn judge(
         }
         if gone_commit {
             judged.insert(id.clone(), Removal::Unclear);
-        } else {
+        } else if !absent.contains(id) {
             unheld.push(id);
         }
     }
@@ -985,17 +1005,34 @@ struct CommittedRemoval {
 }
 
 /// The commit in which the user removed a file, when nothing but a checkout
-/// of another branch brought it back since. `holds` says whether a commit
-/// has the file.
+/// of another branch brought it back since. `here` says whether the file was
+/// in the working tree before the first entry, `holds` whether a commit has
+/// it. A commit removes only a file that was here: HEAD can also come to
+/// hold one by a reset that wrote no files.
 fn committed_removal(
     entries: &[ReflogEntry],
+    mut here: bool,
     holds: impl Fn(&str) -> Option<bool>,
 ) -> Option<CommittedRemoval> {
     let mut removal: Option<CommittedRemoval> = None;
     let mut on_tip = false;
+    // The user removed it, and it did not come back.
+    let mut by_user = false;
     for (entry, e) in entries.iter().enumerate() {
-        match (holds(&e.old)?, holds(&e.new)?) {
-            (true, false) if e.is_own_commit() => {
+        let (had, has) = (holds(&e.old)?, holds(&e.new)?);
+        match (had, has) {
+            (true, false) => {
+                by_user = e.is_own_commit() && (here || by_user);
+                here = false;
+            }
+            (false, true) if e.writes_files() || e.is_own_commit() => {
+                here = true;
+                by_user = false;
+            }
+            _ => {}
+        }
+        match (had, has) {
+            (true, false) if by_user => {
                 removal = Some(CommittedRemoval {
                     entry,
                     tip: e.new.clone(),

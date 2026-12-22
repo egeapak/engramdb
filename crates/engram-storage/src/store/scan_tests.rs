@@ -899,6 +899,13 @@ impl Fixture {
         assert!(!self.deleted_in_log(id));
     }
 
+    /// One scan that has nothing to say about `id`, gone since before.
+    async fn scan_none(&self, id: &str) {
+        let report = self.scan().await;
+        assert!(report.is_empty(), "{report:?}");
+        assert!(!self.deleted_in_log(id));
+    }
+
     async fn scan_deletes(&self, id: &str) {
         assert!(!self.is_on_disk(id).await, "the file is still there");
         let report = self.scan().await;
@@ -1787,4 +1794,91 @@ async fn a_squash_merge_holds_deletes_only_while_it_is_staged() {
     std::fs::remove_file(f.path_of(&kept).await).unwrap();
     f.scan_deletes(&kept).await;
     assert!(!f.deleted_in_log(&id));
+}
+
+/// A memory that is not on this branch, deleted for good on one that has it,
+/// with no scan while the file was here.
+#[tokio::test]
+async fn a_deletion_committed_on_another_branch_and_back_replicates() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    let leave = |f: &Fixture| {
+        f.git(&["checkout", "-q", "--orphan", "without"]);
+        f.git(&["rm", "-q", "-r", "-f", ".engramdb/memories"]);
+        f.git(&["commit", "-q", "--allow-empty", "-m", "empty"]);
+    };
+    // `main` holds the file, `without` never did.
+    leave(&f);
+    f.git(&["checkout", "-q", "main"]);
+    f.scan().await;
+    f.git(&["checkout", "-q", "without"]);
+    f.scan_keeps(&id).await;
+
+    // There and back, and an ordinary commit here: nothing was deleted.
+    f.git(&["checkout", "-q", "main"]);
+    f.git(&["checkout", "-q", "without"]);
+    f.git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+    f.scan_none(&id).await;
+    // `reset --soft` onto the branch that has it, and a commit: the commit
+    // lacks the file because this working tree did.
+    f.git(&["reset", "-q", "--soft", "main"]);
+    f.scan_none(&id).await;
+    f.git(&["commit", "-q", "-m", "squashed"]);
+    f.scan_none(&id).await;
+
+    f.git(&["checkout", "-q", "main"]);
+    f.git(&["rm", "-q", "-r", ".engramdb/memories"]);
+    f.git(&["commit", "-q", "-m", "drop"]);
+    f.git(&["checkout", "-q", "without"]);
+    // Held while git does not answer, and sent once it does.
+    let missing = GitProbe {
+        program: f.tmp.path().join("no-such-git"),
+        ..GitProbe::default()
+    };
+    let report = f.store.scan_external_with(&missing).await.unwrap();
+    assert!(report.is_empty(), "{report:?}");
+    f.scan_deletes(&id).await;
+
+    // Deleted on a third branch, then merged into `main`.
+    let (f, id) = committed().await.unwrap();
+    leave(&f);
+    f.git(&["checkout", "-q", "main"]);
+    f.scan().await;
+    f.git(&["checkout", "-q", "without"]);
+    f.scan_keeps(&id).await;
+    f.git(&["checkout", "-q", "-b", "feature", "main"]);
+    f.git(&["rm", "-q", "-r", ".engramdb/memories"]);
+    f.git(&["commit", "-q", "-m", "drop"]);
+    f.git(&["checkout", "-q", "main"]);
+    f.git(&["merge", "-q", "--no-ff", "-m", "merge", "feature"]);
+    f.scan_deletes(&id).await;
+}
+
+/// The soft reset and the commit in one window, from a tree that had the file.
+#[tokio::test]
+async fn a_commit_after_a_soft_reset_goes_by_who_removed_the_file() {
+    // The checkout did.
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    f.git(&["checkout", "-q", "--orphan", "without"]);
+    f.git(&["rm", "-q", "-r", "--cached", ".engramdb/memories"]);
+    f.git(&["commit", "-q", "--allow-empty", "-m", "empty"]);
+    f.git(&["checkout", "-q", "-f", "main"]);
+    f.scan().await;
+    f.git(&["checkout", "-q", "without"]);
+    f.git(&["reset", "-q", "--soft", "main"]);
+    f.git(&["commit", "-q", "-m", "squashed"]);
+    // A directory that is gone would be written back.
+    std::fs::create_dir_all(paths::memories_dir(&f.project())).unwrap();
+    f.scan_keeps(&id).await;
+
+    // The user did, and wrote the commit again.
+    let (f, id) = committed().await.unwrap();
+    f.git(&["rm", "-q", "-r", ".engramdb/memories"]);
+    f.git(&["commit", "-q", "-m", "drop"]);
+    f.git(&["reset", "-q", "--soft", "HEAD~1"]);
+    f.git(&["commit", "-q", "-m", "drop it"]);
+    f.scan_deletes(&id).await;
 }

@@ -193,7 +193,7 @@ not, and gets one of five answers:
 
 | Answer | When | The scan |
 |---|---|---|
-| Committed | The last thing that took the file out of HEAD since the last scan is the user's own `commit`. A finished rebase counts as one step, so a deletion a `pull --rebase` replays is still the user's; so does a checkout away and back, or a merge, when HEAD contains that commit. | sends the delete |
+| Committed | The last thing that took the file out of HEAD since the last scan is the user's own `commit`. A finished rebase counts as one step, so a deletion a `pull --rebase` replays is still the user's; so does a checkout away and back, or a merge, when HEAD contains that commit. The file must have been in the working tree: a commit after a `reset --soft` onto a branch that has it is no removal. | sends the delete |
 | Staged | HEAD lists the file and the index does not (`git rm`, not committed yet). | sends the delete, also when the directory went with its last file |
 | By hand | HEAD or the index still lists the file; or git never held it and did nothing since the last scan that removes such a file (HEAD stayed on the same content, or git ignores the path). | sends the delete |
 | Git | A commit named in the new reflog entries (old or new end) held it and a checkout, reset, rebase, merge, … left it behind; a stash made since the last scan took it (`stash`, `stash -u`, `stash -a`, with or without a path; the stashes there were are in `oplog/git_stashes`), unless a commit of the user after that stash removed it; HEAD holds it and `git status` calls it clean (a sparse checkout); HEAD is not where the reflog ends (`git switch --orphan` writes no entry). | records it absent, no op |
@@ -220,7 +220,10 @@ from the fold. An `init` that makes `.engramdb/` again in the checkout the log
 last scanned marks the log like a restore does (`sync::checkout_made_again`),
 so its first scan is a take-over.
 
-Declared: a file stashed, brought back with `stash apply` and then deleted by
+Declared: a removal committed on a branch is sent by a scan that runs while
+that branch is checked out, or in the window that ends elsewhere; when a scan
+already found the file back on another branch, a later merge that removes it is
+git's. A file stashed, brought back with `stash apply` and then deleted by
 hand, all between two scans, looks like one the stash took: no delete is sent.
 An unclear memory is gone here and live everywhere else; a change
 to it on another device writes it back, and deleting it for good is done
@@ -250,7 +253,9 @@ baseline, and the index follows the file. From then on:
 - an applied remote change is rebased from the fold's old view onto the
   current file, so only the fields the change touched are patched in;
 - a file git removed sends no tombstone and stays absent on later scans;
-  a remote change writes it back and clears the baseline;
+  a remote change writes it back and clears the baseline. When the reflog
+  has new entries it is judged again, and only "committed" counts: the user
+  went to a branch that has the file, committed its removal and came back;
 - a remote delete deletes the file (deletes are final).
 
 Declared limits:
