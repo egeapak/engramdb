@@ -32,6 +32,11 @@ breaking changes and what you can notice.
   than two days in it. Nothing under `.engramdb/state/` is reached through a
   link any more: the hooks warn and leave it alone. Remove the link to get
   session records back.
+- **Edit warnings.** The "this edit may invalidate memory" hook text put a
+  memory's summary into the agent's context as it was written, so a committed
+  memory could imitate a harness instruction. It is now escaped, cut to one
+  line of 200 characters, marked as stored data, and limited to five memories
+  per edit.
 
 ## Breaking
 

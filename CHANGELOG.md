@@ -14,6 +14,8 @@ Upgrade steps and the full detail of the index change:
 - Hooks no longer read, write or delete anything through a symlink at
   `.engramdb`, `.engramdb/state` or a folder in it. SessionEnd deleted files
   older than two days in whatever directory a cloned repository linked there.
+- The PostToolUse warning shows a memory's summary defanged, on one line of at
+  most 200 characters, under a trust note, and names at most five memories.
 
 ### Breaking
 
