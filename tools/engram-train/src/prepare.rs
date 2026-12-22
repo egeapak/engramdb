@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::memory_file;
+
 /// Configuration for `cargo xtask lora-prepare`.
 #[derive(Debug, Clone)]
 pub struct PrepareConfig {
@@ -50,22 +52,55 @@ where
     })
 }
 
+/// The memory types training uses: the ones a memory file can have, without
+/// handoffs. A handoff is a note about one session's work, and a type this
+/// build does not know may be another such note.
+const TRAINABLE_TYPES: [&str; 8] = [
+    "decision",
+    "convention",
+    "hazard",
+    "context",
+    "intent",
+    "relationship",
+    "debug",
+    "preference",
+];
+
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RawMemory {
     #[serde(default)]
     id: String,
+    /// Absent in a hand-made export, which counts as trainable.
+    #[serde(default, rename = "type")]
+    type_: Option<String>,
+    /// Set (to anything but `null`) once the memory is no longer true.
+    #[serde(default)]
+    invalidated_at: Option<serde_json::Value>,
     #[serde(default)]
     title: String,
     #[serde(default)]
     summary: String,
     #[serde(default)]
     content: String,
+    /// Added to `content` once the eval exclusions were checked.
+    #[serde(default)]
+    details: Option<String>,
     #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     tags: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     logical: Vec<String>,
     #[serde(default)]
     project: String,
+}
+
+impl RawMemory {
+    fn is_trainable_type(&self) -> bool {
+        self.type_.as_deref().is_none_or(|t| {
+            TRAINABLE_TYPES
+                .iter()
+                .any(|known| t.trim().eq_ignore_ascii_case(known))
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,6 +146,8 @@ struct LoraTrainRow {
 #[derive(Debug, Serialize)]
 struct PrepareStats {
     total_loaded: usize,
+    dropped_invalidated: usize,
+    dropped_handoff_or_unknown_type: usize,
     dropped_short_or_empty: usize,
     dropped_eval_leakage: usize,
     dropped_duplicate_id: usize,
@@ -125,12 +162,31 @@ struct PrepareStats {
     eval_files_checked: Vec<String>,
 }
 
-pub fn run_prepare(source: &str, out_dir: &str, cfg: &PrepareConfig) -> Result<()> {
+fn check_config(cfg: &PrepareConfig) -> Result<()> {
     if !cfg.val_ratio.is_finite() || cfg.val_ratio < 0.0 || cfg.val_ratio >= 1.0 {
         bail!("--val-ratio must be in [0.0, 1.0), got {}", cfg.val_ratio);
     }
+    Ok(())
+}
 
-    let raw_memories = load_memories(Path::new(source))?;
+pub fn run_prepare(source: &str, out_dir: &str, cfg: &PrepareConfig) -> Result<()> {
+    check_config(cfg)?;
+    prepare_loaded(load_memories(Path::new(source))?, source, out_dir, cfg)
+}
+
+/// [`run_prepare`] over the memory directories of several stores, each read
+/// where it is.
+pub fn run_prepare_stores(dirs: &[PathBuf], out_dir: &str, cfg: &PrepareConfig) -> Result<()> {
+    check_config(cfg)?;
+    prepare_loaded(load_memory_dirs(dirs)?, "the memory stores", out_dir, cfg)
+}
+
+fn prepare_loaded(
+    raw_memories: Vec<RawMemory>,
+    source: &str,
+    out_dir: &str,
+    cfg: &PrepareConfig,
+) -> Result<()> {
     let total_loaded = raw_memories.len();
     if total_loaded == 0 {
         bail!("no memories found in '{source}'");
@@ -148,6 +204,8 @@ pub fn run_prepare(source: &str, out_dir: &str, cfg: &PrepareConfig) -> Result<(
     }
     let exclusions = load_eval_exclusions(&eval_paths)?;
 
+    let mut dropped_invalidated = 0usize;
+    let mut dropped_type = 0usize;
     let mut dropped_short = 0usize;
     let mut dropped_leakage = 0usize;
     let mut dropped_duplicate_id = 0usize;
@@ -161,7 +219,21 @@ pub fn run_prepare(source: &str, out_dir: &str, cfg: &PrepareConfig) -> Result<(
         if m.id.trim().is_empty() {
             m.id = format!("mem_{idx:06}");
         }
-        let body_len = m.content.len().max(m.summary.len());
+        if m.invalidated_at.is_some() {
+            dropped_invalidated += 1;
+            continue;
+        }
+        if !m.is_trainable_type() {
+            dropped_type += 1;
+            continue;
+        }
+        let details = m
+            .details
+            .take()
+            .map(|d| d.replace("\r\n", "\n").trim().to_string())
+            .filter(|d| !d.is_empty());
+        let body_len =
+            (m.content.len() + details.as_ref().map_or(0, String::len)).max(m.summary.len());
         if body_len < 30 || (m.title.is_empty() && m.summary.is_empty() && m.content.len() < 80) {
             dropped_short += 1;
             continue;
@@ -183,12 +255,18 @@ pub fn run_prepare(source: &str, out_dir: &str, cfg: &PrepareConfig) -> Result<(
             dropped_duplicate_id += 1;
             continue;
         }
+        if let Some(details) = details {
+            if !m.content.is_empty() {
+                m.content.push_str("\n\n");
+            }
+            m.content.push_str(&details);
+        }
         kept.push(m);
     }
 
     if kept.len() < 2 {
         bail!(
-            "need at least 2 non-excluded memories after filtering (loaded={total_loaded}, short={dropped_short}, leakage={dropped_leakage}, dup={dropped_duplicate_id}, kept={})",
+            "need at least 2 non-excluded memories after filtering (loaded={total_loaded}, invalidated={dropped_invalidated}, handoff_or_unknown_type={dropped_type}, short={dropped_short}, leakage={dropped_leakage}, dup={dropped_duplicate_id}, kept={})",
             kept.len()
         );
     }
@@ -267,6 +345,8 @@ pub fn run_prepare(source: &str, out_dir: &str, cfg: &PrepareConfig) -> Result<(
     let train_memories = kept.len() - val_memories;
     let stats = PrepareStats {
         total_loaded,
+        dropped_invalidated,
+        dropped_handoff_or_unknown_type: dropped_type,
         dropped_short_or_empty: dropped_short,
         dropped_eval_leakage: dropped_leakage,
         dropped_duplicate_id,
@@ -290,7 +370,7 @@ pub fn run_prepare(source: &str, out_dir: &str, cfg: &PrepareConfig) -> Result<(
         val_rows.len(),
     );
     println!(
-        "  loaded={total_loaded}, dropped_short={dropped_short}, dropped_eval_leakage={dropped_leakage}, dropped_dup={dropped_duplicate_id}, dropped_eval_queries={dropped_eval_query_pairs}, mix: title/keyword={title_keyword_pairs}, semantic/summary={semantic_summary_pairs}"
+        "  loaded={total_loaded}, dropped_invalidated={dropped_invalidated}, dropped_handoff_or_unknown_type={dropped_type}, dropped_short={dropped_short}, dropped_eval_leakage={dropped_leakage}, dropped_dup={dropped_duplicate_id}, dropped_eval_queries={dropped_eval_query_pairs}, mix: title/keyword={title_keyword_pairs}, semantic/summary={semantic_summary_pairs}"
     );
     Ok(())
 }
@@ -362,28 +442,38 @@ struct MemoriesWrapper {
     memories: Vec<RawMemory>,
 }
 
-fn load_memories(source: &Path) -> Result<Vec<RawMemory>> {
-    if source.is_dir() {
+/// Reads the memory files of every directory. A file that cannot be read or
+/// parsed is left out with a warning that names it.
+fn load_memory_dirs(dirs: &[PathBuf]) -> Result<Vec<RawMemory>> {
+    let mut out = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
         let mut files = Vec::new();
-        collect_md_files(source, &mut files)?;
+        collect_md_files(dir, &mut files)?;
         files.sort();
-        let mut out = Vec::with_capacity(files.len());
         for f in files {
-            match fs::read_to_string(&f) {
-                Ok(raw) => {
-                    if let Some(m) = parse_markdown_memory(&raw, source, &f) {
-                        out.push(m);
+            let parsed = fs::read_to_string(&f)
+                .map_err(anyhow::Error::from)
+                .and_then(|raw| parse_markdown_memory(&raw, dir, &f));
+            match parsed {
+                Ok((Some(mut m), has_own_id)) => {
+                    // A file without an id is named by its path in its store,
+                    // which another store can repeat.
+                    if !has_own_id && dirs.len() > 1 {
+                        m.id = format!("p{i:03}/{}", m.id);
                     }
+                    out.push(m);
                 }
-                Err(e) => {
-                    eprintln!(
-                        "warning: skipping unreadable markdown file {}: {e}",
-                        f.display()
-                    );
-                }
+                Ok((None, _)) => {}
+                Err(e) => eprintln!("warning: skipping memory file {}: {e:#}", f.display()),
             }
         }
-        return Ok(out);
+    }
+    Ok(out)
+}
+
+fn load_memories(source: &Path) -> Result<Vec<RawMemory>> {
+    if source.is_dir() {
+        return load_memory_dirs(&[source.to_path_buf()]);
     }
 
     let raw = fs::read_to_string(source).with_context(|| format!("read {}", source.display()))?;
@@ -441,44 +531,69 @@ fn collect_md_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// Parses an EngramDB markdown memory file with YAML frontmatter (`--- ... ---`).
-fn parse_markdown_memory(raw: &str, root: &Path, path: &Path) -> Option<RawMemory> {
+/// Parses a markdown memory file: the V2 format `engramdb` writes, the older
+/// one with every field in the YAML frontmatter, or a plain note. The flag
+/// says if the file named its own id. `None` for a file with no text.
+fn parse_markdown_memory(raw: &str, root: &Path, path: &Path) -> Result<(Option<RawMemory>, bool)> {
     let mut m = RawMemory::default();
     let normalized = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
-    let body = if let Some(rest) = normalized.strip_prefix("---\n") {
-        // Find a standalone closing `---` line.
-        let mut fm_lines = Vec::new();
-        let mut body_offset: Option<usize> = None;
-        let mut pos = 0usize;
-        for line in rest.split_inclusive('\n') {
-            let trimmed_line = line.trim_end_matches('\n');
-            pos += line.len();
-            if trimmed_line == "---" {
-                body_offset = Some(pos);
-                break;
+    let (frontmatter, body) = split_frontmatter(&normalized);
+    match frontmatter.and_then(memory_file::format_version) {
+        Some(memory_file::FORMAT_VERSION) => {
+            let f = memory_file::read_v2(frontmatter.unwrap_or_default(), body)?;
+            m = RawMemory {
+                id: f.id,
+                type_: Some(f.type_),
+                invalidated_at: f.invalidated_at.map(serde_json::Value::String),
+                title: f.title.unwrap_or_default(),
+                summary: f.summary,
+                content: f.content,
+                details: f.details,
+                tags: f.tags,
+                logical: f.logical,
+                project: String::new(),
+            };
+        }
+        Some(v) => bail!("memory file format {v} is not known to this version"),
+        None => {
+            if let Some(fm) = frontmatter {
+                parse_frontmatter_fields(&fm.lines().collect::<Vec<_>>(), &mut m);
             }
-            fm_lines.push(trimmed_line);
+            let mut sections = memory_file::body_sections(body);
+            if let Some(content) = sections.remove("Content").filter(|_| frontmatter.is_some()) {
+                m.content = content;
+                m.details = sections.remove("Details");
+                if let Some(title) = sections.remove("__h1__") {
+                    m.title = title;
+                }
+            } else {
+                m.content = body.trim().to_string();
+            }
         }
-        if let Some(off) = body_offset {
-            parse_frontmatter_fields(&fm_lines, &mut m);
-            &rest[off..]
-        } else {
-            normalized.as_str()
-        }
-    } else {
-        normalized.as_str()
-    };
+    }
 
-    m.content = body.trim().to_string();
-    if m.id.is_empty() {
+    let has_own_id = !m.id.is_empty();
+    if !has_own_id {
         let rel = path.strip_prefix(root).unwrap_or(path);
         m.id = rel.with_extension("").to_string_lossy().replace('\\', "/");
     }
-    if m.content.is_empty() && m.summary.is_empty() {
-        None
-    } else {
-        Some(m)
+    let empty = m.content.is_empty() && m.summary.is_empty();
+    Ok(((!empty).then_some(m), has_own_id))
+}
+
+/// The frontmatter between two `---` lines, if the file starts with one, and
+/// the rest.
+fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
+    if let Some(rest) = text.strip_prefix("---\n") {
+        let mut pos = 0usize;
+        for line in rest.split_inclusive('\n') {
+            if line.trim_end_matches('\n') == "---" {
+                return (Some(&rest[..pos]), &rest[pos + line.len()..]);
+            }
+            pos += line.len();
+        }
     }
+    (None, text)
 }
 
 fn parse_frontmatter_fields(lines: &[&str], m: &mut RawMemory) {
@@ -542,7 +657,11 @@ fn parse_frontmatter_fields(lines: &[&str], m: &mut RawMemory) {
         }
         match key {
             "id" => m.id = unquote(val),
-            "title" => m.title = unquote(val),
+            "type" => m.type_ = Some(unquote(val)),
+            "invalidated_at" if !matches!(val, "" | "null" | "~") => {
+                m.invalidated_at = Some(serde_json::Value::String(unquote(val)));
+            }
+            "title" if val != "null" => m.title = unquote(val),
             "summary" => m.summary = unquote(val),
             "project" => m.project = unquote(val),
             "tags" => {
@@ -761,7 +880,11 @@ mod tests {
     fn parses_markdown_frontmatter_and_enforces_disjoint_splits_and_leakage_guard() {
         // Test CRLF, multiline YAML block scalar, and nested key immunity.
         let md = "---\r\nid: mem_a\r\ntitle: \"WAL mode in SQLite\"\r\nsummary: |\r\n  SQLite WAL allows concurrent readers\r\n  alongside one writer.\r\nmetadata:\r\n  id: nested_should_be_ignored\r\ntags: [sqlite, concurrency]\r\nlogical:\r\n  - db.storage\r\n---\r\nEnabling SQLite WAL mode lets concurrent readers query without blocking the writer.\r\n\r\nCheckpoint runs automatically every 1000 pages to keep the WAL file bounded.\r\n";
-        let m = parse_markdown_memory(md, Path::new("."), Path::new("mem_a.md")).expect("parse md");
+        let parse = |raw: &str, path: &str| {
+            let (m, _) = parse_markdown_memory(raw, Path::new("."), Path::new(path)).unwrap();
+            m.expect("a memory")
+        };
+        let m = parse(md, "mem_a.md");
         assert_eq!(m.id, "mem_a");
         assert_eq!(m.title, "WAL mode in SQLite");
         assert_eq!(
@@ -773,8 +896,7 @@ mod tests {
 
         // Horizontal rule `----` at start of file must NOT drop the file.
         let hr_md = "----\nPlain markdown body without frontmatter that is long enough to keep.\n";
-        let m_hr =
-            parse_markdown_memory(hr_md, Path::new("."), Path::new("sub/note.md")).expect("hr");
+        let m_hr = parse(hr_md, "sub/note.md");
         assert_eq!(m_hr.id, "sub/note");
         assert!(m_hr.content.contains("Plain markdown body"));
 
@@ -859,5 +981,121 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn read_rows(path: &Path) -> Vec<LoraTrainRow> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// A dataset made from files the `engramdb` writer wrote (see
+    /// `memory_file`): the text the app embeds, and nothing of the file's
+    /// structure.
+    #[test]
+    fn a_dataset_from_real_memory_files_holds_only_memory_text() {
+        let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/memories");
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        let cfg = PrepareConfig {
+            val_ratio: 0.5,
+            ..PrepareConfig::default()
+        };
+        run_prepare(testdata.to_str().unwrap(), out.to_str().unwrap(), &cfg).unwrap();
+
+        let mut rows = read_rows(&out.join("train.jsonl"));
+        rows.extend(read_rows(&out.join("val.jsonl")));
+        let ids: HashSet<&str> = rows.iter().map(|r| r.memory_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            HashSet::from(["train-titled", "train-untitled"]),
+            "an invalidated memory and a handoff are not used"
+        );
+        let pair = rows
+            .iter()
+            .find(|r| r.memory_id == "train-titled" && r.pair_type == "summary_to_body")
+            .expect("the main kind of pair");
+        assert_eq!(
+            pair.query,
+            "The Kafka consumer retries a failed batch three times, then parks it."
+        );
+        assert!(pair.positive.starts_with("Retries use exponential backoff"));
+        assert!(pair.positive.ends_with("for a manual replay."));
+        for row in &rows {
+            for text in [&row.query, &row.positive]
+                .into_iter()
+                .chain(&row.negatives)
+            {
+                for structure in [
+                    "engramdb",
+                    "**",
+                    "Criticality",
+                    "2026-",
+                    "secret",
+                    "## Content",
+                ] {
+                    assert!(!text.contains(structure), "{structure:?} in {text:?}");
+                }
+            }
+        }
+        let stats: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out.join("stats.json")).unwrap()).unwrap();
+        assert_eq!(stats["dropped_invalidated"], 1);
+        assert_eq!(stats["dropped_handoff_or_unknown_type"], 1);
+    }
+
+    #[test]
+    fn exclude_eval_matches_real_files_by_content_and_summary() {
+        let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/memories");
+        let memories = load_memories(&testdata).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        for (field, text) in [
+            (
+                "content",
+                &memories
+                    .iter()
+                    .find(|m| m.id == "train-untitled")
+                    .unwrap()
+                    .content,
+            ),
+            (
+                "summary",
+                &memories
+                    .iter()
+                    .find(|m| m.id == "train-titled")
+                    .unwrap()
+                    .summary,
+            ),
+        ] {
+            let eval = tmp.path().join(format!("{field}.json"));
+            let corpus = serde_json::json!({ "memories": [{ field: text }] });
+            fs::write(&eval, corpus.to_string()).unwrap();
+            let cfg = PrepareConfig {
+                exclude_eval_paths: vec![eval.to_string_lossy().into_owned()],
+                ..PrepareConfig::default()
+            };
+            let out = tmp.path().join("out");
+            let err = run_prepare(testdata.to_str().unwrap(), out.to_str().unwrap(), &cfg)
+                .expect_err("one memory is left");
+            assert!(err.to_string().contains("leakage=1"), "{field}: {err}");
+        }
+    }
+
+    /// The older format: every field in the frontmatter, the text in the same
+    /// `## ` sections.
+    #[test]
+    fn an_old_format_file_is_read_by_section() {
+        let raw = "---\nid: old\ntype: hazard\nsummary: Old summary text.\ninvalidated_at: null\ntags:\n- db\n---\n\n# Old title\n\n## Content\n\nThe content.\n\n## Details\n\nThe details.\n";
+        let (m, own_id) = parse_markdown_memory(raw, Path::new("."), Path::new("old.md")).unwrap();
+        let m = m.unwrap();
+        assert!(own_id && m.is_trainable_type() && m.invalidated_at.is_none());
+        assert_eq!(
+            (m.title.as_str(), m.content.as_str()),
+            ("Old title", "The content.")
+        );
+        assert_eq!(m.details.as_deref(), Some("The details."));
+        assert_eq!(m.tags, ["db"]);
     }
 }

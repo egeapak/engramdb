@@ -22,6 +22,10 @@ clap = { version = "4", features = ["derive"] }
 dirs.workspace = true
 engram-infer = { path = "../../crates/engram-infer" }
 serde.workspace = true
+# YAML of the memory files (`memory_file.rs`): the parser engram-storage uses,
+# with the same options. Pure Rust; engram-storage itself is not a dependency,
+# because it brings LMDB's C source, Tokio and rayon.
+serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

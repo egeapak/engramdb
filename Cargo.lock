@@ -3231,6 +3231,7 @@ dependencies = [
  "dirs 7.0.0",
  "engram-infer",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
