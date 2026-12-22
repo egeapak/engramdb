@@ -104,8 +104,10 @@ breaking changes and what you can notice.
   store's tables as JSON Lines compressed with zstd
   (`tables/<store>/<table>.jsonl.zst`), not as Arrow files, and the backup's
   manifest records the index backend. 0.11 restores a 0.10 backup: its
-  tables are copied in by the same import as an upgrade. 0.10 refuses a
-  0.11 backup.
+  tables are copied in by the same import as an upgrade. A 0.10 backup holds
+  no vectors, so the restore embeds the memories again; for a checkout that
+  the restore leaves alone (next point), the first `engramdb reindex` there
+  does. 0.10 refuses a 0.11 backup.
 - **`sync restore` leaves checkouts alone.** A checkout that already has its
   own `.engramdb/` is not rewound and not reindexed, so a backup can be tried
   on the machine that made it. On a machine that replaces the old one, where
@@ -126,10 +128,12 @@ writable open, 0.11:
 - Rebuilds the memory rows and the relations (`edges`) from the memory
   files. This takes seconds. Rows and vectors of memories that this checkout
   does not have are kept, because another clone may have them.
-- Copies every memory's vectors with their embed digests, so `reindex` sees
-  them as current and embeds nothing. The record of the model that made them
-  comes too, also from a store last opened by 0.9, which kept it in
-  `manifest.toml`.
+- Copies every memory's vectors, so the upgrade embeds nothing. The record of
+  the model that made them comes too, also from a store last opened by 0.9,
+  which kept it in `manifest.toml`. Vectors that 0.10 made have a digest of
+  the text they were made from, so a later `reindex` sees them as current.
+  Vectors that 0.9 or earlier made have none: they work as they are, but the
+  first `engramdb reindex` embeds those memories again, once.
 - Copies the harvest index (`conversations`): the curated summaries and both
   vectors of each indexed session, with the model that made them. When the
   new conversation index already belongs to another model, only the summaries
