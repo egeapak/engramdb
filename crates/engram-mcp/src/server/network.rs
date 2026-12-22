@@ -225,7 +225,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 /// Percent-decode one path segment. An invalid escape is kept as written.
-fn percent_decode(s: &str) -> String {
+pub(super) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

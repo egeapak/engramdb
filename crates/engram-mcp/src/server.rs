@@ -4105,6 +4105,9 @@ impl ServerHandler for EngramDbServer {
                         ResourceContents::text(json, "memory://handoff"),
                     ])))
                 } else if let Some(path) = uri.strip_prefix("memory://context/") {
+                    // A client that expands the template escapes the path's
+                    // slashes; one that pastes the path in does not.
+                    let path = network::percent_decode(path);
                     let engine = self
                         .build_read_engine_for(None)
                         .await
@@ -4112,7 +4115,7 @@ impl ServerHandler for EngramDbServer {
 
                     let query = RetrievalQuery {
                         mode: RetrievalMode::Rank,
-                        path: Some(path.to_string()),
+                        path: Some(path),
                         max_results: Some(10),
                         // Presented as the file's relevant memories: no weak fallback.
                         rank_fallback: Some(0),

@@ -2,9 +2,9 @@
 
 use super::staleness_config;
 use crate::output::{outln, outraw, OutputFormatter};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use engramdb::ops::get_memory;
-use engramdb::storage::{memory_file, paths};
+use engramdb::storage::paths;
 use engramdb::types::Visibility;
 use std::path::Path;
 use tokio::fs;
@@ -46,26 +46,29 @@ pub async fn run_get(
     // *store's* project directory — which differs from the `dir` parameter
     // under `--global` (the global store, not the cwd project). Using `dir`
     // here resolved a nonexistent path for global Shared memories (finding #2).
-    let memory_file_path = || -> Result<std::path::PathBuf> {
-        let filename = memory_file::memory_filename(&memory);
-        Ok(match memory.visibility {
-            Visibility::Shared => paths::memories_dir(&store.project_dir).join(&filename),
-            Visibility::Personal => {
-                paths::personal_memories_dir(&store.project_id)?.join(&filename)
+    // Looked up by id, never built from the title: a hand edit changes the
+    // title and leaves the file its old name until the next write.
+    if path_only || raw {
+        let shared = paths::memories_dir(&store.project_dir);
+        let personal = paths::personal_memories_dir(&store.project_id)?;
+        let dirs = match memory.visibility {
+            Visibility::Shared => [shared, personal],
+            Visibility::Personal => [personal, shared],
+        };
+        let mut file = None;
+        for dir in &dirs {
+            file = paths::find_memory_in_dir(dir, &memory.id).await;
+            if file.is_some() {
+                break;
             }
-        })
-    };
-
-    // Handle --path flag: print file path and exit
-    if path_only {
-        outln!(formatter, "{}", memory_file_path()?.display());
-        return Ok(());
-    }
-
-    // Handle --raw flag: read and print raw markdown file
-    if raw {
-        let content = fs::read_to_string(&memory_file_path()?).await?;
-        outraw!(formatter, "{}", content);
+        }
+        let file = file.with_context(|| format!("no file found for memory {}", memory.id))?;
+        if path_only {
+            outln!(formatter, "{}", file.display());
+        } else {
+            let content = fs::read_to_string(&file).await?;
+            outraw!(formatter, "{}", content);
+        }
         return Ok(());
     }
 

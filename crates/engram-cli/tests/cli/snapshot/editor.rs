@@ -518,3 +518,34 @@ fn add_editor_applies_supersedes_and_decay() {
     );
     assert!(!marker.exists(), "the editor opened for a refused flag");
 }
+
+/// A hand edit of the title leaves the file its old name until the next
+/// write; `--raw` and `--path` find it all the same.
+#[test]
+fn get_raw_and_path_find_a_file_whose_title_was_edited() {
+    let f = Fixture::new();
+    f.init();
+    let id = add_one(&f);
+    let dir = f.path().join(".engramdb/memories");
+    let file = std::fs::read_dir(dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let title = text
+        .lines()
+        .find(|l| l.starts_with("title"))
+        .expect("the file has a title line")
+        .to_string();
+    let edited = format!("{}Another name", &title[..title.find(':').unwrap() + 2]);
+    std::fs::write(&file, text.replacen(&title, &edited, 1)).unwrap();
+    let raw = f.run(&["get", &id, "--raw"]);
+    assert!(
+        raw.contains("Another name") && raw.contains("exit: 0"),
+        "{raw}"
+    );
+    let path = f.run(&["get", &id, "--path"]);
+    assert!(path.contains("exit: 0") && path.contains(".md"), "{path}");
+}

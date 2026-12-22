@@ -8968,3 +8968,37 @@ async fn a_refused_resolve_value_is_a_validation_error() {
         .await;
     assert_eq!(parse_err(&too_long)["error"]["code"], "VALIDATION_ERROR");
 }
+
+/// A client that expands `memory://context/{path}` escapes the slashes.
+#[tokio::test]
+async fn the_context_resource_decodes_its_path() {
+    let (dir, server) = setup().await;
+    let mut m = engramdb::types::Memory::new(
+        engramdb::types::MemoryType::Decision,
+        "About the file",
+        "Content",
+        Provenance::human(),
+    );
+    m.physical = vec!["src/a b/main.rs".into()];
+    MemoryStore::init(dir.path(), &InMemoryRegistry::new())
+        .await
+        .unwrap()
+        .create(&m)
+        .await
+        .unwrap();
+    let (client, server_handle) = duplex_serve(server).await;
+    let result = client
+        .peer()
+        .read_resource(ReadResourceRequestParams::new(
+            "memory://context/src%2Fa%20b%2Fmain.rs",
+        ))
+        .await
+        .unwrap();
+    let text = match &result.contents[0] {
+        ResourceContents::TextResourceContents { text, .. } => text.clone(),
+        other => panic!("expected text contents, got {other:?}"),
+    };
+    assert!(text.contains("About the file"), "{text}");
+    client.cancel().await.ok();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
+}
