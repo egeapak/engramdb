@@ -1437,6 +1437,64 @@ async fn reindex_keeps_row_vectors_and_edges_of_a_conflicted_file() {
     assert_eq!(async_fs::read_to_string(&path).await.unwrap(), conflicted);
 }
 
+/// A pass holds every memory file it reads, and forty files at the limit of
+/// one file took 2.6 GB. The largest files past the total are left out; the
+/// ordinary ones are read, and what is left out keeps its row and vectors.
+#[tokio::test]
+async fn a_rebuild_reads_a_bounded_amount_and_keeps_what_it_leaves_out() {
+    use crate::bounded_read::MAX_SCAN_BYTES;
+    let tmp = TempDir::new().unwrap();
+    let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for n in 0..5 {
+        let m = Memory::new(
+            MemoryType::Decision,
+            format!("memory {n}"),
+            "content",
+            Provenance::human(),
+        );
+        store.create(&m).await.unwrap();
+        store
+            .upsert_chunks(&m.id, vec![vec![0.25f32; 384]])
+            .await
+            .unwrap();
+        ids.push((
+            m.id.clone(),
+            paths::memories_dir(tmp.path()).join(memory_file::memory_filename(&m)),
+        ));
+    }
+    ids.sort();
+    // Three files that fit one by one and not together, the first the
+    // largest; a file's padding is part of its content.
+    for (i, (_, path)) in ids[..3].iter().enumerate() {
+        let mut text = std::fs::read_to_string(path).unwrap();
+        text.push_str(&"x".repeat(MAX_SCAN_BYTES as usize / 3 * 2 - i * 1000));
+        std::fs::write(path, text).unwrap();
+    }
+
+    for incremental in [false, true] {
+        let counts = if incremental {
+            store.reindex_incremental().await.unwrap()
+        } else {
+            store.reindex_counted().await.unwrap()
+        };
+        let mut left_out: Vec<&str> = counts
+            .unparseable
+            .iter()
+            .map(|u| u.id.as_deref().unwrap())
+            .collect();
+        left_out.sort();
+        assert_eq!(left_out, [&ids[0].0, &ids[1].0], "{counts:?}");
+        assert!(counts.unparseable.iter().all(|u| u.preserved));
+        assert_eq!(store.list_ids().await.unwrap().len(), 5);
+        for (id, _) in &ids {
+            assert!(store.has_chunks_for(id).await.unwrap(), "{id}");
+        }
+    }
+}
+
 #[test]
 fn recover_id_reads_frontmatter_then_stem() {
     let id = "018f2a1b-3c4d-7e5f-8a9b-000000000010";

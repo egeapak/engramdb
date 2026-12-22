@@ -58,6 +58,14 @@
 //! directory's, whose files (op log, index state) also use this module and
 //! whose stores (global, group, hosted) no repository can put a link in.
 //!
+//! **And the size.** A few megabytes in git can check out as gigabytes, and
+//! the hooks read these files on every tool call. A read under
+//! `.engramdb/state/` therefore stops at a limit ([`MAX_RECORD_BYTES`], or
+//! the caller's with [`read_state_file_max`]) and refuses the file; the data
+//! directory's files have none. A refused file is evidence, not garbage: a
+//! caller must not replace, rename over or compact what it did not read
+//! ([`is_too_large`]).
+//!
 //! Declared: the directories are checked by path just before the operation,
 //! not held open across it, so a process that swaps one for a link in between
 //! is not stopped. Such a process already runs as this user; a repository's
@@ -66,6 +74,32 @@
 use crate::error::{Result, StorageError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+/// Largest per-session record or other small file read under
+/// `.engramdb/state/`. Their writers append a line per event of one session.
+pub(crate) const MAX_RECORD_BYTES: u64 = 4 << 20;
+
+/// Largest log read under `.engramdb/state/`: the harvest ledger, which
+/// compaction keeps at a few lines per session of a year, and the JSONL
+/// logs, which rotate at 4 MiB or less.
+pub(crate) const MAX_LOG_BYTES: u64 = 32 << 20;
+
+/// Whether `e` is the refusal of a file over its size limit.
+pub(crate) fn is_too_large(e: &StorageError) -> bool {
+    matches!(e, StorageError::Io(e) if e.kind() == std::io::ErrorKind::FileTooLarge)
+}
+
+/// The refusal [`is_too_large`] recognizes.
+pub(crate) fn too_large(path: &Path, max: u64) -> StorageError {
+    StorageError::Io(std::io::Error::new(
+        std::io::ErrorKind::FileTooLarge,
+        format!(
+            "{} is larger than the {max}-byte limit; engramdb never writes one that large \
+             (move it away)",
+            path.display()
+        ),
+    ))
+}
 
 /// Whether `meta` (from `symlink_metadata`) is a link to somewhere else: a
 /// symlink, and on Windows also a junction, which needs no privilege to
@@ -292,6 +326,16 @@ pub(crate) fn append_state_file(path: &Path, contents: &str) -> Result<()> {
 /// [`append_state_file`] for exact bytes (a tail carried over verbatim may
 /// hold a torn character).
 pub(crate) fn append_state_bytes(path: &Path, contents: &[u8]) -> Result<()> {
+    append_state_bytes_max(path, contents, u64::MAX)
+}
+
+/// [`append_state_file`], refused when the file would pass `max` bytes: for
+/// a file whose readers refuse a larger one.
+pub(crate) fn append_state_file_max(path: &Path, contents: &str, max: u64) -> Result<()> {
+    append_state_bytes_max(path, contents.as_bytes(), max)
+}
+
+fn append_state_bytes_max(path: &Path, contents: &[u8], max: u64) -> Result<()> {
     if contents.is_empty() {
         return Ok(());
     }
@@ -305,6 +349,9 @@ pub(crate) fn append_state_bytes(path: &Path, contents: &[u8]) -> Result<()> {
             path.display()
         ))
     })?;
+    if max < u64::MAX && file.metadata()?.len() + contents.len() as u64 >= max {
+        return Err(too_large(path, max));
+    }
     if ends_mid_line(&mut file).unwrap_or(false) {
         file.write_all(b"\n")?;
     }
@@ -394,20 +441,44 @@ pub(crate) fn sync_dir(dir: &Path) {
 /// by its reader's malformed-line handling, and every other line survives.
 /// Byte offsets into the file must come from [`read_state_bytes`], never from
 /// this string (U+FFFD is three bytes).
+///
+/// At most [`MAX_RECORD_BYTES`] under `.engramdb/state/`, with no limit
+/// anywhere else (the data directory's op log and index state).
 pub(crate) fn read_state_file(path: &Path) -> Result<Option<String>> {
-    let Some(bytes) = read_state_bytes(path)? else {
-        return Ok(None);
-    };
-    Ok(Some(lossy_text(bytes, path)))
+    read_state_file_max(path, default_max(path))
+}
+
+/// [`read_state_file`] with the caller's own limit.
+pub(crate) fn read_state_file_max(path: &Path, max: u64) -> Result<Option<String>> {
+    Ok(read_bytes_max(path, max)?.map(|bytes| lossy_text(bytes, path)))
 }
 
 /// The raw bytes behind [`read_state_file`], same refusals.
 pub(crate) fn read_state_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
-    let Some(mut file) = open_state_file_for_read(path)? else {
+    read_bytes_max(path, default_max(path))
+}
+
+fn default_max(path: &Path) -> u64 {
+    if path.parent().and_then(state_root).is_some() {
+        MAX_RECORD_BYTES
+    } else {
+        u64::MAX
+    }
+}
+
+fn read_bytes_max(path: &Path, max: u64) -> Result<Option<Vec<u8>>> {
+    let Some(file) = open_state_file_for_read(path)? else {
         return Ok(None);
     };
+    if file.metadata()?.len() > max {
+        return Err(too_large(path, max));
+    }
     let mut out = Vec::new();
-    file.read_to_end(&mut out)?;
+    // The file can grow after the check.
+    file.take(max.saturating_add(1)).read_to_end(&mut out)?;
+    if out.len() as u64 > max {
+        return Err(too_large(path, max));
+    }
     Ok(Some(out))
 }
 
@@ -1135,6 +1206,42 @@ pub(crate) mod link_tests {
         link_dir(&real, &data);
         append_state_file(&data.join("oplog/seg"), "x\n").unwrap();
         assert!(real.join("oplog/seg").exists());
+    }
+
+    /// A file of `len` bytes that takes no disk space.
+    pub(crate) fn sparse(path: &Path, len: u64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(path).unwrap().set_len(len).unwrap();
+    }
+
+    /// A few megabytes in git can check out as gigabytes, and hooks read
+    /// these files on every call.
+    #[test]
+    fn a_state_file_over_the_limit_is_refused_and_kept() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".engramdb/state/handoff/s-1");
+        sparse(&path, MAX_RECORD_BYTES);
+        assert!(read_state_bytes(&path).unwrap().is_some(), "at the limit");
+        sparse(&path, MAX_RECORD_BYTES + 1);
+        for e in [
+            read_state_file(&path).unwrap_err(),
+            read_state_bytes(&path).unwrap_err(),
+        ] {
+            assert!(is_too_large(&e), "{e}");
+        }
+        assert!(read_state_file_max(&path, MAX_LOG_BYTES).unwrap().is_some());
+        let e = append_state_file_max(&path, "x\n", MAX_RECORD_BYTES).unwrap_err();
+        assert!(is_too_large(&e), "{e}");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            MAX_RECORD_BYTES + 1
+        );
+
+        // The data directory's files (op log, index state) have no limit.
+        let log = tmp.path().join("oplog/seg");
+        sparse(&log, MAX_RECORD_BYTES + 1);
+        assert!(read_state_bytes(&log).unwrap().is_some());
+        assert!(read_state_file(&log).unwrap().is_some());
     }
 
     /// A store in the data directory (global, group, hosted) is the user's

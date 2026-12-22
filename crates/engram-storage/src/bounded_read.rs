@@ -22,9 +22,44 @@ pub const MAX_CONFIG_BYTES: u64 = 1 << 20;
 /// so no memory is saved that cannot be read back.
 pub const MAX_MEMORY_FILE_BYTES: u64 = 64 << 20;
 
+/// Most bytes of memory files one directory pass of a rebuild or a scan holds
+/// at once: it parses every file before it writes any row. Past it the
+/// largest files are left out and reported (`MemoryStore::scan_dir`). Unit
+/// tests use a small one.
+pub const MAX_SCAN_BYTES: u64 = if cfg!(test) { 8 << 20 } else { 256 << 20 };
+
 /// The bytes of the regular file at `path`, at most `max` of them; a larger
 /// file, or anything that is not a regular file, is an error.
 pub fn read(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    let too_large = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("larger than the {max}-byte limit"),
+        )
+    };
+    let (file, len) = open_regular(path)?;
+    if len > max {
+        return Err(too_large());
+    }
+    let mut out = Vec::with_capacity(len as usize);
+    // The length can be wrong (a file that grows, or one in `/proc`).
+    file.take(max.saturating_add(1)).read_to_end(&mut out)?;
+    if out.len() as u64 > max {
+        return Err(too_large());
+    }
+    Ok(out)
+}
+
+/// The first `len` bytes of the regular file at `path`, or all of a shorter
+/// one.
+pub fn read_start(path: &Path, len: u64) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    open_regular(path)?.0.take(len).read_to_end(&mut out)?;
+    Ok(out)
+}
+
+/// Open without blocking and require a regular file; also its length.
+fn open_regular(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -40,22 +75,7 @@ pub fn read(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
             "not a regular file",
         ));
     }
-    let too_large = || {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("larger than the {max}-byte limit"),
-        )
-    };
-    if meta.len() > max {
-        return Err(too_large());
-    }
-    let mut out = Vec::with_capacity(meta.len() as usize);
-    // The length can be wrong (a file that grows, or one in `/proc`).
-    file.take(max.saturating_add(1)).read_to_end(&mut out)?;
-    if out.len() as u64 > max {
-        return Err(too_large());
-    }
-    Ok(out)
+    Ok((file, meta.len()))
 }
 
 /// [`read`] as UTF-8 text.
@@ -125,7 +145,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let link = tmp.path().join("config.toml");
         std::os::unix::fs::symlink("/dev/zero", &link).unwrap();
-        assert!(read(&link, u64::MAX).is_err(), "/dev/zero was read");
+        // A small limit, so that a read of the device fails this test on its
+        // error and does not use up the machine's memory.
+        let err = read(&link, 4096).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
 
         let fifo = tmp.path().join("fifo");
         let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
@@ -140,26 +163,161 @@ mod tests {
         assert_eq!(read_text(&link, 5).unwrap(), "ok");
     }
 
-    /// Every reader of a committed file in this crate goes through this
-    /// module: one plain read is enough for a link to `/dev/zero`.
+    /// Files with a plain read, and what they read. None of it is a file
+    /// under a project's `.engramdb/`, which is all a clone brings along.
+    const PLAIN_READS: &[(&str, &str)] = &[
+        (
+            "crates/engram-cli/src/commands/add.rs",
+            "a file the user names, our temp file",
+        ),
+        (
+            "crates/engram-cli/src/commands/handoff.rs",
+            "a file the user names, our temp file",
+        ),
+        (
+            "crates/engram-cli/src/commands/harvest.rs",
+            "a file the user names, our temp file",
+        ),
+        (
+            "crates/engram-cli/src/commands/setup.rs",
+            "Claude Code's settings, run by hand",
+        ),
+        (
+            "crates/engram-cli/src/commands/update.rs",
+            "a file the user names",
+        ),
+        (
+            "crates/engram-dashboard/src/assets.rs",
+            "the developer's asset directory",
+        ),
+        (
+            "crates/engram-storage/src/backend/lmdb/env.rs",
+            "directories in the data dir",
+        ),
+        (
+            "crates/engram-storage/src/backup_tables.rs",
+            "a backup's tables",
+        ),
+        (
+            "crates/engram-storage/src/config.rs",
+            "the global config file",
+        ),
+        ("crates/engram-storage/src/project_id.rs", "git's own files"),
+        (
+            "crates/engram-storage/src/registry.rs",
+            "the registry in the data dir",
+        ),
+        (
+            "crates/engram-storage/src/state_file.rs",
+            "state files, by its own rules",
+        ),
+        (
+            "crates/engram-storage/src/store/git_rule.rs",
+            "git's own files",
+        ),
+        (
+            "crates/engram-storage/src/store/mod.rs",
+            "a directory, to sync it",
+        ),
+        (
+            "crates/engram-storage/src/transcript_archive.rs",
+            "transcripts and their copies",
+        ),
+        (
+            "crates/engram-storage/src/transcripts.rs",
+            "Claude Code's transcripts",
+        ),
+        (
+            "crates/engram-types/src/config.rs",
+            "a file the caller names",
+        ),
+        ("src/daemon/logging.rs", "the daemon's log"),
+        ("src/lib.rs", "a test over the sources"),
+        ("src/ops/doctor.rs", "files in the home directory"),
+        ("src/sync/backup.rs", "a backup"),
+        ("src/sync/blobs.rs", "blobs in the data dir"),
+        ("src/sync/client.rs", "the token file"),
+    ];
+    /// Crates that read model files only, and test code.
+    const SKIPPED_CRATES: &[&str] = &[
+        "engram-burn",
+        "engram-infer",
+        "engram-kernels",
+        "engram-models",
+        "engram-test-support",
+    ];
+
+    /// One plain read of a committed file is enough for a link to
+    /// `/dev/zero`, so a file with one has to be in the list above.
     #[test]
     fn committed_files_are_only_read_through_this_module() {
-        for (name, src) in [
-            ("manifest", include_str!("manifest.rs")),
-            ("worktree", include_str!("worktree.rs")),
-            ("store/mod", include_str!("store/mod.rs")),
-            ("store/list", include_str!("store/list.rs")),
-            ("store/chunks", include_str!("store/chunks.rs")),
-            ("store/staleness", include_str!("store/staleness.rs")),
-            ("store/apply", include_str!("store/apply.rs")),
-            ("store/scan", include_str!("store/scan.rs")),
-            ("store/reindex", include_str!("store/reindex.rs")),
-            ("store/write", include_str!("store/write.rs")),
-        ] {
-            let code = src.split("\nmod tests {").next().unwrap();
-            for call in ["fs::read_to_string(", "fs::read(", "File::open(&path"] {
-                assert!(!code.contains(call), "{name}.rs calls {call}");
+        fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                if e.file_type().unwrap().is_dir() {
+                    walk(&e.path(), out);
+                } else if e.path().extension().is_some_and(|x| x == "rs") {
+                    out.push(e.path());
+                }
             }
         }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap();
+        let mut files = Vec::new();
+        walk(&root.join("src"), &mut files);
+        for krate in std::fs::read_dir(root.join("crates")).unwrap().flatten() {
+            let name = krate.file_name();
+            if !SKIPPED_CRATES.iter().any(|s| name == *s) {
+                walk(&krate.path().join("src"), &mut files);
+            }
+        }
+        assert!(files.len() > 100, "found only {} files", files.len());
+
+        // Built from pieces so this file does not match itself.
+        let calls = ["fs::read_to_string", "fs::read", "File::open"].map(|c| format!("{c}("));
+        // `Handoffs::read(` is not a call of `fs::read`.
+        let has = |line: &str, call: &str| {
+            line.match_indices(call)
+                .any(|(at, _)| !line[..at].ends_with(|c: char| c.is_alphanumeric()))
+        };
+        let mut plain = Vec::new();
+        for file in files {
+            let name = file.strip_prefix(root).unwrap().to_string_lossy();
+            let name = name.replace('\\', "/");
+            let stem = file.file_stem().unwrap().to_string_lossy();
+            if name.contains("/tests/")
+                || stem.ends_with("tests")
+                || stem == "test_support"
+                || stem == "testutil"
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            let code = text
+                .lines()
+                // The first test module ends a file's own code.
+                .take_while(|l| !(l.starts_with("mod ") && l.ends_with("tests {")))
+                .filter(|l| !l.trim_start().starts_with("//"));
+            if code.into_iter().any(|l| calls.iter().any(|c| has(l, c))) {
+                plain.push(name);
+            }
+        }
+        plain.sort();
+        let listed: Vec<&str> = PLAIN_READS.iter().map(|(f, _)| *f).collect();
+        let new: Vec<&String> = plain
+            .iter()
+            .filter(|f| !listed.contains(&f.as_str()))
+            .collect();
+        assert!(
+            new.is_empty(),
+            "{new:?}: read files under .engramdb/ with bounded_read (or state_file); \
+             for any other file, say in PLAIN_READS what it reads"
+        );
+        let gone: Vec<&&str> = listed
+            .iter()
+            .filter(|f| !plain.iter().any(|p| p == **f))
+            .collect();
+        assert!(gone.is_empty(), "no plain read any more: {gone:?}");
     }
 }

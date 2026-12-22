@@ -3769,6 +3769,17 @@ mod daemon_executor_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn hooks_do_not_read_a_config_linked_to_a_device() {
+        // A read of the device ends at this limit and not when the machine's
+        // memory is used up; the peak is checked at the end.
+        #[cfg(target_os = "linux")]
+        {
+            let limit = libc::rlimit {
+                rlim_cur: 2 << 30,
+                rlim_max: 2 << 30,
+            };
+            // SAFETY: a valid pointer to an initialized struct.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_DATA, &limit) }, 0);
+        }
         let (tmp, _store) = setup_store_with_memories().await;
         let config = tmp.path().join(".engramdb/config.toml");
         let _ = std::fs::remove_file(&config);
@@ -3795,6 +3806,17 @@ mod daemon_executor_tests {
         let store = MemoryStore::open(tmp.path()).await.unwrap();
         store.reindex().await.unwrap();
         assert_eq!(store.list_for_filtering().await.unwrap().len(), 2);
+
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: all zeros is a valid `rusage`, and the pointer is valid.
+            let peak_kib = unsafe {
+                let mut usage: libc::rusage = std::mem::zeroed();
+                assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
+                usage.ru_maxrss
+            };
+            assert!(peak_kib < 1 << 19, "a device was read: {peak_kib} KiB");
+        }
     }
 
     /// The daemon path runs the SessionStart registry check too.

@@ -31,6 +31,11 @@
 //!   only the pending files' lines are missing from reads; new lines beyond
 //!   two generations are lost to rotation, as without a drainer. Each failed
 //!   retry warns with the number of pending files.
+//! - **Size.** No writer here makes a file over [`MAX_LOG_BYTES`], but a
+//!   repository can commit one. Reads skip it and a drain moves it aside as
+//!   `too_large.<name>`, both with a warning; its lines are counted nowhere.
+//!   One drain reads at most that many bytes of claimed files and leaves the
+//!   rest to the next.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -39,7 +44,8 @@ use chrono::Utc;
 
 use crate::error::Result;
 use crate::state_file::{
-    append_state_file, read_state_file, remove_state_file, rename_state_file, state_dir_entries,
+    append_state_file, is_too_large, read_state_file_max, remove_state_file, rename_state_file,
+    state_dir_entries, MAX_LOG_BYTES,
 };
 
 /// The file names one log uses under `.engramdb/state/`, plus the name of its
@@ -91,13 +97,16 @@ impl JsonlLog {
     }
 
     /// The text of both unclaimed generations, oldest first. Missing files
-    /// are skipped. Files a drain has claimed are never included.
+    /// are skipped, and so is one over the size limit (warned). Files a
+    /// drain has claimed are never included.
     pub(crate) fn read_unclaimed(&self, project_root: &Path) -> Result<Vec<String>> {
         let dir = state_dir(project_root);
         let mut out = Vec::new();
         for name in [self.rotated, self.live] {
-            if let Some(text) = read_state_file(&dir.join(name))? {
-                out.push(text);
+            match read_state_file_max(&dir.join(name), MAX_LOG_BYTES) {
+                Ok(text) => out.extend(text),
+                Err(e) if is_too_large(&e) => tracing::warn!("not counted: {e}"),
+                Err(e) => return Err(e),
             }
         }
         Ok(out)
@@ -181,10 +190,29 @@ impl JsonlLog {
         }
 
         let mut texts = Vec::with_capacity(claimed.len());
-        for path in &claimed {
-            if let Some(text) = read_state_file(path)? {
-                texts.push(text);
+        let mut read = Vec::with_capacity(claimed.len());
+        let mut room = MAX_LOG_BYTES;
+        for path in claimed {
+            match read_state_file_max(&path, room) {
+                Ok(text) => {
+                    room -= text.as_ref().map_or(0, |t| t.len() as u64).min(room);
+                    texts.extend(text);
+                    read.push(path);
+                }
+                Err(e) if is_too_large(&e) => {
+                    // Only too large for what is left of this drain's room:
+                    // the next one takes it.
+                    let len = std::fs::symlink_metadata(&path).map_or(0, |m| m.len());
+                    if len > MAX_LOG_BYTES {
+                        self.set_aside(&path);
+                    }
+                }
+                Err(e) => return Err(e.into()),
             }
+        }
+        let claimed = read;
+        if claimed.is_empty() {
+            return Ok(None);
         }
         let out = match ingest(texts).await {
             Ok(out) => out,
@@ -209,6 +237,25 @@ impl JsonlLog {
             }
         }
         Ok(Some((out, files)))
+    }
+
+    /// Move a claimed file that is too large to read out of the drains' way,
+    /// or it would stop every later one. Kept, never deleted.
+    fn set_aside(&self, path: &Path) {
+        let Some(name) = path.file_name() else {
+            return;
+        };
+        let mut aside = std::ffi::OsString::from("too_large.");
+        aside.push(name);
+        let aside = path.with_file_name(aside);
+        match rename_state_file(path, &aside) {
+            Ok(()) => tracing::warn!(
+                "{} is over the {MAX_LOG_BYTES}-byte limit and was not counted; it is kept as {}",
+                path.display(),
+                aside.display()
+            ),
+            Err(e) => tracing::warn!("{} is too large to drain: {e}", path.display()),
+        }
     }
 
     /// Every file under `dir` a drain has claimed and not deleted, sorted.
