@@ -174,15 +174,32 @@ pub struct MemoryStore {
 /// (a user may have customized it), and a failure must not fail `init`.
 async fn write_state_gitignore(engramdb_dir: &Path) {
     let path = engramdb_dir.join(".gitignore");
-    if path.exists() {
-        return;
-    }
     let body = "# Per-machine session bookkeeping — not shared state.\n\
                 # `memories/` is deliberately NOT ignored: it is meant to be committed.\n\
                 state/\n";
-    if let Err(e) = async_fs::write(&path, body).await {
+    if let Err(e) = create_if_missing(&path, body).await {
         tracing::debug!("could not write .engramdb/.gitignore (non-fatal): {e}");
     }
+}
+
+/// Write `body` to a new file at `path`; anything already there stays.
+///
+/// `O_EXCL` instead of an `exists()` check: `exists()` is false for a link
+/// whose target is missing, and a plain write then creates that target,
+/// wherever a cloned repository pointed it.
+async fn create_if_missing(path: &Path, body: &str) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    // The common case on every open: one stat, no failed create.
+    if async_fs::symlink_metadata(path).await.is_ok() {
+        return Ok(());
+    }
+    let mut file = match async_fs::File::create_new(path).await {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    file.write_all(body.as_bytes()).await?;
+    file.flush().await
 }
 
 /// Failpoint: make the chunk-presence probe of a batched update fail.

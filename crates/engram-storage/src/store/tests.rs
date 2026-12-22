@@ -133,6 +133,34 @@ async fn a_store_linked_to_another_projects_memories_is_refused() {
         .unwrap();
 }
 
+/// SEC-F8: no open creates a file through a dangling link in the checkout.
+#[cfg(unix)]
+#[tokio::test]
+async fn no_open_writes_through_a_dangling_link() {
+    let reg = InMemoryRegistry::new();
+    let tmp = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let engramdb = paths::project_dir(tmp.path());
+    std::fs::create_dir(&engramdb).unwrap();
+    for name in [".gitignore", "config.toml", "manifest.toml"] {
+        std::os::unix::fs::symlink(outside.path().join(name), engramdb.join(name)).unwrap();
+    }
+    drop(MemoryStore::init(tmp.path(), &reg).await.unwrap());
+    drop(MemoryStore::open(tmp.path()).await.unwrap());
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+
+    // A missing file is still written, and an existing one kept.
+    let gitignore = engramdb.join(".gitignore");
+    std::fs::remove_file(&gitignore).unwrap();
+    drop(MemoryStore::open(tmp.path()).await.unwrap());
+    assert!(std::fs::read_to_string(&gitignore)
+        .unwrap()
+        .contains("state/"));
+    std::fs::write(&gitignore, "mine\n").unwrap();
+    drop(MemoryStore::open(tmp.path()).await.unwrap());
+    assert_eq!(std::fs::read_to_string(&gitignore).unwrap(), "mine\n");
+}
+
 /// Path of the index state file of the project store rooted at `dir`.
 fn index_state_of(dir: &Path) -> PathBuf {
     paths::index_state_path(&crate::project_id::compute_project_id(dir)).unwrap()

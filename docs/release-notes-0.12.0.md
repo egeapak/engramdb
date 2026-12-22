@@ -111,6 +111,7 @@ then reports the folder as not copied and never deletes it.
 - **Linked stores.** A project whose `.engramdb` or `.engramdb/memories` is a symlink (on Windows also a junction) is no longer opened: a cloned repository could point it at another project's memories, and queries, updates and deletes then worked on that project. If you made such a link yourself, replace it with a real directory, and share memories with `engramdb groups subscribe` or `engramdb projects link`. A link above `.engramdb` (a linked checkout) still works, and a git worktree with such a link keeps using the main checkout's store.
 - **MCP maintenance tools.** `doctor`, `projects_info`, `reindex` and `gc` returned stored text (memory summaries, the committed project name, quoted parse errors) as it was. They now start with a `trust` field and escape harness tags, and so do `projects_list` paths and all error messages.
 - **Terminal escapes.** `engramdb get`, `list`, `query`, `review` and the other commands printed control sequences found in a memory file, so a cloned repository could clear the screen or set the window title. Such characters are now shown as `�`, and invisible ones are dropped. `get --raw` writes the exact file when its output is redirected; JSON output is unchanged.
+- **Files made through links.** Opening a store could create a small file wherever a dangling `.engramdb/.gitignore` or `config.toml` link pointed. It no longer does.
 
 ## For contributors
 

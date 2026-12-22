@@ -49,6 +49,7 @@ Upgrade steps and the full detail:
 - A project store whose `.engramdb` or `.engramdb/memories` is a symlink is refused. A cloned repository could link another project's memories there, and `query` and `delete` then worked on them. A git worktree with such a link still uses the main checkout's store.
 - MCP `doctor`, `projects_info`, `reindex` and `gc` mark their payload as stored text (`trust` first) and escape it, and so do `projects_list` paths and every error message.
 - CLI output neutralizes terminal escapes in stored text (summary, content, tags, challenges, …). `get --raw` still writes the exact file when its output is not a terminal, and JSON is unchanged.
+- Opening a store no longer creates a file through a dangling link at `.engramdb/.gitignore` or `config.toml`, and `init --template` replaces a linked `config.toml` instead of writing to its target.
 
 ## [0.11.0] - 2026-12-21
 
