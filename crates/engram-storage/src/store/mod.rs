@@ -192,6 +192,9 @@ static FAIL_CHUNK_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// (the re-check under the lock passed), for `concurrent_opens_migrate_once`.
 #[cfg(test)]
 static MIGRATION_REBUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// How many times an open read the files for an older process's memories.
+#[cfg(all(test, feature = "store-lmdb"))]
+static ADDITIVE_PASSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(any(test, feature = "test-support"))]
 impl MemoryStore {
@@ -353,7 +356,11 @@ impl MemoryStore {
     /// `recorded` maps memory id → the content digest its current row was built
     /// from. Non-empty only in incremental mode; a file whose hash matches its
     /// entry has its row left untouched. Returns how many rows were skipped.
-    async fn scan_dir(&self, dir: &Path) -> Result<ScannedDir> {
+    ///
+    /// With [`Tidy::No`] the pass changes no file: a stale duplicate stays,
+    /// and a file whose name hides its id is left out (nothing could load it
+    /// by its row).
+    async fn scan_dir(&self, dir: &Path, tidy: Tidy) -> Result<ScannedDir> {
         use rayon::prelude::*;
 
         use crate::digest::FileDigest;
@@ -515,7 +522,7 @@ impl MemoryStore {
                     }
                 }
             };
-            if let Some(stale_path) = stale {
+            if let Some(stale_path) = stale.filter(|_| tidy == Tidy::Yes) {
                 tracing::warn!(
                     "Removing stale duplicate file {} (same memory ID, older mtime)",
                     stale_path.display()
@@ -538,6 +545,9 @@ impl MemoryStore {
         // adding a slug to one, and what a hand-named file is. Renamed here,
         // under the write lock; the bytes (and so the digest) do not change.
         let mut renamed: Vec<(String, PathBuf)> = Vec::new();
+        if tidy == Tidy::No {
+            by_id.retain(|id, (path, ..)| stem_id(path) == Some(id.as_str()));
+        }
         for (id, (path, _mtime, memory, _digest)) in by_id.iter_mut() {
             if stem_id(path) == Some(id.as_str()) {
                 continue;
@@ -1217,6 +1227,15 @@ struct RowIdentity {
     sha256: String,
     len: u64,
     has_embedding: bool,
+}
+
+/// Whether [`MemoryStore::scan_dir`] may repair the files it lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tidy {
+    /// Deletes a stale duplicate and renames a file whose name hides its id.
+    Yes,
+    /// Reads only.
+    No,
 }
 
 /// One directory's parse result ([`MemoryStore::scan_dir`]).

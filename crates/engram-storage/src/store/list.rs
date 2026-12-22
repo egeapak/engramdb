@@ -435,10 +435,46 @@ impl MemoryStore {
     /// List every memory in this store that cites a source session
     /// (schema v0.7.0). See `LanceIndex::list_source_session_links`.
     pub async fn list_source_session_links(&self) -> Result<Vec<crate::index::SourceSessionLink>> {
-        self.index
+        #[cfg_attr(not(feature = "store-lmdb"), allow(unused_mut))]
+        let mut links = self
+            .index
             .list_source_session_links()
             .await
-            .map_err(StorageError::index("source-session scan"))
+            .map_err(StorageError::index("source-session scan"))?;
+        #[cfg(feature = "store-lmdb")]
+        links.extend(self.links_of_rowless_memories().await?);
+        Ok(links)
+    }
+
+    /// The citations of memories an upgraded store holds the vectors of but
+    /// no row: another clone's, until that clone opens the store. They are
+    /// read from the LanceDB rows, or the transcript copies they cite would
+    /// be evicted before then. An error when those cannot be read: the pins
+    /// are then unknown. Declared: such a memory without vectors is not
+    /// found.
+    #[cfg(feature = "store-lmdb")]
+    async fn links_of_rowless_memories(&self) -> Result<Vec<crate::index::SourceSessionLink>> {
+        let rows: HashSet<String> = self.list_ids().await?.into_iter().collect();
+        let mut rowless: HashSet<String> = self
+            .index
+            .list_chunk_memory_ids()
+            .await
+            .map_err(StorageError::index("list_chunk_memory_ids"))?
+            .into_iter()
+            .collect();
+        rowless.retain(|id| !rows.contains(id));
+        let lance_dir = paths::store_data_dir(&self.project_id)?.join("lancedb");
+        if rowless.is_empty() || !lance_dir.join("memories.lance").is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut links = crate::backend::lance::memories::LanceIndex::read_source_session_links(
+            &lance_dir,
+            self.index.dimensions(),
+        )
+        .await
+        .map_err(StorageError::index("LanceDB source-session scan"))?;
+        links.retain(|link| rowless.contains(&link.memory_id));
+        Ok(links)
     }
 
     /// How many uncompacted fragments this store's tables carry.

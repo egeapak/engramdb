@@ -235,7 +235,7 @@ impl MemoryStore {
         // A file that cannot be read and whose name holds no known id.
         let mut unidentified = false;
         for (dir, shared) in [(&shared_dir, true), (&personal_dir, false)] {
-            let scanned = self.scan_dir(dir).await?;
+            let scanned = self.scan_dir(dir, Tidy::Yes).await?;
             unidentified |= scanned.unidentified;
             report.unparseable.extend(scanned.unparseable);
             for (id, memory, digest) in scanned.owned {

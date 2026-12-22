@@ -21,10 +21,11 @@
 //!
 //! `memories` and `edges` are derived from the `.md` files and are not read.
 //! When `memories` moved, an older process created, edited or deleted a
-//! memory: the open brings the rows here up to date with an incremental
-//! reindex after the import and its own rebuild
+//! memory: after the import and its own rebuild, the open adds the rows of
+//! the files that are new or changed, removing nothing
 //! (`MemoryStore::index_older_process_writes`), then records the table
-//! ([`record_rows`]). `lancedb/` is never written.
+//! ([`record_rows`]), for each checkout on its own: two clones share the
+//! index, and neither sees the other's files. `lancedb/` is never written.
 //!
 //! **It runs again when a table moves.** An older process that was running
 //! during the upgrade (an MCP server of an open session, a hook) may still
@@ -68,7 +69,7 @@ use super::telemetry::{LegacyCounts, LegacyTelemetry, LmdbTelemetry};
 use crate::backend::lance;
 
 /// What the import read of one table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TableStamp {
     /// The table's fingerprint ([`fingerprints`]) when it was read.
     pub(crate) fp: String,
@@ -95,6 +96,14 @@ pub(crate) struct TableStamp {
     /// does not match), for `doctor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) skipped: Option<String>,
+    /// The memory rows' table only: the checkouts ([`checkout_key`]) whose
+    /// files the rows here follow at `fp`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) checkouts: Vec<String>,
+    /// The memory rows' table only: the checkouts whose pass over the files
+    /// began and did not end, and when (RFC 3339).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) trying: BTreeMap<String, String>,
     /// What a newer binary records here, kept through every rewrite.
     #[serde(flatten)]
     pub(crate) extra: serde_json::Map<String, serde_json::Value>,
@@ -117,15 +126,18 @@ impl TableStamp {
         if !self.failed {
             return false;
         }
-        let tried = self
-            .tried
-            .as_deref()
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok());
-        now || tried.is_none_or(|t| {
-            let since = Utc::now().signed_duration_since(t);
-            since >= RETRY_AFTER || since < chrono::Duration::zero()
-        })
+        now || !tried_lately(self.tried.as_deref())
     }
+}
+
+/// Whether `at` (RFC 3339) is less than [`RETRY_AFTER`] ago. One that cannot
+/// be told, or is in the future (a clock since corrected), is not.
+fn tried_lately(at: Option<&str>) -> bool {
+    at.and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .is_some_and(|t| {
+            let since = Utc::now().signed_duration_since(t);
+            since < RETRY_AFTER && since >= chrono::Duration::zero()
+        })
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -247,7 +259,49 @@ fn versions_fingerprint(versions: &Path) -> String {
 
 /// The table of the memory rows, which follows the files ([`record_rows`])
 /// and is never imported.
-pub(crate) const ROWS_TABLE: &str = "memories";
+const ROWS_TABLE: &str = "memories";
+
+/// How the stamp names the checkout at `dir`: its canonical path.
+pub(crate) fn checkout_key(dir: &Path) -> String {
+    std::fs::canonicalize(dir)
+        .unwrap_or_else(|_| dir.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The fingerprint of the memory rows' table when the rows here are not
+/// known to follow it for the files of `checkout`, unless a pass over them
+/// was begun less than [`RETRY_AFTER`] ago and did not end.
+pub(crate) async fn rows_due(
+    lance_dir: &Path,
+    index: &LmdbIndex,
+    checkout: &str,
+) -> Result<Option<String>> {
+    let versions = lance_dir.join(format!("{ROWS_TABLE}.lance/_versions"));
+    let fp = tokio::task::spawn_blocking(move || {
+        let table = versions.parent()?;
+        table.is_dir().then(|| versions_fingerprint(&versions))
+    })
+    .await
+    .context("fingerprint task failed")?;
+    let Some(fp) = fp else { return Ok(None) };
+    let stamp = recorded(index).await?.unwrap_or_default();
+    let done = stamp.tables.get(ROWS_TABLE).is_some_and(|t| {
+        (t.fp == fp && t.checkouts.iter().any(|c| c == checkout))
+            || tried_lately(t.trying.get(checkout).map(String::as_str))
+    });
+    Ok((!done).then_some(fp))
+}
+
+/// Whether the rows here are known to follow the files of another checkout
+/// than `checkout`.
+pub(crate) async fn followed_elsewhere(index: &LmdbIndex, checkout: &str) -> Result<bool> {
+    let stamp = recorded(index).await?.unwrap_or_default();
+    Ok(stamp
+        .tables
+        .get(ROWS_TABLE)
+        .is_some_and(|t| t.checkouts.iter().any(|c| c != checkout)))
+}
 
 /// The tables of `due` that `keep` names.
 pub(crate) fn only(
@@ -307,7 +361,7 @@ pub(crate) async fn recorded(index: &LmdbIndex) -> Result<Option<Stamp>> {
 /// The tables to import, with their fingerprints, when any is due: the
 /// store has a LanceDB folder, and a table was never read, moved since it
 /// was read, or is due for another try ([`TableStamp::retry_due`], with
-/// `retry_now`).
+/// `retry_now`). Not the memory rows' ([`rows_due`]).
 pub(crate) async fn due(
     lance_dir: &Path,
     index: &LmdbIndex,
@@ -324,6 +378,7 @@ pub(crate) async fn due(
     let stamp = recorded(index).await?.unwrap_or_default();
     let moved: BTreeMap<String, String> = now
         .into_iter()
+        .filter(|(table, _)| table != ROWS_TABLE)
         .filter(|(table, fp)| {
             stamp
                 .tables
@@ -510,6 +565,8 @@ pub(crate) async fn run(
                                 rows: 0,
                                 again: 0,
                                 skipped: Some(why.clone()),
+                                checkouts: Vec::new(),
+                                trying: BTreeMap::new(),
                                 extra: stamp
                                     .tables
                                     .get(*t)
@@ -545,6 +602,8 @@ pub(crate) async fn run(
                                 rows,
                                 again,
                                 skipped: None,
+                                checkouts: Vec::new(),
+                                trying: BTreeMap::new(),
                                 extra: stamp
                                     .tables
                                     .get(*t)
@@ -580,6 +639,8 @@ pub(crate) async fn run(
                                 rows,
                                 again,
                                 skipped: None,
+                                checkouts: Vec::new(),
+                                trying: BTreeMap::new(),
                                 extra: stamp
                                     .tables
                                     .get(*t)
@@ -625,30 +686,49 @@ pub(crate) async fn run(
     Ok(report)
 }
 
+/// Records that a pass over the files of `checkout` begins ([`rows_due`]).
+pub(crate) async fn record_rows_try(index: &LmdbIndex, checkout: &str) -> Result<()> {
+    let checkout = checkout.to_owned();
+    update_rows(index, move |rows| {
+        rows.trying.retain(|_, at| tried_lately(Some(at.as_str())));
+        rows.trying
+            .insert(checkout.clone(), Utc::now().to_rfc3339());
+    })
+    .await
+}
+
 /// Records that the rows here follow the `memories` table at fingerprint
-/// `fp`: they were rebuilt or brought up to date from the files after that
-/// fingerprint was read.
-pub(crate) async fn record_rows(index: &LmdbIndex, fp: String) -> Result<()> {
+/// `fp` for the files of `checkout`: they were rebuilt or brought up to date
+/// from those files after that fingerprint was read. The checkouts recorded
+/// at another fingerprint are due anyway, so they are dropped.
+pub(crate) async fn record_rows(index: &LmdbIndex, fp: String, checkout: &str) -> Result<()> {
+    let checkout = checkout.to_owned();
+    update_rows(index, move |rows| {
+        if rows.fp != fp {
+            rows.fp.clone_from(&fp);
+            rows.checkouts.clear();
+        }
+        if !rows.checkouts.contains(&checkout) {
+            rows.checkouts.push(checkout.clone());
+        }
+        rows.trying.remove(&checkout);
+        rows.at = Utc::now().to_rfc3339();
+    })
+    .await
+}
+
+/// Changes the memory rows' entry of the recorded stamp.
+async fn update_rows(
+    index: &LmdbIndex,
+    change: impl Fn(&mut TableStamp) + Send + 'static,
+) -> Result<()> {
     index
         .update_lance_import_stamp(move |current| {
             let mut recorded: Stamp = match current {
                 Some(s) => serde_json::from_str(s).ok()?,
                 None => Stamp::default(),
             };
-            let prev = recorded.tables.remove(ROWS_TABLE);
-            recorded.tables.insert(
-                ROWS_TABLE.to_owned(),
-                TableStamp {
-                    fp: fp.clone(),
-                    at: Utc::now().to_rfc3339(),
-                    failed: false,
-                    tried: None,
-                    rows: 0,
-                    again: 0,
-                    skipped: None,
-                    extra: prev.map(|p| p.extra).unwrap_or_default(),
-                },
-            );
+            change(recorded.tables.entry(ROWS_TABLE.to_owned()).or_default());
             serde_json::to_string(&recorded).ok()
         })
         .await
@@ -689,9 +769,10 @@ async fn import_vectors(
         // older process that creates a memory writes its LanceDB row and its
         // file, and this index has no row for it until the file is indexed
         // (after this import), so the LanceDB row's time decides too, for a
-        // memory whose file is here (one deleted here does not come back),
-        // and its vectors go in without a row: the row that indexes the file
-        // later sets its flag from them. Declared: vectors an older process
+        // memory whose file is here (one deleted here does not come back;
+        // `file_ids` is `None` when another clone may have the file), and its
+        // vectors go in without a row: the row that indexes the file later
+        // sets its flag from them. Declared: vectors an older process
         // made with another model of the same width are copied as they are
         // (their embed digest names that model, so `reindex` embeds them
         // again).
@@ -701,17 +782,18 @@ async fn import_vectors(
                 .filter(|row| row.created_at >= since)
                 .map(|row| row.id)
                 .collect();
-            if let Some(files) = file_ids {
-                match lance::memories::LanceIndex::read_ids_created_since(conn, since).await {
-                    Ok(ids) => new.extend(ids.into_iter().filter(|id| files.contains(id))),
-                    // The rows are rebuilt from the files, so a broken
-                    // `memories` table costs only these vectors.
-                    Err(e) => tracing::warn!(
-                        "the LanceDB memories table could not be read ({e:#}); the vectors \
-                         of memories an older engramdb created since the last copy are not \
-                         copied (`engramdb reindex` embeds them)"
-                    ),
-                }
+            match lance::memories::LanceIndex::read_ids_created_since(conn, since).await {
+                Ok(ids) => new.extend(
+                    ids.into_iter()
+                        .filter(|id| file_ids.is_none_or(|files| files.contains(id))),
+                ),
+                // The rows are rebuilt from the files, so a broken
+                // `memories` table costs only these vectors.
+                Err(e) => tracing::warn!(
+                    "the LanceDB memories table could not be read ({e:#}); the vectors \
+                     of memories an older engramdb created since the last copy are not \
+                     copied (`engramdb reindex` embeds them)"
+                ),
             }
             chunks.retain(|(id, _, _)| new.contains(id));
             false

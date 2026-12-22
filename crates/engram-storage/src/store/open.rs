@@ -392,9 +392,9 @@ impl MemoryStore {
     /// `retry_now` also reads the tables a failed or refused read left out
     /// (`lance_import::due`).
     ///
-    /// Returns the fingerprint of the LanceDB `memories` table when it moved
-    /// since the rows here were last known to follow it, for
-    /// [`Self::index_older_process_writes`].
+    /// Returns the fingerprint of the LanceDB `memories` table when the rows
+    /// here are not known to follow it for this checkout's files
+    /// (`lance_import::rows_due`), for [`Self::index_older_process_writes`].
     async fn import_lance_if_due(
         &self,
         lance_path: &Path,
@@ -406,11 +406,11 @@ impl MemoryStore {
             use crate::backend::lmdb::lance_import;
             let mut rows_moved = None;
             let run = async {
-                let Some(mut due) = lance_import::due(lance_path, &self.index, retry_now).await?
-                else {
+                let checkout = lance_import::checkout_key(&self.project_dir);
+                rows_moved = lance_import::rows_due(lance_path, &self.index, &checkout).await?;
+                let Some(due) = lance_import::due(lance_path, &self.index, retry_now).await? else {
                     return Ok(None);
                 };
-                rows_moved = due.remove(lance_import::ROWS_TABLE);
                 let mut report: Option<lance_import::ImportReport> = None;
                 // The vectors first, under the store's write lock: the
                 // rebuild of the rows that follows must find them.
@@ -427,8 +427,16 @@ impl MemoryStore {
                         .filter(|t| !t.is_empty())
                     {
                         // A re-import keeps only memories whose file is
-                        // here (see `lance_import::run`).
-                        let file_ids = Some(self.list_file_ids().await?.into_iter().collect());
+                        // here (see `import_vectors`), unless another clone
+                        // shares the index: its files are not here.
+                        let shared = lance_import::followed_elsewhere(&self.index, &checkout)
+                            .await?
+                            || self.checkout_conflict().await.is_some();
+                        let file_ids = if shared {
+                            None
+                        } else {
+                            Some(self.list_file_ids().await?.into_iter().collect())
+                        };
                         let r = lance_import::run(
                             lance_path,
                             &self.index,
@@ -449,11 +457,7 @@ impl MemoryStore {
                     };
                     if let Some(tables) = lance_import::due(lance_path, &self.index, retry_now)
                         .await?
-                        .map(|t| {
-                            lance_import::only(t, |name| {
-                                name != "chunks" && name != lance_import::ROWS_TABLE
-                            })
-                        })
+                        .map(|t| lance_import::only(t, |name| name != "chunks"))
                         .filter(|t| !t.is_empty())
                     {
                         let r = lance_import::run(
@@ -510,39 +514,46 @@ impl MemoryStore {
         }
     }
 
-    /// Brings the rows up to date with the files when the LanceDB `memories`
-    /// table moved (`moved`, from [`Self::import_lance_if_due`]): an older
-    /// process still running after the upgrade created, edited or deleted
-    /// memories, which it writes to the files and to `lancedb/` only.
-    /// Nothing but the record when the open just rebuilt every row (`owed`:
-    /// it was due before the migration ran, and is not any more).
+    /// Adds the rows of the memories written here since this checkout last
+    /// followed the LanceDB `memories` table (`moved`, from
+    /// [`Self::import_lance_if_due`]): an older process still running after
+    /// the upgrade writes to the files and to `lancedb/` only
+    /// ([`Self::index_new_files`], which removes nothing). A second clone
+    /// that shares the index comes here at its first open too, since each
+    /// checkout is recorded on its own: the rebuild by the first one could
+    /// not see its files. Nothing but the record when the open just rebuilt
+    /// every row (`owed`: it was due before the migration ran, and is not any
+    /// more).
     ///
-    /// Runs after the migration, without the write lock (the reindex takes
-    /// it, so it waits for a write the older process has under way). Never
-    /// fails the open: a failure is warned, not recorded, and tried again by
-    /// the next one. Declared: a memory of another checkout that shares the
-    /// index is not seen from this one; `reindex` there finds it.
+    /// Runs after the migration, without the write lock (the pass takes it,
+    /// so it waits for a write the older process has under way). Never fails
+    /// the open: a failure is warned and tried again by an open an hour
+    /// later. The attempt is recorded before the pass, so one that is killed
+    /// (a hook's timeout), or an index that cannot be written, does not cost
+    /// every open a pass over the files.
     async fn index_older_process_writes(&self, moved: Option<String>, owed: bool) {
         #[cfg(feature = "store-lmdb")]
         if let Some(fp) = moved {
+            use crate::backend::lmdb::lance_import;
             let rebuilt = owed && !self.index.memories_schema_was_behind();
+            let checkout = lance_import::checkout_key(&self.project_dir);
             let done = async {
                 if !rebuilt {
-                    let counts = self.reindex_incremental().await?;
+                    lance_import::record_rows_try(&self.index, &checkout).await?;
+                    let n = self.index_new_files().await?;
                     tracing::info!(
-                        "an older engramdb wrote memories to this store after the upgrade: {} \
-                         of {} rows brought up to date",
-                        counts.indexed.saturating_sub(counts.skipped),
-                        counts.indexed
+                        "looked for memories an older engramdb or another clone wrote to {}: \
+                         {n} rows added or brought up to date",
+                        self.project_dir.display()
                     );
                 }
-                crate::backend::lmdb::lance_import::record_rows(&self.index, fp).await?;
-                anyhow::Ok(())
+                lance_import::record_rows(&self.index, fp, &checkout).await
             };
             if let Err(e) = done.await {
                 tracing::warn!(
-                    "an older engramdb wrote memories to this store, and indexing them failed: \
-                     {e:#}; the next open tries again, or run `engramdb reindex`"
+                    "indexing the memories written to {} since the upgrade failed: {e:#}; an \
+                     open an hour from now tries again, or run `engramdb reindex`",
+                    self.project_dir.display()
                 );
             }
         }

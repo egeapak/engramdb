@@ -1637,6 +1637,24 @@ impl LanceIndex {
         Ok(out)
     }
 
+    /// [`Self::list_source_session_links`] of the LanceDB folder `lance_dir`,
+    /// which must have a `memories` table; creates nothing. A table from
+    /// before schema 0.7.0 has no such column and so no link.
+    #[cfg(feature = "store-lmdb")]
+    pub(crate) async fn read_source_session_links(
+        lance_dir: &Path,
+        dimensions: usize,
+    ) -> Result<Vec<SourceSessionLink>> {
+        let old = Self::open_existing(lance_dir, dimensions)
+            .await?
+            .context("the LanceDB memories table does not open")?;
+        let schema = old.open_table().await?.schema().await?;
+        if schema.field_with_name("source_sessions").is_err() {
+            return Ok(Vec::new());
+        }
+        old.list_source_session_links().await
+    }
+
     /// Whether the `memories` table of the LanceDB folder `lance_dir` holds
     /// rows: whether an older binary indexed the store on this machine.
     /// Opens nothing when the table's folder is not there, and creates
