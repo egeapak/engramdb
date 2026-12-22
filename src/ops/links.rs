@@ -1287,12 +1287,28 @@ pub(crate) async fn release_from_deleted(
         None => named && t.is_invalidated(),
     };
     // Nothing to release (and no write, which a target this binary may not
-    // rewrite would refuse) unless the target names this source.
-    let target = match store.get(target_id).await {
-        Ok(t) if names_source(&t) => t,
-        _ => return Ok(false),
+    // rewrite would refuse) unless the target names this source. The file
+    // here can be a branch's version that nothing supersedes, while the
+    // memory is closed on every other device: then the change is made to
+    // what sync holds.
+    let synced = store
+        .synced_memory(target_id)
+        .await?
+        .filter(|s| s.baselined && names_source(&s.memory));
+    let in_sync = synced.is_some();
+    let target = match synced {
+        Some(s) => s.memory,
+        None => match store.get(target_id).await {
+            Ok(t) if names_source(&t) => t,
+            _ => return Ok(false),
+        },
     };
-    let heir = match other_superseder(store, target_id, Some(source_id)).await? {
+    let mut other = other_superseder(store, target_id, Some(source_id)).await?;
+    if other.is_none() {
+        // One that has no file here.
+        other = store.superseder_in_sync(target_id, Some(source_id)).await?;
+    }
+    let heir = match other {
         // It lists the target already, so only the mirror changes.
         Some(id) => Heir::Successor { id, listed: false },
         None => match heir {
@@ -1318,22 +1334,29 @@ pub(crate) async fn release_from_deleted(
             .await?;
     }
     let mut reopened = false;
-    store
-        .update_with(target_id, |m| {
-            if names_source(m) {
-                m.superseded_by = match &heir {
-                    Heir::Successor { id, .. } => Some(id.clone()),
-                    Heir::StayClosed => None,
-                    Heir::Reopen => {
-                        m.invalidated_at = None;
-                        reopened = true;
-                        None
-                    }
-                };
-            }
-            Ok(())
-        })
-        .await?;
+    let mut release = |m: &mut Memory| {
+        if names_source(m) {
+            m.superseded_by = match &heir {
+                Heir::Successor { id, .. } => Some(id.clone()),
+                Heir::StayClosed => None,
+                Heir::Reopen => {
+                    m.invalidated_at = None;
+                    reopened = true;
+                    None
+                }
+            };
+        }
+    };
+    if in_sync {
+        store.update_in_sync(target_id, release).await?;
+    } else {
+        store
+            .update_with(target_id, |m| {
+                release(m);
+                Ok(())
+            })
+            .await?;
+    }
     Ok(reopened)
 }
 

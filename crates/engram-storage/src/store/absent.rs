@@ -29,7 +29,74 @@ impl DeleteTarget {
     }
 }
 
+/// A live memory as the op log holds it ([`MemoryStore::synced_memory`]).
+#[derive(Debug)]
+pub struct SyncedMemory {
+    pub memory: Memory,
+    /// The file here is a branch's version, or git took it away: the memory
+    /// is changed for every device with [`MemoryStore::update_in_sync`].
+    pub baselined: bool,
+}
+
 impl MemoryStore {
+    /// The memory with this full id as every device sees it. `None` when sync
+    /// is off, or the op log does not hold it live or cannot be read here.
+    pub async fn synced_memory(&self, id: &str) -> Result<Option<SyncedMemory>> {
+        let found = self.live_in_sync(id).await?;
+        let Some(memory) = found.into_iter().find(|(i, _)| i == id).and_then(|m| m.1) else {
+            return Ok(None);
+        };
+        let baselined = match &self.sync {
+            Some(sync) => sync.baseline(id)?.is_some(),
+            None => false,
+        };
+        Ok(Some(SyncedMemory {
+            memory: *memory,
+            baselined,
+        }))
+    }
+
+    /// A memory other than `except` that is live in sync and lists `target`
+    /// in `supersedes`. It may have no file here.
+    pub async fn superseder_in_sync(
+        &self,
+        target: &str,
+        except: Option<&str>,
+    ) -> Result<Option<String>> {
+        let Some(sync) = self.sync.clone() else {
+            return Ok(None);
+        };
+        let target = target.to_string();
+        let except = except.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            sync.with_fold(|cache| {
+                let found = cache.state().live().find(|(id, st)| {
+                    Some(*id) != except.as_ref()
+                        && st
+                            .set_elems(crate::oplog::convert::SET_SUPERSEDES)
+                            .contains(&target.as_str())
+                });
+                Ok(found.map(|(id, _)| id.clone()))
+            })
+        })
+        .await
+        .map_err(|e| StorageError::Validation(format!("op log fold: {e}")))?
+    }
+
+    /// Change a live memory as the op log holds it, for one whose file here is
+    /// a branch's version ([`SyncedMemory::baselined`]). The change is sent to
+    /// every device, and only the fields it touches change in the file here,
+    /// as for a change received from another device.
+    pub async fn update_in_sync(&self, id: &str, f: impl FnOnce(&mut Memory)) -> Result<()> {
+        let _lock = self.lock_for_local_write().await?;
+        let Some(sync) = self.sync.clone() else {
+            return Err(StorageError::NotFound(id.to_string()));
+        };
+        let applied = sync.record_change(id, f)?;
+        self.write_applied_locked(applied).await?;
+        Ok(())
+    }
+
     /// The one memory a full id or a unique prefix names, for a delete:
     /// [`Self::resolve_id`] that also sees the memories that are live in
     /// sync and have no file here. The errors are the same. A prefix that

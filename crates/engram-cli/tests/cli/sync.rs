@@ -674,10 +674,18 @@ fn a_memory_with_no_file_here_is_named_and_deleted_everywhere() {
     b.json(&repo_b, &["remote", "attach", &server.url]);
     git(&repo_a, &["checkout", "-q", "-b", "feature"]);
     let gone = add(&a, &repo_a, "Only on the feature branch");
+    // Its target is closed on the branch and on B, not in main's file.
+    a.run(&repo_a, &["link", &gone, "supersedes", &base]);
     git(&repo_a, &["add", "-A"]);
     git(&repo_a, &["commit", "-q", "-m", "memory"]);
     a.json(&repo_a, &["sync"]);
     b.json(&repo_b, &["sync"]);
+    let closed_on_b = || {
+        let got = b.json(&repo_b, &["get", &base]);
+        assert!(got.to_string().contains(base.as_str()), "{got}");
+        got.to_string().contains("\"invalidated_at\":\"")
+    };
+    assert!(closed_on_b());
     let clean = a.run(&repo_a, &["--format", "plain", "sync", "status"]);
     assert!(!clean.contains("not in this checkout"), "{clean}");
 
@@ -727,6 +735,7 @@ fn a_memory_with_no_file_here_is_named_and_deleted_everywhere() {
     b.json(&repo_b, &["sync"]);
     assert!(!has_memory_file(&memories_b, &gone));
     assert!(has_memory_file(&memories_b, &base));
+    assert!(!closed_on_b(), "the reopen was not sent");
     let status = a.run(&repo_a, &["--format", "plain", "sync", "status"]);
     assert!(!status.contains("not in this checkout"), "{status}");
 }

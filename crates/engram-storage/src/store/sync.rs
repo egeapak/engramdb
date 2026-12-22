@@ -380,6 +380,24 @@ impl StoreSync {
         })
     }
 
+    /// Change the memory `id` as the fold holds it, and return the memories
+    /// whose file that changes. Caller holds the store's write lock.
+    pub(super) fn record_change(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut Memory),
+    ) -> Result<Vec<Applied>> {
+        self.with_fold(|cache| {
+            let mut post = convert::materialize(cache.state(), id)?;
+            f(&mut post);
+            post.mark_updated();
+            let bodies = convert::write_ops(cache.state(), &post)?;
+            changed_files(cache, BTreeSet::from([id.to_string()]), |cache, _| {
+                self.append(cache, bodies).map(|_| ())
+            })
+        })
+    }
+
     fn baseline_path(&self, id: &str, ext: &str) -> Option<PathBuf> {
         self.per_memory_path("git_baseline", id, ext)
     }
