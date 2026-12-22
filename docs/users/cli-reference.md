@@ -168,6 +168,8 @@ engramdb delete <id> [-f] [--global]
 
 `-f, --force` skips the confirmation prompt. For a memory that *was* true but no longer is, prefer `engramdb update <id> --invalidate` — it keeps the history queryable.
 
+With [sync](#remote--sync--replicate-with-a-self-hosted-server) on, `delete` also accepts the id of a memory that is live in sync but has no file in this checkout, for example because it is on another branch. It is then deleted on every device. `sync status` and `doctor` name such memories.
+
 ## `verify` — confirm a memory is still accurate
 
 ```bash
@@ -934,7 +936,7 @@ A device replicates its memories with a server that runs
 | `remote attach <url>` | Checks that the server answers, writes `[remote] url` (and `headers_file`) to the global config, then runs the first sync. Every memory this device already has is pushed, and the server's memories are pulled. With `[sync] transcripts = true` (the default) the transcript copies the SessionEnd hook keeps (whole conversations, verbatim) are uploaded too, and the server keeps them; set `[sync] transcripts = false` in the global config first to keep them on this machine. `--no-sync` writes the settings only. |
 | `remote detach` | Removes `[remote] url` (`headers_file` stays). Sync stops; every memory stays on this device. While `ENGRAMDB_REMOTE_URL` is set, it still names the server; the command warns. |
 | `sync` | One push and pull with the server, in the foreground. Exits 1 when a store fails. |
-| `sync status` | Per store: local changes not sent yet, the last server sequence pulled, and when this device last pushed and pulled. Reads the local op logs only; no network. |
+| `sync status` | Per store: local changes not sent yet, the last server sequence pulled, when this device last pushed and pulled, and the memories that are live in sync but have no file in this checkout (up to 10 by name). Reads the local op logs only; no network. |
 | `sync attach-project <id>` | Replicates a project that has no checkout on this machine. The project's memories go to `hosted/<id>` in the data directory, and `engramdb --dir <data dir>/hosted/<id> …` opens them. Fails when the server does not hold the project. |
 | `sync verify` | Syncs, then compares each store with the server's copy, memory by memory. Exits 1 when a store differs; the output names the memories. A store whose server copy changed during the check is reported as "not compared": run it again. |
 | `sync backup --out <dir>` | Copies every store on this machine into a new directory: memory files, op logs, harvest ledgers, transcript copies, uploaded blobs, the usage, hook and conversation tables, the registry, the global config and each checkout's `.engramdb/`. Each store is copied under its write lock, so it can run while the server runs. The search index, a server's numbered feed and lock files are left out. The backup holds the device id: restore it only onto the machine it came from or a replacement. Fails when the directory is not empty. |
