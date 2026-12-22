@@ -180,7 +180,10 @@ transcripts = false
 ```
 
 `engramdb sync status` shows what is not sent yet; `engramdb sync verify` compares every store with
-the server's copy. A project that has no checkout on this machine can be
+the server's copy. In a git checkout, a memory file you deleted is sent as a
+delete only after git has answered: while git is missing, too slow or in the
+middle of a merge or a rebase, the delete waits, the command warns, and the next
+sync looks again. A project that has no checkout on this machine can be
 replicated with `engramdb sync attach-project <id>`.
 
 Two clones of one repository on the same machine share one project id.
