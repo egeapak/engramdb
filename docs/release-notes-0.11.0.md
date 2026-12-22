@@ -56,7 +56,8 @@ breaking changes and what you can notice.
   yourself, replace it with a real directory, and share memories with
   `engramdb groups subscribe` or `engramdb projects link`. A link above
   `.engramdb` (a linked checkout) still works. `engramdb doctor` fails and
-  names the link, and the SessionStart hook tells the agent once per session.
+  names the link, and the SessionStart hook tells the agent each time it runs
+  (start, resume, `/clear`, compaction).
 - **Linked worktree stores.** A git worktree with such a link is left alone
   and uses the main checkout's store. Before, a link to that store was taken
   for a stray store of the worktree, and any command run there deleted the
