@@ -582,7 +582,10 @@ lost cursor and `remote detach`).
   acknowledged (`acked_local` unset, checked under the log's lock), a memory
   the fold does not know is recorded with HLCs stamped at its `updated_at`
   (`append_local_stamped`), so an old copy does not win over a newer edit on
-  another device.
+  another device. A server does the same for the checkouts on its machine
+  until its feed took the first op of its own. When a push names a memory
+  that has a file there which no scan has read yet, the apply runs that first
+  scan before it folds the push, so the file's edit time counts too.
 - **Every device keeps its unsent ops** through compaction
   (`keep_unacked_local` is on for every non-server log, remote or not), so a
   remote attached later still finds them.
