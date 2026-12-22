@@ -11,7 +11,7 @@ exit: 1
 }
 --- stderr ---
 editing [PROJECT]/.engramdb/memories/prefer-explicit-imports_[UUID].md
-Error: Failed to send embed request to Ollama
+Error: Failed to send embed request to Ollama at http://localhost:11434
 
 Caused by:
     0: error sending request for url (http://localhost:11434/api/embed)

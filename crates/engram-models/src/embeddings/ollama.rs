@@ -2,7 +2,8 @@
 //!
 //! Connects to a running Ollama server to generate embeddings via its
 //! `/api/embed` endpoint.  The server address is read from the `OLLAMA_HOST`
-//! environment variable (default `http://localhost:11434`).
+//! environment variable (default `http://localhost:11434`), in every form
+//! Ollama itself accepts (see [`base_url_from_host`]).
 
 use super::{EmbeddingError, EmbeddingProvider};
 use anyhow::{Context, Result};
@@ -102,15 +103,65 @@ struct PullRequest {
     name: String,
 }
 
+const DEFAULT_BASE_URL: &str = "http://localhost:11434";
+const DEFAULT_PORT: u16 = 11434;
+
+/// The server's URL for an `OLLAMA_HOST` value, read as Ollama's own client
+/// reads it: `[scheme://]host[:port][/path]`. Without a scheme it is `http`;
+/// without a port it is 11434, or the scheme's own when one was given
+/// (`https://ollama.example.com`). An address that means "every interface"
+/// (what a server listens on, `0.0.0.0`) becomes loopback, because a client
+/// cannot connect to it on every system. No trailing slash.
+fn base_url_from_host(raw: &str) -> String {
+    let raw = raw.trim().trim_matches(['"', '\'']).trim();
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, raw),
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(at) => rest.split_at(at),
+        None => (rest, ""),
+    };
+    let (userinfo, authority) = match authority.rfind('@') {
+        Some(at) => authority.split_at(at + 1),
+        None => ("", authority),
+    };
+    let default_port = match scheme {
+        Some("http") => 80,
+        Some("https") => 443,
+        _ => DEFAULT_PORT,
+    };
+    // The port is after the last `:`, unless that is inside an IPv6 address
+    // (`[::1]:11434`, or a bare `::1`).
+    let bare_v6 = authority.parse::<std::net::Ipv6Addr>().is_ok();
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !bare_v6 && !port.contains(']') => {
+            (host, port.parse().unwrap_or(default_port))
+        }
+        _ => (authority, default_port),
+    };
+    let host = match host.trim_start_matches('[').trim_end_matches(']') {
+        "" | "0.0.0.0" => "127.0.0.1".to_string(),
+        "::" => "[::1]".to_string(),
+        v6 if v6.contains(':') => format!("[{v6}]"),
+        host => host.to_string(),
+    };
+    let scheme = scheme.unwrap_or("http");
+    let path = path.trim_end_matches('/');
+    format!("{scheme}://{userinfo}{host}:{port}{path}")
+}
+
 impl OllamaProvider {
     /// Create a new Ollama provider for the given model spec.
     ///
     /// Reads `OLLAMA_HOST` env var for the server address (default
-    /// `http://localhost:11434`).  The reqwest client is configured with a
-    /// 30-second timeout for embed requests.
+    /// `http://localhost:11434`; see [`base_url_from_host`]).  The reqwest
+    /// client is configured with a 30-second timeout for embed requests.
     pub fn new(spec: OllamaModelSpec) -> Result<Self> {
-        let base_url =
-            std::env::var("OLLAMA_HOST").unwrap_or_else(|_| "http://localhost:11434".to_string());
+        let base_url = std::env::var("OLLAMA_HOST")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map_or_else(|| DEFAULT_BASE_URL.to_string(), |v| base_url_from_host(&v));
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -135,7 +186,7 @@ impl OllamaProvider {
             .get(&url)
             .send()
             .await
-            .context("Failed to connect to Ollama server")?
+            .with_context(|| format!("Failed to connect to Ollama at {}", self.shown_url()))?
             .json()
             .await
             .context("Failed to parse Ollama tags response")?;
@@ -166,7 +217,12 @@ impl OllamaProvider {
             })
             .send()
             .await
-            .context("Failed to send pull request to Ollama")?;
+            .with_context(|| {
+                format!(
+                    "Failed to send pull request to Ollama at {}",
+                    self.shown_url()
+                )
+            })?;
 
         if !resp.status().is_success() {
             anyhow::bail!("Ollama pull failed with status {}", resp.status());
@@ -179,6 +235,14 @@ impl OllamaProvider {
             .context("Failed to read pull response stream")?;
 
         Ok(())
+    }
+
+    /// The server's URL for a message: without a `user:password@`.
+    fn shown_url(&self) -> String {
+        match (self.base_url.split_once("://"), self.base_url.rfind('@')) {
+            (Some((scheme, _)), Some(at)) => format!("{scheme}://{}", &self.base_url[at + 1..]),
+            _ => self.base_url.clone(),
+        }
     }
 
     /// Return a human-readable hint for installing the model.
@@ -217,7 +281,12 @@ impl EmbeddingProvider for OllamaProvider {
             .json(&request)
             .send()
             .await
-            .context("Failed to send embed request to Ollama")?;
+            .with_context(|| {
+                format!(
+                    "Failed to send embed request to Ollama at {}",
+                    self.shown_url()
+                )
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -304,6 +373,53 @@ mod tests {
         let provider = OllamaProvider::new(ALL_MINILM).unwrap();
         assert!(!provider.base_url.is_empty());
         assert!(provider.base_url.starts_with("http"));
+    }
+
+    #[test]
+    fn every_ollama_host_form_becomes_a_url() {
+        for (value, url) in [
+            // Ollama's own usual forms.
+            ("127.0.0.1:11434", "http://127.0.0.1:11434"),
+            ("localhost:18434", "http://localhost:18434"),
+            ("gpu-box", "http://gpu-box:11434"),
+            (":18434", "http://127.0.0.1:18434"),
+            ("0.0.0.0", "http://127.0.0.1:11434"),
+            ("0.0.0.0:18434", "http://127.0.0.1:18434"),
+            ("http://0.0.0.0:11434", "http://127.0.0.1:11434"),
+            ("[::1]:18434", "http://[::1]:18434"),
+            ("[::]:11434", "http://[::1]:11434"),
+            ("::1", "http://[::1]:11434"),
+            (" \"localhost:11434\" ", "http://localhost:11434"),
+            // Full URLs, which worked before.
+            ("http://localhost:11434", "http://localhost:11434"),
+            ("http://localhost:11434/", "http://localhost:11434"),
+            ("http://ollama.lan", "http://ollama.lan:80"),
+            (
+                "https://ollama.example.com",
+                "https://ollama.example.com:443",
+            ),
+            (
+                "https://me:pw@example.com/ollama/",
+                "https://me:pw@example.com:443/ollama",
+            ),
+        ] {
+            assert_eq!(base_url_from_host(value), url, "OLLAMA_HOST={value}");
+            assert!(reqwest::Url::parse(url).is_ok(), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_server_is_named_without_its_password() {
+        let provider = OllamaProvider {
+            client: reqwest::Client::new(),
+            base_url: base_url_from_host("http://me:pw@127.0.0.1:1"),
+            spec: ALL_MINILM,
+        };
+        let err = provider.embed("text").await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Failed to send embed request to Ollama at http://127.0.0.1:1"
+        );
     }
 
     #[test]

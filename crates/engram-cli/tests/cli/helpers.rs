@@ -89,6 +89,8 @@ pub fn isolation_env(home: &Path, runtime: &Path) -> Vec<(&'static str, Option<O
         // The trained-model manifest must come from the fixture's data dir,
         // never a developer's own `engramdb train` models.
         ("ENGRAMDB_CUSTOM_MODELS_DIR", None),
+        // Ollama error messages name the server's address.
+        ("OLLAMA_HOST", None),
     ];
     for spec in engramdb::types::RemoteConfig::SETTINGS
         .iter()
