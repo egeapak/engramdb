@@ -185,16 +185,20 @@ impl MemoryStore {
         // The first scan of this checkout as the log's owner runs in
         // new-owner mode; see the module docs. Read from the stamp file on
         // every scan (another process may have stamped another checkout).
-        // The HEAD reflog is read before the files are listed, and that is the
-        // position recorded: a checkout after the listing must be a new
-        // entry to the next scan, which is the one that sees its files.
-        let (mode, log_before) = {
+        // The HEAD reflog and the stashes are read before the files are
+        // listed, and that is what is recorded: a checkout or a stash after
+        // the listing must be new to the next scan, which is the one that
+        // sees its files.
+        let (mode, log_before, stashes_before) = {
             let s = sync.clone();
             let dir = self.project_dir.clone();
             let checkout = checkout.clone();
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let mut mode = s.owner_mode(&dir)?;
-                let log = checkout.map(|co| git_rule::HeadLog::read(&co.git_dir));
+                let log = checkout
+                    .as_ref()
+                    .map(|co| git_rule::HeadLog::read(&co.git_dir));
+                let stashes = checkout.map(|co| git_rule::stash_commits(&co.git_dir));
                 // The checkout the log last scanned, but a HEAD reflog that
                 // no longer continues from the position that scan recorded:
                 // the working tree was cloned again at this path (or the
@@ -222,7 +226,7 @@ impl MemoryStore {
                 if mode == OwnerMode::TakeOver {
                     s.forget_checkout_state_once()?;
                 }
-                Ok((mode, log))
+                Ok((mode, log, stashes))
             })
             .await
             .map_err(|e| StorageError::Validation(format!("op log: {e}")))??
@@ -515,6 +519,7 @@ impl MemoryStore {
                     co,
                     since.as_deref(),
                     &check,
+                    sync.known_stashes()?.as_ref(),
                     status.as_ref(),
                     &missing,
                 )
@@ -623,6 +628,11 @@ impl MemoryStore {
         // Only now that every removal of git's is recorded: a scan that
         // stops before it must find the same reflog entries again, or it
         // would read those removals as the user's.
+        if let (Some(stashes), true) = (&stashes_before, report.held.is_empty()) {
+            if sync.known_stashes()?.as_ref() != Some(stashes) {
+                sync.set_known_stashes(stashes)?;
+            }
+        }
         if let Some(position) = log_before.and_then(|log| log.position()) {
             if report.held.is_empty() {
                 sync.set_reflog_position(&position)?;

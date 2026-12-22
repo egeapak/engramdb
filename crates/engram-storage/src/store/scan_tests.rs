@@ -1017,8 +1017,10 @@ async fn a_stash_sends_no_delete_and_a_pop_brings_the_memory_back() {
     }
 }
 
-/// A stash that is there for another reason does not hide a deletion: it
-/// holds every tracked file, but took only what HEAD did not have.
+/// A stash that is there for another reason does not hide a deletion: one
+/// that holds every tracked file took only what HEAD did not have, and one
+/// that took the memory itself counts no more once a scan saw the file back
+/// (`stash apply` keeps the stash).
 #[tokio::test]
 async fn a_deletion_is_sent_while_an_old_stash_exists() {
     let Some((f, id)) = committed().await else {
@@ -1029,6 +1031,71 @@ async fn a_deletion_is_sent_while_an_old_stash_exists() {
     f.git(&["stash", "-q"]);
     std::fs::remove_file(f.path_of(&id).await).unwrap();
     f.scan_deletes(&id).await;
+
+    // By hand, and by a commit.
+    for commit in [false, true] {
+        let id = untracked(&f, "stashed once").await;
+        f.git(&["stash", "-q", "-u"]);
+        f.git(&["stash", "apply", "-q"]);
+        let path = f.path_of(&id).await;
+        if commit {
+            f.git(&["add", "-A"]);
+            f.git(&["commit", "-q", "-m", "add"]);
+        }
+        assert!(f.scan().await.deleted.is_empty());
+        std::fs::remove_file(&path).unwrap();
+        if commit {
+            f.git(&["commit", "-q", "-am", "drop"]);
+        }
+        f.scan_deletes(&id).await;
+    }
+}
+
+/// Stashed, applied, committed, and removed in a commit of the user, all
+/// between two scans: the commit is the last word. A stash after the commit
+/// is not: it took the file from the working tree.
+#[tokio::test]
+async fn a_stash_and_a_commit_in_one_window_go_by_their_order() {
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    let id = untracked(&f, "stashed, then dropped").await;
+    f.git(&["stash", "-q", "-u"]);
+    f.git(&["stash", "apply", "-q"]);
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "add"]);
+    let path = f.path_of(&id).await;
+    std::fs::remove_file(&path).unwrap();
+    f.git(&["commit", "-q", "-am", "drop"]);
+    f.scan_deletes(&id).await;
+
+    let id = untracked(&f, "untracked again, then stashed").await;
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "add"]);
+    f.scan().await;
+    f.git(&["rm", "-q", "--cached", "-r", ".engramdb/memories"]);
+    f.git(&["commit", "-q", "-m", "stop tracking"]);
+    f.git(&["stash", "-q", "-u"]);
+    let report = f.scan().await;
+    assert!(report.deleted.is_empty(), "{report:?}");
+    assert!(!f.deleted_in_log(&id));
+}
+
+/// A stash made while a scan runs is news to the next one.
+#[tokio::test]
+async fn a_stash_during_a_scan_is_seen_by_the_next_one() {
+    use super::scan::test_after_listing;
+    let Some((f, _)) = committed().await else {
+        return;
+    };
+    let id = untracked(&f, "stashed").await;
+    let project = f.project();
+    test_after_listing::set(move || {
+        let args = ["stash", "push", "-q", "-u", "--", ".engramdb/memories"];
+        git_in(&project, &args)
+    });
+    f.scan().await;
+    f.scan_keeps(&id).await;
 }
 
 /// `git switch --orphan` empties the working tree and writes no reflog
