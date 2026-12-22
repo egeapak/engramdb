@@ -89,6 +89,10 @@ Upgrade steps and the full detail of the index change:
 - Sync: work in git (a commit, then a checkout, a reset, a stash, a rebase or
   a deleted branch) no longer deletes memories on your other devices. A
   missing file is sent as a delete only when git shows that you removed it.
+  `sync status` and `doctor` name the memories that are live in sync and have
+  no file in this checkout, and `delete` accepts their ids.
+- Sync: deleting a memory that replaced another one opens the replaced one
+  again, as it does with sync off.
 - Sync: the first sync of a store gives every memory its own edit time, so an
   older copy no longer wins over a newer one from another device.
 - Sync: `sync restore` into another data directory no longer changes the live

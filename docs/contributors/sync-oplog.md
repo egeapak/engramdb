@@ -217,7 +217,10 @@ took before). Two checks can still turn a "the user did" into Unclear:
 
 The known stashes are in `oplog/git_stashes`. One younger than a minute is not
 recorded: git writes the stash before it takes the files, and a scan in between
-sees both.
+sees both. While there is no such file (the first scan after an upgrade from a
+binary that did not write it), every stash counts as new: a file you deleted
+that some old stash holds too is taken for git's at that one scan, and stays
+live on the other devices (declared).
 
 When git gives **no answer** (missing, over the 2 s timeout, an error), a
 memory file has a conflict, or **an operation is under way** (`index.lock`,
@@ -242,9 +245,13 @@ last scanned marks the log like a restore does (`sync::checkout_made_again`),
 so its first scan is a take-over.
 
 **Real removals that are not sent** (declared). The memory is gone here and
-live everywhere else; a change to it on another device writes it back, and it
-is deleted for good with `engramdb delete` on a device that has it. The scan
-warns for "unclear" ones. All of these are about one window between two scans,
+live everywhere else; a change to it on another device writes it back. The scan
+warns for "unclear" ones and says nothing for git's, which are normal on
+another branch: `sync status` and `doctor` count and name them
+(`MemoryStore::absent_memories`: `Baseline::Absent` and live in the fold), and
+`engramdb delete <id>` deletes one for good here too, with no file and no index
+row (`MemoryStore::resolve_for_delete`; a prefix that also names a memory with
+a file is ambiguous). All of these are about one window between two scans,
 so a scan right after the removal sends it:
 
 - a removal committed on a branch, then a checkout of a branch that has the
@@ -266,8 +273,13 @@ so a scan right after the removal sends it:
 **Deletes that are sent although git did it** (declared): a new file that was
 staged and never committed, lost to `checkout -f` without a branch or
 `git restore --staged --worktree` (git keeps no trace); a file taken by
-`stash -u -- <path>` when that stash was dropped again; `git clean`; a
-`revert -n` or `git restore --source`, and a conflicted `revert`, that the user
+`stash -u -- <path>` when that stash was dropped again; `git clean`; a file
+that an older commit's version of the directory lacks, taken by
+`git restore --source=<old>`, `checkout --no-overlay <old> -- <dir>` or
+`read-tree -m -u <old>`: no commit and no reflog entry says so, and it looks
+like `rm` or `git rm`, so **the next scan sends the delete, also when nothing
+was committed**; a
+`revert -n`, and a conflicted `revert`, that the user
 commits in their own words; a `merge --squash` or `cherry-pick -n` of a branch that is gone from
 every ref, reflog and `FETCH_HEAD` when the message is not git's; an entry
 deleted from the reflog whose neighbours fit together (`--rewrite` makes them);

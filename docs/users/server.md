@@ -185,7 +185,15 @@ delete only after git has answered: while git is missing, too slow or in the
 middle of a merge or a rebase, the delete waits, the command warns, and the next
 sync looks again. When git also removed or moved memory files since the last
 sync, a delete may not be sent at all: use `engramdb delete` to delete a memory
-for good. A project that has no checkout on this machine can be
+for good. That also works for a memory that has no file in this checkout, by
+its id; `engramdb sync status` and `engramdb doctor` name those. The other way
+round, two kinds of git command look like a delete of your own, and the next
+sync **deletes the memories on every device**, also when you committed nothing:
+`git clean` of memory files that were never committed, and a command that puts
+an older version of the whole directory back (`git restore --source=<old>`,
+`git checkout --no-overlay <old> -- <dir>`, `git read-tree -m -u <old>`), for
+the memories that version lacks. Put the files back before the next sync, or
+leave `.engramdb/` out of the command. A project that has no checkout on this machine can be
 replicated with `engramdb sync attach-project <id>`.
 
 Two clones of one repository on the same machine share one project id.
