@@ -73,9 +73,11 @@ pub async fn doctor(store: &MemoryStore) -> Result<DoctorResult> {
         .batch_exists(&ids)
         .await
         .map_err(|e| anyhow::anyhow!("batch existence check failed: {}", e))?;
+    // A row whose file another checkout of this project has is not stale.
+    let held = store.held_elsewhere().await?;
     let stale_entries: Vec<String> = ids
         .iter()
-        .filter(|id| !existing.contains(id.as_str()))
+        .filter(|id| !existing.contains(id.as_str()) && !held.covers(id))
         .cloned()
         .collect();
 
@@ -558,9 +560,8 @@ pub async fn doctor_environment(
                     other.display()
                 ),
                 suggestion: Some(
-                    "Two checkouts of the same remote share one index; memories created \
-                     in the other checkout appear as stale entries here, and reindex runs \
-                     in non-destructive mode. Sync is off in this checkout: only the \
+                    "Two checkouts of the same remote share one index: it holds the \
+                     memories of both, and reindex here removes nothing. Sync is off in this checkout: only the \
                      registered one replicates. Prefer running engramdb from the registered \
                      checkout, or remove it and run `engramdb init` here to take over."
                         .to_string(),

@@ -151,6 +151,89 @@ pub(crate) enum LayoutError {
     Unreadable { env: &'static str },
 }
 
+/// An environment whose file is damaged (a bad block, a partial copy, a disk
+/// that lies about flushes). Carried as the source of a
+/// [`StorageError::Index`]; [`StorageError::is_index_damaged`] finds one of a
+/// derived environment, which `reindex` moves aside and builds again
+/// (LM-2). A kept one is never touched: only the user can say that its rows
+/// may go.
+#[derive(Debug, thiserror::Error)]
+#[error("{} is damaged ({cause}). {}", file.display(), self.remedy())]
+pub(crate) struct DamagedEnv {
+    file: PathBuf,
+    env: &'static str,
+    pub(crate) class: EnvClass,
+    cause: String,
+    /// Which file it was ([`folder_identity`]): another process may have
+    /// replaced it since.
+    identity: Option<String>,
+}
+
+impl DamagedEnv {
+    fn remedy(&self) -> &'static str {
+        match (self.class, self.env) {
+            (EnvClass::Derived, _) => {
+                "It holds only what the memory files hold, and the vectors made from them. Run \
+                 `engramdb reindex` in the project (`engramdb reindex --global` for the global \
+                 store): it moves the file aside and builds the index again"
+            }
+            (EnvClass::Kept, "conversations") => {
+                "It holds the curated conversation summaries, which are nowhere else, so \
+                 engramdb leaves it alone. Restore it from a backup, or move the file away and \
+                 run `engramdb reindex --archive-only`: that indexes the stored transcripts \
+                 again, without the summaries"
+            }
+            (EnvClass::Kept, _) => {
+                "It holds usage counts and hook and tool statistics, which are nowhere else, so \
+                 engramdb leaves it alone. Restore it from a backup, or move the file away to \
+                 start them again from zero"
+            }
+        }
+    }
+}
+
+/// The [`StorageError`] of a failed LMDB call on the environment at `dir`:
+/// damage names the file and the way out, and a reader-slot refusal its
+/// cause.
+fn env_error(
+    op: &'static str,
+    spec: &'static EnvSpec,
+    dir: &Path,
+    err: heed::Error,
+) -> StorageError {
+    let damaged = match &err {
+        // Not `VersionMismatch`: that can be a newer LMDB's good file.
+        heed::Error::Mdb(MdbError::Invalid | MdbError::Corrupted | MdbError::PageNotFound) => true,
+        heed::Error::Decoding(source) => source.is::<super::file_length::CutShort>(),
+        _ => false,
+    };
+    if damaged {
+        return StorageError::index(op)(DamagedEnv {
+            file: dir.join("data.mdb"),
+            env: spec.dir,
+            class: spec.class,
+            cause: err.to_string(),
+            identity: folder_identity(dir),
+        });
+    }
+    #[cfg(unix)]
+    if let heed::Error::Io(io) = &err {
+        // A reader marks its slot with a lock at the offset of its PID
+        // (`mdb_reader_pid`). The only other holder of that lock is a
+        // process with the same PID in another PID namespace (LM-6).
+        if io.raw_os_error() == Some(libc::EAGAIN) {
+            return StorageError::index(op)(anyhow::Error::new(err).context(format!(
+                "another process with this one's process id ({}) has {} open, which happens \
+                 when two containers share one data volume; run the command inside the \
+                 container that is already running (`docker exec`)",
+                std::process::id(),
+                dir.display()
+            )));
+        }
+    }
+    StorageError::index(op)(err)
+}
+
 #[cfg(test)]
 /// The [`LayoutError`] behind a failed open, if that is why it failed.
 pub(crate) fn layout_error(err: &StorageError) -> Option<&LayoutError> {
@@ -414,6 +497,7 @@ impl Shared {
         op: &'static str,
         mut attempt: impl FnMut(&heed::Env<WithoutTls>) -> Attempt<R>,
     ) -> Result<R> {
+        let failed = |err: heed::Error| env_error(op, self.spec, &self.key, err);
         let mut growths = 0;
         let mut adoptions = 0;
         let mut cleared = false;
@@ -424,18 +508,18 @@ impl Shared {
             };
             let err = match result {
                 Ok(Ok(value)) => return Ok(value),
-                Ok(Err(Halt::Fail(err))) => return Err(StorageError::index(op)(err)),
+                Ok(Err(Halt::Fail(err))) => return Err(failed(err)),
                 Ok(Err(Halt::Layout(err))) => return Err(StorageError::index(op)(err)),
                 Err(err) => err,
             };
             match err {
                 heed::Error::Mdb(MdbError::MapFull) if growths < MAX_GROWTHS => {
                     growths += 1;
-                    self.grow().map_err(StorageError::index(op))?;
+                    self.grow().map_err(failed)?;
                 }
                 heed::Error::Mdb(MdbError::MapResized) if adoptions < 3 => {
                     adoptions += 1;
-                    self.adopt_map_size().map_err(StorageError::index(op))?;
+                    self.adopt_map_size().map_err(failed)?;
                 }
                 heed::Error::Mdb(MdbError::ReadersFull) if !cleared => {
                     cleared = true;
@@ -443,7 +527,7 @@ impl Shared {
                         .clear_stale_readers()
                         .map_err(StorageError::index(op))?;
                 }
-                err => return Err(StorageError::index(op)(err)),
+                err => return Err(failed(err)),
             }
         }
     }
@@ -743,6 +827,14 @@ fn open_env(path: &Path, options: &EnvOptions) -> heed::Result<heed::Env<Without
         // SAFETY: as above.
         unsafe { env.resize(options.map_size)? };
     }
+    // Only the meta pages have been read so far, and the open refuses a file
+    // without them. No transaction may read the map of a file that lacks
+    // pages it uses. (Both calls below read the meta page alone.)
+    super::file_length::check(
+        &path.join("data.mdb"),
+        env.info().last_page_number as u64,
+        u64::from(env.unnamed_database_stat().page_size),
+    )?;
     Ok(env)
 }
 
@@ -857,7 +949,7 @@ fn acquire(
                     None => std::thread::sleep(Duration::from_millis(5)),
                 }
             }
-            Err(err) => return Err(StorageError::index("lmdb open")(err)),
+            Err(err) => return Err(env_error("lmdb open", spec, &key, err)),
         }
     }
 }
@@ -965,6 +1057,93 @@ fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
             }
             Err(err) => return Err(err),
         }
+    }
+}
+
+/// Moves the damaged file out of the environment folder's way, as
+/// [`DAMAGED_FILE`] beside it (one from an earlier repair is replaced), so
+/// that the next writable open makes a new one. `Ok(None)` when the file is
+/// no longer the one that was found damaged. Only for a derived
+/// environment, and only while nobody has it open: refused otherwise. The
+/// two locks are [`compact_alone`]'s.
+pub(crate) fn set_damaged_aside(found: &FoundDamaged) -> Result<Option<PathBuf>> {
+    let held = |by: &str| {
+        StorageError::index("index repair")(anyhow::anyhow!(
+            "{} is damaged and {by} still has it open. Run `engramdb daemon stop`, close the \
+             agent sessions, the dashboard and the server that use it, then run `engramdb \
+             reindex` again",
+            found.file.display()
+        ))
+    };
+    let Some(key) = found.file.parent() else {
+        return Ok(None);
+    };
+    let deadline = std::time::Instant::now() + CLOSE_WAIT;
+    let _registry = loop {
+        let map = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let open = map.get(key).is_some_and(|w| w.strong_count() > 0);
+        let closing = heed::env_closing_event(key);
+        if !open && closing.is_none() {
+            break map;
+        }
+        drop(map);
+        if std::time::Instant::now() > deadline {
+            return Err(held("this process"));
+        }
+        match closing {
+            Some(closing) if !open => {
+                closing.wait_timeout(CLOSE_WAIT);
+            }
+            _ => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(key.join(OPEN_LOCK))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Err(held("another engramdb process")),
+        Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+    }
+    if lmdb_lock_held_elsewhere(key)? {
+        return Err(held("another process"));
+    }
+    if folder_identity(key) != found.identity {
+        return Ok(None);
+    }
+    // First: a new file restarts LMDB's transaction ids, which an old
+    // reader table would contradict. On Windows this fails while any
+    // process has the environment open.
+    if let Err(err) = std::fs::remove_file(key.join("lock.mdb")) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(err.into());
+        }
+    }
+    let aside = key.join(DAMAGED_FILE);
+    rename_retrying(&found.file, &aside)?;
+    let _ = std::fs::remove_file(key.join(COMPACT_WANTED));
+    Ok(Some(aside))
+}
+
+/// The name a damaged file is kept under.
+const DAMAGED_FILE: &str = "data.mdb.damaged";
+
+/// The damaged derived file an error named.
+#[derive(Debug, Clone)]
+pub(crate) struct FoundDamaged {
+    pub(crate) file: PathBuf,
+    identity: Option<String>,
+}
+
+impl DamagedEnv {
+    /// What a repair needs; `None` for a kept environment.
+    pub(crate) fn repairable(&self) -> Option<FoundDamaged> {
+        (self.class == EnvClass::Derived).then(|| FoundDamaged {
+            file: self.file.clone(),
+            identity: self.identity.clone(),
+        })
     }
 }
 

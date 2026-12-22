@@ -96,6 +96,24 @@ then reports the folder as not copied and never deletes it.
   outside the index. The full numbers are in
   [docs/contributors/lmdb-backend-benchmarks.md](./contributors/lmdb-backend-benchmarks.md).
 
+- **Two clones of one repository.** They share one index. An upgrade or a
+  `reindex` in one clone removed the other's memories from it, and with them
+  the marks that keep their transcript copies from being deleted. Now each
+  clone's memories stay, and a clone whose memories are missing adds them
+  the first time a command opens it. Run a command in each clone once after
+  the upgrade, before `engramdb reindex` in either. A query finds only the
+  memories of the clone it runs in. `engramdb projects forget-checkout <path>`
+  forgets a clone deleted from a folder that looks like an unmounted drive.
+- **An interrupted `reindex`** leaves the old index whole.
+- **A damaged index file** is an error that names the file, not a crash.
+  `engramdb reindex` or `doctor --fix` moves it aside and builds a new index
+  from the memory files. `doctor` reported such a store as healthy before, and
+  a new session now says so too. The
+  conversations and usage counts are in other files, which no repair touches.
+- **`sync backup` fails** when a conversation index does not read, instead of
+  leaving its summaries out without a word.
+- **More open files.** The server, the daemon and the dashboard raise their
+  limit of open files at start, and the systemd unit sets `LimitNOFILE`.
 - **No fragment check.** `[maintenance] compaction_fragment_threshold` and
   `compaction_min_interval_secs` are still accepted in a config file but do
   nothing. The check they configured looked for LanceDB fragments; LMDB has

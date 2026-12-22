@@ -28,6 +28,8 @@ Upgrade steps and the full detail:
 - An MCP session embeds the memories of a store that skipped 0.11 again
   when it starts, in the background: its project, the global store and its
   subscribed groups (#272).
+- `engramdb projects forget-checkout <path>` forgets a clone that was deleted
+  from a folder that looks like an unmounted drive.
 
 ### Changed
 
@@ -40,6 +42,37 @@ Upgrade steps and the full detail:
   they configured is gone. It looked for LanceDB fragments, and still opened
   the store for writing on every command, an MCP `query` and every
   daemon-served hook.
+
+### Fixed
+
+- `update -e` never opens an editor's backup (`.md~`, `.bak`) instead of the
+  memory.
+- A memory file saved as "UTF-8 with BOM" is read like any other.
+- A linked sub-project's harvest ledger is not lost when moving its entries
+  to the root project fails part-way.
+- An index file that was cut short (an interrupted copy or restore) is an
+  error that names the file, not a crash with `SIGBUS`. One such store no
+  longer stops the network server. A damaged file's error names it too.
+- `engramdb reindex` and `doctor --fix` repair a damaged index file: it is
+  moved aside and a new index built from the memory files. They failed with
+  the same error before, and `doctor` reported the store as healthy.
+- `sync backup` fails when a conversation index does not read. It left the
+  curated summaries out without a word. A machine-wide harvest search names
+  such a project as skipped.
+- A command in a second container on the server's data volume says why it is
+  refused ("Resource temporarily unavailable" before) and names `docker exec`.
+- `serve --listen`, the daemon and the dashboard raise their limit of open
+  files, and the systemd unit sets `LimitNOFILE`. A server with more than
+  about 250 stores (60 on macOS) could not open the rest.
+- With two clones of one repository on a machine, an upgrade or a `reindex` in
+  one clone keeps the other's memories in the index they share. They were
+  removed without a word.
+- Transcript copies that a memory cites are not deleted when the memory is
+  missing from the index: the memory files are checked too, and the cleanup
+  is skipped when a file cannot be read.
+- A `reindex` that is killed leaves the old index whole. It left an empty one
+  that no later command repaired, and lost the index rows of files that do
+  not parse.
 
 ### Security
 

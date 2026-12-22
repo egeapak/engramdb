@@ -28,6 +28,13 @@ pub const HIDDEN_META_START: &str = "<!-- engramdb";
 /// Closing marker line of the writer-emitted hidden-metadata block.
 pub const HIDDEN_META_END: &str = "-->";
 
+/// `content` without a leading UTF-8 byte order mark, which some Windows
+/// editors add on save. It is invisible in an editor, so a file refused for
+/// it could not be fixed by looking at it.
+pub fn strip_bom(content: &str) -> &str {
+    content.strip_prefix('\u{feff}').unwrap_or(content)
+}
+
 /// Split a memory file into `(frontmatter, body)`.
 ///
 /// The opening fence must be the first non-blank line and be exactly `---`;
@@ -35,7 +42,10 @@ pub const HIDDEN_META_END: &str = "-->";
 /// is tolerated for CRLF files). Scanning line-wise means a `---` appearing
 /// *inside* a YAML value (e.g. a title) or in the body can never be mistaken
 /// for a fence — unlike a textual `splitn(3, "---")`.
+///
+/// A leading UTF-8 byte order mark is skipped ([`strip_bom`]).
 pub fn split_frontmatter(content: &str) -> Result<(&str, &str)> {
+    let content = strip_bom(content);
     let mut fm_start: Option<usize> = None;
     let mut offset = 0;
 

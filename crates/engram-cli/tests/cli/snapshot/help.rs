@@ -87,6 +87,7 @@ help_cases! {
     help_projects_stats => ["projects", "stats", "--help"],
     help_projects_prune => ["projects", "prune", "--help"],
     help_projects_link => ["projects", "link", "--help"],
+    help_projects_forget_checkout => ["projects", "forget-checkout", "--help"],
     help_projects_unlink => ["projects", "unlink", "--help"],
 
     // ---- groups (5) -----------------------------------------------------

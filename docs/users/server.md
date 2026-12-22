@@ -91,7 +91,10 @@ Or with Compose: [`packaging/docker/compose.yaml`](../../packaging/docker/compos
 - The image runs as uid 10001, not root. It is distroless
   (`gcr.io/distroless/cc-debian13`): it holds the `engramdb` binary, glibc
   and CA certificates, and no shell or package manager. Run any command
-  without a shell: `docker exec engramdb engramdb doctor`.
+  without a shell: `docker exec engramdb engramdb doctor`. Do not run it in a
+  second container on the same volumes (`docker run --rm -v …`): every
+  container's first process has the same process id, which the index's locks
+  tell processes apart by, so the second container's reads are refused.
 - Three volumes: `/data` (every store, op log and transcript copy), `/config`
   (the registry `registry.json`, which the server writes, and the optional
   global `config.toml`) and `/models` (the model cache, so a new container
@@ -232,6 +235,13 @@ secret out of any repository.
   receives a change in a newer format keeps it and passes it on unchanged.
 - Stopping takes a second or two. Every step is bounded: requests get 15 s,
   each background task 15 s, embeddings that are still running 10 s.
+
+**Open files.** An open store takes 4 file descriptors (8 with its usage
+statistics), and a query over every store opens them all for 30 seconds. The
+server raises its own soft limit to the hard limit when it starts. The
+systemd unit sets both to 65536. By hand or in a container, a hard limit
+(`ulimit -Hn`) of 8 times the number of stores and some spare is enough; over
+it, a query names the stores it could not open in `stores_unreadable`.
 
 ## Back up
 

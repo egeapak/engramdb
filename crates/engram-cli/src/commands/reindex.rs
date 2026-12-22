@@ -16,6 +16,7 @@ use std::sync::Arc;
 /// `<Cmd>Params` struct (`AddParams`, `QueryParams`, `UpdateParams`,
 /// `DiscoverParams`), which also makes the five call sites read as named
 /// fields rather than a row of bare booleans.
+#[derive(Clone)]
 pub struct ReindexParams {
     pub global: bool,
     /// Only re-embed; skip the index rebuild.
@@ -55,7 +56,41 @@ impl ReindexParams {
 /// Run reindex operation.
 ///
 /// Rebuilds the index and optionally re-embeds memories based on `params`.
+/// A damaged index file is moved aside first, and a new one built (LM-2):
+/// the index holds nothing the memory files and the model cannot give back.
 pub async fn run_reindex(
+    dir: &Path,
+    registry: &dyn engramdb::storage::RegistryBackend,
+    params: ReindexParams,
+    formatter: &OutputFormatter,
+    cell: &Arc<DaemonCell>,
+    policy: DaemonPolicy,
+) -> Result<()> {
+    let result = reindex_once(dir, registry, params.clone(), formatter, cell, policy).await;
+    let Err(err) = result else { return Ok(()) };
+    if params.dry_run || params.archive_only {
+        return Err(err);
+    }
+    let project_id = if params.global {
+        engramdb::storage::paths::GLOBAL_PROJECT_ID.to_string()
+    } else {
+        engramdb::storage::project_id::compute_project_id(dir)
+    };
+    // Every handle of the failed run is dropped by now.
+    match MemoryStore::rebuild_damaged_index(&project_id, err.as_ref()).await? {
+        Some(aside) => formatter.print_warning(&format!(
+            "The index file was damaged. It is now {} (delete it when you like); building a \
+             new index from the memory files.",
+            aside.display()
+        )),
+        // Not damage, or another process repaired it meanwhile.
+        None if !engramdb::storage::error::damaged_index_in(err.as_ref()) => return Err(err),
+        None => {}
+    }
+    reindex_once(dir, registry, params, formatter, cell, policy).await
+}
+
+async fn reindex_once(
     dir: &Path,
     registry: &dyn engramdb::storage::RegistryBackend,
     params: ReindexParams,

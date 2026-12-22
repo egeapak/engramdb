@@ -2591,3 +2591,36 @@ fn a_non_finite_score_reads_as_absent() {
     assert_eq!(parsed.criticality, 0.5);
     assert_eq!(parsed.confidence, 0.8);
 }
+
+/// ST-5: Windows editors that save "UTF-8 with BOM" put an invisible mark in
+/// front of the frontmatter, and the file then failed with "Missing
+/// frontmatter".
+#[test]
+fn a_byte_order_mark_before_the_frontmatter_is_ignored() {
+    let memory = full_memory();
+    let v2 = write_memory_file(&memory).unwrap();
+    let v1 = writer_for_version(None).write(&memory).unwrap();
+    for plain in [v2.clone(), v1, v2.replace('\n', "\r\n")] {
+        let marked = format!("\u{feff}{plain}");
+        let parsed = parse_memory_file(&marked).expect("a BOM must not make a memory unreadable");
+        assert_eq!(
+            write_memory_file(&parsed).unwrap(),
+            write_memory_file(&parse_memory_file(&plain).unwrap()).unwrap()
+        );
+        assert_eq!(
+            detect_format_version(&marked),
+            detect_format_version(&plain)
+        );
+    }
+
+    // A file that does not parse still gives its id from the frontmatter.
+    let id = "0190aaaa-bbbb-7ccc-8ddd-000000000001";
+    assert_eq!(
+        recover_id(
+            &format!("\u{feff}---\nid: {id}\n"),
+            std::path::Path::new("by-hand.md")
+        )
+        .as_deref(),
+        Some(id)
+    );
+}

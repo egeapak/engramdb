@@ -459,7 +459,7 @@ async fn search_fanin_previous(
     let mut hits = Vec::new();
     for entry in &registry.projects {
         let root = engramdb::storage::resolve_root_project_id(registry, &entry.project_id);
-        if seen.contains(&root) || !ConversationIndex::exists(&root) {
+        if seen.contains(&root) || !ConversationIndex::exists(&root).unwrap_or(false) {
             continue;
         }
         seen.push(root.clone());

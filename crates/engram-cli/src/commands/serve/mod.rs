@@ -104,6 +104,7 @@ pub async fn run_serve(
             (None, vec![format!("127.0.0.1:{port}")])
         }
         ServeMode::Listen(flag) => {
+            engramdb::storage::raise_open_file_limit();
             // First thing in network mode: the server security profile and
             // the server flags, then the settings (flag > env > global file
             // > default).

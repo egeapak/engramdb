@@ -646,9 +646,23 @@ engramdb projects stats                         # cross-project aggregate stats
 engramdb projects delete <project_id> [-f] [--cascade] [--purge]
 engramdb projects link <child_id> --parent <parent_id>
 engramdb projects unlink <project_id>
+engramdb projects forget-checkout <path> [-y]   # a clone that is gone for good
 engramdb projects alias <from_id> <to_id>          # one project, two ids (sync server)
 engramdb projects prune [-f]
 ```
+
+`projects forget-checkout` is for a clone of this repository that you deleted
+from a folder that looks like an unmounted drive (under `/mnt`, `/media` or
+`/Volumes`). Clones share one index, and EngramDB cannot tell that clone from
+one on a drive you will plug in again, so `reindex` removes no memory and
+`harvest ledger prune` can refuse to run. Both messages name the command. It
+removes the record only, no file. From then on the transcript copies that only
+that clone's memories cite can be deleted, and `reindex` drops the memories
+only it had from the index. When the index does not hold all its memories, the
+next session end can already delete those copies, so the command asks first
+(`--yes` answers it; required with `--json`). Do not use it for a drive that is
+only unplugged. A path that
+is not recorded, or a clone that can be read, is refused.
 
 `projects alias` is for a project that has two ids on two machines (a
 folder with no git remote gets an id from its path). It needs sync on for
@@ -1092,7 +1106,8 @@ and the old file is kept alongside as `harvest_ledger.jsonl.adopted`. Moving
 it aside is what commits the adoption, so a sub-project directory that cannot
 be written to adopts nothing (with a warning naming the path) rather than
 re-appending the same entries on every command — which would undo a
-`harvest reset` each time.
+`harvest reset` each time. An adoption cut short (a full disk) leaves
+`harvest_ledger.jsonl.adopting`; the next harvest command finishes it.
 
 **The ledger is an append-only log.** Every state change is one JSON line, and
 a line records only the fields that change — so the SessionEnd hook writing

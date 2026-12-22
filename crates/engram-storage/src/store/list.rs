@@ -221,12 +221,7 @@ impl MemoryStore {
     /// those IDs that have a corresponding file.  Much cheaper than
     /// [`get_batch`] because no files are read or parsed.
     pub async fn batch_exists<S: AsRef<str>>(&self, ids: &[S]) -> Result<HashSet<String>> {
-        let shared_dir = paths::memories_dir(&self.project_dir);
-        let personal_dir = paths::personal_memories_dir(&self.project_id)?;
-
-        let mut on_disk = HashSet::new();
-        collect_stems(&shared_dir, &mut on_disk).await;
-        collect_stems(&personal_dir, &mut on_disk).await;
+        let on_disk = self.local_file_ids().await?;
 
         Ok(ids
             .iter()
@@ -415,15 +410,6 @@ impl MemoryStore {
             .list_ids()
             .await
             .map_err(StorageError::index("list_ids"))
-    }
-
-    /// List every memory in this store that cites a source session
-    /// (schema v0.7.0). See `LmdbIndex::list_source_session_links`.
-    pub async fn list_source_session_links(&self) -> Result<Vec<crate::index::SourceSessionLink>> {
-        self.index
-            .list_source_session_links()
-            .await
-            .map_err(StorageError::index("source-session scan"))
     }
 
     /// How many uncompacted fragments this store's tables carry. Always none

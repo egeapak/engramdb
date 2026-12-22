@@ -519,6 +519,38 @@ pub(super) async fn registration_notice(
     }
 }
 
+/// `notice`, and the repair when `error` is a damaged index file: the memories
+/// are missing from the whole session, and nothing else says so.
+fn or_damaged_index(
+    notice: Option<String>,
+    error: &(dyn std::error::Error + 'static),
+) -> Option<String> {
+    if !engramdb::storage::error::damaged_index_in(error) {
+        return notice;
+    }
+    let damaged = "[EngramDB] This project's index file is damaged, so no memory can be read. \
+                   Tell the user to run `engramdb reindex`, which builds it again from the \
+                   memory files.";
+    Some(notice.map_or(damaged.to_string(), |n| format!("{n}\n\n{damaged}")))
+}
+
+/// `notice`, and why no memory reaches the agent, now or from any later hook,
+/// when the store did not open for a reason only the user can fix: nobody
+/// reads a hook's stderr. A linked store is refused before its index is
+/// opened, so this names one reason.
+fn or_store_problem(
+    notice: Option<String>,
+    dir: &Path,
+    error: &(dyn std::error::Error + 'static),
+) -> Option<String> {
+    let Err(refused) = engramdb::storage::store::refuse_linked_store(dir) else {
+        return or_damaged_index(notice, error);
+    };
+    let why = engramdb::ops::harvest::defang_one_line(&refused.to_string(), usize::MAX);
+    let refused = format!("[EngramDB] This project's memories are off. {why}. Tell the user.");
+    Some(notice.map_or(refused.clone(), |n| format!("{n}\n\n{refused}")))
+}
+
 pub(super) async fn process_session_start_in(
     dir: &Path,
     min_criticality: f64,
@@ -539,16 +571,7 @@ pub(super) async fn process_session_start_in(
         Ok(s) => s,
         Err(e) => {
             tracing::debug!("Hook store open failed (non-fatal): {}", e);
-            // No memory reaches the agent, now or from any later hook, and
-            // nobody reads a hook's stderr: say why once per session start.
-            let refused = engramdb::storage::store::refuse_linked_store(dir)
-                .err()
-                .map(|e| {
-                    let why = engramdb::ops::harvest::defang_one_line(&e.to_string(), usize::MAX);
-                    format!("[EngramDB] This project's memories are off. {why}. Tell the user.")
-                });
-            let lines: Vec<String> = notice.into_iter().chain(refused).collect();
-            return notice_only((!lines.is_empty()).then(|| lines.join("\n")));
+            return notice_only(or_store_problem(notice, dir, &e));
         }
     };
 
@@ -582,7 +605,7 @@ pub(super) async fn process_session_start_in(
         Ok(r) => r,
         Err(e) => {
             tracing::debug!("Hook retrieval failed (non-fatal): {}", e);
-            return notice_only(notice);
+            return notice_only(or_damaged_index(notice, e.as_ref()));
         }
     };
 

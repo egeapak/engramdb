@@ -796,3 +796,72 @@ async fn index_space_names_each_environment_that_exists() {
     assert!(index_space.free_bytes <= index_space.file_bytes);
     assert!(!index_space.compaction_due);
 }
+
+/// LM-3: an interrupted copy leaves a file that lacks pages it uses. Read
+/// through the map it ends the process with `SIGBUS`; the open refuses it.
+#[test]
+fn a_file_cut_short_is_refused_before_its_map_is_read() {
+    for (spec, reindex) in [(&INDEX, true), (&TELEMETRY, false)] {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("db");
+        let table = spec.tables[0];
+        let (env, _) = LmdbEnv::open_writable_with(&db, spec, &small()).unwrap();
+        for i in 0..200u32 {
+            put(&env, table, &i.to_be_bytes(), &[1; 1000]);
+        }
+        drop(env);
+        let data = db.join(spec.dir).join("data.mdb");
+        let whole = std::fs::read(&data).unwrap();
+        for keep in [whole.len() / 2, 20_000] {
+            std::fs::write(&data, &whole[..keep]).unwrap();
+            for err in [
+                LmdbEnv::open_read_only_with(&db, spec, &small())
+                    .map(|_| ())
+                    .unwrap_err(),
+                LmdbEnv::open_writable_with(&db, spec, &small())
+                    .map(|_| ())
+                    .unwrap_err(),
+            ] {
+                let text = format!("{err:#}");
+                assert!(text.contains("cut short"), "{text}");
+                assert!(text.contains(&data.display().to_string()), "{text}");
+                // Only a derived file's error offers the rebuild.
+                assert_eq!(err.is_index_damaged(), reindex, "{text}");
+                assert_eq!(text.contains("Run `engramdb reindex`"), reindex, "{text}");
+            }
+        }
+        // The refused opens changed nothing: the whole file still reads.
+        std::fs::write(&data, &whole).unwrap();
+        let (env, _) = LmdbEnv::open_writable_with(&db, spec, &small()).unwrap();
+        assert_eq!(count(&env, table), 200);
+    }
+}
+
+/// A page a transaction takes at the end of the file and gives back before
+/// its commit is counted but never written, so a healthy file can be shorter
+/// than its last page. It is not refused.
+#[test]
+fn a_short_file_whose_missing_pages_are_free_opens() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db = tmp.path().join("db");
+    let (env, _) = LmdbEnv::open_writable_with(&db, &TELEMETRY, &small()).unwrap();
+    // Free pages for the commit's own needs, so it takes none past the big
+    // value's.
+    for _ in 0..3 {
+        put(&env, "stats_events", b"small", &[1; 20_000]);
+    }
+    env.write("take and give back", |w, t| {
+        let table = t.get("stats_events").unwrap();
+        table.put(w, b"kept", b"v")?;
+        table.put(w, b"big", &[1; 200_000])?;
+        table.delete(w, b"big").map(|_| ())
+    })
+    .unwrap();
+    drop(env);
+    let data = db.join(TELEMETRY.dir).join("data.mdb");
+    let len = std::fs::metadata(&data).unwrap().len();
+    let (env, _) = LmdbEnv::open_writable_with(&db, &TELEMETRY, &small()).unwrap();
+    assert_eq!(get(&env, "stats_events", b"kept").unwrap(), b"v");
+    let last = env.last_page() as u64;
+    assert!(len < (last + 1) * 4096, "not a short file: {len}, {last}");
+}

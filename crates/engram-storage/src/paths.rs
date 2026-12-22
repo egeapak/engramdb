@@ -529,7 +529,9 @@ pub async fn memory_path(dir: &Path, id: &str) -> Option<PathBuf> {
 /// Handles both old (`<uuid>.md`) and new (`<slug>_<uuid>.md`) filename formats.
 ///
 /// Matching strategy:
-/// 1. Extract the UUID part from each file stem and check for exact or prefix match.
+/// 1. Extract the UUID part from each `.md` file's stem and check for exact or
+///    prefix match. Any other file is not a memory: an editor's backup of one
+///    (`<slug>_<uuid>.md~`, `.bak`, `.swp`) carries the same id.
 /// 2. If exactly one match is found, return it.
 /// 3. If multiple matches are found, return `None` (ambiguous).
 /// 4. If no matches are found, return `None`.
@@ -546,6 +548,9 @@ pub async fn find_memory_in_dir(dir: &Path, id: &str) -> Option<PathBuf> {
 
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "md") {
+            continue;
+        }
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
             if super::memory_file::stem_matches_id_prefix(stem, id) {
                 let id_part = super::memory_file::extract_id_from_stem(stem);
@@ -1103,6 +1108,33 @@ mod tests {
         let result = find_memory_in_dir(temp_dir.path(), "abc").await;
         assert!(result.is_some());
         assert_eq!(result.unwrap(), file_path);
+    }
+
+    /// An editor's backup carries the memory's id in its name. `update -e`
+    /// opened it instead of the memory whenever the directory listed it
+    /// first (ST-4).
+    #[tokio::test]
+    async fn find_memory_in_dir_never_returns_a_file_that_is_not_md() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let id = "0190aaaa-bbbb-7ccc-8ddd-000000000001";
+        for backup in ["md~", "bak", "md.swp"] {
+            let path = temp_dir.path().join(format!("title_{id}.{backup}"));
+            async_fs::write(&path, "backup").await.unwrap();
+        }
+        // Alone, so no directory order can hide the mistake.
+        assert_eq!(find_memory_in_dir(temp_dir.path(), id).await, None);
+        assert_eq!(find_memory_in_dir(temp_dir.path(), "0190aaaa").await, None);
+
+        let memory = temp_dir.path().join(format!("title_{id}.md"));
+        async_fs::write(&memory, "memory").await.unwrap();
+        assert_eq!(
+            find_memory_in_dir(temp_dir.path(), id).await,
+            Some(memory.clone())
+        );
+        assert_eq!(
+            find_memory_in_dir(temp_dir.path(), "0190aaaa").await,
+            Some(memory)
+        );
     }
 
     #[tokio::test]

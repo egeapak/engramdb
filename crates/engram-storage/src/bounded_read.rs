@@ -195,6 +195,10 @@ mod tests {
             "directories in the data dir",
         ),
         (
+            "crates/engram-storage/src/backend/lmdb/file_length.rs",
+            "index files in the data dir",
+        ),
+        (
             "crates/engram-storage/src/backup_tables.rs",
             "a backup's tables",
         ),

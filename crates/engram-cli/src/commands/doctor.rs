@@ -4,9 +4,8 @@ use crate::app::{DoctorCommand, ProjectsCommand};
 use crate::output::{errln, outln, short_id, OutputFormatter};
 use crate::prompter::Prompter;
 use anyhow::Result;
-use engramdb::ops::EnvironmentCheck;
 use engramdb::ops::{
-    doctor, doctor_environment, validate_models, CheckStatus, DoctorSection,
+    doctor, doctor_environment, validate_models, CheckStatus, DoctorSection, EnvironmentCheck,
     EnvironmentDoctorResult,
 };
 use engramdb::storage::{MemoryStore, StorageError};
@@ -345,12 +344,21 @@ fn report_open_error(result: &mut EnvironmentDoctorResult, error: Option<Storage
         return;
     };
     result.all_passed = false;
+    let damaged = error.is_index_damaged();
     if let Some(project) = result.sections.first_mut() {
         project.checks.push(EnvironmentCheck {
-            name: "Store open".to_string(),
+            // `doctor --fix` runs `reindex` for a failed "Store health", which
+            // repairs a damaged index and nothing else that keeps a store shut.
+            name: if damaged {
+                "Store health"
+            } else {
+                "Store open"
+            }
+            .to_string(),
             passed: false,
-            message: error.to_string(),
-            suggestion: None,
+            message: format!("the store does not open: {error:#}"),
+            suggestion: damaged
+                .then(|| "Run `engramdb reindex` to build the index again".to_string()),
             details: vec![],
             status: None,
         });

@@ -313,7 +313,7 @@ pub fn recover_id(content: &str, path: &std::path::Path) -> Option<String> {
             .ok()
             .map(|_| s.to_ascii_lowercase())
     }
-    let mut lines = content.lines();
+    let mut lines = helpers::strip_bom(content).lines();
     if lines.next().map(str::trim) == Some("---") {
         for line in lines {
             let line = line.trim();

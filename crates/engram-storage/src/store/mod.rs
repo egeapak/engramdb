@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use tokio::fs as async_fs;
 
 pub mod apply;
+mod checkouts;
 mod chunks;
 mod edges;
 mod fingerprint;
@@ -46,7 +47,9 @@ pub mod scan;
 mod staleness;
 pub mod sync;
 mod write;
+pub use checkouts::{Forgotten, HeldElsewhere};
 pub use open::refuse_linked_store;
+use reindex::Pass;
 pub use write::SuccessorView;
 
 /// How many memory-file reads may be in flight at once.
@@ -159,6 +162,9 @@ pub struct MemoryStore {
     /// The store's op log, when sync is on for it ([`sync`]). Only writable
     /// opens attach one.
     sync: Option<std::sync::Arc<sync::StoreSync>>,
+    /// See [`Self::index_may_be_shared`]. One flag for every clone of the
+    /// handle.
+    index_shared: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Keep `.engramdb/state/` out of version control.
@@ -569,16 +575,18 @@ impl MemoryStore {
         })
     }
 
-    /// Phase 5 of a reindex: write the rows [`Self::scan_dir`] derived.
-    async fn write_dir(
-        &self,
+    /// Phase 5 of a reindex: derive the rows and edges of the files
+    /// [`Self::scan_dir`] read. Returns how many rows an incremental pass
+    /// skips.
+    fn derive_rows(
         owned: &[(String, Memory, crate::digest::FileDigest)],
         visibility: Visibility,
         chunk_ids: &std::collections::HashSet<String>,
         indexed_ids: &mut Vec<String>,
         recorded: &HashMap<String, RowIdentity>,
+        rows: &mut Vec<IndexEntry>,
         edges: &mut Vec<crate::index::edges::EdgeRow>,
-    ) -> Result<usize> {
+    ) -> usize {
         use rayon::prelude::*;
 
         // Phase 5 — build the index rows, in parallel. `IndexEntry::for_file`
@@ -586,8 +594,6 @@ impl MemoryStore {
         // stem → dedup for three fields), the second-largest CPU cost here at
         // ~16ms per 1,000 memories serially, ~5.7ms across four cores
         // (`benches/parallel_simd.rs`, `stems/*`).
-        //
-        // One batched upsert instead of one commit per memory.
 
         // Incremental mode drops the rows whose file still hashes to what the
         // row was built from. This happens AFTER phase 4, never before: phase 4
@@ -633,21 +639,18 @@ impl MemoryStore {
             })
             .collect();
 
-        let entries_batch: Vec<IndexEntry> = to_write
-            .par_iter()
-            .map(|(id, memory, digest)| {
-                let mut index_entry = IndexEntry::for_file(memory, digest);
-                index_entry.visibility = visibility;
-                // R3: stamp the embedding flag from the chunk-table snapshot so a
-                // reindex (including the on-open schema migration) leaves
-                // `has_embedding` authoritative.
-                index_entry.has_embedding = chunk_ids.contains(id.as_str());
-                index_entry
-            })
-            .collect();
+        rows.par_extend(to_write.par_iter().map(|(id, memory, digest)| {
+            let mut index_entry = IndexEntry::for_file(memory, digest);
+            index_entry.visibility = visibility;
+            // R3: stamp the embedding flag from the chunk-table snapshot so a
+            // reindex (including the on-open schema migration) leaves
+            // `has_embedding` authoritative.
+            index_entry.has_embedding = chunk_ids.contains(id.as_str());
+            index_entry
+        }));
         indexed_ids.extend(owned.iter().map(|(id, _, _)| id.clone()));
         // Every memory's edges, skipped rows included: the edges table is
-        // rebuilt whole (or per owner) from this, and deriving it is a walk
+        // rebuilt whole from this, and deriving it is a walk
         // over already-parsed memories — no I/O, so the incremental skip has
         // nothing to save here.
         edges.extend(
@@ -655,13 +658,7 @@ impl MemoryStore {
                 .iter()
                 .flat_map(|(_, memory, _)| crate::index::edges::edges_of(memory)),
         );
-        if !entries_batch.is_empty() {
-            self.index
-                .upsert_batch(&entries_batch)
-                .await
-                .map_err(StorageError::index("upsert"))?;
-        }
-        Ok(skipped)
+        skipped
     }
 
     /// Path of this store's [`crate::index_state`] file, beside its
@@ -1570,14 +1567,13 @@ fn file_mtime_blocking(path: &Path) -> std::time::SystemTime {
 
 /// Collect memory IDs from `.md` filenames in a directory into a `HashSet`.
 /// Handles both old (`<uuid>.md`) and new (`<slug>_<uuid>.md`) formats.
-async fn collect_stems(dir: &Path, stems: &mut HashSet<String>) {
-    if !dir.exists() {
-        return;
-    }
-    let Ok(mut entries) = async_fs::read_dir(dir).await else {
-        return;
+async fn collect_stems(dir: &Path, stems: &mut HashSet<String>) -> std::io::Result<()> {
+    let mut entries = match async_fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
-    while let Ok(Some(entry)) = entries.next_entry().await {
+    while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("md") {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -1586,6 +1582,7 @@ async fn collect_stems(dir: &Path, stems: &mut HashSet<String>) {
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

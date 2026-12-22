@@ -1495,6 +1495,72 @@ async fn a_rebuild_reads_a_bounded_amount_and_keeps_what_it_leaves_out() {
     }
 }
 
+/// LM-5, ST-3: a reindex cleared the rows in one commit and wrote them back
+/// in others. A reader in between saw no memories (and so no harvest pins),
+/// and a kill there left the index empty. The rows now change in one commit,
+/// the unparseable file's included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_reader_ever_sees_a_reindex_half_done() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    for i in 0..60 {
+        let m = create_test_memory(
+            &format!("018f2a1b-3c4d-7e5f-8a9b-0000000000{i:02}"),
+            Visibility::Shared,
+        );
+        store.create(&m).await.unwrap();
+        if i == 0 {
+            let path = paths::memories_dir(tmp.path()).join(memory_file::memory_filename(&m));
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, text.replace("-->", "<<<<<<< HEAD\n-->")).unwrap();
+        }
+    }
+    let store = std::sync::Arc::new(store);
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let reader = {
+        let (store, done) = (store.clone(), done.clone());
+        tokio::spawn(async move {
+            let mut fewest = usize::MAX;
+            while !done.load(Ordering::SeqCst) {
+                fewest = fewest.min(store.list_ids().await.unwrap().len());
+            }
+            fewest
+        })
+    };
+    for _ in 0..20 {
+        let counts = store.reindex_counted().await.unwrap();
+        assert_eq!(counts.unparseable.len(), 1);
+    }
+    done.store(true, Ordering::SeqCst);
+    assert_eq!(reader.await.unwrap(), 60);
+}
+
+/// LM-5: a killed reindex of an earlier version left no row for a file that
+/// does not parse, and the next reindex then took its vectors for orphans.
+#[tokio::test]
+async fn an_unparseable_file_without_a_row_keeps_its_vectors() {
+    const ID: &str = "018f2a1b-3c4d-7e5f-8a9b-000000000077";
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    let m = create_test_memory(ID, Visibility::Shared);
+    store.create(&m).await.unwrap();
+    store
+        .upsert_chunks(ID, vec![vec![0.25f32; 384]])
+        .await
+        .unwrap();
+    let path = paths::memories_dir(tmp.path()).join(memory_file::memory_filename(&m));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("-->", "<<<<<<< HEAD\n-->")).unwrap();
+    store.index_for_test().delete(ID).await.unwrap();
+
+    let counts = store.reindex_counted().await.unwrap();
+    assert!(!counts.unparseable[0].preserved, "it has no row to keep");
+    assert!(store.has_chunks_for(ID).await.unwrap());
+}
+
 #[test]
 fn recover_id_reads_frontmatter_then_stem() {
     let id = "018f2a1b-3c4d-7e5f-8a9b-000000000010";

@@ -1,0 +1,59 @@
+---
+source: crates/engram-cli/tests/cli/snapshot/help.rs
+expression: "f.run_bare(& [\"projects\", \"forget-checkout\", \"--help\"])"
+---
+$ engramdb projects forget-checkout --help
+exit: 0
+--- stdout ---
+Forget another clone of this repository that is gone for good.
+
+Clones of one repository share one index, which remembers each of them. One deleted from a folder that looks like an unmounted drive (under /mnt, /media or /Volumes) is never forgotten on its own: the drive could come back. Until then `reindex` removes no memory, and `harvest ledger prune` can refuse to run. This removes the record and no file. From then on the conversation copies that only that clone's memories cite can be deleted, at once when the index does not hold all its memories (this asks first), and `reindex` drops the memories only it had from the index. Do not use it for a drive that is only unplugged.
+
+Usage: engramdb projects forget-checkout [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>
+          Path of the clone, as the warning names it
+
+Options:
+  -y, --yes
+          Do not ask when conversation copies can be deleted at once (required in JSON mode then)
+
+      --format <FORMAT>
+          Output format
+
+          Possible values:
+          - pretty: Human-friendly colored output with formatting
+          - json:   JSON output for programmatic parsing
+          - plain:  Plain text output without colors
+
+      --json
+          Output as JSON
+
+  -q, --quiet
+          Suppress non-essential output
+
+  -v, --verbose
+          Verbose output
+
+      --no-color
+          No colored output
+
+      --dir <DIR>
+          Working directory (default: current directory)
+
+      --embedding-backend <EMBEDDING_BACKEND>
+          Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)
+
+      --in-process
+          Force in-process model loading — never contact the shared embedding daemon. Equivalent to setting ENGRAMDB_IN_PROCESS=1
+
+      --spawn-daemon
+          Spawn the shared embedding daemon if it is not already running, then route through it. By default the CLI only uses a daemon that is already running (connect-only)
+
+      --no-maintenance
+          Skip the automatic main-worktree maintenance pass (orphan-project cleanup + a quick store health check) for this invocation. Equivalent to setting ENGRAMDB_DISABLE_AUTO_MAINTENANCE=1
+
+  -h, --help
+          Print help (see a summary with '-h')
+--- stderr ---

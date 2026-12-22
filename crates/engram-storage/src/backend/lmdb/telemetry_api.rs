@@ -2,22 +2,35 @@
 //! environment is `db/telemetry/` beside its `lancedb/` folder
 //! (`telemetry::persistence::lancedb_root`).
 //!
-//! A writable handle is kept per folder for
-//! the process's life, unless the folder is deleted or created again (it is
-//! then opened again). A read with no cached handle opens read-only and
+//! A writable handle is kept per folder, for at most [`MAX_HANDLES`] folders
+//! and while it is used, unless the folder is deleted or created again (it
+//! is then opened again). A read with no cached handle opens read-only and
 //! creates nothing; a prune or refresh of a store with no telemetry
 //! environment does nothing.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
 use super::spec::TELEMETRY;
 use super::telemetry::LmdbTelemetry;
 
-static HANDLES: Mutex<Option<HashMap<PathBuf, LmdbTelemetry>>> = Mutex::new(None);
+/// A kept handle and when it was last asked for.
+struct Kept {
+    telemetry: LmdbTelemetry,
+    used: Instant,
+}
+
+/// The writable telemetry handles kept between calls. Bounded, because each
+/// one holds four file descriptors: at most [`MAX_HANDLES`], the least
+/// recently used dropped first, and [`release_idle`] drops the rest once
+/// nobody asks for them. A dropped one is opened again on its next use.
+static HANDLES: Mutex<Option<HashMap<PathBuf, Kept>>> = Mutex::new(None);
+
+const MAX_HANDLES: usize = 32;
 
 /// The kept handle for `dir`, unless its folder was deleted or created
 /// again since (`projects delete --purge`, a prune, a re-init): such a
@@ -26,12 +39,41 @@ static HANDLES: Mutex<Option<HashMap<PathBuf, LmdbTelemetry>>> = Mutex::new(None
 fn cached(dir: &Path) -> Option<LmdbTelemetry> {
     let mut guard = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.as_mut()?;
-    let t = map.get(dir)?;
-    if t.is_replaced() {
+    let kept = map.get_mut(dir)?;
+    if kept.telemetry.is_replaced() {
         map.remove(dir);
         return None;
     }
-    Some(t.clone())
+    kept.used = Instant::now();
+    Some(kept.telemetry.clone())
+}
+
+/// Keeps `telemetry` for `dir`, dropping the least recently used handle
+/// over [`MAX_HANDLES`].
+fn keep(dir: &Path, telemetry: LmdbTelemetry) {
+    let mut guard = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    let used = Instant::now();
+    map.insert(dir.to_path_buf(), Kept { telemetry, used });
+    while map.len() > MAX_HANDLES {
+        let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, kept)| kept.used)
+            .map(|(dir, _)| dir.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+}
+
+/// Drops the handles nobody asked for in `idle`; returns how many.
+pub(crate) fn release_idle(idle: Duration) -> usize {
+    let mut guard = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else { return 0 };
+    let before = map.len();
+    map.retain(|_, kept| kept.used.elapsed() < idle);
+    before - map.len()
 }
 
 /// Drops every kept handle ([`crate::release_index_handles`]).
@@ -45,7 +87,7 @@ pub(crate) fn release_all() {
 pub(super) fn evict_replaced() {
     let mut guard = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = guard.as_mut() {
-        map.retain(|_, t| !t.is_replaced());
+        map.retain(|_, kept| !kept.telemetry.is_replaced());
     }
 }
 
@@ -83,10 +125,7 @@ async fn writable(dir: &Path) -> Result<LmdbTelemetry> {
         return Ok(t);
     }
     let t = LmdbTelemetry::open_at(dir).await?;
-    let mut guard = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .get_or_insert_with(HashMap::new)
-        .insert(dir.to_path_buf(), t.clone());
+    keep(dir, t.clone());
     Ok(t)
 }
 
@@ -298,5 +337,34 @@ pub(crate) mod daemon_metrics {
             Some(t) => t.load_latest_metrics().await,
             None => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kept() -> usize {
+        HANDLES.lock().unwrap().as_ref().map_or(0, HashMap::len)
+    }
+
+    /// LM-1: a handle was kept for every store that ever recorded an event,
+    /// at four descriptors each, for the life of the process.
+    #[tokio::test]
+    async fn the_kept_handles_are_bounded_and_released_when_idle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = |i: usize| tmp.path().join(format!("store-{i}/db"));
+        for i in 0..=MAX_HANDLES {
+            writable(&dir(i)).await.unwrap();
+            // The first store stays in use.
+            assert!(cached(&dir(0)).is_some());
+        }
+        assert_eq!(kept(), MAX_HANDLES);
+        assert!(cached(&dir(1)).is_none(), "the least recently used went");
+
+        assert_eq!(release_idle(Duration::from_secs(600)), 0);
+        assert_eq!(release_idle(Duration::ZERO), MAX_HANDLES);
+        // A released one opens again.
+        writable(&dir(1)).await.unwrap();
     }
 }

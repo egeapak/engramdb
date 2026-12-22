@@ -100,6 +100,7 @@ pub async fn run_daemon_cmd(command: DaemonCommand, formatter: &OutputFormatter)
         } => {
             let (socket, idle) = run_settings(socket.as_deref(), idle_timeout, &cfg);
             redirect_stderr_to_log_unless_tty(&socket);
+            engramdb::storage::raise_open_file_limit();
             // Hooks are served when the executor builds (it needs the
             // registry path); a daemon that cannot serve them still serves
             // models, and clients run their hooks in-process.
