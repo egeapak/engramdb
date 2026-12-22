@@ -3835,6 +3835,41 @@ mod daemon_executor_tests {
         }
     }
 
+    /// A linked store is refused by every hook. SessionStart says so, on
+    /// both paths; the others would repeat it on every tool call.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_start_says_that_a_linked_store_is_refused() {
+        for linked in [".engramdb", ".engramdb/memories"] {
+            let (tmp, store) = setup_store_with_memories().await;
+            drop(store);
+            let elsewhere = TempDir::new().unwrap();
+            let link = tmp.path().join(linked);
+            let target = elsewhere.path().join("moved");
+            std::fs::rename(&link, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            let start = HookCall::SessionStart {
+                min_criticality: 0.5,
+            };
+            let input = "{\"session_id\":\"l1\"}";
+            let here = in_process_run(&start, tmp.path(), input).await;
+            let exec = DaemonHookExecutor::new().unwrap();
+            let there = daemon_run(&exec, &start, tmp.path(), input).await.stdout;
+            assert_eq!(here, there, "{linked}");
+            let out: serde_json::Value = serde_json::from_str(&here.unwrap()).unwrap();
+            let text = out["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(text.contains("is a link, so this store is not opened"));
+            assert_eq!(text.lines().count(), 1, "{text}");
+
+            let read = read_event(&tmp.path().join("src/main.rs"), "l2");
+            let out = in_process_run(&HookCall::PreToolUse, tmp.path(), &read).await;
+            assert_eq!(out, None);
+        }
+    }
+
     /// The daemon path runs the SessionStart registry check too.
     #[tokio::test]
     async fn daemon_executor_registers_an_unregistered_store() {

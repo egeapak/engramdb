@@ -539,7 +539,16 @@ pub(super) async fn process_session_start_in(
         Ok(s) => s,
         Err(e) => {
             tracing::debug!("Hook store open failed (non-fatal): {}", e);
-            return notice_only(notice);
+            // No memory reaches the agent, now or from any later hook, and
+            // nobody reads a hook's stderr: say why once per session start.
+            let refused = engramdb::storage::store::refuse_linked_store(dir)
+                .err()
+                .map(|e| {
+                    let why = engramdb::ops::harvest::defang_one_line(&e.to_string(), usize::MAX);
+                    format!("[EngramDB] This project's memories are off. {why}. Tell the user.")
+                });
+            let lines: Vec<String> = notice.into_iter().chain(refused).collect();
+            return notice_only((!lines.is_empty()).then(|| lines.join("\n")));
         }
     };
 
