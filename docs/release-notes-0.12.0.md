@@ -4,7 +4,8 @@ Changes since 0.11.0. 0.12 removes LanceDB, Arrow and DataFusion. The
 index is LMDB only, as it has been by default since 0.11. The release
 binary is 42.5 MB (x86_64 Linux; 0.10.0's was 118.9 MB), and building from
 source no longer needs `protoc`. This page gives the upgrade steps, the breaking changes and
-what you can notice.
+what you can notice. Most of the security, sync and storage fixes are also in
+0.11.0.
 
 ## Upgrade checklist
 

@@ -4,10 +4,11 @@ This file lists the notable changes of each release. Each release also has a
 page with the upgrade steps and the full detail. Numbers in parentheses are
 pull requests.
 
-## [0.12.0] - DATE (set before tagging)
+## [0.12.0] - 2026-12-22
 
 Upgrade steps and the full detail:
 [docs/release-notes-0.12.0.md](./docs/release-notes-0.12.0.md).
+Most of the security, sync and storage fixes below are also in 0.11.0.
 
 ### Breaking
 
@@ -159,10 +160,44 @@ Upgrade steps and the full detail:
 - `update -e` no longer opens a memory file that is a symlink, or a file of a linked store, in the editor.
 - A device reads the sync server's answers only up to a size limit.
 
-## [0.11.0] - 2026-12-21
+## [0.11.0] - 2026-12-22
 
 Upgrade steps and the full detail of the index change:
 [docs/release-notes-0.11.0.md](./docs/release-notes-0.11.0.md).
+
+### Security
+
+- Hooks no longer read, write or delete anything through a symlink at
+  `.engramdb`, `.engramdb/state` or a folder in it. SessionEnd deleted files
+  older than two days in whatever directory a cloned repository linked there.
+- The PostToolUse warning shows a memory's summary defanged, on one line of at
+  most 200 characters, under a trust note, and names at most five memories.
+  One edit reads at most 20 memory files for it.
+- `config.toml`, `manifest.toml` and memory files are read only when they are
+  regular files, up to 1 MiB (settings) or 64 MiB (memories). A link to
+  `/dev/zero` in a cloned repository made every hook read until memory ran
+  out.
+- Files under `.engramdb/state/` are read up to 4 MiB (session records) or 32
+  MiB (the harvest ledger and the stats logs), and one index rebuild reads at
+  most 256 MiB of memory files per directory. What is over a limit is reported
+  and kept, never replaced or dropped from the index.
+- A project store whose `.engramdb` or `.engramdb/memories` is a symlink is
+  refused. A cloned repository could link another project's memories there,
+  and `query` and `delete` then worked on them. A git worktree with such a
+  link uses the main checkout's store. `doctor` fails with the reason.
+- A memory file that is a symlink is no longer read; it counts as a file that
+  does not parse. A cloned repository could link any file of yours into its
+  memories.
+- Opening a store no longer creates a file through a dangling link at
+  `.engramdb/.gitignore` or `config.toml`, and `update -e` does not open a
+  linked memory file in the editor.
+- MCP `doctor`, `projects_info`, `reindex` and `gc` mark their payload as
+  stored text (`trust` first) and escape it, and so do `projects_list` paths
+  and every error message.
+- CLI output, prompts, progress bars and log lines neutralize terminal escapes
+  in stored text. `get --raw` still writes the exact file when its output is
+  not a terminal, and piped JSON is unchanged.
+- A device reads a sync server's answers only up to a limit.
 
 ### Breaking
 
@@ -176,6 +211,9 @@ Upgrade steps and the full detail of the index change:
 - `sync backup` writes backup format 2: tables as JSON Lines with zstd, and
   the memory vectors, so a restore embeds nothing again. 0.11 restores a
   0.10 backup; 0.10 refuses a 0.11 one (#260, #267).
+- `sync restore` no longer rewinds or reindexes a checkout that has its own
+  `.engramdb/`. `--rewrite-checkouts` does, for a machine that replaces the
+  old one.
 
 ### Added
 
@@ -183,6 +221,63 @@ Upgrade steps and the full detail of the index change:
   ready. The Docker image's health check runs it.
 - `doctor` reports the copy from LanceDB ("Storage migration") and index
   files due for compaction ("Index files") (#262, #266).
+
+### Fixed
+
+- A git worktree whose `.engramdb` or `.engramdb/memories` is a symlink is
+  left alone. A link to the main checkout's own store was taken for a stray
+  store, and moving it into the main checkout deleted the main checkout's
+  memories.
+- A store upgraded from 0.9 straight to 0.11 keeps the record of the model
+  that made its vectors.
+- A table that could not be read from `lancedb/` is tried again, at once by
+  `engramdb reindex` and at most once an hour by other commands. Before, it
+  was left out for good. `doctor` names what is missing.
+- Conversations that another embedding model made are reported as not copied,
+  and their summaries are kept for the sessions that are indexed here.
+- Memories that an older process creates or edits after the upgrade are added
+  to the index by the next command, which removes nothing.
+- Two clones of one repository keep each other's index rows and vectors in the
+  upgrade. Run one command in each clone to index its memories.
+- A memory file that cannot be read (not UTF-8, no permission, an I/O error)
+  is reported and kept. It was taken for a deleted memory, and sync deleted it
+  on every device.
+- Sync: work in git (a commit, then a checkout, a reset, a stash, a rebase or
+  a deleted branch) no longer deletes memories on your other devices. A
+  missing file is sent as a delete only when git shows that you removed it.
+  `sync status` and `doctor` name the memories that are live in sync and have
+  no file in this checkout, and `delete` accepts their ids. `git clean`,
+  `git restore --source=<old commit>`, and `git revert -n` with a commit of
+  your own can still send a delete. Upgrade every device: a 0.10 device still
+  sends a delete for a file that it cannot read.
+- Sync: deleting a memory that replaced another one opens the replaced one
+  again on every device, also from a branch that has neither. `doctor` names a
+  memory that is open although another one supersedes it.
+- Deleting the middle of a supersession chain (A replaced by B, B by C) hands
+  what it replaced to its successor: A stays closed, now replaced by C.
+  Deleting a memory that was invalidated with no successor reopens nothing.
+  `resolve` with `delete` follows the same rules.
+- An empty memory or session id is refused everywhere (CLI and MCP). It
+  matched the only memory of a store, or the only session of the ledger, so
+  `delete ''` and `harvest ledger rm '' --force` deleted it.
+- Sync: the first sync of a store gives every memory its own edit time, so an
+  older copy no longer wins over a newer one from another device.
+- Sync: `sync restore` into another data directory no longer changes the live
+  stores of the machine that made the backup.
+- Sync: with `.engramdb/` in `.gitignore`, an edit by hand before a checkout
+  or a pull is sent.
+- Sync: `harvest ledger rm` deletes every uploaded copy of the conversation on
+  the server, not only the newest.
+- Sync: a received change whose file could not be written is no longer undone
+  by the next local edit, and a server feed that cannot be read after a failed
+  write no longer uses sequence numbers twice.
+- A conversation removed with `harvest ledger rm` does not come back from
+  `lancedb/`.
+- `harvest ledger rm` says when the conversation can still be read in the
+  `lancedb/` folder of 0.10, which no command changes.
+- `serve --listen`, the daemon and the dashboard raise their limit of open
+  files, and the systemd unit sets `LimitNOFILE`. A server with many stores
+  could not open, or not copy, the rest.
 
 ### Changed
 
