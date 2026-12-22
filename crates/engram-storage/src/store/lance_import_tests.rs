@@ -1016,3 +1016,68 @@ async fn conversations_of_another_model_are_recorded_as_not_read() {
         Some("model-new")
     );
 }
+
+/// The file of memory `id` in the store's shared directory.
+fn file_of(dir: &Path, id: &str) -> PathBuf {
+    std::fs::read_dir(paths::memories_dir(dir))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().contains(id))
+        .unwrap()
+}
+
+/// LI-4: what an older process creates, edits and deletes after the upgrade
+/// (its file and its LanceDB row) reaches the rows here on the next open.
+#[tokio::test]
+async fn an_older_process_s_memories_are_indexed_by_the_next_open() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    for id in ["mem-a", "mem-b", "mem-c"] {
+        store.create(&memory(id)).await.unwrap();
+    }
+    let dims = store.index.dimensions();
+    let lance_dir = paths::lancedb_dir(&store.project_id).unwrap();
+    let entry = store
+        .index
+        .snapshot_entries(&["mem-a".to_owned()])
+        .await
+        .unwrap();
+    drop(store);
+    let old = lance::memories::LanceIndex::new(&lance_dir, dims)
+        .await
+        .unwrap();
+    old.upsert_batch(&entry).await.unwrap();
+    forget_lmdb(&lance_dir).await;
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert_eq!(store.index.list_ids().await.unwrap().len(), 3);
+
+    // The older process: it creates mem-d, edits mem-a and deletes mem-b.
+    store.create(&memory("mem-d")).await.unwrap();
+    store.index.delete("mem-d").await.unwrap();
+    drop(store);
+    let a = file_of(tmp.path(), "mem-a");
+    let text = std::fs::read_to_string(&a).unwrap();
+    std::fs::write(&a, text.replace("summary mem-a", "edited mem-a")).unwrap();
+    std::fs::remove_file(file_of(tmp.path(), "mem-b")).unwrap();
+    old.upsert_batch(&entry).await.unwrap();
+    drop(old);
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    let mut ids = store.index.list_ids().await.unwrap();
+    ids.sort();
+    assert_eq!(ids, ["mem-a", "mem-c", "mem-d"]);
+    let a = store
+        .index
+        .snapshot_entries(&["mem-a".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(a[0].summary, "edited mem-a");
+    assert!(
+        lance_import::due(&lance_dir, &store.index, false)
+            .await
+            .unwrap()
+            .is_none(),
+        "recorded: the next open does no work"
+    );
+}

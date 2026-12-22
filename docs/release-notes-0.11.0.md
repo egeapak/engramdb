@@ -78,7 +78,10 @@ write that failed is tried again on the next open. Neither stops the command.
 - **An older process still running** (an MCP server of a session opened
   before the upgrade) keeps writing to `lancedb/`. Each later writable open
   of 0.11 copies what is new there: the vectors of memories created since
-  the last copy, conversations indexed since, and new telemetry rows.
+  the last copy, conversations indexed since, and new telemetry rows. It
+  also indexes the memories that process created, edited or deleted. Until
+  that open, which any command or new MCP session does, 0.11 does not
+  see them; an MCP server that is already running does not look again.
   `doctor` counts those as `copied later`. A later copy takes no vectors
   of a memory that existed at the first copy: one the older process embeds
   again keeps its 0.11 vectors, and `engramdb reindex` brings it up to

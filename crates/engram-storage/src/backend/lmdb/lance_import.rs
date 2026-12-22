@@ -20,7 +20,11 @@
 //!   its import.
 //!
 //! `memories` and `edges` are derived from the `.md` files and are not read.
-//! `lancedb/` is never written.
+//! When `memories` moved, an older process created, edited or deleted a
+//! memory: the open brings the rows here up to date with an incremental
+//! reindex after the import and its own rebuild
+//! (`MemoryStore::index_older_process_writes`), then records the table
+//! ([`record_rows`]). `lancedb/` is never written.
 //!
 //! **It runs again when a table moves.** An older process that was running
 //! during the upgrade (an MCP server of an open session, a hook) may still
@@ -240,6 +244,10 @@ fn versions_fingerprint(versions: &Path) -> String {
     }
     format!("{count}:{}", newest.unwrap_or(0))
 }
+
+/// The table of the memory rows, which follows the files ([`record_rows`])
+/// and is never imported.
+pub(crate) const ROWS_TABLE: &str = "memories";
 
 /// The tables of `due` that `keep` names.
 pub(crate) fn only(
@@ -479,8 +487,9 @@ pub(crate) async fn run(
                             ])
                         })
                 }
-                // `memories` and `edges` are rebuilt from the files; a table
-                // this build does not know holds nothing it reads.
+                // `edges` is rebuilt from the files (`memories` too, and
+                // recorded by `record_rows`); a table this build does not
+                // know holds nothing it reads.
                 _ => Ok(Outcome::Read(Vec::new())),
             };
         let now = Utc::now().to_rfc3339();
@@ -614,6 +623,35 @@ pub(crate) async fn run(
     }
     report.failed = stamp.failed();
     Ok(report)
+}
+
+/// Records that the rows here follow the `memories` table at fingerprint
+/// `fp`: they were rebuilt or brought up to date from the files after that
+/// fingerprint was read.
+pub(crate) async fn record_rows(index: &LmdbIndex, fp: String) -> Result<()> {
+    index
+        .update_lance_import_stamp(move |current| {
+            let mut recorded: Stamp = match current {
+                Some(s) => serde_json::from_str(s).ok()?,
+                None => Stamp::default(),
+            };
+            let prev = recorded.tables.remove(ROWS_TABLE);
+            recorded.tables.insert(
+                ROWS_TABLE.to_owned(),
+                TableStamp {
+                    fp: fp.clone(),
+                    at: Utc::now().to_rfc3339(),
+                    failed: false,
+                    tried: None,
+                    rows: 0,
+                    again: 0,
+                    skipped: None,
+                    extra: prev.map(|p| p.extra).unwrap_or_default(),
+                },
+            );
+            serde_json::to_string(&recorded).ok()
+        })
+        .await
 }
 
 async fn import_vectors(
