@@ -1253,7 +1253,6 @@ async fn adding_new_files_writes_no_op_and_hides_no_edit() {
 }
 
 /// A pass over the files that fails is not paid for by every open.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_failing_pass_over_the_files_waits_an_hour() {
     use std::sync::atomic::Ordering::SeqCst;
@@ -1270,11 +1269,11 @@ async fn a_failing_pass_over_the_files_waits_an_hour() {
     older_process_writes(&store, dims).await;
     drop(store);
 
-    // The memories directory cannot be listed: a link to itself.
+    // The memories directory cannot be listed: a file is in its place.
     let memories = paths::memories_dir(tmp.path());
     let away = tmp.path().join("away");
     std::fs::rename(&memories, &away).unwrap();
-    std::os::unix::fs::symlink(&memories, &memories).unwrap();
+    std::fs::write(&memories, "").unwrap();
     ADDITIVE_PASSES.store(0, SeqCst);
     for _ in 0..3 {
         drop(MemoryStore::open(tmp.path()).await.unwrap());
