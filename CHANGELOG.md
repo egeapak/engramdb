@@ -94,6 +94,10 @@ Upgrade steps and the full detail of the index change:
 - Sync: deleting a memory that replaced another one opens the replaced one
   again on every device, also from a branch that has neither. `doctor` names a
   memory that is open although another one supersedes it.
+- Deleting the middle of a supersession chain (A replaced by B, B by C) hands
+  what it replaced to its successor: A stays closed, now replaced by C.
+  Deleting a memory that was invalidated with no successor reopens nothing.
+  `resolve` with `delete` follows the same rules.
 - Sync: the first sync of a store gives every memory its own edit time, so an
   older copy no longer wins over a newer one from another device.
 - Sync: `sync restore` into another data directory no longer changes the live

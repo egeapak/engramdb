@@ -586,3 +586,65 @@ async fn a_target_another_absent_memory_supersedes_stays_closed() {
         (true, Some("n3".to_string()))
     );
 }
+
+/// `beta` replaced `alpha`, and `gamma` replaced `beta`. Deleting `beta`
+/// hands `alpha` to `gamma` on every device, whether `beta` has a file here
+/// or not, and deleting `gamma` then reopens it.
+#[tokio::test]
+async fn deleting_the_middle_of_a_chain_hands_its_target_over_for_every_device() {
+    use crate::storage::store::sync::Baseline;
+    for with_file in [true, false] {
+        let s = synced().await;
+        for (id, target) in [
+            ("alpha-1", None),
+            ("beta-1", Some("alpha-1")),
+            ("gamma-1", Some("beta-1")),
+        ] {
+            let mut m =
+                crate::types::Memory::new(MemoryType::Decision, id, "C", Provenance::human());
+            m.id = id.into();
+            s.store.create(&m).await.unwrap();
+            if let Some(target) = target {
+                let mut update = update_params();
+                update.supersedes = Some(vec![target.into()]);
+                ops::update_memory(&s.store, id, update, None, Surface::Cli)
+                    .await
+                    .unwrap();
+            }
+        }
+        if !with_file {
+            // As the scan records a memory that git took away.
+            let dir = crate::storage::paths::memories_dir(&s.store.project_dir);
+            let file = crate::storage::paths::find_memory_in_dir(&dir, "beta-1")
+                .await
+                .unwrap();
+            std::fs::remove_file(file).unwrap();
+            s.sync.set_baseline("beta-1", &Baseline::Absent).unwrap();
+        }
+        let synced = |id: &str| {
+            let fold = s.sync.log().fold().unwrap();
+            crate::storage::oplog::convert::materialize(&fold, id).unwrap()
+        };
+
+        ops::delete_memory(&s.store, "beta-1", Surface::Cli)
+            .await
+            .unwrap();
+        for alpha in [s.store.get("alpha-1").await.unwrap(), synced("alpha-1")] {
+            assert!(alpha.is_invalidated(), "with_file: {with_file}");
+            assert_eq!(alpha.superseded_by.as_deref(), Some("gamma-1"));
+        }
+        for gamma in [s.store.get("gamma-1").await.unwrap(), synced("gamma-1")] {
+            assert!(!gamma.is_invalidated());
+            assert!(gamma.supersedes.contains(&"alpha-1".to_string()));
+        }
+        s.assert_fold_matches_files().await;
+
+        ops::delete_memory(&s.store, "gamma-1", Surface::Cli)
+            .await
+            .unwrap();
+        for alpha in [s.store.get("alpha-1").await.unwrap(), synced("alpha-1")] {
+            assert!(!alpha.is_invalidated(), "with_file: {with_file}");
+            assert_eq!(alpha.superseded_by, None);
+        }
+    }
+}
