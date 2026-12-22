@@ -29,6 +29,11 @@ Upgrade steps and the full detail of the index change:
 - `doctor` reports the copy from LanceDB ("Storage migration") and index
   files due for compaction ("Index files") (#262, #266).
 
+### Fixed
+
+- A store upgraded from 0.9 straight to 0.11 keeps the record of the model
+  that made its vectors.
+
 ### Changed
 
 - Reads are faster and use less memory: a daemon starts at about 10 MiB

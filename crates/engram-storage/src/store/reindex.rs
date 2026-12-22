@@ -63,7 +63,24 @@ impl MemoryStore {
         // used only when they exist, as before this file existed.
         let (state, _) =
             crate::index_state::seed(&path, &self.project_dir, &self.project_id, || async {
-                self.index.count().await.map_or(true, |n| n > 0)
+                if self.index.count().await.map_or(true, |n| n > 0) {
+                    return true;
+                }
+                // A store last opened by 0.9: the index was created by this
+                // open and its rows are rebuilt below, but its vectors came
+                // from the LanceDB tables, and the manifest names the model
+                // that made them.
+                #[cfg(feature = "store-lmdb")]
+                {
+                    crate::backend::lance::memories::LanceIndex::table_has_rows(
+                        &path.with_file_name("lancedb"),
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "store-lmdb"))]
+                {
+                    false
+                }
             })
             .await?;
         // Migrate only when the store is genuinely behind: a version at or ahead

@@ -57,7 +57,9 @@ writable open, 0.11:
 - Rebuilds the memory rows and the relations (`edges`) from the memory
   files, as a reindex does. This takes seconds.
 - Copies every memory's vectors with their embed digests, so `reindex` sees
-  them as current and embeds nothing.
+  them as current and embeds nothing. The record of the model that made them
+  comes too, also from a store last opened by 0.9, which kept it in
+  `manifest.toml`.
 - Copies the harvest index (`conversations`): the curated summaries and both
   vectors of each indexed session, with the model that made them.
 - Copies the telemetry: usage events and each memory's usage counts, hook

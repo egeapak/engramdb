@@ -797,3 +797,73 @@ fn the_fingerprint_follows_the_newest_version() {
     std::fs::remove_file(versions.join("restored.tmp")).unwrap();
     assert_eq!(fp(&v2), after);
 }
+
+/// LI-1: a store last opened by 0.9 (the fingerprint and the stamps in the
+/// committed manifest, no `index_state.toml`, no `db/`) keeps the record of
+/// the model that made its vectors, whatever that model is.
+#[tokio::test]
+async fn a_store_from_0_9_keeps_its_embedding_fingerprint() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    store.create(&memory("mem-a")).await.unwrap();
+    let store_id = store.project_id.clone();
+    let dims = store.index.dimensions();
+    let lance_dir = paths::lancedb_dir(&store_id).unwrap();
+    let rows = store
+        .index
+        .snapshot_entries(&["mem-a".to_owned()])
+        .await
+        .unwrap();
+    drop(store);
+    let old = lance::memories::LanceIndex::new(&lance_dir, dims)
+        .await
+        .unwrap();
+    old.upsert_batch(&rows).await.unwrap();
+    old.upsert_chunks_batch(&[("mem-a".into(), vec![vector(dims, 3)], None)])
+        .await
+        .unwrap();
+    drop(old);
+    forget_lmdb(&lance_dir).await;
+    let state_path = paths::index_state_path(&store_id).unwrap();
+    std::fs::remove_file(&state_path).unwrap();
+    let manifest_path = paths::project_dir(tmp.path()).join("manifest.toml");
+    std::fs::write(
+        &manifest_path,
+        format!(
+            "schema_version = \"{}\"\nnormalizer = \"{}\"\nproject = \"p\"\n\
+             created_at = \"2020-01-01T00:00:00Z\"\ndescription = \"d\"\n\n\
+             [stats]\nmemory_count = 1\nlogical_scopes = []\n\n\
+             [embedding]\nmodel = \"onnx/all-minilm-l12-int8\"\ndimensions = {dims}\n",
+            manifest::CURRENT_SCHEMA_VERSION,
+            engram_types::NORMALIZER_STAMP
+        ),
+    )
+    .unwrap();
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert_eq!(
+        store.index.chunks_for_memory("mem-a").await.unwrap().len(),
+        1,
+        "the vectors came"
+    );
+    assert_eq!(
+        store.index.list_ids().await.unwrap(),
+        vec!["mem-a".to_owned()],
+        "the rows are rebuilt although the manifest's stamps are current"
+    );
+    let fp = store
+        .embedding_fingerprint()
+        .await
+        .unwrap()
+        .expect("the model that made the vectors is still on record");
+    assert_eq!(fp.model, "onnx/all-minilm-l12-int8");
+    assert_eq!(fp.dimensions, dims);
+    let state = crate::index_state::load(&state_path)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.schema_version, manifest::CURRENT_SCHEMA_VERSION);
+    let committed = manifest::load_manifest(&manifest_path).await.unwrap();
+    assert!(!committed.has_legacy_index_fields());
+}
