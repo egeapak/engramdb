@@ -176,8 +176,15 @@ candidate is **skipped** when both hold:
    `rebase`, `reset:`, `cherry-pick`, `revert:`, `am`, or `commit (merge)`.
    Entries that are only `commit`, `commit (amend)` or `commit (initial)`
    are the user's own edits. Where the reflog ended (its length and last
-   line) is kept in `oplog/git_reflog`; a reflog that no longer ends there
-   with that line (expired or rewritten) counts as unknown.
+   line) is kept in `oplog/git_reflog.edits`; a reflog that no longer ends
+   there with that line (expired or rewritten) counts as unknown. Removed
+   files have a position of their own, `oplog/git_reflog`, which stays while
+   a delete is held back; for changed files the later of the two counts (an
+   older binary writes only `git_reflog`).
+
+The recorded position is the one read **before** the files are listed: a
+checkout after the listing is a new entry to the next scan, the first to see
+its files. What the scan decides uses the reflog read again after the listing.
 
 A **removed** file has a stricter rule, because a delete is final on every
 replica: **an unclear case never sends one** (`git_rule::judge_removals`).
@@ -196,7 +203,7 @@ memory file has a conflict, or **an operation is under way** (`index.lock`,
 `MERGE_HEAD`, `rebase-merge`, `rebase-apply`, `CHERRY_PICK_HEAD`,
 `REVERT_HEAD`, `SQUASH_MSG`, `sequencer`: files are gone that no reflog
 entry accounts for yet), nothing is decided: the files are in
-`ScanReport::held`, the scan warns, and the reflog position is **not**
+`ScanReport::held`, the scan warns, and `git_reflog` is **not**
 recorded, so the next scan sees the same entries. The position is recorded
 only after every removal of git's is, for the same reason. Just before a
 delete is appended the directories are listed once more: a file that is

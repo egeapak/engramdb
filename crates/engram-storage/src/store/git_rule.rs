@@ -255,49 +255,68 @@ fn expired_position(bytes: &[u8], since: &str) -> Option<usize> {
     found
 }
 
-/// Read the HEAD reflog of `git_dir` past `since` (the position recorded at
-/// the last scan). When the reflog no longer ends at that position with
-/// that line (it was expired or rewritten), the new entries cannot be told
-/// apart from old ones, and the answer is "unknown".
-pub fn reflog_check(git_dir: &Path, since: Option<&str>) -> ReflogCheck {
-    let path = git_dir.join("logs").join("HEAD");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return ReflogCheck {
-            moved: None,
-            position: None,
-            entries: Vec::new(),
-        };
-    };
-    let position = Some(position_of(&bytes));
-    let Some(since) = since else {
-        return ReflogCheck {
-            moved: Some(false),
-            position,
-            entries: parse_entries(&bytes),
-        };
-    };
-    let at = since
-        .split_once('\t')
-        .and_then(|(len, _)| len.parse::<usize>().ok())
-        .filter(|len| *len <= bytes.len() && position_of(&bytes[..*len]) == since)
-        // `git reflog expire` (run by `git gc`) drops the oldest entries
-        // and keeps the recent tail: when the line the last scan ended at
-        // is still there, the reflog continues from it. Each line holds
-        // two object ids and a timestamp, so a match is that entry.
-        .or_else(|| expired_position(&bytes, since));
-    let Some(at) = at else {
-        return ReflogCheck {
-            moved: None,
-            position,
-            entries: Vec::new(),
-        };
-    };
-    let entries = parse_entries(&bytes[at..]);
-    ReflogCheck {
-        moved: Some(entries.iter().any(|e| is_head_move(&e.message))),
-        position,
-        entries,
+/// The HEAD reflog as it was at one moment.
+#[derive(Debug, Clone)]
+pub struct HeadLog(Option<Vec<u8>>);
+
+impl HeadLog {
+    /// Read the HEAD reflog of `git_dir`. One that cannot be read (there is
+    /// none) answers "unknown" to everything.
+    pub fn read(git_dir: &Path) -> Self {
+        Self(std::fs::read(git_dir.join("logs").join("HEAD")).ok())
     }
+
+    /// Where it ends, to record for a later scan.
+    pub fn position(&self) -> Option<String> {
+        self.0.as_deref().map(position_of)
+    }
+
+    /// The offset after the entry that `since` names. `None` when the
+    /// reflog no longer ends there with that line (it was expired or
+    /// rewritten): new entries cannot be told apart from old ones.
+    fn offset(&self, since: &str) -> Option<usize> {
+        let bytes = self.0.as_deref()?;
+        since
+            .split_once('\t')
+            .and_then(|(len, _)| len.parse::<usize>().ok())
+            .filter(|len| *len <= bytes.len() && position_of(&bytes[..*len]) == since)
+            // `git reflog expire` (run by `git gc`) drops the oldest entries
+            // and keeps the recent tail: when the line the last scan ended at
+            // is still there, the reflog continues from it. Each line holds
+            // two object ids and a timestamp, so a match is that entry.
+            .or_else(|| expired_position(bytes, since))
+    }
+
+    /// What it says past `since`, the position a scan recorded.
+    pub fn check(&self, since: Option<&str>) -> ReflogCheck {
+        let entries = match (&self.0, since) {
+            (None, _) => None,
+            (Some(bytes), None) => Some(parse_entries(bytes)),
+            (Some(bytes), Some(since)) => self.offset(since).map(|at| parse_entries(&bytes[at..])),
+        };
+        ReflogCheck {
+            moved: entries
+                .as_ref()
+                .map(|e| since.is_some() && e.iter().any(|e| is_head_move(&e.message))),
+            position: self.position(),
+            entries: entries.unwrap_or_default(),
+        }
+    }
+
+    /// Whether HEAD moved past the later of two recorded positions. See
+    /// [`ReflogCheck::moved`].
+    pub fn moved_since_later(&self, a: Option<&str>, b: Option<&str>) -> Option<bool> {
+        let later = [a, b]
+            .into_iter()
+            .flatten()
+            .max_by_key(|since| self.offset(since));
+        self.check(later).moved
+    }
+}
+
+/// Read the HEAD reflog of `git_dir` past `since`.
+pub fn reflog_check(git_dir: &Path, since: Option<&str>) -> ReflogCheck {
+    HeadLog::read(git_dir).check(since)
 }
 
 fn parse_entries(bytes: &[u8]) -> Vec<ReflogEntry> {

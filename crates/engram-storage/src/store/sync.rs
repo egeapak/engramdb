@@ -497,6 +497,7 @@ impl StoreSync {
                 Err(e) => return Err(e.into()),
             }
         }
+        remove_if_present(&self.log.dir().join("git_reflog.edits"))?;
         remove_if_present(&self.log.dir().join("git_reflog"))
     }
 
@@ -516,8 +517,8 @@ impl StoreSync {
         Ok(true)
     }
 
-    /// Where the HEAD reflog ended at the last scan (its length and last
-    /// line; see `git_rule::reflog_check`).
+    /// Where the HEAD reflog ended at the last scan that judged every
+    /// missing file (its length and last line; see `git_rule::HeadLog`).
     pub fn reflog_position(&self) -> Result<Option<String>> {
         state_file::read_state_file(&self.log.dir().join("git_reflog"))
     }
@@ -525,6 +526,19 @@ impl StoreSync {
     /// Record where the HEAD reflog ends, for the next scan.
     pub fn set_reflog_position(&self, position: &str) -> Result<()> {
         state_file::write_state_file(&self.log.dir().join("git_reflog"), position)
+    }
+
+    /// Where the HEAD reflog ended at the last scan, also one that held
+    /// deletes back: the position changed files are judged from. `None`
+    /// before the first scan of a binary that records it; the later of this
+    /// and [`Self::reflog_position`] counts (an older binary moves only
+    /// that one).
+    pub fn edit_reflog_position(&self) -> Result<Option<String>> {
+        state_file::read_state_file(&self.log.dir().join("git_reflog.edits"))
+    }
+
+    pub fn set_edit_reflog_position(&self, position: &str) -> Result<()> {
+        state_file::write_state_file(&self.log.dir().join("git_reflog.edits"), position)
     }
 
     /// Which memories the fold holds live (with whether each is shared) and

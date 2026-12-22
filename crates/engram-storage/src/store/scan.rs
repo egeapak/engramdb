@@ -185,12 +185,16 @@ impl MemoryStore {
         // The first scan of this checkout as the log's owner runs in
         // new-owner mode; see the module docs. Read from the stamp file on
         // every scan (another process may have stamped another checkout).
-        let mode = {
+        // The HEAD reflog is read before the files are listed, and that is the
+        // position recorded: a checkout after the listing must be a new
+        // entry to the next scan, which is the one that sees its files.
+        let (mode, log_before) = {
             let s = sync.clone();
             let dir = self.project_dir.clone();
             let checkout = checkout.clone();
-            tokio::task::spawn_blocking(move || -> Result<OwnerMode> {
+            tokio::task::spawn_blocking(move || -> Result<_> {
                 let mut mode = s.owner_mode(&dir)?;
+                let log = checkout.map(|co| git_rule::HeadLog::read(&co.git_dir));
                 // The checkout the log last scanned, but a HEAD reflog that
                 // no longer continues from the position that scan recorded:
                 // the working tree was cloned again at this path (or the
@@ -198,9 +202,9 @@ impl MemoryStore {
                 // git state describes, so missing and older files must not
                 // become deletes and reverts on every replica.
                 if mode == OwnerMode::Settled {
-                    if let Some(co) = &checkout {
+                    if let Some(log) = &log {
                         let since = s.reflog_position()?;
-                        let check = git_rule::reflog_check(&co.git_dir, since.as_deref());
+                        let check = log.check(since.as_deref());
                         if since.is_some() && check.position.is_some() && check.moved.is_none() {
                             tracing::warn!(
                                 "{}: the HEAD reflog does not continue from the last scan \
@@ -218,7 +222,7 @@ impl MemoryStore {
                 if mode == OwnerMode::TakeOver {
                     s.forget_checkout_state_once()?;
                 }
-                Ok(mode)
+                Ok((mode, log))
             })
             .await
             .map_err(|e| StorageError::Validation(format!("op log: {e}")))??
@@ -272,6 +276,8 @@ impl MemoryStore {
                 }
             }
         }
+        #[cfg(test)]
+        test_after_listing::run();
         // The name counts too: an id that is not a UUID is recovered only
         // while the index holds it.
         let unparseable_ids: HashSet<String> = report
@@ -447,11 +453,16 @@ impl MemoryStore {
 
         // 3. The git rule, for committed shared files of a project store.
         let mut skip: HashSet<String> = owner_baselined.iter().cloned().collect();
-        let mut reflog_end: Option<String> = None;
         if let Some(co) = &checkout {
+            // Read again: what moved HEAD just before or during the listing
+            // may be why a file changed or is gone.
+            let log = git_rule::HeadLog::read(&co.git_dir);
             let since = sync.reflog_position()?;
-            let check = git_rule::reflog_check(&co.git_dir, since.as_deref());
-            reflog_end = check.position.clone();
+            let check = log.check(since.as_deref());
+            // Deletes held back keep `since` where it is, and the user's own
+            // commits since then must not count as git's.
+            let edits_since = sync.edit_reflog_position()?;
+            let moved = log.moved_since_later(since.as_deref(), edits_since.as_deref());
             let shared_changes: Vec<&String> = changed
                 .iter()
                 .filter(|id| found.get(*id).is_some_and(|f| f.shared) && !skip.contains(*id))
@@ -470,7 +481,7 @@ impl MemoryStore {
                     missing.push(id.clone());
                 }
             }
-            let moved_changes = check.moved == Some(true) && !shared_changes.is_empty();
+            let moved_changes = moved == Some(true) && !shared_changes.is_empty();
             let status = if moved_changes || !missing.is_empty() {
                 git_rule::memory_status(git, co).await
             } else {
@@ -491,7 +502,7 @@ impl MemoryStore {
                         self.project_dir.display()
                     ),
                 }
-            } else if check.moved.is_none() && !shared_changes.is_empty() {
+            } else if moved.is_none() && !shared_changes.is_empty() {
                 tracing::debug!(
                     "the HEAD reflog under {} cannot be read from the last scan's \
                      position; changes replicate",
@@ -612,8 +623,11 @@ impl MemoryStore {
         // Only now that every removal of git's is recorded: a scan that
         // stops before it must find the same reflog entries again, or it
         // would read those removals as the user's.
-        if let (Some(position), true) = (&reflog_end, report.held.is_empty()) {
-            sync.set_reflog_position(position)?;
+        if let Some(position) = log_before.and_then(|log| log.position()) {
+            if report.held.is_empty() {
+                sync.set_reflog_position(&position)?;
+            }
+            sync.set_edit_reflog_position(&position)?;
         }
 
         // 4b. Replicated changes.
@@ -757,5 +771,24 @@ impl MemoryStore {
                 .map_err(|e| StorageError::Validation(format!("op log: {e}")))??;
         }
         Ok(report)
+    }
+}
+
+/// Test-only: what happens between the listing of the files and the reads of
+/// git after it. Runs once.
+#[cfg(test)]
+pub(crate) mod test_after_listing {
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOK: std::sync::Mutex<Option<Hook>> = std::sync::Mutex::new(None);
+
+    pub(crate) fn set(hook: impl FnOnce() + Send + 'static) {
+        *HOOK.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    pub(super) fn run() {
+        let hook = HOOK.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
