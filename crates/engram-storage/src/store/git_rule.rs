@@ -868,8 +868,10 @@ async fn judge(
         trees.get(oid)?.as_ref().map(|ids| ids.contains(id))
     };
 
-    // What git ignores it neither takes nor refuses to write over. The
-    // answer is about now, so it counts only when no ignore file changed.
+    // What git ignores and no commit holds it never takes. When a commit
+    // does hold it, git writes over it without a word, and takes it out
+    // again (`cherry-pick --abort`). The answer is about now, so it counts
+    // only when no ignore file changed.
     let loose: Vec<&String> = ids
         .iter()
         .chain(absent)
@@ -893,8 +895,9 @@ async fn judge(
         let known = memory_ids_in_history(probe, co).await;
         history = Some(known.ok_or_else(|| no_answer("log"))?);
         tips = ids_at_every_tip(probe, co).await;
-    } else if !whole && !ignored.is_empty() {
-        // Not held when git gives no answer: the gap stays in the reflog.
+    } else if !ignored.is_empty() {
+        // Not held when git gives no answer: that would be for good where
+        // the history is too long.
         history = memory_ids_in_history(probe, co).await;
     }
     let never_committed = |id: &str| history.as_ref().is_some_and(|h| !h.contains(id));
@@ -926,7 +929,7 @@ async fn judge(
         let took = |oid: &str| stashes.iter().any(|s| s.base == oid && s.took.contains(id));
         let story = whole
             .then(|| {
-                let ignored = same_rules && ignored.contains(id);
+                let ignored = same_rules && ignored.contains(id) && never_committed(id);
                 let here = !absent.contains(id);
                 replay(entries, here, ignored, |oid| holds(oid, id), took)
             })

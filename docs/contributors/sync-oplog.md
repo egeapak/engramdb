@@ -255,8 +255,10 @@ so a scan right after the removal sends it:
 - a removal that is not committed (`rm`, `git rm`) before a checkout, merge or
   rebase onto a commit without the file, or after a `reset --hard` that
   brought back a file git had taken;
-- a committed removal before a `git stash` or a `reset`, unless git ignores
-  the file;
+- a committed removal before a `git stash` or a `reset`;
+- a file git does not track, deleted by hand, when a `reset`, a `stash` or a
+  move to another commit happened too, unless git ignores it and no commit has
+  it;
 - a file stashed, brought back with `stash apply` and then deleted by hand;
 - any removal in a window with a gap in the reflog, or with a commit that was
   pruned.

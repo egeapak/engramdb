@@ -95,8 +95,8 @@ fn steps(entries: &[ReflogEntry]) -> Vec<Step> {
 /// Replay `entries` (which continue from each other) for one file.
 ///
 /// `here`: whether the file was in the working tree before the first one.
-/// `ignored`: git ignores the file, and did through all of them, so nothing
-/// but a commit that holds it touches it. `holds`: whether a commit has the
+/// `ignored`: git ignores the file, and did through all of them, and no
+/// commit holds it, so git never touches it. `holds`: whether a commit has the
 /// file, `None` when that is not known. `took`: whether HEAD was at the base
 /// of a stash that took the file while it was at this commit.
 pub(super) fn replay(

@@ -2187,3 +2187,33 @@ async fn an_old_deletion_that_comes_back_from_a_stash_sends_no_delete() {
     assert!(!f.is_on_disk(&ids[0]).await);
     f.scan_sends_nothing(&ids, "popped").await;
 }
+
+/// Seed 4626: git writes over a file it ignores when a commit has it, and
+/// takes it out again when the cherry-pick that did is aborted.
+#[tokio::test]
+async fn an_ignored_file_that_an_aborted_cherry_pick_took_is_not_deleted() {
+    let Some((f, id)) = committed().await else {
+        return;
+    };
+    let readme = f.project().join("README");
+    std::fs::write(&readme, "1").unwrap();
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "--amend", "-m", "init"]);
+    f.git(&["branch", "other"]);
+    // History without the file, which stays on disk and ignored.
+    f.git(&["checkout", "-q", "--orphan", "un"]);
+    f.git(&["rm", "-q", "-r", "--cached", MEMORIES]);
+    std::fs::write(f.project().join(".gitignore"), format!("{MEMORIES}/\n")).unwrap();
+    std::fs::write(&readme, "2").unwrap();
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "un"]);
+    f.scan().await;
+    assert!(f.is_on_disk(&id).await);
+
+    let pick = git_command(&f.project(), &["cherry-pick", "other"]).output();
+    assert!(!pick.unwrap().status.success(), "no conflict");
+    f.git(&["cherry-pick", "--abort"]);
+    assert!(!f.is_on_disk(&id).await);
+    std::fs::create_dir_all(paths::memories_dir(&f.project())).unwrap();
+    f.scan_sends_nothing(&[id], "aborted").await;
+}
