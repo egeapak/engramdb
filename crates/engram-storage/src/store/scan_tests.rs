@@ -1851,6 +1851,13 @@ async fn a_deletion_committed_on_another_branch_and_back_replicates() {
     f.git(&["commit", "-q", "-m", "squashed"]);
     f.scan_none(&id).await;
 
+    // In a history where no commit took the file out before.
+    let (f, id) = committed().await.unwrap();
+    leave(&f);
+    f.git(&["checkout", "-q", "main"]);
+    f.scan().await;
+    f.git(&["checkout", "-q", "without"]);
+    f.scan_keeps(&id).await;
     f.git(&["checkout", "-q", "main"]);
     f.git(&["rm", "-q", "-r", ".engramdb/memories"]);
     f.git(&["commit", "-q", "-m", "drop"]);
@@ -2152,4 +2159,31 @@ async fn a_revert_concluded_by_a_commit_sends_no_delete() {
     f.git(&["commit", "-q", "--no-edit"]);
     assert!(!f.is_on_disk(&id).await);
     f.scan_sends_nothing(&[id], "reverted").await;
+}
+
+/// Seed 1313: a stash kept a deletion that `cherry-pick -n` staged. The
+/// commit it came from is in the history here, undone since, when the stash
+/// is popped and committed.
+#[tokio::test]
+async fn an_old_deletion_that_comes_back_from_a_stash_sends_no_delete() {
+    let Some((f, ids)) = two_committed().await else {
+        return;
+    };
+    let path = f.path_of(&ids[0]).await;
+    f.git(&["checkout", "-q", "-b", "team"]);
+    f.git(&["rm", "-q", "--cached", path.to_str().unwrap()]);
+    f.git(&["commit", "-q", "-m", "drop"]);
+    f.git(&["branch", "dropped"]);
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "back"]);
+    f.git(&["checkout", "-q", "main"]);
+    f.scan().await;
+    f.git(&["cherry-pick", "-n", "dropped"]);
+    f.git(&["stash", "-q"]);
+    f.git(&["checkout", "-q", "team"]);
+    f.scan().await;
+    f.git(&["stash", "pop", "-q"]);
+    f.git(&["commit", "-q", "-am", "mine"]);
+    assert!(!f.is_on_disk(&ids[0]).await);
+    f.scan_sends_nothing(&ids, "popped").await;
 }

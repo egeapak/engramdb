@@ -210,7 +210,8 @@ took before). Two checks can still turn a "the user did" into Unclear:
   and `git reflog delete` leave a gap. With no reflog at all a file is "by
   hand" only when every branch, tag, HEAD and `ORIG_HEAD` hold it.
 - **No other commit deletes the file** (`deleting_commits`, one `git log --all
-  --reflog` from the last scan's commit, with `FETCH_HEAD`): what a `merge
+  --reflog` with `FETCH_HEAD`; when the whole history takes git over 2 s, only
+  what is new since the last scan's commit): what a `merge
   --squash` or a `cherry-pick -n` of someone's deletion stages, or leaves in
   the working tree, looks like the user's own.
 
@@ -267,7 +268,9 @@ staged and never committed, lost to `checkout -f` without a branch or
 `revert -n` or `git restore --source`, and a conflicted `revert`, that the user
 commits in their own words; a `merge --squash` of a branch that is gone from
 every ref, reflog and `FETCH_HEAD` when the message is not git's; an entry
-deleted from the reflog whose neighbours fit together (`--rewrite` makes them).
+deleted from the reflog whose neighbours fit together (`--rewrite` makes them);
+someone's old deletion that comes back from a stash and is committed, where
+the history is too long to search in 2 s.
 
 The test `random_git_work_sends_no_delete_the_user_did_not_ask_for`
 (`store/scan_tests/random.rs`) runs random sequences of git commands and scans
