@@ -134,7 +134,8 @@ then reports the folder as not copied and never deletes it.
   never committed, and commands that put an older version of the directory
   back, such as `git restore --source=<old>`. Put the files back before the
   next sync if you did not mean to delete the memories. The
-  [server guide](users/server.md) has the full list.
+  full list is in
+  [docs/contributors/sync-oplog.md](./contributors/sync-oplog.md).
 - **An unreadable memory file is kept.** Sync and `reindex` no longer take a
   file they cannot read, or one that is not UTF-8, for a deleted memory.
   `doctor` names such files.
