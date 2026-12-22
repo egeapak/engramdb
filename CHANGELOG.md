@@ -40,6 +40,34 @@ Upgrade steps and the full detail:
   they configured is gone. It looked for LanceDB fragments, and still opened
   the store for writing on every command, an MCP `query` and every
   daemon-served hook.
+- Deleting the middle of a supersession chain hands what it replaced to its
+  successor; deleting an invalidated memory with no successor reopens nothing.
+- An update whose embedding fails is saved with a warning, not an error.
+- `serve` over stdio finishes embeddings on SIGTERM and Ctrl-C before it exits,
+  with code 143 or 130.
+
+### Fixed
+
+- `resolve` and `review` delete and update like `delete` and `update`: a
+  delete reopens what the memory superseded, an update embeds the new text.
+- A blank memory or session id is refused; it matched the only memory of a
+  store, and `delete` deleted it.
+- An MCP update no longer brings back a contradiction a reviewer settled, nor
+  repeats a challenge.
+- A visibility change never commits a challenge that quotes a personal memory.
+- `update -e` applies every flag when the file did not change, `add -e` and
+  `add -i` apply `--supersedes` and the decay flags, and
+  `update --invalidate` needs no embedding model.
+- `doctor` no longer reports the socket of a stopped daemon as a failure.
+- `setup` and `doctor` honour `CLAUDE_CONFIG_DIR`, and a plugin installed for
+  another project no longer stops `setup` from writing the hooks.
+- `get --raw` and `get --path` find a memory whose title was edited by hand,
+  and `memory://context/{path}` accepts an escaped path.
+- Dashboard: underscores and asterisks in names and globs are kept, a new
+  sign-in URL works in an open tab and the sign-in messages say how to get
+  one, a project whose id changed is read from its new index, an index that
+  must be rebuilt is described as such, "Last write" is current, and the
+  graph's contradiction banner gives the store's total.
 
 ## [0.11.0] - 2026-12-21
 
