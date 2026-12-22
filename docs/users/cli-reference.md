@@ -619,7 +619,7 @@ engramdb setup [--global] [--no-plugin] [--dry-run]
 | `--no-plugin` | Global only. Does not try the plugin; writes the hooks and the MCP entry directly. |
 | `--dry-run` | Prints what would change, and writes nothing. |
 
-When the plugin is already installed, `setup` writes only the plugin's permission entries, `ENGRAM.md` and `CLAUDE.md`. `setup` does not create a store; run `engramdb init` for that. Details: [claude-code.md](./claude-code.md#option-b-engramdb-setup-no-plugin).
+When the plugin is already installed and enabled for this scope, `setup` writes only the plugin's permission entries, `ENGRAM.md` and `CLAUDE.md`. `setup` does not create a store; run `engramdb init` for that. Details: [claude-code.md](./claude-code.md#option-b-engramdb-setup-no-plugin).
 
 ## `hook` — Claude Code hook handlers
 

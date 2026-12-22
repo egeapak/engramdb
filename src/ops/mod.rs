@@ -5,6 +5,7 @@
 //! results — no CLI formatting or MCP serialization happens here.
 
 pub mod challenge;
+pub mod claude_code;
 pub mod compress;
 pub mod config;
 pub mod create;

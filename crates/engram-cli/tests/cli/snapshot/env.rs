@@ -438,3 +438,26 @@ fn review_stale_only_with_window() {
         f.run(&["review", "--stale-only", "--stale-after-days", "3650"])
     );
 }
+
+/// `setup --global` writes where Claude Code reads: with `CLAUDE_CONFIG_DIR`
+/// set, that is there and not `~/.claude` or `~/.claude.json`.
+#[test]
+fn setup_global_writes_to_the_claude_config_dir() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (home, config) = (tmp.path().join("home"), tmp.path().join("claude-config"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    crate::helpers::cmd()
+        .env("HOME", &home)
+        .env("CLAUDE_CONFIG_DIR", &config)
+        .args(["--dir", tmp.path().to_str().unwrap()])
+        .args(["setup", "--global", "--no-plugin"])
+        .assert()
+        .success();
+    let settings = std::fs::read_to_string(config.join("settings.json")).unwrap();
+    assert!(settings.contains("engramdb hook"), "{settings}");
+    let servers = std::fs::read_to_string(config.join(".claude.json")).unwrap();
+    assert!(servers.contains("engramdb"), "{servers}");
+    assert!(!home.join(".claude").exists());
+    assert!(!home.join(".claude.json").exists());
+}

@@ -41,7 +41,7 @@ The plugin manifest is at `.claude-plugin/plugin.json` — inspect it to see exa
 
 ## Option B: `engramdb setup` (no plugin)
 
-`engramdb setup` writes the hooks and the MCP server entry itself, without the plugin. Hooks and permissions go to `settings.json`. The MCP server entry goes to the file Claude Code reads MCP servers from, which is a different file:
+`engramdb setup` writes the hooks and the MCP server entry itself, without the plugin. With `CLAUDE_CONFIG_DIR` set, user scope is that directory: read `~/.claude/` and `~/.claude.json` below as `$CLAUDE_CONFIG_DIR/` and `$CLAUDE_CONFIG_DIR/.claude.json`. When the plugin already serves the scope (installed and enabled for the user, or for this project), `setup` adds only the permissions and the directive files; a plugin installed for another project does not count. Hooks and permissions go to `settings.json`. The MCP server entry goes to the file Claude Code reads MCP servers from, which is a different file:
 
 | Scope | Hooks and permissions | MCP server entry | `ENGRAM.md` and `CLAUDE.md` |
 |-------|-----------------------|------------------|-----------------------------|

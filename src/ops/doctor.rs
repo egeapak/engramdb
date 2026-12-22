@@ -791,7 +791,7 @@ pub async fn doctor_environment(
     let global_checks = vec![
         check_binary_on_path().await,
         check_global_gitignore(),
-        check_claude_plugin(),
+        check_claude_plugin(dir),
         check_hook_config(dir, supported_hooks),
         check_maintenance(dir).await,
         check_global_settings().await,
@@ -891,22 +891,15 @@ async fn check_binary_on_path() -> EnvironmentCheck {
     }
 }
 
-/// Whether the Claude Code plugin is installed for the current user.
+/// Whether the Claude Code plugin serves the project at `dir`.
 ///
 /// Shared by [`check_claude_plugin`] and the `.mcp.json` check: the plugin
-/// registers the MCP server globally, so a project with no `.mcp.json` is
-/// correctly configured when the plugin is present and warning about it is
-/// noise.
-fn claude_plugin_installed() -> bool {
-    dirs::home_dir()
-        .map(|h| {
-            h.join(".claude")
-                .join("plugins")
-                .join("installed_plugins.json")
-        })
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .map(|contents| contents.contains("engramdb"))
-        .unwrap_or(false)
+/// registers the MCP server itself, so a project it serves is correctly
+/// configured without an `.mcp.json` and warning about that is noise. The
+/// same answer `setup` acts on ([`super::claude_code::plugin_serves`]).
+fn claude_plugin_installed(dir: &Path) -> bool {
+    crate::storage::transcripts::claude_home()
+        .is_ok_and(|home| super::claude_code::plugin_serves(&home, Some(dir)))
 }
 
 /// How to install the plugin, as README.md and docs/users/claude-code.md give
@@ -915,8 +908,8 @@ fn claude_plugin_installed() -> bool {
 const PLUGIN_INSTALL_HINT: &str = "Install in Claude Code with `/plugin marketplace add egeapak/engramdb`, then `/plugin install engram@engramdb`";
 
 /// Check if the Claude Code plugin is installed.
-fn check_claude_plugin() -> EnvironmentCheck {
-    let found = claude_plugin_installed();
+fn check_claude_plugin(dir: &Path) -> EnvironmentCheck {
+    let found = claude_plugin_installed(dir);
 
     EnvironmentCheck {
         name: "Claude Code plugin".to_string(),
@@ -1607,17 +1600,15 @@ fn find_installed_plugin_manifests(plugins_dir: &Path, depth: usize, out: &mut V
 
 /// Gather every engramdb hook wiring Claude Code could act on for this project.
 ///
-/// Covers user scope (`~/.claude/`), project scope (`<dir>/.claude/`, written
+/// Covers user scope (`~/.claude/`, or `CLAUDE_CONFIG_DIR`), project scope (`<dir>/.claude/`, written
 /// by a plain `engramdb setup`), the `.local.json` overlays, and the installed
 /// plugin's manifest. The plugin is the source that most often runs ahead of
 /// the binary: `/plugin update` re-reads the repo while the binary only moves
 /// on an explicit reinstall.
 fn collect_configured_hooks(dir: &Path) -> Vec<ConfiguredHook> {
     let mut found = Vec::new();
-    let home = dirs::home_dir();
 
-    if let Some(home) = home.as_ref() {
-        let claude = home.join(".claude");
+    if let Ok(claude) = crate::storage::transcripts::claude_home() {
         collect_hooks_from_file(
             &claude.join("settings.json"),
             "~/.claude/settings.json",
@@ -3182,7 +3173,7 @@ async fn check_chunk_orphans(store: &MemoryStore) -> EnvironmentCheck {
 
 /// Deep validation of `.mcp.json` — parses JSON and checks structure.
 fn check_mcp_config_deep(dir: &Path) -> EnvironmentCheck {
-    check_mcp_config_deep_with(dir, claude_plugin_installed())
+    check_mcp_config_deep_with(dir, claude_plugin_installed(dir))
 }
 
 /// [`check_mcp_config_deep`] with plugin presence injected, so tests are not
@@ -5493,7 +5484,7 @@ mod tests {
 
     #[test]
     fn test_check_claude_plugin_warn_when_missing() {
-        let result = check_claude_plugin();
+        let result = check_claude_plugin(Path::new("."));
         assert_eq!(result.name, "Claude Code plugin");
         assert!(result.passed);
         // When not found, status should be Warn; when found, None
