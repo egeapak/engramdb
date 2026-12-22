@@ -2323,6 +2323,11 @@ pub struct EdgeHealth {
     /// no file declares. The table is derived and its writes never fail a
     /// memory write, so a failed one surfaces here; `reindex` rebuilds it.
     pub table_drift: usize,
+    /// `(superseder, target)`: a memory still in force, or itself superseded,
+    /// lists the target in `supersedes`, and the target is open. Two devices
+    /// did that between two syncs (one deleted another superseder, which
+    /// reopens the target), or a reviewer reopened the target.
+    pub open_superseded: Vec<(String, String)>,
 }
 
 /// Check every edge of `store`. Side-effect free.
@@ -2353,6 +2358,20 @@ pub async fn edge_health(store: &MemoryStore) -> Result<EdgeHealth> {
         table_drift,
         ..Default::default()
     };
+    let open: HashSet<&str> = memories
+        .iter()
+        .filter(|(_, m)| m.invalidated_at.is_none())
+        .map(|(id, _)| id.as_str())
+        .collect();
+    for (id, m) in &memories {
+        if m.is_invalidated() && m.superseded_by.is_none() {
+            continue;
+        }
+        for target in m.supersedes.iter().filter(|t| open.contains(t.as_str())) {
+            health.open_superseded.push((id.clone(), target.clone()));
+        }
+    }
+    health.open_superseded.sort();
     if edges.is_empty() {
         return Ok(health);
     }
@@ -3210,6 +3229,41 @@ mod tests {
         assert_eq!(h.table_drift, 1, "{h:?}");
         store.reindex().await.unwrap();
         assert_eq!(edge_health(&store).await.unwrap().table_drift, 0);
+    }
+
+    /// Two devices: one deletes a superseder, which reopens its target, while
+    /// the other adds a new superseder of the same target. Each side's ops
+    /// apply, and the target is open although a live memory supersedes it.
+    #[tokio::test]
+    async fn edge_health_names_an_open_target_and_link_closes_it() {
+        let (_t, store) = store().await;
+        let old = mem(&store, "old", Visibility::Shared).await;
+        let new = mem(&store, "new", Visibility::Shared).await;
+        let supersedes = || params(&new, LinkKind::Supersedes, &old);
+        link(&store, supersedes(), Surface::Cli).await.unwrap();
+        assert!(edge_health(&store)
+            .await
+            .unwrap()
+            .open_superseded
+            .is_empty());
+        store
+            .update_with(&old, |m| {
+                m.invalidated_at = None;
+                m.superseded_by = None;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let h = edge_health(&store).await.unwrap();
+        assert_eq!(h.open_superseded, vec![(new.clone(), old.clone())]);
+
+        // The repair `doctor` names.
+        link(&store, supersedes(), Surface::Cli).await.unwrap();
+        let closed = store.get(&old).await.unwrap();
+        assert!(closed.is_invalidated());
+        assert_eq!(closed.superseded_by.as_deref(), Some(new.as_str()));
+        let h = edge_health(&store).await.unwrap();
+        assert!(h.open_superseded.is_empty(), "{h:?}");
     }
 
     /// Cross-store edges against a real, openable group store: checked as

@@ -1468,6 +1468,12 @@ difference, pushes `unacked` and pulls the tail.
 - Telemetry older than the window is deleted, sent or not.
 - Lines kept in `raw` (JSON this binary cannot read as an op) stay on this
   replica: they are never pushed, so two replicas can differ in `raw`.
+- A superseded memory can end up open. One device deletes the memory that
+  superseded it, which clears its `invalidated_at`, while another device adds
+  a new memory that supersedes it too. The delete's write can be the later
+  one, and an apply only folds fields: it does not look for another
+  superseder. Every replica agrees, and `doctor` ("Memory edges") names the
+  pair on each; `engramdb link <new> supersedes <old>` closes it again.
 
 ## Tests
 

@@ -276,6 +276,15 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
             e.src, e.kind, e.dst
         ));
     }
+    for (by, target) in health.open_superseded.iter().take(10) {
+        details.push(format!("still open: {target}, which {by} supersedes"));
+    }
+    if health.open_superseded.len() > 10 {
+        details.push(format!(
+            "… and {} more still open",
+            health.open_superseded.len() - 10
+        ));
+    }
     if health.unknown > 0 {
         details.push(format!(
             "unknown (target store not available here): {}",
@@ -288,8 +297,10 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
             health.unknown_kinds
         ));
     }
-    let warn =
-        !health.dangling.is_empty() || !health.personal_leaks.is_empty() || health.table_drift > 0;
+    let warn = !health.dangling.is_empty()
+        || !health.personal_leaks.is_empty()
+        || health.table_drift > 0
+        || !health.open_superseded.is_empty();
     let message = if warn {
         let mut parts = Vec::new();
         if health.table_drift > 0 {
@@ -302,6 +313,12 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
             parts.push(format!(
                 "{} naming a personal memory from a committed file",
                 health.personal_leaks.len()
+            ));
+        }
+        if !health.open_superseded.is_empty() {
+            parts.push(format!(
+                "{} superseded but still open",
+                health.open_superseded.len()
             ));
         }
         parts.join(", ")
@@ -318,6 +335,13 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
              git: unlink it and re-link from the personal side. An edges table out of step \
              with the files is rebuilt by `engramdb reindex`."
                 .to_string()
+                + if health.open_superseded.is_empty() {
+                    ""
+                } else {
+                    " A memory that is still open although another one supersedes it is closed \
+                     by `engramdb link <superseding> supersedes <open>`; if it is still true, \
+                     `engramdb unlink <superseding> supersedes <open>` keeps it open."
+                }
         }),
         details,
         status: warn.then_some(CheckStatus::Warn),
@@ -4033,6 +4057,26 @@ mod tests {
         let check = check_memory_edges(&store).await.expect("one edge remains");
         assert_ne!(check.status, Some(CheckStatus::Warn), "{check:?}");
         assert_eq!(check.message, "consistent");
+    }
+
+    #[tokio::test]
+    async fn the_memory_edges_check_names_a_superseded_memory_that_is_open() {
+        let temp_dir = TempDir::new().unwrap();
+        let store = MemoryStore::init(temp_dir.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        let old = Memory::new(MemoryType::Decision, "old", "c", Provenance::human());
+        let mut new = Memory::new(MemoryType::Decision, "new", "c", Provenance::human());
+        new.supersedes = vec![old.id.clone()];
+        store.create(&old).await.unwrap();
+        store.create(&new).await.unwrap();
+        let check = check_memory_edges(&store).await.expect("an open target");
+        assert_eq!(check.status, Some(CheckStatus::Warn), "{check:?}");
+        assert_eq!(check.message, "1 superseded but still open");
+        let line = format!("still open: {}, which {} supersedes", old.id, new.id);
+        assert!(check.details.contains(&line), "{check:?}");
+        let repair = check.suggestion.unwrap();
+        assert!(repair.contains("engramdb link <superseding>"), "{repair}");
     }
 
     /// Synthetic daemon check injected into `doctor_environment` in tests, so the

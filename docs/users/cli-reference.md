@@ -327,7 +327,7 @@ Without a subcommand: full environment diagnostics (paths, embedding backend, da
 
 `doctor` exits non-zero when any check fails (see [Exit codes](#exit-codes)).
 
-Two store checks concern memory files and links. A memory file whose hidden `<!-- engramdb -->` block does not parse — typically an unresolved merge conflict — is listed by name under the store check: such a file is refused by `get`/`update` rather than read with its hidden fields silently reset, and `reindex` keeps its existing row, vectors and edges (and warns, naming it) instead of dropping it — resolve the conflict by hand, then reindex. **Memory edges** (shown only once the store has links) warns about dangling links (into a deleted memory), about a committed memory that names a personal one, and about an edges table out of step with the files (rebuilt by `reindex`); none of these changes the exit code.
+Two store checks concern memory files and links. A memory file whose hidden `<!-- engramdb -->` block does not parse — typically an unresolved merge conflict — is listed by name under the store check: such a file is refused by `get`/`update` rather than read with its hidden fields silently reset, and `reindex` keeps its existing row, vectors and edges (and warns, naming it) instead of dropping it — resolve the conflict by hand, then reindex. **Memory edges** (shown only once the store has links) warns about dangling links (into a deleted memory), about a committed memory that names a personal one, about a memory that is still open although another one supersedes it (two devices changed them between two syncs, or you reopened it), and about an edges table out of step with the files (rebuilt by `reindex`); none of these changes the exit code.
 
 ## `gc` — garbage collect
 
