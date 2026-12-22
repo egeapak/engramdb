@@ -198,7 +198,12 @@ async fn run_environment_check(
                 for f in &epistemic.findings {
                     // Report pass: everything listed here is still unflagged
                     // (`doctor_epistemic` omits already-flagged memories).
-                    let line = format!("  {} {} — {}", short_id(&f.id), f.summary, f.detail);
+                    let line = format!(
+                        "  {} {} — {}",
+                        short_id(&f.id),
+                        crate::output::clean(&f.summary),
+                        f.detail
+                    );
                     if formatter.is_json() {
                         errln!(formatter, "{line}");
                     } else {

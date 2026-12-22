@@ -40,7 +40,7 @@ pub async fn run_delete(
             formatter,
             "Delete memory {} ({})? [y/N] ",
             memory.id,
-            memory.summary
+            crate::output::clean(&memory.summary)
         );
         io::stderr().flush()?;
 
