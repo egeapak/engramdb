@@ -103,6 +103,26 @@ then reports the folder as not copied and never deletes it.
   `query` and daemon-served hook. LMDB's own compaction (`optimize`, run by
   the maintenance pass) is unchanged.
 
+- **Sync sends fewer deletes.** A memory file that is missing from a git
+  checkout is sent as a delete only when git shows that you removed it: you
+  deleted the file by hand, or you committed its removal. Before, a commit
+  followed by a checkout, a reset, a stash or a rebase could delete the memory
+  on every device. When git gives no answer, no delete is sent and the command
+  warns. When git cannot tell who removed a file, the memory stays on your
+  other devices: delete it with `engramdb delete` on one that still has it.
+- **An unreadable memory file is kept.** Sync and `reindex` no longer take a
+  file they cannot read, or one that is not UTF-8, for a deleted memory.
+  `doctor` names such files.
+- **`sync restore` leaves checkouts alone.** A checkout that already has its own
+  `.engramdb/` is not rewound and not reindexed, so a backup can be tried on
+  the machine that made it. On a machine that replaces the old one, where the
+  repositories were cloned first, run `engramdb reindex` in the checkout or
+  restore with `--rewrite-checkouts`.
+- **Other sync fixes.** The first sync stamps every memory with its own edit
+  time. An edit by hand in an ignored `.engramdb/` is sent after a checkout. A
+  removed conversation leaves no uploaded copy on the server. A device limits
+  how much it reads from the server.
+
 ## For contributors
 
 - Building no longer needs `protoc`. CI checks that no crate depends on

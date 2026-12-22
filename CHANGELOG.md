@@ -40,6 +40,29 @@ Upgrade steps and the full detail:
   they configured is gone. It looked for LanceDB fragments, and still opened
   the store for writing on every command, an MCP `query` and every
   daemon-served hook.
+- `sync restore` no longer rewinds or reindexes a checkout that has its own
+  `.engramdb/`. `--rewrite-checkouts` does, for a machine that replaces the
+  old one.
+
+### Fixed
+
+- Sync: work in git (a commit, then a checkout, a reset, a stash, a rebase or
+  a deleted branch) no longer deletes memories on your other devices. A
+  missing file is sent as a delete only when git shows that you removed it.
+- Sync and `reindex`: a memory file that cannot be read, or is not UTF-8, no
+  longer counts as deleted. `doctor` names it.
+- Sync: the first sync of a store gives every memory its own edit time, so an
+  older copy no longer wins over a newer one from another device.
+- Sync: `sync restore` into another data directory no longer changes the live
+  stores of the machine that made the backup.
+- Sync: with `.engramdb/` in `.gitignore`, an edit by hand before a checkout
+  or a pull is sent.
+- Sync: `harvest ledger rm` deletes every uploaded copy of the conversation on
+  the server, not only the newest.
+- Sync: a received change whose file could not be written is no longer undone
+  by the next local edit, and a server feed that cannot be read after a failed
+  write no longer uses sequence numbers twice.
+- Security: a device reads the sync server's answers only up to a size limit.
 
 ## [0.11.0] - 2026-12-21
 
