@@ -167,7 +167,7 @@ jobs:
       - name: Install nextest
         # Prebuilt binary, same rationale as ci.yml: `cargo install` compiles
         # nextest from source (~7 min on a cache miss).
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: nextest
 
