@@ -202,7 +202,8 @@ not, and gets one of five answers:
 When git gives **no answer** (missing, over the 2 s timeout, an error), a
 memory file has a conflict, or **an operation is under way** (`index.lock`,
 `MERGE_HEAD`, `rebase-merge`, `rebase-apply`, `CHERRY_PICK_HEAD`,
-`REVERT_HEAD`, `SQUASH_MSG`, `sequencer`: files are gone that no reflog
+`REVERT_HEAD`, `sequencer`, or `SQUASH_MSG` while the index differs from HEAD
+for a memory file: files are gone that no reflog
 entry accounts for yet), nothing is decided: the files are in
 `ScanReport::held`, the scan warns, and `git_reflog` is **not**
 recorded, so the next scan sees the same entries. The position is recorded

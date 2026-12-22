@@ -603,20 +603,27 @@ pub enum Removals {
 
 /// What git left behind when an operation is under way in `git_dir`. The
 /// working tree is then between two states: files are gone that no commit
-/// and no reflog entry accounts for yet.
+/// and no reflog entry accounts for yet. `merge --squash` is apart
+/// ([`squash_message`]).
 fn operation_in_progress(git_dir: &Path) -> Option<&'static str> {
     [
         "index.lock",
         "rebase-merge",
         "rebase-apply",
         "MERGE_HEAD",
-        "SQUASH_MSG",
         "CHERRY_PICK_HEAD",
         "REVERT_HEAD",
         "sequencer",
     ]
     .into_iter()
     .find(|name| std::fs::symlink_metadata(git_dir.join(name)).is_ok())
+}
+
+/// Whether a `merge --squash` left its message. The merge is under way only
+/// while the index holds what it staged: a `git restore` undoes it and leaves the
+/// message behind for good.
+fn squash_message(git_dir: &Path) -> bool {
+    std::fs::symlink_metadata(git_dir.join("SQUASH_MSG")).is_ok()
 }
 
 /// The memory ids in one commit, `None` when the commit is not here (pruned)
@@ -748,6 +755,10 @@ async fn judge(
     let status = status.ok_or_else(|| no_answer("status"))?;
     if status.conflict {
         return Err("a memory file has an unresolved conflict".into());
+    }
+    let squash = squash_message(&co.git_dir);
+    if squash && status.staged {
+        return Err(busy("SQUASH_MSG"));
     }
 
     // The stashes made since the last scan, each as its commit, the commit
@@ -955,6 +966,9 @@ async fn judge(
     // Everything above read git at several moments.
     if let Some(what) = operation_in_progress(&co.git_dir) {
         return Err(busy(what));
+    }
+    if !squash && squash_message(&co.git_dir) {
+        return Err(busy("SQUASH_MSG"));
     }
     if reflog_check(&co.git_dir, None).position != check.position {
         return Err("HEAD moved while git was asked".into());
