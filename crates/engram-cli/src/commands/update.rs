@@ -360,7 +360,9 @@ pub async fn run_update(
                 updated_content: None,
                 updated_summary: None,
                 superseded_by: params.superseded_by.clone(),
+                embed_async: false,
             },
+            None,
             engramdb::ops::Surface::Cli,
         )
         .await?;

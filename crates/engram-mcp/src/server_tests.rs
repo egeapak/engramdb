@@ -8950,3 +8950,21 @@ async fn a_blank_id_is_refused_by_every_write() {
         .await;
     assert_eq!(parse_ok(&got)["status"], "active");
 }
+
+/// A value `resolve` refuses is the caller's error, never "not found".
+#[tokio::test]
+async fn a_refused_resolve_value_is_a_validation_error() {
+    let (_dir, server) = setup().await;
+    let id = create_and_get_id(&server, "decision", "A memory", "Content").await;
+    let too_long = server
+        .memory_resolve(Parameters(ResolveInput {
+            superseded_by: None,
+            id,
+            action: "update".into(),
+            updated_content: None,
+            updated_summary: Some("x".repeat(100_000)),
+            project: None,
+        }))
+        .await;
+    assert_eq!(parse_err(&too_long)["error"]["code"], "VALIDATION_ERROR");
+}

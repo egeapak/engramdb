@@ -18,6 +18,19 @@
 //!   (`superseded_by = A`), exactly as `create --supersedes` does; a `links`
 //!   entry rides along only to keep the edge's note, origin and confidence.
 //!   `unlink` is the inverse and reopens B when A was what closed it.
+//! - **A supersession chain.** For A replaced by B replaced by C, only C is
+//!   current. When a superseding memory goes away, what it replaced is current
+//!   again only if the superseding memory was still current itself:
+//!   - deleting C reopens B; deleting B while it is live reopens A;
+//!   - deleting B after C replaced it hands A to C (`superseded_by = C`, and C
+//!     lists A when it lists B), so A stays closed, and deleting C later reopens A;
+//!   - deleting B after it was invalidated with no successor (or one that is
+//!     gone) leaves A closed with no successor: that B stopped being true does
+//!     not make A true;
+//!   - in every case another memory that also lists the target keeps it closed;
+//!   - `unlink B supersedes A`, and an update that drops A from B's list, say
+//!     that B never replaced A, so they reopen A whatever B's own state is;
+//!   - gc reopens nothing. `--clear-invalidated` reopens a memory by hand.
 //! - **No personal id in a committed file.** A project's shared memories are
 //!   committed to git; a personal memory's id written into one leaks into the
 //!   repository. A symmetric edge is therefore stored on the personal side
@@ -1032,9 +1045,81 @@ async fn remove_reverse_copy(
     Ok(())
 }
 
-/// `source_id` no longer supersedes `target_id`: hand the target's
-/// `superseded_by` mirror to another memory that still lists it in
-/// `supersedes`, or, when none does, reopen the target's validity window.
+/// What becomes of a superseded memory when the memory that superseded it is
+/// deleted and no other memory lists it (module docs, "A supersession chain").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Heir {
+    /// The deleted memory was current: what it replaced is current again.
+    Reopen,
+    /// The deleted memory was itself superseded by this one, which now
+    /// supersedes its targets. `listed`: this one lists the deleted memory in
+    /// `supersedes` (it is not only named by an explicit invalidation).
+    Successor { id: String, listed: bool },
+    /// The deleted memory was invalidated with no successor that still
+    /// exists: what it replaced stays closed, with no successor.
+    StayClosed,
+}
+
+/// The [`Heir`] of `memory`'s supersession targets. Call it before `memory`
+/// is deleted.
+pub(crate) async fn heir_of(store: &MemoryStore, memory: &Memory) -> Heir {
+    if !memory.is_invalidated() {
+        return Heir::Reopen;
+    }
+    if let Some(by) = memory.superseded_by.as_deref() {
+        match store.get(by).await {
+            Ok(m) => {
+                return Heir::Successor {
+                    listed: m.supersedes.contains(&memory.id),
+                    id: m.id,
+                }
+            }
+            Err(StorageError::NotFound(_)) => {}
+            // It exists and cannot be read: it still supersedes.
+            Err(_) => {
+                return Heir::Successor {
+                    id: by.to_string(),
+                    listed: false,
+                }
+            }
+        }
+    }
+    match other_superseder(store, &memory.id, None).await {
+        Ok(Some(id)) => Heir::Successor { id, listed: true },
+        _ => Heir::StayClosed,
+    }
+}
+
+/// A memory other than `except` that lists `target_id` in `supersedes`.
+async fn other_superseder(
+    store: &MemoryStore,
+    target_id: &str,
+    except: Option<&str>,
+) -> Result<Option<String>> {
+    let others: Vec<String> = store
+        .list_edge_rows_touching(target_id)
+        .await?
+        .into_iter()
+        .filter(|r| {
+            r.kind == LinkKind::Supersedes
+                && r.field == EdgeField::Supersedes
+                && r.dst_id == target_id
+                && Some(r.src_id.as_str()) != except
+        })
+        .map(|r| r.src_id)
+        .collect();
+    Ok(store
+        .get_batch(&others)
+        .await?
+        .into_iter()
+        .find(|(_, m)| m.supersedes.iter().any(|s| s == target_id))
+        .map(|(id, _)| id))
+}
+
+/// `source_id` no longer supersedes `target_id` (an unlink, an update that
+/// drops it): hand the target's `superseded_by` mirror to another memory that
+/// still lists it in `supersedes`, or, when none does, reopen the target's
+/// validity window.
 ///
 /// Only acts when the target's `superseded_by` names `source_id` (checked
 /// under the write lock); returns whether the target was reopened. Call it
@@ -1045,49 +1130,89 @@ pub(crate) async fn release_superseded(
     source_id: &str,
     target_id: &str,
 ) -> Result<bool> {
-    let others: Vec<String> = store
-        .list_edge_rows_touching(target_id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| {
-            r.kind == LinkKind::Supersedes
-                && r.field == EdgeField::Supersedes
-                && r.dst_id == target_id
-                && r.src_id != source_id
-        })
-        .map(|r| r.src_id)
-        .collect();
-    let successor = store
-        .get_batch(&others.iter().map(String::as_str).collect::<Vec<_>>())
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .find(|(_, m)| m.supersedes.iter().any(|s| s == target_id))
-        .map(|(id, _)| id);
-    let mut reopened = false;
+    release_from_deleted(store, source_id, target_id, &Heir::Reopen).await
+}
+
+/// [`release_superseded`] for a `source_id` that was deleted: when no other
+/// memory lists the target, `heir` ([`heir_of`], read before the delete)
+/// decides instead of always reopening it.
+pub(crate) async fn release_from_deleted(
+    store: &MemoryStore,
+    source_id: &str,
+    target_id: &str,
+    heir: &Heir,
+) -> Result<bool> {
     // Nothing to release (and no write, which a target this binary may not
     // rewrite would refuse) unless the target names this source.
-    match store.get(target_id).await {
-        Ok(t) if t.superseded_by.as_deref() == Some(source_id) => {}
+    let target = match store.get(target_id).await {
+        Ok(t) if t.superseded_by.as_deref() == Some(source_id) => t,
         _ => return Ok(false),
+    };
+    let heir = match other_superseder(store, target_id, Some(source_id)).await? {
+        // It lists the target already, so only the mirror changes.
+        Some(id) => Heir::Successor { id, listed: false },
+        None => match heir {
+            // Two memories that superseded each other: the target is what
+            // replaced the deleted one.
+            Heir::Successor { id, .. } if id == target_id => Heir::Reopen,
+            Heir::Successor { id, .. } if !may_supersede(store, id, &target).await => {
+                Heir::StayClosed
+            }
+            other => other.clone(),
+        },
+    };
+    // The successor takes the target into its own list, so that deleting it
+    // later reopens the target like any other it supersedes.
+    if let Heir::Successor { id, listed: true } = &heir {
+        store
+            .update_with(id, |m| {
+                if !m.supersedes.iter().any(|s| s == target_id) {
+                    m.supersedes.push(target_id.to_string());
+                }
+                Ok(())
+            })
+            .await?;
     }
+    let mut reopened = false;
     store
         .update_with(target_id, |m| {
             if m.superseded_by.as_deref() == Some(source_id) {
-                match successor {
-                    Some(next) => m.superseded_by = Some(next),
-                    None => {
-                        m.superseded_by = None;
+                m.superseded_by = match &heir {
+                    Heir::Successor { id, .. } => Some(id.clone()),
+                    Heir::StayClosed => None,
+                    Heir::Reopen => {
                         m.invalidated_at = None;
                         reopened = true;
+                        None
                     }
-                }
+                };
             }
             Ok(())
         })
         .await?;
     Ok(reopened)
+}
+
+/// Whether memory `id` and `target` may name each other in their files (the
+/// personal-id rule).
+async fn may_supersede(store: &MemoryStore, id: &str, target: &Memory) -> bool {
+    let Ok(m) = store.get(id).await else {
+        return false;
+    };
+    let names = std::slice::from_ref(&target.id);
+    check_privacy(store, Some(id), m.visibility, names, names, false)
+        .await
+        .is_ok()
+        && check_privacy(
+            store,
+            Some(&target.id),
+            target.visibility,
+            std::slice::from_ref(&m.id),
+            &[],
+            false,
+        )
+        .await
+        .is_ok()
 }
 
 async fn unlink_supersedes(
@@ -3269,7 +3394,9 @@ mod tests {
                 updated_content: None,
                 updated_summary: None,
                 superseded_by: None,
+                embed_async: false,
             },
+            None,
             Surface::Cli,
         )
         .await

@@ -806,6 +806,32 @@ pub(crate) mod test_support {
         }
     }
 
+    /// The same vector for every text, at the default width, so a store takes
+    /// it.
+    pub(crate) struct Embedding384;
+
+    #[async_trait::async_trait]
+    impl EmbeddingProvider for Embedding384 {
+        async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            Ok(vec![1.0 / 384f32.sqrt(); 384])
+        }
+        async fn embed_batch(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+            Ok(texts
+                .iter()
+                .map(|_| vec![1.0 / 384f32.sqrt(); 384])
+                .collect())
+        }
+        fn dimensions(&self) -> usize {
+            384
+        }
+        fn max_tokens(&self) -> usize {
+            256
+        }
+        fn model_id(&self) -> String {
+            "test/fake-384".to_string()
+        }
+    }
+
     pub(crate) struct FakeTitle;
 
     #[async_trait::async_trait]

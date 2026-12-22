@@ -1872,8 +1872,6 @@ impl EngramDbServer {
         let _scope = self.scope("resolve", input.project.as_deref());
         self.check_cross_project_write(input.project.as_deref())
             .await?;
-        let store = self.open_store_for(input.project.as_deref()).await?;
-
         let action = match input.action.as_str() {
             "keep" => ops::ResolveAction::Keep,
             "update" => ops::ResolveAction::Update,
@@ -1890,6 +1888,18 @@ impl EngramDbServer {
             }
         };
 
+        // Only `update` changes text, so only it needs the models.
+        let engine = match action {
+            ops::ResolveAction::Update => {
+                Some(self.build_engine_for(input.project.as_deref()).await?)
+            }
+            _ => None,
+        };
+        let store = match &engine {
+            Some(engine) => engine.store().clone(),
+            None => self.open_store_for(input.project.as_deref()).await?,
+        };
+
         let result = ops::resolve_memory(
             &store,
             ops::ResolveParams {
@@ -1898,7 +1908,9 @@ impl EngramDbServer {
                 updated_content: input.updated_content,
                 updated_summary: input.updated_summary,
                 superseded_by: input.superseded_by,
+                embed_async: true,
             },
+            engine.as_ref(),
             ops::Surface::Mcp,
         )
         .await

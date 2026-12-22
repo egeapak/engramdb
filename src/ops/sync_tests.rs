@@ -271,7 +271,9 @@ async fn every_ops_write_produces_its_ops() {
             updated_content: None,
             updated_summary: None,
             superseded_by: None,
+            embed_async: false,
         },
+        None,
         Surface::Cli,
     )
     .await

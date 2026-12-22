@@ -314,10 +314,10 @@ fn add_editor_launch_failure() {
 /// restamped from the edited bytes and the memory is current the moment the
 /// editor exits.
 ///
-/// The exit code is 1 here for the reason every other tier-2 `update` case
-/// ends that way: the fall-through re-embeds, and no embedding provider
-/// resolves in this fixture. That is the *proof* the fall-through happened —
-/// an early return could not reach the re-embed at all.
+/// The second "Updated memory" line is the *proof* the fall-through happened:
+/// an early return prints only the "Edited memory" one. (The re-embed fails
+/// against this fixture's unreachable Ollama; that is a warning, and the
+/// fixture turns logs off.)
 #[test]
 fn update_editor_success() {
     let f = Fixture::new();
@@ -342,9 +342,8 @@ fn update_editor_success() {
 /// Quitting without saving must stay free — no store open, no re-embed, no
 /// `updated_at` bump, no rewrite of a file the user did not change. That is
 /// what the before/after byte comparison buys, and without it every `-e` that
-/// opened and closed a file would cost a full re-embed. The proof is the exit
-/// code: `0` here, where the editing case is `1` because it reaches the
-/// re-embed.
+/// opened and closed a file would cost a full re-embed. The proof is the
+/// output: no "Updated memory" line, which the editing case ends with.
 #[test]
 fn update_editor_no_op_quit_returns_early() {
     let f = Fixture::new();
@@ -388,9 +387,8 @@ fn update_editor_nonzero_exit_fails() {
 /// The early return in `run_update` is guarded on *every* other update field
 /// being absent, so a single `--tags` keeps the flow going. The proof is in
 /// the transcript: after the "Edited memory" success the command carries on
-/// into the store, where re-embedding fails against an unreachable Ollama and
-/// takes the exit code to 1 — the same ending every other tier-2 `update` case
-/// has, and an ending unreachable from the early-return branch. The follow-up
+/// into the store and ends with "Updated memory", which the early-return
+/// branch never prints. The follow-up
 /// `get` then shows both halves landing: the editor's line *and* the new tag.
 #[test]
 fn update_editor_with_tags_continues_to_update() {
