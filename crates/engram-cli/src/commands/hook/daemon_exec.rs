@@ -159,6 +159,12 @@ impl StoreCache {
                 inner.remove(&key);
                 return Err(engramdb::storage::StorageError::NotInitialized);
             }
+            // A checkout can turn a store directory into a link while its
+            // store is cached.
+            if let Err(e) = engramdb::storage::store::refuse_linked_store(&key) {
+                inner.remove(&key);
+                return Err(e);
+            }
             let now = std::time::Instant::now();
             inner.retain(|_, c| now.duration_since(c.last_used) < STORE_CACHE_IDLE);
             if let Some(cached) = inner.get_mut(&key) {

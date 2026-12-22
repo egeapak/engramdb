@@ -34,10 +34,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tokio::fs as async_fs;
 
+mod absent;
 pub mod apply;
+mod checkouts;
 mod chunks;
 mod edges;
 mod fingerprint;
+mod git_replay;
 pub mod git_rule;
 mod list;
 mod open;
@@ -46,6 +49,10 @@ pub mod scan;
 mod staleness;
 pub mod sync;
 mod write;
+pub use absent::{DeleteTarget, SyncedMemory};
+pub use checkouts::{Forgotten, HeldElsewhere};
+pub use open::refuse_linked_store;
+use reindex::Pass;
 pub use write::SuccessorView;
 
 /// How many memory-file reads may be in flight at once.
@@ -158,6 +165,9 @@ pub struct MemoryStore {
     /// The store's op log, when sync is on for it ([`sync`]). Only writable
     /// opens attach one.
     sync: Option<std::sync::Arc<sync::StoreSync>>,
+    /// See [`Self::index_may_be_shared`]. One flag for every clone of the
+    /// handle.
+    index_shared: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Keep `.engramdb/state/` out of version control.
@@ -173,15 +183,32 @@ pub struct MemoryStore {
 /// (a user may have customized it), and a failure must not fail `init`.
 async fn write_state_gitignore(engramdb_dir: &Path) {
     let path = engramdb_dir.join(".gitignore");
-    if path.exists() {
-        return;
-    }
     let body = "# Per-machine session bookkeeping — not shared state.\n\
                 # `memories/` is deliberately NOT ignored: it is meant to be committed.\n\
                 state/\n";
-    if let Err(e) = async_fs::write(&path, body).await {
+    if let Err(e) = create_if_missing(&path, body).await {
         tracing::debug!("could not write .engramdb/.gitignore (non-fatal): {e}");
     }
+}
+
+/// Write `body` to a new file at `path`; anything already there stays.
+///
+/// `O_EXCL` instead of an `exists()` check: `exists()` is false for a link
+/// whose target is missing, and a plain write then creates that target,
+/// wherever a cloned repository pointed it.
+async fn create_if_missing(path: &Path, body: &str) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    // The common case on every open: one stat, no failed create.
+    if async_fs::symlink_metadata(path).await.is_ok() {
+        return Ok(());
+    }
+    let mut file = match async_fs::File::create_new(path).await {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    file.write_all(body.as_bytes()).await?;
+    file.flush().await
 }
 
 /// Failpoint: make the chunk-presence probe of a batched update fail.
@@ -315,8 +342,9 @@ impl MemoryStore {
 
     /// The full id a unique prefix (or a full id) names, from the index.
     /// `NotFound` when nothing matches, `AmbiguousId` when the prefix is
-    /// ambiguous.
+    /// ambiguous, `Validation` when `id` is blank.
     pub async fn resolve_id(&self, id: &str) -> Result<String> {
+        StorageError::refuse_blank_id("memory", id)?;
         let matches = self
             .index
             .find_ids_by_prefix(id)
@@ -340,8 +368,10 @@ impl MemoryStore {
     /// Reindex all .md files in a directory with a given visibility,
     /// appending the IDs of successfully indexed memories to `indexed_ids`.
     ///
-    /// Skips files that cannot be read or parsed, logging a warning for each,
-    /// so that a single corrupted file does not abort the entire reindex.
+    /// A file that cannot be read (an I/O error, a byte that is not UTF-8)
+    /// or parsed is reported in [`ScannedDir::unparseable`] and warned, so
+    /// that a single corrupted file does not abort the entire reindex, and
+    /// its memory is neither dropped from the index nor read as deleted.
     ///
     /// When two files share one memory ID (a stale duplicate left by an
     /// update that crashed between writing the renamed file and removing the
@@ -361,36 +391,60 @@ impl MemoryStore {
 
         // Phase 1 — enumerate. Cheap, and it has to be sequential anyway.
         let mut md_paths: Vec<PathBuf> = Vec::new();
-        let mut entries = async_fs::read_dir(dir).await?;
+        let mut entries = match async_fs::read_dir(dir).await {
+            Ok(entries) => entries,
+            // Only a directory that is not there holds no files. Any other
+            // error fails the pass: its files are unknown, not gone.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ScannedDir::default()),
+            Err(e) => return Err(e.into()),
+        };
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("md") {
+            if path.extension().and_then(|s| s.to_str()) == Some("md")
+                && !entry.file_type().await.is_ok_and(|t| t.is_dir())
+            {
                 md_paths.push(path);
             }
         }
 
+        // A repository's files can check out far larger than they are in git:
+        // the passes below hold them all, so their total is bounded.
+        let (md_paths, over_budget) =
+            within_scan_budget(md_paths, crate::bounded_read::MAX_SCAN_BYTES).await?;
+
         // Phase 2 — read + stat, overlapped. Bounded at the same width as
         // `get_batch` so a large store cannot exhaust the fd table.
         use futures_util::{stream, StreamExt};
-        let read: Vec<(PathBuf, std::time::SystemTime, String)> = stream::iter(md_paths)
+        type ReadFile = std::result::Result<
+            (PathBuf, std::time::SystemTime, String),
+            (UnparseableMemoryFile, bool),
+        >;
+        let read: Vec<ReadFile> = stream::iter(md_paths)
             .map(|path| async move {
-                match async_fs::read_to_string(&path).await {
-                    Ok(content) => {
-                        let mtime = file_mtime(&path).await;
-                        Some((path, mtime, content))
-                    }
-                    Err(e) => {
-                        tracing::warn!("Skipping {}: failed to read: {}", path.display(), e);
-                        None
-                    }
-                }
+                let (error, bytes) = match crate::bounded_read::read_memory_file_bytes(&path).await
+                {
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Ok(content) => {
+                            let mtime = file_mtime(&path).await;
+                            return Ok((path, mtime, content));
+                        }
+                        Err(e) => (e.to_string(), Some(e.into_bytes())),
+                    },
+                    Err(e) => (e.to_string(), None),
+                };
+                // The id is ASCII, whatever the rest of the file holds.
+                let text = String::from_utf8_lossy(bytes.as_deref().unwrap_or_default());
+                let file = UnparseableMemoryFile {
+                    id: memory_file::recover_id(&text, &path),
+                    path,
+                    error: format!("cannot be read: {error}"),
+                    preserved: false,
+                };
+                Err((file, bytes.is_none()))
             })
             .buffered(PARALLEL_READ_WIDTH)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
+            .collect()
+            .await;
 
         // Phase 3 — parse, in parallel. Frontmatter deserialization plus the
         // V2 section split is pure CPU and pure per-file: measured at ~20ms
@@ -415,32 +469,55 @@ impl MemoryStore {
         // keep its existing row and vectors, and it is reported. Dropping it
         // made a merge conflict in a hidden block delete the memory from the
         // index — and its vectors with it — on the next reindex.
-        let results: Vec<std::result::Result<_, UnparseableMemoryFile>> = read
+        let results: Vec<std::result::Result<_, (UnparseableMemoryFile, bool)>> = read
             .into_par_iter()
-            .map(|(path, mtime, content)| {
+            .map(|file| {
+                let (path, mtime, content) = file?;
                 match memory_file::parse_memory_file_at(&content, mtime.into()) {
                     Ok(memory) => {
                         let digest = FileDigest::of(content.as_bytes());
                         Ok((path, mtime, memory, digest))
                     }
-                    Err(e) => Err(UnparseableMemoryFile {
-                        id: memory_file::recover_id(&content, &path),
-                        path,
-                        error: e.to_string(),
-                        preserved: false,
-                    }),
+                    Err(e) => {
+                        let file = UnparseableMemoryFile {
+                            id: memory_file::recover_id(&content, &path),
+                            path,
+                            error: e.to_string(),
+                            preserved: false,
+                        };
+                        Err((file, false))
+                    }
                 }
             })
             .collect();
         let mut parsed: Vec<(PathBuf, std::time::SystemTime, Memory, FileDigest)> = Vec::new();
         let mut unparseable = Vec::new();
+        let mut unidentified = false;
+        // A file left out for its size is as unknown as one that cannot be
+        // read: it takes the same way, so its memory is never read as deleted.
+        let results = results
+            .into_iter()
+            .chain(over_budget.into_iter().map(|u| Err((u, true))));
         for r in results {
             match r {
                 Ok(p) => parsed.push(p),
-                Err(u) => {
+                Err((mut u, unread)) => {
+                    // An id that is not a UUID (an older store's) can only be
+                    // recognised as one the index holds.
+                    if u.id.is_none() {
+                        if let Some(id) = stem_id(&u.path) {
+                            let known = self
+                                .index
+                                .find_ids_by_prefix(id)
+                                .await
+                                .map_err(StorageError::index("prefix search"))?;
+                            u.id = known.into_iter().find(|k| k == id);
+                        }
+                    }
+                    unidentified |= unread && u.id.is_none();
                     tracing::warn!(
-                        "{} does not parse ({}); its index row and vectors are kept as they \
-                         were — fix the file (an unresolved merge conflict?) and reindex",
+                        "{} is not a readable memory ({}); its index row and vectors are kept as \
+                         they were — fix the file (an unresolved merge conflict?) and reindex",
                         u.path.display(),
                         u.error
                     );
@@ -542,20 +619,23 @@ impl MemoryStore {
             owned,
             paths,
             unparseable,
+            unidentified,
             renamed,
         })
     }
 
-    /// Phase 5 of a reindex: write the rows [`Self::scan_dir`] derived.
-    async fn write_dir(
-        &self,
+    /// Phase 5 of a reindex: derive the rows and edges of the files
+    /// [`Self::scan_dir`] read. Returns how many rows an incremental pass
+    /// skips.
+    fn derive_rows(
         owned: &[(String, Memory, crate::digest::FileDigest)],
         visibility: Visibility,
         chunk_ids: &std::collections::HashSet<String>,
         indexed_ids: &mut Vec<String>,
         recorded: &HashMap<String, RowIdentity>,
+        rows: &mut Vec<IndexEntry>,
         edges: &mut Vec<crate::index::edges::EdgeRow>,
-    ) -> Result<usize> {
+    ) -> usize {
         use rayon::prelude::*;
 
         // Phase 5 — build the index rows, in parallel. `IndexEntry::for_file`
@@ -563,8 +643,6 @@ impl MemoryStore {
         // stem → dedup for three fields), the second-largest CPU cost here at
         // ~16ms per 1,000 memories serially, ~5.7ms across four cores
         // (`benches/parallel_simd.rs`, `stems/*`).
-        //
-        // One batched upsert instead of one commit per memory.
 
         // Incremental mode drops the rows whose file still hashes to what the
         // row was built from. This happens AFTER phase 4, never before: phase 4
@@ -610,21 +688,18 @@ impl MemoryStore {
             })
             .collect();
 
-        let entries_batch: Vec<IndexEntry> = to_write
-            .par_iter()
-            .map(|(id, memory, digest)| {
-                let mut index_entry = IndexEntry::for_file(memory, digest);
-                index_entry.visibility = visibility;
-                // R3: stamp the embedding flag from the chunk-table snapshot so a
-                // reindex (including the on-open schema migration) leaves
-                // `has_embedding` authoritative.
-                index_entry.has_embedding = chunk_ids.contains(id.as_str());
-                index_entry
-            })
-            .collect();
+        rows.par_extend(to_write.par_iter().map(|(id, memory, digest)| {
+            let mut index_entry = IndexEntry::for_file(memory, digest);
+            index_entry.visibility = visibility;
+            // R3: stamp the embedding flag from the chunk-table snapshot so a
+            // reindex (including the on-open schema migration) leaves
+            // `has_embedding` authoritative.
+            index_entry.has_embedding = chunk_ids.contains(id.as_str());
+            index_entry
+        }));
         indexed_ids.extend(owned.iter().map(|(id, _, _)| id.clone()));
         // Every memory's edges, skipped rows included: the edges table is
-        // rebuilt whole (or per owner) from this, and deriving it is a walk
+        // rebuilt whole from this, and deriving it is a walk
         // over already-parsed memories — no I/O, so the incremental skip has
         // nothing to save here.
         edges.extend(
@@ -632,13 +707,7 @@ impl MemoryStore {
                 .iter()
                 .flat_map(|(_, memory, _)| crate::index::edges::edges_of(memory)),
         );
-        if !entries_batch.is_empty() {
-            self.index
-                .upsert_batch(&entries_batch)
-                .await
-                .map_err(StorageError::index("upsert"))?;
-        }
-        Ok(skipped)
+        skipped
     }
 
     /// Path of this store's [`crate::index_state`] file, beside its
@@ -981,6 +1050,7 @@ impl Listings {
 
     /// [`find_memory_files`] over the listing.
     pub(super) async fn find(&mut self, dir: &Path, id: &str) -> Result<Vec<PathBuf>> {
+        StorageError::refuse_blank_id("memory", id)?;
         let exact = self.exact;
         let by_id = self.dir(dir).await?;
         if exact {
@@ -1046,6 +1116,7 @@ impl Listings {
 ///
 /// Returns an empty Vec when the directory does not exist.
 async fn find_memory_files(dir: &Path, id: &str) -> Result<Vec<PathBuf>> {
+    StorageError::refuse_blank_id("memory", id)?;
     if !dir.exists() {
         return Ok(Vec::new());
     }
@@ -1092,9 +1163,9 @@ async fn find_memory_files(dir: &Path, id: &str) -> Result<Vec<PathBuf>> {
 }
 
 /// Modification time of a file; `UNIX_EPOCH` when unavailable, so a file we
-/// cannot stat loses any newest-wins comparison.
+/// cannot stat loses any newest-wins comparison. Of a link, its own time.
 async fn file_mtime(path: &Path) -> std::time::SystemTime {
-    match async_fs::metadata(path).await {
+    match async_fs::symlink_metadata(path).await {
         Ok(meta) => meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
         Err(_) => std::time::SystemTime::UNIX_EPOCH,
     }
@@ -1171,7 +1242,7 @@ fn cross_dir_rule(
 /// `file_digests` and `reindex` all go through the rule, so they agree.
 async fn cross_dir_winner(shared: &Path, personal: &Path) -> CrossDirWinner {
     async fn updated_at(path: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
-        let content = async_fs::read_to_string(path).await.ok()?;
+        let content = crate::bounded_read::read_memory_file(path).await.ok()?;
         Some(
             memory_file::parse_memory_file_from(&content, path)
                 .ok()?
@@ -1310,20 +1381,26 @@ struct RowIdentity {
 }
 
 /// One directory's parse result ([`MemoryStore::scan_dir`]).
+#[derive(Default)]
 struct ScannedDir {
     owned: Vec<(String, Memory, crate::digest::FileDigest)>,
     /// The file each owned id was read from.
     paths: HashMap<String, PathBuf>,
+    /// Files that could not be read or parsed.
     unparseable: Vec<UnparseableMemoryFile>,
+    /// Whether one of them could not be read at all and does not say whose
+    /// it is: any memory without a file may be in it.
+    unidentified: bool,
     /// Files renamed because their name hid their id: `(id, new path)`.
     renamed: Vec<(String, PathBuf)>,
 }
 
-/// A memory file `reindex` could not parse.
+/// A memory file `reindex` could not read or parse.
 ///
 /// Its row and vectors are kept as they were (`preserved`) rather than
 /// dropped: the file still exists, it is just unreadable right now — most
-/// often an unresolved merge conflict — and dropping the row would delete the
+/// often an unresolved merge conflict, a byte that is not UTF-8, a link in
+/// the file's place, or too large ([`within_scan_budget`]) — and dropping the row would delete the
 /// memory from every query until someone noticed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct UnparseableMemoryFile {
@@ -1358,6 +1435,64 @@ pub struct ReindexCounts {
     /// Files renamed because their name did not carry the id of the memory
     /// inside (so it could not be found by id): `(id, new path)`.
     pub renamed: Vec<(String, PathBuf)>,
+}
+
+/// Split memory files into the ones a pass reads and the ones it leaves out
+/// so as to hold at most `budget` bytes, smallest files first: a few huge
+/// files cannot push out the ordinary ones. A file over the limit of one
+/// memory file is left out as well.
+///
+/// What is left out is reported like a file that does not parse, so its row
+/// and vectors are kept and it is never taken for a deleted memory. The id is
+/// read from the start of the file.
+async fn within_scan_budget(
+    mut paths: Vec<PathBuf>,
+    budget: u64,
+) -> Result<(Vec<PathBuf>, Vec<UnparseableMemoryFile>)> {
+    use crate::bounded_read::{read_memory_start, MAX_MEMORY_FILE_BYTES};
+    const FRONTMATTER: u64 = 64 << 10;
+
+    tokio::task::spawn_blocking(move || {
+        // Of a link, its own size: what it points to is not read.
+        let size = |p: &PathBuf| std::fs::symlink_metadata(p).map_or(0, |m| m.len());
+        let sizes: Vec<u64> = paths.iter().map(size).collect();
+        let largest = sizes.iter().max().copied().unwrap_or(0);
+        let total = sizes.iter().fold(0u64, |a, b| a.saturating_add(*b));
+        if total <= budget && largest <= MAX_MEMORY_FILE_BYTES {
+            return Ok((paths, Vec::new()));
+        }
+        let mut order: Vec<usize> = (0..paths.len()).collect();
+        order.sort_by_key(|&i| sizes[i]);
+        let mut left_out = HashMap::new();
+        let mut held = 0u64;
+        for i in order {
+            held = held.saturating_add(sizes[i]);
+            if held <= budget && sizes[i] <= MAX_MEMORY_FILE_BYTES {
+                continue;
+            }
+            let start = read_memory_start(&paths[i], FRONTMATTER).unwrap_or_default();
+            let file = UnparseableMemoryFile {
+                id: memory_file::recover_id(&String::from_utf8_lossy(&start), &paths[i]),
+                path: paths[i].clone(),
+                error: format!(
+                    "not read: {} bytes, and the memory files of one directory may take {budget} \
+                     together ({MAX_MEMORY_FILE_BYTES} each)",
+                    sizes[i]
+                ),
+                preserved: false,
+            };
+            tracing::warn!(
+                "{} is left out ({}); its index row and vectors are kept as they were",
+                file.path.display(),
+                file.error
+            );
+            left_out.insert(paths[i].clone(), file);
+        }
+        paths.retain(|p| !left_out.contains_key(p));
+        Ok((paths, left_out.into_values().collect()))
+    })
+    .await
+    .map_err(|e| StorageError::Validation(format!("memory file sizes: {e}")))?
 }
 
 /// Scan a directory for `.md` files, recording each one's path and length.
@@ -1481,7 +1616,7 @@ fn scan_dir_to_map_blocking(dir: &Path, wanted: &HashSet<String>) -> HashMap<Str
 
 /// [`file_mtime`] on the calling thread.
 fn file_mtime_blocking(path: &Path) -> std::time::SystemTime {
-    match std::fs::metadata(path) {
+    match std::fs::symlink_metadata(path) {
         Ok(meta) => meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
         Err(_) => std::time::SystemTime::UNIX_EPOCH,
     }
@@ -1489,14 +1624,13 @@ fn file_mtime_blocking(path: &Path) -> std::time::SystemTime {
 
 /// Collect memory IDs from `.md` filenames in a directory into a `HashSet`.
 /// Handles both old (`<uuid>.md`) and new (`<slug>_<uuid>.md`) formats.
-async fn collect_stems(dir: &Path, stems: &mut HashSet<String>) {
-    if !dir.exists() {
-        return;
-    }
-    let Ok(mut entries) = async_fs::read_dir(dir).await else {
-        return;
+async fn collect_stems(dir: &Path, stems: &mut HashSet<String>) -> std::io::Result<()> {
+    let mut entries = match async_fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
-    while let Ok(Some(entry)) = entries.next_entry().await {
+    while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("md") {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -1505,6 +1639,7 @@ async fn collect_stems(dir: &Path, stems: &mut HashSet<String>) {
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

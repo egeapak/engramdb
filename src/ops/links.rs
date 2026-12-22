@@ -18,6 +18,22 @@
 //!   (`superseded_by = A`), exactly as `create --supersedes` does; a `links`
 //!   entry rides along only to keep the edge's note, origin and confidence.
 //!   `unlink` is the inverse and reopens B when A was what closed it.
+//! - **A supersession chain.** For A replaced by B replaced by C, only C is
+//!   current. When a superseding memory goes away, what it replaced is current
+//!   again only if the superseding memory was still current itself:
+//!   - deleting C reopens B; deleting B while it is live reopens A;
+//!   - deleting B after C replaced it hands A to C (`superseded_by = C`, and C
+//!     lists A when it lists B), so A stays closed, and deleting C later reopens A;
+//!   - deleting B after it was invalidated with no successor (or one that is
+//!     gone) leaves A closed with no successor: that B stopped being true does
+//!     not make A true;
+//!   - in every case another memory that also lists the target keeps it closed;
+//!   - `unlink B supersedes A`, and an update that drops A from B's list, say
+//!     that B never replaced A, so they reopen A whatever B's own state is;
+//!   - the delete and the write to its target are two writes. Two deletes in
+//!     one chain at the same moment, or a crash between the writes, can
+//!     leave the target closed (nothing is lost);
+//!   - gc reopens nothing. `--clear-invalidated` reopens a memory by hand.
 //! - **No personal id in a committed file.** A project's shared memories are
 //!   committed to git; a personal memory's id written into one leaks into the
 //!   repository. A symmetric edge is therefore stored on the personal side
@@ -25,16 +41,21 @@
 //!   refused with the remedy. Group and global stores are not in any
 //!   repository, so the rule does not apply there. `doctor` reports a
 //!   committed file that acquired such an edge some other way (a visibility
-//!   change after linking).
+//!   change after linking). The text of a challenge follows the rule too: an
+//!   NLI challenge quotes the other memory, so a visibility change that would
+//!   leave a committed file quoting a personal memory is refused, and the
+//!   background contradiction check writes no such challenge. Both read the
+//!   memories under the write lock, so neither slips past the other.
 //!
 //!   **Declared gap:** the check reads the other end's visibility *before*
 //!   the write lock is taken, and it spans two files. A `link` racing an
 //!   `update --visibility personal` of its target can therefore both pass —
 //!   the link saw the target shared, the visibility change saw no edge yet —
-//!   leaving a committed file that names a personal memory. Re-reading under
-//!   the lock would not close it, since the visibility change checks outside
-//!   the lock too. `doctor`'s leak check (`EdgeHealth::personal_leaks`)
-//!   reports the result, and `unlink` removes it.
+//!   leaving a committed file that names a personal memory: the visibility
+//!   change checks again under the lock, `link` does not. An edit by hand and
+//!   changes merged from two synced devices pass no check at all. `doctor`'s
+//!   leak check (`EdgeHealth::personal_leaks`, `challenge_leaks`) reports the
+//!   result; `unlink`, or settling the challenge, removes it.
 //! - **Dangling is legal.** Deleting a memory leaves edges into it; reads
 //!   filter them out by default and `doctor` reports them. A cross-store
 //!   target whose store cannot be opened here is `Unknown`, never `Dangling`
@@ -362,7 +383,7 @@ pub(crate) async fn check_privacy(
     if ids.is_empty() && !check_inbound {
         return Ok(());
     }
-    let loaded: HashMap<String, Memory> = store.get_batch(&ids).await?.into_iter().collect();
+    let loaded = load_named(store, &ids).await?;
     let holder = holder_id.unwrap_or("the new memory");
     if holder_visibility == Visibility::Shared {
         for id in named {
@@ -416,8 +437,8 @@ pub(crate) async fn check_privacy(
                 if let Some(m) = shared_file_naming(store, hid).await? {
                     refuse!(
                         "refusing to make {hid} personal: shared memory {}'s committed file \
-                         names it (an edge, a supersession or `derived_from`). Remove that \
-                         reference first",
+                         names it (an edge, a supersession, `derived_from` or a challenge). \
+                         Remove that reference first",
                         m.id
                     );
                 }
@@ -427,28 +448,140 @@ pub(crate) async fn check_privacy(
     Ok(())
 }
 
-/// A shared memory of `store` whose file names `id`: a same-store link,
-/// `supersedes`, `superseded_by` or `valid_while.derived_from`. Read from the
-/// files, not the derived edges table.
-async fn shared_file_naming(store: &MemoryStore, id: &str) -> Result<Option<Memory>> {
-    let shared: Vec<String> = store
+/// The memories of `ids` that this store has, for a check of what a committed
+/// file may name. Refuses when one of them has a file that does not load
+/// (merge-conflicted, a link, not UTF-8): whether it is personal, and what it
+/// names, is then not known, and [`MemoryStore::get_batch`] would leave it out
+/// as if it did not exist. An id with no file is left out.
+pub(crate) async fn load_named<S: AsRef<str>>(
+    store: &MemoryStore,
+    ids: &[S],
+) -> Result<HashMap<String, Memory>> {
+    let loaded: HashMap<String, Memory> = store.get_batch(ids).await?.into_iter().collect();
+    let missing: Vec<&str> = ids
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|id| !loaded.contains_key(*id))
+        .collect();
+    if !missing.is_empty() {
+        let on_disk = store.batch_exists(&missing).await?;
+        if let Some(id) = missing.into_iter().find(|id| on_disk.contains(*id)) {
+            refuse!(
+                "refusing: the file of memory {id} cannot be read, so whether this change would \
+                 put a personal memory's id into a committed file is not known. Repair that file \
+                 first (`engramdb doctor` says what is wrong with it)"
+            );
+        }
+    }
+    Ok(loaded)
+}
+
+/// Refuse to make `memory` shared while one of its challenges names a
+/// personal memory: an NLI challenge quotes the other memory's summary, and
+/// the file is about to be committed. An NLI challenge about a memory this
+/// store no longer has is refused too, since what it was cannot be checked.
+/// The challenge is not dropped here: it is an open review question.
+async fn check_challenge_privacy(store: &MemoryStore, memory: &Memory) -> Result<()> {
+    if memory.challenges.is_empty() {
+        return Ok(());
+    }
+    let mut others: HashMap<String, Visibility> = store
         .list_filterable()
         .await?
         .into_iter()
-        .filter(|e| e.visibility == Visibility::Shared && e.id != id)
-        .map(|e| e.id)
+        .map(|e| (e.id, e.visibility))
         .collect();
-    let refs: Vec<&str> = shared.iter().map(String::as_str).collect();
-    Ok(store
-        .get_batch(&refs)
+    // The files of the memories a challenge names decide; a row only counts
+    // for a memory with no file here.
+    let mut named: Vec<String> = store.local_memory_ids().await?.into_iter().collect();
+    named.retain(|id| {
+        let quoted = |c: &crate::types::Challenge| c.evidence.contains(id.as_str());
+        *id != memory.id && memory.challenges.iter().any(quoted)
+    });
+    named.sort_unstable();
+    let loaded = load_named(store, &named).await?;
+    others.extend(loaded.into_iter().map(|(id, m)| (id, m.visibility)));
+    others.remove(&memory.id);
+    for c in &memory.challenges {
+        let personal = others
+            .iter()
+            .filter(|(id, v)| **v == Visibility::Personal && c.evidence.contains(id.as_str()))
+            .min_by_key(|(id, _)| *id);
+        let unknown = c.evidence.contains("NLI")
+            && c.evidence
+                .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
+                .filter(|t| t.len() == 36 && uuid::Uuid::parse_str(t).is_ok())
+                .any(|t| t != memory.id && !others.contains_key(t));
+        if personal.is_some() || unknown {
+            refuse!(
+                "refusing to make {} shared: its file would be committed to git with a challenge \
+                 that quotes {}. Settle the challenge first (`engramdb review`, or the `resolve` \
+                 tool with action `keep`)",
+                memory.id,
+                match personal {
+                    Some((id, _)) => format!("personal memory {id}"),
+                    None => "a memory this store no longer has, which may have been personal"
+                        .to_string(),
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The part of a visibility change of `memory` to `to` that depends on other
+/// memories' files, for [`MemoryStore::update_checked`]: run under the write
+/// lock, where a background contradiction check cannot add a challenge in
+/// between. [`check_privacy`] has already run before the lock.
+pub(crate) async fn check_visibility_change(
+    store: &MemoryStore,
+    memory: &Memory,
+    to: Visibility,
+) -> Result<()> {
+    if store.is_global() || store.is_group() || memory.visibility == to {
+        return Ok(());
+    }
+    if to == Visibility::Shared {
+        return check_challenge_privacy(store, memory).await;
+    }
+    if let Some(m) = shared_file_naming(store, &memory.id).await? {
+        refuse!(
+            "refusing to make {} personal: shared memory {}'s committed file names it (an \
+             edge, a supersession, `derived_from` or a challenge). Remove that reference first",
+            memory.id,
+            m.id
+        );
+    }
+    Ok(())
+}
+
+/// A shared memory of `store` whose file names `id`: a same-store link,
+/// `supersedes`, `superseded_by`, `valid_while.derived_from` or the evidence
+/// of a challenge. Read from the files, not the derived edges table; refuses
+/// when one of them does not load ([`load_named`]).
+async fn shared_file_naming(store: &MemoryStore, id: &str) -> Result<Option<Memory>> {
+    // Every file but the personal ones: one with no index row counts too.
+    let personal: HashSet<String> = store
+        .list_filterable()
         .await?
         .into_iter()
+        .filter(|e| e.visibility == Visibility::Personal)
+        .map(|e| e.id)
+        .collect();
+    let mut others: Vec<String> = store.local_memory_ids().await?.into_iter().collect();
+    others.retain(|other| other != id && !personal.contains(other));
+    others.sort_unstable();
+    let mut loaded = load_named(store, &others).await?;
+    Ok(others
+        .iter()
+        .filter_map(|other| loaded.remove_entry(other))
         .map(|(_, m)| m)
         .find(|m| {
             m.visibility == Visibility::Shared
                 && (m.links.iter().any(|l| l.to == id && l.store.is_none())
                     || m.supersedes.iter().any(|s| s == id)
                     || m.superseded_by.as_deref() == Some(id)
+                    || m.challenges.iter().any(|c| c.evidence.contains(id))
                     || m.valid_while
                         .as_ref()
                         .is_some_and(|v| v.derived_from.iter().any(|d| d == id)))
@@ -986,9 +1119,142 @@ async fn remove_reverse_copy(
     Ok(())
 }
 
-/// `source_id` no longer supersedes `target_id`: hand the target's
-/// `superseded_by` mirror to another memory that still lists it in
-/// `supersedes`, or, when none does, reopen the target's validity window.
+/// What becomes of a superseded memory when the memory that superseded it is
+/// deleted and no other memory lists it (module docs, "A supersession chain").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Heir {
+    /// The deleted memory was current: what it replaced is current again.
+    Reopen,
+    /// The deleted memory was itself superseded by this one, which now
+    /// supersedes its targets. `listed`: this one lists the deleted memory in
+    /// `supersedes` (it is not only named by an explicit invalidation).
+    Successor { id: String, listed: bool },
+    /// The deleted memory was invalidated with no successor that still
+    /// exists: what it replaced stays closed, with no successor.
+    StayClosed,
+}
+
+/// The [`Heir`] of `memory`'s supersession targets. Call it before `memory`
+/// is deleted.
+pub(crate) async fn heir_of(store: &MemoryStore, memory: &Memory) -> Heir {
+    heir_from(
+        store,
+        &memory.id,
+        memory.is_invalidated(),
+        memory.superseded_by.as_deref(),
+    )
+    .await
+}
+
+/// What the edge rows say `id` supersedes, and the [`Heir`] of it: for a
+/// memory whose file does not parse. The rows are the ones its last readable
+/// version left. Call it before `id` is deleted.
+pub(crate) async fn superseded_by_rows(
+    store: &MemoryStore,
+    id: &str,
+) -> Result<(Vec<String>, Heir)> {
+    let rows = store.list_edge_rows_touching(id).await?;
+    let mut targets: Vec<String> = Vec::new();
+    let mut by = None;
+    let mut closed = false;
+    for r in rows
+        .into_iter()
+        .filter(|r| r.kind == LinkKind::Supersedes && r.dst_store.is_none())
+    {
+        if r.src_id == id {
+            // The target's mirror row does not know it.
+            if r.owner_id == id {
+                closed |= r.src_invalidated;
+            }
+            if !targets.contains(&r.dst_id) {
+                targets.push(r.dst_id);
+            }
+        } else {
+            by = Some(r.src_id);
+        }
+    }
+    // Its own rows can be older than the memory that replaced it: a file that
+    // does not parse is not rewritten, so neither are they.
+    closed |= by.is_some();
+    let heir = heir_from(store, id, closed, by.as_deref()).await;
+    Ok((targets, heir))
+}
+
+async fn heir_from(
+    store: &MemoryStore,
+    memory_id: &str,
+    invalidated: bool,
+    superseded_by: Option<&str>,
+) -> Heir {
+    if !invalidated {
+        return Heir::Reopen;
+    }
+    if let Some(by) = superseded_by {
+        match store.get(by).await {
+            Ok(m) => {
+                return Heir::Successor {
+                    listed: m.supersedes.iter().any(|s| s == memory_id),
+                    id: m.id,
+                }
+            }
+            Err(StorageError::NotFound(_)) => {}
+            // It exists and cannot be read: it still supersedes.
+            Err(_) => {
+                return Heir::Successor {
+                    id: by.to_string(),
+                    listed: false,
+                }
+            }
+        }
+    }
+    match other_superseder(store, memory_id, None).await {
+        Ok(Some(id)) => Heir::Successor { id, listed: true },
+        _ => Heir::StayClosed,
+    }
+}
+
+/// A memory other than `except` that lists `target_id` in `supersedes`.
+async fn other_superseder(
+    store: &MemoryStore,
+    target_id: &str,
+    except: Option<&str>,
+) -> Result<Option<String>> {
+    let others: Vec<String> = store
+        .list_edge_rows_touching(target_id)
+        .await?
+        .into_iter()
+        .filter(|r| {
+            r.kind == LinkKind::Supersedes
+                && r.field == EdgeField::Supersedes
+                && r.dst_id == target_id
+                && Some(r.src_id.as_str()) != except
+        })
+        .map(|r| r.src_id)
+        .collect();
+    let loaded = store.get_batch(&others).await?;
+    if let Some((id, _)) = loaded
+        .iter()
+        .find(|(_, m)| m.supersedes.iter().any(|s| s == target_id))
+    {
+        return Ok(Some(id.clone()));
+    }
+    // A file that does not load still supersedes: its row is from its last
+    // readable state.
+    let unread: Vec<String> = others
+        .into_iter()
+        .filter(|id| !loaded.iter().any(|(l, _)| l == id))
+        .collect();
+    if unread.is_empty() {
+        return Ok(None);
+    }
+    let on_disk = store.batch_exists(&unread).await?;
+    Ok(unread.into_iter().find(|id| on_disk.contains(id)))
+}
+
+/// `source_id` no longer supersedes `target_id` (an unlink, an update that
+/// drops it): hand the target's `superseded_by` mirror to another memory that
+/// still lists it in `supersedes`, or, when none does, reopen the target's
+/// validity window.
 ///
 /// Only acts when the target's `superseded_by` names `source_id` (checked
 /// under the write lock); returns whether the target was reopened. Call it
@@ -999,49 +1265,121 @@ pub(crate) async fn release_superseded(
     source_id: &str,
     target_id: &str,
 ) -> Result<bool> {
-    let others: Vec<String> = store
-        .list_edge_rows_touching(target_id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| {
-            r.kind == LinkKind::Supersedes
-                && r.field == EdgeField::Supersedes
-                && r.dst_id == target_id
-                && r.src_id != source_id
-        })
-        .map(|r| r.src_id)
-        .collect();
-    let successor = store
-        .get_batch(&others.iter().map(String::as_str).collect::<Vec<_>>())
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .find(|(_, m)| m.supersedes.iter().any(|s| s == target_id))
-        .map(|(id, _)| id);
-    let mut reopened = false;
+    release_from_deleted(store, source_id, target_id, &Heir::Reopen, false).await
+}
+
+/// [`release_superseded`] for a `source_id` that was deleted: when no other
+/// memory lists the target, `heir` ([`heir_of`], read before the delete)
+/// decides instead of always reopening it.
+///
+/// `named` says that the target's `superseded_by` named `source_id` before
+/// the delete. With sync on the delete itself takes that name out of the
+/// target's file, which stays closed, so it cannot be read afterwards.
+pub(crate) async fn release_from_deleted(
+    store: &MemoryStore,
+    source_id: &str,
+    target_id: &str,
+    heir: &Heir,
+    named: bool,
+) -> Result<bool> {
+    let names_source = |t: &Memory| match t.superseded_by.as_deref() {
+        Some(by) => by == source_id,
+        None => named && t.is_invalidated(),
+    };
     // Nothing to release (and no write, which a target this binary may not
-    // rewrite would refuse) unless the target names this source.
-    match store.get(target_id).await {
-        Ok(t) if t.superseded_by.as_deref() == Some(source_id) => {}
-        _ => return Ok(false),
+    // rewrite would refuse) unless the target names this source. The file
+    // here can be a branch's version that nothing supersedes, while the
+    // memory is closed on every other device: then the change is made to
+    // what sync holds.
+    let synced = store
+        .synced_memory(target_id)
+        .await?
+        .filter(|s| s.baselined && names_source(&s.memory));
+    let in_sync = synced.is_some();
+    let target = match synced {
+        Some(s) => s.memory,
+        None => match store.get(target_id).await {
+            Ok(t) if names_source(&t) => t,
+            _ => return Ok(false),
+        },
+    };
+    let mut other = other_superseder(store, target_id, Some(source_id)).await?;
+    if other.is_none() {
+        // One that has no file here.
+        other = store.superseder_in_sync(target_id, Some(source_id)).await?;
     }
-    store
-        .update_with(target_id, |m| {
-            if m.superseded_by.as_deref() == Some(source_id) {
-                match successor {
-                    Some(next) => m.superseded_by = Some(next),
-                    None => {
-                        m.superseded_by = None;
-                        m.invalidated_at = None;
-                        reopened = true;
-                    }
-                }
+    let heir = match other {
+        // It lists the target already, so only the mirror changes.
+        Some(id) => Heir::Successor { id, listed: false },
+        None => match heir {
+            // Two memories that superseded each other: the target is what
+            // replaced the deleted one.
+            Heir::Successor { id, .. } if id == target_id => Heir::Reopen,
+            Heir::Successor { id, .. } if !may_supersede(store, id, &target).await => {
+                Heir::StayClosed
             }
-            Ok(())
-        })
-        .await?;
+            other => other.clone(),
+        },
+    };
+    // The successor takes the target into its own list, so that deleting it
+    // later reopens the target like any other it supersedes.
+    if let Heir::Successor { id, listed: true } = &heir {
+        store
+            .update_with(id, |m| {
+                if !m.supersedes.iter().any(|s| s == target_id) {
+                    m.supersedes.push(target_id.to_string());
+                }
+                Ok(())
+            })
+            .await?;
+    }
+    let mut reopened = false;
+    let mut release = |m: &mut Memory| {
+        if names_source(m) {
+            m.superseded_by = match &heir {
+                Heir::Successor { id, .. } => Some(id.clone()),
+                Heir::StayClosed => None,
+                Heir::Reopen => {
+                    m.invalidated_at = None;
+                    reopened = true;
+                    None
+                }
+            };
+        }
+    };
+    if in_sync {
+        store.update_in_sync(target_id, release).await?;
+    } else {
+        store
+            .update_with(target_id, |m| {
+                release(m);
+                Ok(())
+            })
+            .await?;
+    }
     Ok(reopened)
+}
+
+/// Whether memory `id` and `target` may name each other in their files (the
+/// personal-id rule).
+async fn may_supersede(store: &MemoryStore, id: &str, target: &Memory) -> bool {
+    let Ok(m) = store.get(id).await else {
+        return false;
+    };
+    let names = std::slice::from_ref(&target.id);
+    check_privacy(store, Some(id), m.visibility, names, names, false)
+        .await
+        .is_ok()
+        && check_privacy(
+            store,
+            Some(&target.id),
+            target.visibility,
+            std::slice::from_ref(&m.id),
+            &[],
+            false,
+        )
+        .await
+        .is_ok()
 }
 
 async fn unlink_supersedes(
@@ -2285,12 +2623,20 @@ pub struct EdgeHealth {
     /// **un-deduplicated** rows: dedupe folds a `superseded_by` mirror into
     /// its `supersedes` row, and that mirror is the one in the other file.
     pub personal_leaks: Vec<DanglingEdge>,
+    /// `(shared memory, personal memory)`: a committed file with a challenge
+    /// that names the personal memory, and usually quotes its summary.
+    pub challenge_leaks: Vec<(String, String)>,
     /// Edges of a kind this binary does not know (a newer binary wrote them).
     pub unknown_kinds: usize,
     /// Rows the edges table should hold but does not, plus rows it holds that
     /// no file declares. The table is derived and its writes never fail a
     /// memory write, so a failed one surfaces here; `reindex` rebuilds it.
     pub table_drift: usize,
+    /// `(superseder, target)`: a memory still in force, or itself superseded,
+    /// lists the target in `supersedes`, and the target is open. Two devices
+    /// did that between two syncs (one deleted another superseder, which
+    /// reopens the target), or a reviewer reopened the target.
+    pub open_superseded: Vec<(String, String)>,
 }
 
 /// Check every edge of `store`. Side-effect free.
@@ -2321,7 +2667,29 @@ pub async fn edge_health(store: &MemoryStore) -> Result<EdgeHealth> {
         table_drift,
         ..Default::default()
     };
-    if edges.is_empty() {
+    let open: HashSet<&str> = memories
+        .iter()
+        .filter(|(_, m)| m.invalidated_at.is_none())
+        .map(|(id, _)| id.as_str())
+        .collect();
+    for (id, m) in &memories {
+        if m.is_invalidated() && m.superseded_by.is_none() {
+            continue;
+        }
+        for target in m.supersedes.iter().filter(|t| open.contains(t.as_str())) {
+            health.open_superseded.push((id.clone(), target.clone()));
+        }
+    }
+    health.open_superseded.sort();
+    let committed_store = !store.is_global() && !store.is_group();
+    let challenged: Vec<&Memory> = memories
+        .iter()
+        .map(|(_, m)| m)
+        .filter(|m| {
+            committed_store && m.visibility == Visibility::Shared && !m.challenges.is_empty()
+        })
+        .collect();
+    if edges.is_empty() && challenged.is_empty() {
         return Ok(health);
     }
     let visibility: HashMap<String, Visibility> = store
@@ -2330,7 +2698,16 @@ pub async fn edge_health(store: &MemoryStore) -> Result<EdgeHealth> {
         .into_iter()
         .map(|r| (r.id, r.visibility))
         .collect();
-    let committed_store = !store.is_global() && !store.is_group();
+    for m in challenged {
+        for (id, _) in visibility
+            .iter()
+            .filter(|(_, v)| **v == Visibility::Personal)
+            .filter(|(id, _)| m.challenges.iter().any(|c| c.evidence.contains(*id)))
+        {
+            health.challenge_leaks.push((m.id.clone(), id.clone()));
+        }
+    }
+    health.challenge_leaks.sort();
     let mut foreign: HashMap<String, Vec<String>> = HashMap::new();
     for e in &edges {
         if !e.kind.is_known() {
@@ -2715,6 +3092,179 @@ mod tests {
             store.get(&source).await.unwrap().visibility,
             Visibility::Shared
         );
+    }
+
+    /// The memory's file, which no longer loads after this: a merge conflict
+    /// in its hidden block.
+    async fn conflict(store: &MemoryStore, id: &str) -> std::path::PathBuf {
+        use crate::storage::paths;
+        let shared = paths::memories_dir(&store.project_dir);
+        let personal = paths::personal_memories_dir(&store.project_id).unwrap();
+        let path = match paths::find_memory_in_dir(&shared, id).await {
+            Some(path) => path,
+            None => paths::find_memory_in_dir(&personal, id)
+                .await
+                .expect("a file"),
+        };
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!("{text}\n<!-- engramdb\n<<<<<<< HEAD\n=======\n>>>>>>> theirs\n-->\n"),
+        )
+        .unwrap();
+        assert!(store.get(id).await.is_err());
+        path
+    }
+
+    /// A check that meets a file it cannot read refuses: "not loaded" is not
+    /// "not personal", nor "names nothing".
+    #[tokio::test]
+    async fn a_privacy_check_refuses_when_a_file_cannot_be_read() {
+        let (_t, store) = store().await;
+        let a = mem(&store, "a", Visibility::Shared).await;
+        let secret = mem(&store, "secret", Visibility::Personal).await;
+        let bystander = mem(&store, "bystander", Visibility::Shared).await;
+        let visibility = |v| crate::ops::UpdateParams {
+            visibility: Some(v),
+            ..upd()
+        };
+        // A challenge that quotes the personal memory, and an old shared one
+        // that supersedes nothing yet.
+        store
+            .update_with(&a, |m| {
+                m.add_challenge(crate::types::Challenge::new(format!("see {secret}")));
+                m.visibility = Visibility::Personal;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let secret_file = conflict(&store, &secret).await;
+
+        let refused = |err: anyhow::Error, id: &str| {
+            assert!(err.is::<LinkRefused>() || err.to_string().contains("refusing"));
+            let err = err.to_string();
+            assert!(err.contains(id) && err.contains("cannot be read"), "{err}");
+        };
+        // a → shared: whether the quoted memory is personal is not known.
+        let to_shared = visibility(Visibility::Shared);
+        let err = crate::ops::update_memory(&store, &a, to_shared, None, Surface::Cli)
+            .await
+            .unwrap_err();
+        refused(err, &secret);
+        // A shared memory that would supersede it.
+        let err = check_privacy(
+            &store,
+            Some(&bystander),
+            Visibility::Shared,
+            std::slice::from_ref(&secret),
+            std::slice::from_ref(&secret),
+            false,
+        )
+        .await
+        .unwrap_err();
+        refused(err, &secret);
+
+        // → personal: a shared file that does not load may name it, whether
+        // or not it has an index row. An unreadable personal one does not count.
+        let c = mem(&store, "c", Visibility::Shared).await;
+        let to_personal = visibility(Visibility::Personal);
+        crate::ops::update_memory(&store, &c, to_personal, None, Surface::Cli)
+            .await
+            .expect("only a personal file is unreadable");
+        let d = mem(&store, "d", Visibility::Shared).await;
+        let bystander_file = conflict(&store, &bystander).await;
+        let to_personal = visibility(Visibility::Personal);
+        let err = crate::ops::update_memory(&store, &d, to_personal, None, Surface::Cli)
+            .await
+            .unwrap_err();
+        refused(err, &bystander);
+        assert_eq!(store.get(&d).await.unwrap().visibility, Visibility::Shared);
+
+        // A file that is gone is not one that cannot be read.
+        std::fs::remove_file(bystander_file).unwrap();
+        std::fs::remove_file(secret_file).unwrap();
+        let to_personal = visibility(Visibility::Personal);
+        crate::ops::update_memory(&store, &d, to_personal, None, Surface::Cli)
+            .await
+            .unwrap();
+    }
+
+    /// A README among the memories names no memory: it blocks no visibility
+    /// change, nor does its name in a challenge. A broken file with a memory's
+    /// id and no index row does.
+    #[tokio::test]
+    async fn a_readme_among_the_memories_blocks_no_visibility_change() {
+        let (_t, store) = store().await;
+        let dir = crate::storage::paths::memories_dir(&store.project_dir);
+        std::fs::write(dir.join("README.md"), b"# Notes, caf\xe9\n").unwrap();
+        let m = mem(&store, "m", Visibility::Shared).await;
+        store
+            .update_with(&m, |m| {
+                m.add_challenge(crate::types::Challenge::new("see README".to_string()));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let change = |visibility| {
+            let params = crate::ops::UpdateParams {
+                visibility: Some(visibility),
+                ..upd()
+            };
+            crate::ops::update_memory(&store, &m, params, None, Surface::Cli)
+        };
+        change(Visibility::Personal).await.unwrap();
+        change(Visibility::Shared).await.unwrap();
+
+        let id = uuid::Uuid::now_v7().to_string();
+        let broken = dir.join(format!("broken_{id}.md"));
+        std::fs::write(&broken, "<<<<<<< HEAD\n").unwrap();
+        let err = change(Visibility::Personal).await.unwrap_err().to_string();
+        assert!(err.contains(&id) && err.contains("cannot be read"), "{err}");
+        // The other direction, with the id in a challenge.
+        std::fs::remove_file(&broken).unwrap();
+        change(Visibility::Personal).await.unwrap();
+        store
+            .update_with(&m, |m| {
+                m.add_challenge(crate::types::Challenge::new(format!("see {id}")));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        std::fs::write(&broken, "<<<<<<< HEAD\n").unwrap();
+        let err = change(Visibility::Shared).await.unwrap_err().to_string();
+        assert!(err.contains(&id) && err.contains("cannot be read"), "{err}");
+    }
+
+    /// A superseder whose file does not load still supersedes: deleting
+    /// another one must not reopen the target.
+    #[tokio::test]
+    async fn an_unreadable_superseder_keeps_its_target_closed() {
+        let (_t, store) = store().await;
+        let old = mem(&store, "old", Visibility::Shared).await;
+        let first = mem(&store, "first", Visibility::Shared).await;
+        let second = mem(&store, "second", Visibility::Shared).await;
+        link(
+            &store,
+            params(&first, LinkKind::Supersedes, &old),
+            Surface::Cli,
+        )
+        .await
+        .unwrap();
+        // As a hand edit would: `link` allows one superseder.
+        store
+            .update_with(&second, |m| {
+                m.supersedes.push(old.clone());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        conflict(&store, &second).await;
+        crate::ops::delete_memory(&store, &first, Surface::Cli)
+            .await
+            .unwrap();
+        let o = store.get(&old).await.unwrap();
+        assert!(o.is_invalidated());
+        assert_eq!(o.superseded_by.as_ref(), Some(&second));
     }
 
     #[tokio::test]
@@ -3180,6 +3730,41 @@ mod tests {
         assert_eq!(edge_health(&store).await.unwrap().table_drift, 0);
     }
 
+    /// Two devices: one deletes a superseder, which reopens its target, while
+    /// the other adds a new superseder of the same target. Each side's ops
+    /// apply, and the target is open although a live memory supersedes it.
+    #[tokio::test]
+    async fn edge_health_names_an_open_target_and_link_closes_it() {
+        let (_t, store) = store().await;
+        let old = mem(&store, "old", Visibility::Shared).await;
+        let new = mem(&store, "new", Visibility::Shared).await;
+        let supersedes = || params(&new, LinkKind::Supersedes, &old);
+        link(&store, supersedes(), Surface::Cli).await.unwrap();
+        assert!(edge_health(&store)
+            .await
+            .unwrap()
+            .open_superseded
+            .is_empty());
+        store
+            .update_with(&old, |m| {
+                m.invalidated_at = None;
+                m.superseded_by = None;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let h = edge_health(&store).await.unwrap();
+        assert_eq!(h.open_superseded, vec![(new.clone(), old.clone())]);
+
+        // The repair `doctor` names.
+        link(&store, supersedes(), Surface::Cli).await.unwrap();
+        let closed = store.get(&old).await.unwrap();
+        assert!(closed.is_invalidated());
+        assert_eq!(closed.superseded_by.as_deref(), Some(new.as_str()));
+        let h = edge_health(&store).await.unwrap();
+        assert!(h.open_superseded.is_empty(), "{h:?}");
+    }
+
     /// Cross-store edges against a real, openable group store: checked as
     /// live, then dangling once the target is deleted.
     #[tokio::test]
@@ -3223,7 +3808,9 @@ mod tests {
                 updated_content: None,
                 updated_summary: None,
                 superseded_by: None,
+                embed_async: false,
             },
+            None,
             Surface::Cli,
         )
         .await

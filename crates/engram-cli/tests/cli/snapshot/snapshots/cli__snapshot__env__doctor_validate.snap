@@ -13,7 +13,7 @@ exit: 1
         {
           "name": "Embedding model",
           "passed": false,
-          "message": "inference failed: Failed to send embed request to Ollama",
+          "message": "inference failed: Failed to send embed request to Ollama at http://localhost:11434",
           "suggestion": "Re-download the embedding model with `engramdb init`"
         },
         {

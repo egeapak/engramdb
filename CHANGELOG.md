@@ -4,7 +4,7 @@ This file lists the notable changes of each release. Each release also has a
 page with the upgrade steps and the full detail. Numbers in parentheses are
 pull requests.
 
-## [Unreleased]
+## [0.12.0] - DATE (set before tagging)
 
 Upgrade steps and the full detail:
 [docs/release-notes-0.12.0.md](./docs/release-notes-0.12.0.md).
@@ -28,6 +28,8 @@ Upgrade steps and the full detail:
 - An MCP session embeds the memories of a store that skipped 0.11 again
   when it starts, in the background: its project, the global store and its
   subscribed groups (#272).
+- `engramdb projects forget-checkout <path>` forgets a clone that was deleted
+  from a folder that looks like an unmounted drive.
 
 ### Changed
 
@@ -40,6 +42,121 @@ Upgrade steps and the full detail:
   they configured is gone. It looked for LanceDB fragments, and still opened
   the store for writing on every command, an MCP `query` and every
   daemon-served hook.
+- `sync restore` no longer rewinds or reindexes a checkout that has its own
+  `.engramdb/`. `--rewrite-checkouts` does, for a machine that replaces the
+  old one.
+- Deleting the middle of a supersession chain hands what it replaced to its
+  successor; deleting an invalidated memory with no successor reopens nothing.
+- An update whose embedding fails is saved with a warning, not an error.
+- `serve` over stdio finishes embeddings on SIGTERM and Ctrl-C before it exits,
+  with code 143 or 130; a second signal exits at once.
+- `add -e` and `add -i` keep the text in a private file when the memory is
+  refused, and check every flag before they ask for anything.
+
+### Fixed
+
+- Sync: work in git (a commit, then a checkout, a reset, a stash, a rebase or
+  a deleted branch) no longer deletes memories on your other devices. A
+  missing file is sent as a delete only when git shows that you removed it.
+  `sync status` and `doctor` name the memories that are live in sync and have
+  no file in this checkout, and `delete` accepts their ids.
+- Sync: deleting a memory that replaced another one opens the replaced one
+  again on every device, also from a branch that has neither. `doctor` names a
+  memory that is open although another one supersedes it.
+- Sync and `reindex`: a memory file that cannot be read, or is not UTF-8, no
+  longer counts as deleted. `doctor` names it.
+- Sync: the first sync of a store gives every memory its own edit time, so an
+  older copy no longer wins over a newer one from another device.
+- Sync: `sync restore` into another data directory no longer changes the live
+  stores of the machine that made the backup.
+- Sync: with `.engramdb/` in `.gitignore`, an edit by hand before a checkout
+  or a pull is sent.
+- Sync: `harvest ledger rm` deletes every uploaded copy of the conversation on
+  the server, not only the newest.
+- Sync: a received change whose file could not be written is no longer undone
+  by the next local edit, and a server feed that cannot be read after a failed
+  write no longer uses sequence numbers twice.
+- `update -e` never opens an editor's backup (`.md~`, `.bak`) instead of the
+  memory.
+- A memory file saved as "UTF-8 with BOM" is read like any other.
+- A linked sub-project's harvest ledger is not lost when moving its entries
+  to the root project fails part-way.
+- An index file that was cut short (an interrupted copy or restore) is an
+  error that names the file, not a crash with `SIGBUS`. One such store no
+  longer stops the network server. A damaged file's error names it too.
+- `engramdb reindex` and `doctor --fix` repair a damaged index file: it is
+  moved aside and a new index built from the memory files. They failed with
+  the same error before, and `doctor` reported the store as healthy.
+- `sync backup` fails when a conversation index does not read. It left the
+  curated summaries out without a word. A machine-wide harvest search names
+  such a project as skipped.
+- A command in a second container on the server's data volume says why it is
+  refused ("Resource temporarily unavailable" before) and names `docker exec`.
+- `serve --listen`, the daemon and the dashboard raise their limit of open
+  files, and the systemd unit sets `LimitNOFILE`. A server with more than
+  about 250 stores (60 on macOS) could not open the rest.
+- With two clones of one repository on a machine, an upgrade or a `reindex` in
+  one clone keeps the other's memories in the index they share. They were
+  removed without a word.
+- Transcript copies that a memory cites are not deleted when the memory is
+  missing from the index: the memory files are checked too, and the cleanup
+  is skipped when a file cannot be read.
+- A `reindex` that is killed leaves the old index whole. It left an empty one
+  that no later command repaired, and lost the index rows of files that do
+  not parse.
+- `engram-train prepare` reads memory files by their real format (hidden
+  blocks, provenance and escapes no longer reach the dataset) and leaves out
+  handoffs and invalidated memories.
+- `engram-train` writes datasets and models with mode 0600, checks its output
+  paths before it trains, and copies no memory files into a staging folder.
+- `engram-train prepare --all-projects` skips only real git worktrees and names
+  them; commands that change the model manifest wait for each other.
+- `OLLAMA_HOST` works in every form Ollama accepts (`host`, `host:port`,
+  `0.0.0.0`, a URL with a path), and messages never show its password.
+- `resolve` and `review` delete and update like `delete` and `update`: a
+  delete reopens what the memory superseded, an update embeds the new text.
+- A change that could name a personal memory in a committed file is refused
+  while a memory file it has to check cannot be read. It was allowed.
+- A blank memory or session id is refused; it matched the only memory of a
+  store, and `delete` deleted it.
+- An MCP update no longer brings back a contradiction a reviewer settled, nor
+  repeats a challenge.
+- Neither a visibility change nor a background contradiction check writes a
+  challenge that quotes a personal memory into a committed file; `doctor`
+  reports one that got there by hand or by sync.
+- `doctor` says when the plugin is disabled, or installed for another project
+  only, instead of "not found".
+- `delete` removes a memory whose file does not parse, as the MCP tool does.
+- Opening a store while another process creates it waits for it instead of
+  failing with "No such file or directory".
+- MCP `get` and `update` answer a blank id with `VALIDATION_ERROR`.
+- `update -e` applies every flag when the file did not change, `add -e` and
+  `add -i` apply `--supersedes` and the decay flags, and
+  `update --invalidate` needs no embedding model.
+- `doctor` no longer reports the socket of a stopped daemon as a failure.
+- `setup` and `doctor` honour `CLAUDE_CONFIG_DIR`, and a plugin installed for
+  another project no longer stops `setup` from writing the hooks.
+- `get --raw` and `get --path` find a memory whose title was edited by hand,
+  and `memory://context/{path}` accepts an escaped path.
+- Dashboard: underscores and asterisks in names and globs are kept, a new
+  sign-in URL works in an open tab and the sign-in messages say how to get
+  one, a project whose id changed is read from its new index, an index that
+  must be rebuilt is described as such, "Last write" is current, and the
+  graph's contradiction banner gives the store's total.
+
+### Security
+
+- Hooks no longer read, write or delete anything through a symlink at `.engramdb`, `.engramdb/state` or a folder in it. SessionEnd deleted files older than two days in whatever directory a cloned repository linked there.
+- The PostToolUse warning shows a memory's summary defanged, on one line of at most 200 characters, under a trust note, and names at most five memories. One edit reads at most 20 memory files for it.
+- `config.toml`, `manifest.toml` and memory files are read only when they are regular files, up to 1 MiB (settings) or 64 MiB (memories). A link to `/dev/zero` in a cloned repository made every hook read until memory ran out.
+- Files under `.engramdb/state/` are read up to 4 MiB (session records) or 32 MiB (the harvest ledger and the stats logs), and one index rebuild reads at most 256 MiB of memory files per directory. What is over a limit is reported and kept, never replaced or dropped from the index.
+- A project store whose `.engramdb` or `.engramdb/memories` is a symlink is refused. A cloned repository could link another project's memories there, and `query` and `delete` then worked on them. A git worktree with such a link still uses the main checkout's store. `doctor` fails with the reason, and SessionStart tells the agent.
+- MCP `doctor`, `projects_info`, `reindex` and `gc` mark their payload as stored text (`trust` first) and escape it, and so do `projects_list` paths and every error message.
+- CLI output neutralizes terminal escapes in stored text (summary, content, tags, challenges, …) and in error messages. Text in any script and emoji sequences are printed as written. `get --raw` still writes the exact file when its output is not a terminal. JSON is unchanged when piped; on a terminal the same characters are written as `\uXXXX`. Prompts, progress bars and log lines go through the same filter.
+- Opening a store no longer creates a file through a dangling link at `.engramdb/.gitignore` or `config.toml`, and `init --template` replaces a linked `config.toml` instead of writing to its target.
+- A memory file that is a symlink is no longer read. It counts as a file that does not parse: its index row and vectors stay, sync sends no delete, and `reindex` and `doctor` name it. Before, a cloned repository could link any file of yours into its memories.
+- `update -e` no longer opens a memory file that is a symlink, or a file of a linked store, in the editor.
+- A device reads the sync server's answers only up to a size limit.
 
 ## [0.11.0] - 2026-12-21
 
@@ -220,5 +337,6 @@ See the GitHub releases:
 [0.7.0](https://github.com/egeapak/engramdb/releases/tag/v0.7.0), and
 [all releases](https://github.com/egeapak/engramdb/releases).
 
+[0.12.0]: https://github.com/egeapak/engramdb/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/egeapak/engramdb/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/egeapak/engramdb/compare/v0.9.0...v0.10.0

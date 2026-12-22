@@ -143,8 +143,11 @@ entry point the Phase 3 sync loop will call (it also embeds what changed).
   bytes it wrote), or when the fold does not know its id (memories from
   before sync was turned on: the first scan creates them). A live memory
   of the fold with no file is a candidate delete.
-- **Unparseable files** (merge conflicts) are reported, produce no ops and
-  are never deletes.
+- **Unparseable and unreadable files** (a merge conflict, a byte that is not
+  UTF-8, no permission, an I/O error) are reported, produce no ops and are
+  never deletes. When a file cannot be read and its name holds no known id
+  either, any missing memory may be in it, so the scan sends no delete at
+  all. A memories directory that cannot be listed fails the scan.
 - **Memories this binary cannot read are never deletes.** A live memory
   of the fold that does not materialize (a field or value a newer binary
   wrote) has no file because this binary could not write one. The scan
@@ -165,27 +168,145 @@ candidate is **skipped** when both hold:
 1. git lists the file as clean: `git status --porcelain=v2 -z
    --untracked-files=all --ignored=matching -- .engramdb/memories` does
    not name it (2 s timeout, no stdin, `GIT_*` location variables
-   removed);
+   removed). A directory ignored as a whole is one line (`! .engramdb/`)
+   that names no file: then none of the files is git's
+   (`Status::outside`);
 2. HEAD moved since the last scan: the HEAD reflog (`<gitdir>/logs/HEAD`)
    has a new entry that starts with `checkout:`, `pull`, `merge`,
    `rebase`, `reset:`, `cherry-pick`, `revert:`, `am`, or `commit (merge)`.
    Entries that are only `commit`, `commit (amend)` or `commit (initial)`
    are the user's own edits. Where the reflog ended (its length and last
-   line) is kept in `oplog/git_reflog`; a reflog that no longer ends there
-   with that line (expired or rewritten) counts as unknown.
+   line) is kept in `oplog/git_reflog.edits`; a reflog that no longer ends
+   there with that line (expired or rewritten) counts as unknown. Removed
+   files have a position of their own, `oplog/git_reflog`, which stays while
+   a delete is held back; for changed files the later of the two counts (an
+   older binary writes only `git_reflog`).
 
-A **removed** file is git's doing only when, in addition, the file was in
-the commit HEAD pointed at before the move (`git ls-tree` on the first new
-reflog entry's old id): a checkout never removes a file git did not track,
-so deleting a never-committed file by hand is a real delete.
+The recorded position is the one read **before** the files are listed: a
+checkout after the listing is a new entry to the next scan, the first to see
+its files. What the scan decides uses the reflog read again after the listing.
+
+A **removed** file has a stricter rule, because a delete is final on every
+replica: **the default is that git took the file, and a delete needs evidence
+that the user did** (`git_rule::judge_removals`). The scan asks git about every
+missing shared file, whether HEAD moved or not, and gets one of six answers:
+
+| Answer | When | The scan |
+|---|---|---|
+| Committed | The file was in the working tree, the user's own `commit` took it out of HEAD, and git did nothing after that which may touch it. A reset of that commit and a new one keeps the answer; so does a rebase that replays it, unless git ignores the path or a `.gitignore` differs between the commits of the window or is changed and not committed (a rebase refuses to write over a file, but not over an ignored one). | sends the delete |
+| Staged | The file was in the working tree, git did nothing that takes it out, HEAD lists it and the index does not (`git rm`, not committed yet). | sends the delete, also when the directory went with its last file |
+| By hand | The same, and HEAD or the index still lists it; or git never held it. | sends the delete |
+| Git | A commit HEAD was at held it, and a checkout, reset, rebase, merge, cherry-pick, `git revert` (a revert is git's work, also when the user commits it with git's message), … left it behind; a stash made since the last scan took it (`stash`, `stash -u`, `stash -a`, with or without a path); HEAD holds it and `git status` calls it clean (a sparse checkout). | records it absent, no op |
+| Unclear | Everything else: see below. | records it absent, no op, warns with the ids |
+| Wait | HEAD lists the file and a `SQUASH_MSG` or `MERGE_MSG` is there: a `merge --squash`, `cherry-pick -n` or `revert -n` may have removed it, also when it was unstaged since. The next commit removes the message. | holds the file, see below |
+
+The reflog entries since the last scan are replayed for each file
+(`store/git_replay.rs`), from "in the working tree" (or "gone", for one git
+took before). Two checks can still turn a "the user did" into Unclear:
+
+- **The reflog must be whole** (`is_whole`): the first new entry starts at the
+  commit the last scan recorded, each entry starts where the one before ends,
+  and the last ends at HEAD. `git switch --orphan`, `git checkout --orphan`
+  and `git reflog delete` leave a gap. With no reflog at all a file is "by
+  hand" only when every branch, tag, HEAD and `ORIG_HEAD` hold it.
+- **No other commit deletes the file** (`deleting_commits`, one `git log --all
+  --reflog` with `FETCH_HEAD`; when the whole history takes git over 2 s, only
+  what is new since the last scan's commit): what a `merge
+  --squash` or a `cherry-pick -n` of someone's deletion stages, or leaves in
+  the working tree, looks like the user's own.
+
+The known stashes are in `oplog/git_stashes`. One younger than a minute is not
+recorded: git writes the stash before it takes the files, and a scan in between
+sees both. While there is no such file (the first scan after an upgrade from a
+binary that did not write it), every stash counts as new: a file you deleted
+that some old stash holds too is taken for git's at that one scan, and stays
+live on the other devices (declared).
+
+When git gives **no answer** (missing, over the 2 s timeout, an error), a
+memory file has a conflict, or **an operation is under way** (`index.lock`,
+`MERGE_HEAD`, `rebase-merge`, `rebase-apply`, `CHERRY_PICK_HEAD`,
+`REVERT_HEAD`, `sequencer`, or `SQUASH_MSG` / `MERGE_MSG` while the index differs from HEAD
+for a memory file: files are gone that no reflog
+entry accounts for yet), nothing is decided (once that is unstaged it is so
+for the "Wait" files only): the files are in
+`ScanReport::held`, the scan warns, and `git_reflog` is **not**
+recorded, so the next scan sees the same entries. The position is recorded
+only after every removal of git's is, for the same reason. Just before a
+delete is appended the directories are listed once more: a file that is
+back (an editor that saves through a rename) is not deleted.
+
+`.engramdb/` that is a repository of its own (a submodule, a nested clone) is
+the one asked (`git_rule::Checkout::find`).
+
+**The whole shared directory gone** (`git clean`, a wiped checkout) is not a
+deletion of each memory in it: what git does not account for is written back
+from the fold. An `init` that makes `.engramdb/` again in the checkout the log
+last scanned marks the log like a restore does (`sync::checkout_made_again`),
+so its first scan is a take-over.
+
+**Real removals that are not sent** (declared). The memory is gone here and
+live everywhere else; a change to it on another device writes it back. The scan
+warns for "unclear" ones and says nothing for git's, which are normal on
+another branch: `sync status` and `doctor` count and name them
+(`MemoryStore::absent_memories`: `Baseline::Absent` and live in the fold), and
+`engramdb delete <id>` deletes one for good here too, with no file and no index
+row (`MemoryStore::resolve_for_delete`; a prefix that also names a memory with
+a file is ambiguous). All of these are about one window between two scans,
+so a scan right after the removal sends it:
+
+- a removal committed on a branch, then a checkout of a branch that has the
+  file and a merge back: git was the last to take it, and `git rm --cached`
+  followed by the same looks alike (it keeps the file, git takes it);
+- a removal, by hand or committed, of a file that another commit deletes too:
+  a teammate's branch, one's own earlier commit on another branch, a squash;
+- a removal that is not committed (`rm`, `git rm`) before a checkout, merge or
+  rebase onto a commit without the file, or after a `reset --hard` that
+  brought back a file git had taken;
+- a committed removal before a `git stash` or a `reset`;
+- a file git does not track, deleted by hand, when a `reset`, a `stash` or a
+  move to another commit happened too, unless git ignores it (by a
+  committed rule) and no commit has it;
+- a file stashed, brought back with `stash apply` and then deleted by hand;
+- any removal in a window with a gap in the reflog, or with a commit that was
+  pruned.
+
+**Deletes that are sent although git did it** (declared): a new file that was
+staged and never committed, lost to `checkout -f` without a branch or
+`git restore --staged --worktree` (git keeps no trace); a file taken by
+`stash -u -- <path>` when that stash was dropped again; `git clean`; a file
+that an older commit's version of the directory lacks, taken by
+`git restore --source=<old>`, `checkout --no-overlay <old> -- <dir>` or
+`read-tree -m -u <old>`: no commit and no reflog entry says so, and it looks
+like `rm` or `git rm`, so **the next scan sends the delete, also when nothing
+was committed**; a
+`revert -n`, and a conflicted `revert`, that the user
+commits in their own words; a `merge --squash` or `cherry-pick -n` of a branch that is gone from
+every ref, reflog and `FETCH_HEAD` when the message is not git's; an entry
+deleted from the reflog whose neighbours fit together (`--rewrite` makes them);
+someone's old deletion that comes back from a stash and is committed, where
+the history is too long to search in 2 s.
+
+The test `random_git_work_sends_no_delete_the_user_did_not_ask_for`
+(`store/scan_tests/random.rs`) runs random sequences of git commands and scans
+against a model of who removed each file. The suite runs four fixed seeds. After
+any change here run some thousands of others (about one a second each; several
+ranges can run at once), and turn a sequence that fails into a named test. The
+empty config file is there because the repository's own ends a test after five
+minutes:
+
+```bash
+ENGRAMDB_GIT_SEEDS=0..5000 cargo nextest run -p engram-storage --all-features \
+    --no-capture --config-file /dev/null \
+    -E 'test(random_git_work)'
+```
 
 A memory the fold has never seen (a teammate's memory on a branch) that
 git brought is skipped like any other; on later scans it is not a
 candidate while its file is still its baseline, and once the user edits
 it, it is sent whole.
 
-When git cannot answer (no binary, a timeout, no reflog), the change
-replicates. On the first scan there is no recorded reflog position, so
+When git cannot answer (no binary, a timeout, no reflog), a changed file
+replicates (a removed one never does, see above). On the first scan there is no recorded reflog position, so
 nothing counts as moved.
 
 **Git baselines** (`oplog/git_baseline/<id>.json`, or `<id>.absent` when
@@ -199,7 +320,9 @@ baseline, and the index follows the file. From then on:
 - an applied remote change is rebased from the fold's old view onto the
   current file, so only the fields the change touched are patched in;
 - a file git removed sends no tombstone and stays absent on later scans;
-  a remote change writes it back and clears the baseline;
+  a remote change writes it back and clears the baseline. When the reflog
+  has new entries it is judged again, and only "committed" counts: the user
+  went to a branch that has the file, committed its removal and came back;
 - a remote delete deletes the file (deletes are final).
 
 Declared limits:
@@ -225,8 +348,10 @@ Declared limits:
   written from the fold.
 
 Tests: `store/scan_tests.rs` (a real git repository: checkout, pull,
-rebase and reset produce no ops; editor edits and quick commits do; git
-missing replicates; a merge conflict produces nothing; baselines in both
+rebase, reset, stash, an orphan branch, a sparse checkout and a pruned
+reflog produce no ops; editor edits, quick commits and the user's own
+deletions do; git missing replicates an edit and holds a deletion back; a
+merge conflict produces nothing; baselines in both
 directions) and `store/git_rule.rs` (reflog messages, status parsing).
 
 ### An apply cut short
@@ -279,7 +404,10 @@ ops never reached the log names files the fold does not change, and a hand
 edit in them survives.
 
 Declared: a memory with a git baseline is not rewritten by this repair (its
-file is the branch's version); a file edited by hand before the repair of
+file is the branch's version). When a received change to it could not be
+written, its baseline stays the file's old content (the new one is saved
+after the file), so the fold is ahead of the file until the memory's next
+change and no later write reverts it. A file edited by hand before the repair of
 an interrupted **re-bootstrap or rewind** has no edit base, so its edit is
 diffed against the new state, and fields it left as they were revert what
 the re-bootstrap brought for that memory.
@@ -429,7 +557,8 @@ A store key that is not `global`, `p:<canonical project id>` or
   process's life, so a second server on one data dir fails to open it.
   A `floor` file that does not parse is an error, never 0. A failed append
   re-reads the directory, so the next append numbers after any lines that
-  reached the disk. A plain segment that a closed segment already starts at
+  reached the disk; when that read fails too, the feed keeps its head and
+  numbers nothing until a read succeeds. A plain segment that a closed segment already starts at
   (a crash inside a rotation) is removed when the feed opens.
 - **The epoch.** `feed/epoch` holds a random id made when the feed is
   created. Heads, pulls and snapshots carry it. A device keeps it with its
@@ -542,7 +671,10 @@ lost cursor and `remote detach`).
   acknowledged (`acked_local` unset, checked under the log's lock), a memory
   the fold does not know is recorded with HLCs stamped at its `updated_at`
   (`append_local_stamped`), so an old copy does not win over a newer edit on
-  another device.
+  another device. A server does the same for the checkouts on its machine
+  until its feed took the first op of its own. When a push names a memory
+  that has a file there which no scan has read yet, the apply runs that first
+  scan before it folds the push, so the file's edit time counts too.
 - **Every device keeps its unsent ops** through compaction
   (`keep_unacked_local` is on for every non-server log, remote or not), so a
   remote attached later still finds them.
@@ -564,6 +696,12 @@ lost cursor and `remote detach`).
   the files and index from it. `Record` ops are kept whatever their time
   (the ledger file, summaries and transcript copies they describe are not
   rewound either), and the new snapshot's cut covers every op it folds.
+  A restore opens only what it wrote (`backup::Place`): the copied registry
+  names the backed-up machine's places, which can be live stores of this
+  machine, so hosted entries are pointed at this data directory's copy and
+  a checkout with its own `.engramdb/` is neither rewound nor reindexed
+  (its log is not rewound and not followed either) without
+  `--rewrite-checkouts`.
   The restore refuses before writing when `--until` is after the backup
   (`Manifest::created_at`: later device pushes are in no log here) or when
   a backed-up snapshot passed the cut (`oplog::snapshot_cut_in`). A store
@@ -751,8 +889,15 @@ the transcript step of the two-device e2e test.
   transcript directory and ledger, so its conversation search can index it.
   What to install is read from the fold, not the raw ops, so a record a
   later op removed installs nothing. A received removal retracts the
-  server's copy, its ledger reference and its blob. File reads and hashes
-  run on the blocking pool. Declared: the server holds each copy twice; an
+  server's copy, its ledger reference and every blob the session's records
+  named: a session that ended more than once has one per copy. Their names
+  are listed in `sync_blobs/sessions/<project>/<session>` as records arrive
+  (`blobs::note_blobs`, before the apply), since the fold holds only the
+  last one and compaction drops the ops; for a session removed on a server
+  from before that list, the names the fold and the kept ops hold are used
+  (declared: an older copy whose op was compacted away before the upgrade
+  stays). A removal is carried out also with `[sync] transcripts` off or
+  the copy evicted. File reads and hashes run on the blocking pool. Declared: the server holds each copy twice; an
   install that fails is not retried (the push is numbered, and a retry of
   it applies nothing); an uploaded blob no record names (a push that then
   failed) is never deleted; a removal leaves the server's `conversations`
@@ -1015,27 +1160,23 @@ the usage and hook step of the two-device e2e test.
   a daemon sends them after its next maintenance pass or `gc`.
 - **Apply.** `apply_remote` takes the rows of ops other devices made and,
   after it released the store's write lock (the usage rollup has its own
-  lock), inserts them with `merge_insert` on `id`, then refreshes the rollup
+  lock), inserts them keyed by time and `id` (a row that is already there stays one
+  row), then refreshes the rollup
   rows they touch. A usage row's `store_id` is set to the receiving store. A
   hook row gets the sending device (the op's) in `device`. A row that does
   not parse is skipped and counted in a warning. `[sync] usage` /
   `hook_stats` off on the receiver, or the receiving store's `[stats]
   enabled` off, skips the step.
-- **The `device` column** of `hook_events` is nullable; `NULL` is this
-  device. A table gets the column only when its first received row is
-  written (`add_columns`, all nulls, metadata only), so a machine without
-  sync keeps the schema older binaries write. A batch without the column
-  still writes to a table that has it (Lance fills a missing nullable column
-  with nulls), so older binaries and a write racing the column's addition
-  keep working. `stats` counts every device's calls together.
+- **The `device` field** of a `hook_events` row is optional; absent is this
+  device. `stats` counts every device's calls together.
 - **Declared gaps.**
   - A device that joins after `keep_ops_days` gets only that window of
     events; the snapshot does not carry per-memory usage base counts (§6.11
     of the plan) yet.
   - A received usage event older than the receiving store's rollup
     watermark is stored but not counted, like any late event.
-  - Rows a receiver skips (stats or the kind off) or fails to insert (a
-    LanceDB error) are not inserted later: the pull has moved past their
+  - Rows a receiver skips (stats or the kind off) or fails to insert (an
+    index error) are not inserted later: the pull has moved past their
     ops, and nothing reads the telemetry family back into the tables.
   - A crash between the daemon's insert and its send loses those rows from
     replication (the JSONL drain re-drains its claimed files instead).
@@ -1323,6 +1464,12 @@ difference, pushes `unacked` and pulls the tail.
 - Telemetry older than the window is deleted, sent or not.
 - Lines kept in `raw` (JSON this binary cannot read as an op) stay on this
   replica: they are never pushed, so two replicas can differ in `raw`.
+- A superseded memory can end up open. One device deletes the memory that
+  superseded it, which clears its `invalidated_at`, while another device adds
+  a new memory that supersedes it too. The delete's write can be the later
+  one, and an apply only folds fields: it does not look for another
+  superseder. Every replica agrees, and `doctor` ("Memory edges") names the
+  pair on each; `engramdb link <new> supersedes <old>` closes it again.
 
 ## Tests
 

@@ -58,6 +58,10 @@ KillSignal=SIGTERM
 Restart=on-failure
 RestartSec=5s
 
+# An open store index takes 4 descriptors, and a query over every store opens
+# them all. The server raises its own soft limit to the hard one; this sets both.
+LimitNOFILE=65536
+
 # Hardening. The server needs its three directories, the network, and
 # nothing else.
 NoNewPrivileges=yes

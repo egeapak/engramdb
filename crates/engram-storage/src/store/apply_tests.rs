@@ -1409,3 +1409,76 @@ async fn a_memory_deleted_while_the_log_was_detached_stays_deleted() {
     assert_eq!(report.deleted, ["x"]);
     assert!(b.store.get("x").await.is_err());
 }
+
+/// SY-4: two checkouts of one repository from before sync, one with an
+/// older copy of a memory. Whichever becomes the server, whichever scans or
+/// pushes first, the newer edit wins on both.
+#[tokio::test]
+async fn an_older_copy_never_wins_the_first_sync() {
+    let old = {
+        let mut m = Memory::new(
+            engram_types::MemoryType::Decision,
+            "old summary",
+            "content",
+            engram_types::Provenance::human(),
+        );
+        m.updated_at = chrono::Utc::now() - chrono::Duration::days(30);
+        m
+    };
+    let mut new = old.clone();
+    new.summary = "new summary".into();
+    new.updated_at = chrono::Utc::now() - chrono::Duration::days(2);
+
+    // `keep_unacked_local` is off in a server's log only.
+    for (server_has, server_scans_first) in
+        [(&old, true), (&old, false), (&new, true), (&new, false)]
+    {
+        let laptop_has = if server_has.summary == old.summary {
+            &new
+        } else {
+            &old
+        };
+        let tmp = TempDir::new().unwrap();
+        let mut stores = Vec::new();
+        for (name, keep, memory) in [("server", false, server_has), ("laptop", true, laptop_has)] {
+            let project = tmp.path().join(name);
+            std::fs::create_dir_all(&project).unwrap();
+            let mut store = MemoryStore::init(&project, &InMemoryRegistry::new())
+                .await
+                .unwrap();
+            store.create(memory).await.unwrap();
+            let log = OpLog::open(
+                &tmp.path().join(format!("{name}-oplog")),
+                "p:shared".parse::<StoreKey>().unwrap(),
+                DeviceId::random(),
+                OplogOptions {
+                    keep_unacked_local: keep,
+                    ..OplogOptions::default()
+                },
+            )
+            .unwrap();
+            let sync = StoreSync::unshared(log);
+            store.attach_sync(sync.clone());
+            stores.push((store, sync));
+        }
+        let (server, server_log) = &stores[0];
+        let (laptop, laptop_log) = &stores[1];
+        if server_scans_first {
+            server.scan_external().await.unwrap();
+        }
+        laptop.scan_external().await.unwrap();
+        let from_laptop = laptop_log.log().unacked_local().unwrap();
+        server.apply_remote(&from_laptop).await.unwrap();
+        server.scan_external().await.unwrap();
+        let from_server = server_log.log().unacked_local().unwrap();
+        laptop.apply_remote(&from_server).await.unwrap();
+        for (store, name) in [(server, "server"), (laptop, "laptop")] {
+            assert_eq!(
+                store.get(&old.id).await.unwrap().summary,
+                "new summary",
+                "{name}, server has {:?}, scans first: {server_scans_first}",
+                server_has.summary
+            );
+        }
+    }
+}

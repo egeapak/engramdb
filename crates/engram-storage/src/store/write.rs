@@ -116,12 +116,12 @@ impl MemoryStore {
             }
             let mut m = self.get(id).await?;
             if m.id == memory.id {
-                return Err(StorageError::Validation(format!(
+                return Err(StorageError::Refused(format!(
                     "memory {id} cannot be created and updated in one write"
                 )));
             }
             old_visibility.push(m.visibility);
-            f(&mut m).map_err(|e| StorageError::Validation(format!("{:#}", e)))?;
+            f(&mut m).map_err(StorageError::from_caller)?;
             m.mark_updated();
             posts.push(m);
         }
@@ -420,6 +420,22 @@ impl MemoryStore {
     where
         F: FnOnce(&mut Memory) -> anyhow::Result<()>,
     {
+        self.update_checked(id, |_| async { Ok(()) }, f).await
+    }
+
+    /// [`Self::update_with`] that first runs `check` on the memory, under the
+    /// same lock. For a rule about *other* memories (a committed file must
+    /// not quote a personal one): what `check` reads from the store cannot
+    /// change before the write, since every local write takes this lock.
+    ///
+    /// An error from `check` writes nothing. `check` may only read: the lock
+    /// is not reentrant, so a write in it waits for itself.
+    pub async fn update_checked<C, Fut, F>(&self, id: &str, check: C, f: F) -> Result<Memory>
+    where
+        C: FnOnce(Memory) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+        F: FnOnce(&mut Memory) -> anyhow::Result<()>,
+    {
         let _lock = self.lock_for_local_write().await?;
 
         // Re-read inside the lock so `f` sees the latest persisted state.
@@ -427,7 +443,11 @@ impl MemoryStore {
         refuse_unknown_type(&memory)?;
         let old_visibility = memory.visibility;
 
-        f(&mut memory).map_err(|e| StorageError::Validation(format!("{:#}", e)))?;
+        check(memory.clone())
+            .await
+            .map_err(StorageError::from_caller)?;
+
+        f(&mut memory).map_err(StorageError::from_caller)?;
         memory.mark_updated();
 
         self.write_updated_locked(id, &memory, old_visibility).await
@@ -782,14 +802,14 @@ impl MemoryStore {
         Ok(())
     }
 
-    /// Delete a memory.
+    /// Delete a memory, also one that is live in sync and has no file here
+    /// ([`Self::resolve_for_delete`]).
     pub async fn delete(&self, id: &str) -> Result<()> {
         let _lock = self.lock_for_local_write().await?;
 
-        // Resolve full ID first via the index
-        let full_id = self.resolve_full_id(id).await?;
+        let target = self.resolve_for_delete(id).await?;
 
-        self.delete_locked(&full_id).await
+        self.delete_locked(target.id()).await
     }
 
     /// Conditionally delete a memory under the per-project write lock.
@@ -941,11 +961,17 @@ impl MemoryStore {
             Ok(m) if !m.predecessors.is_empty() => Some(m),
             _ => None,
         };
+        let live_in_sync = self.is_live_in_sync(full_id).await?;
         self.record_deletes_locked(&[full_id.to_string()]).await?;
         // Try to delete file from shared. Only a NotFound falls through to
         // the personal dir — a real I/O error must propagate as-is, not be
         // masked by the personal lookup's NotFound.
-        self.delete_files_in_both_dirs(full_id).await?;
+        match self.delete_files_in_both_dirs(full_id).await {
+            // Git took the file, or the scan has not judged its removal
+            // yet: the recorded delete is what was asked for.
+            Err(StorageError::NotFound(_)) if live_in_sync => {}
+            other => other?,
+        }
 
         // Delete from the index (metadata + chunks)
         self.index
@@ -1072,7 +1098,7 @@ fn refuse_unknown_type(memory: &Memory) -> Result<()> {
     if memory.type_.is_known() {
         return Ok(());
     }
-    Err(StorageError::Validation(format!(
+    Err(StorageError::Refused(format!(
         "memory {} has type {}, which this version of EngramDB does not know; \
          update it with a newer version",
         memory.id,

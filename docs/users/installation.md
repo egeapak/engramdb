@@ -44,11 +44,17 @@ lands in `~/.cargo/bin/engramdb`.
 
 ### With a package manager
 
-The Homebrew package has nothing else to install:
-
 ```bash
 brew install egeapak/tap/engramdb     # macOS / Linuxbrew
 ```
+
+The Homebrew formula can be behind the newest release. Compare
+`engramdb --version` with the
+[releases](https://github.com/egeapak/engramdb/releases), and use a release
+archive when you need the newest one. The formula for 0.9 and older also
+installs ONNX Runtime; from 0.10 on there is nothing else to install. If you
+come from 0.10 or older, open every project once with 0.11 before you install
+0.12 (see the [0.12.0 release notes](../release-notes-0.12.0.md)).
 
 There is no published Scoop package yet. On Windows, use a release archive or
 `cargo install`.

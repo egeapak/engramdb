@@ -18,14 +18,16 @@ The `type` field is one of these nine. They differ in **default decay** and in h
 | `preference` | User or agent preference. | none |
 | `handoff` | A note one session leaves for the next. Created only by `handoff_save` (CLI `handoff save`); `create` with this type is refused. Left out of every query unless `types` names it. | none |
 
-A memory written by a newer EngramDB can carry a type this version does not know. It is kept and shown as-is (decay none, class `observation`), and a `types` filter matches it by name; the type survives every write. New memories must use one of the types above.
+A memory written by a newer EngramDB can carry a type this version does not know. It is kept, and JSON output and the MCP tools show its name; the CLI's text output prints it as `Other("name")` (decay none, class `observation`), and a `types` filter matches it by name; the type survives every write. New memories must use one of the types above.
 
 Orthogonal to `type` is the **epistemic class** — what *kind of claim* the memory makes. See [Epistemic classes](#epistemic-classes) below.
 
 ## Fields
 
+The names and values below are the ones the tools and `--format json` use.
+How they are laid out in the file is in [The memory file](#the-memory-file).
+
 ```toml
-# TOML frontmatter of a memory file on disk:
 id          = "01933d12-..."          # UUID v7 (time-sortable). Auto-assigned.
 type        = "decision"               # see table above
 title       = "use PostgreSQL"         # short, used in filename; optional
@@ -90,6 +92,53 @@ evidence    = "..."
 challenged_at = "..."
 source_file = "..."
 ```
+
+### The memory file
+
+A memory is one markdown file: a short **YAML** frontmatter between `---`
+lines, the text and scope as markdown sections, and the remaining fields in a
+YAML block inside an HTML comment at the end.
+
+```markdown
+---
+version: 2
+id: 01933d12-...
+type: decision
+status: Active
+title: use PostgreSQL
+---
+
+# use PostgreSQL
+
+**Summary:** Chose PostgreSQL over SQLite for concurrent writes
+
+## Content
+
+We picked PostgreSQL because ...
+
+## Scope
+
+- **Files:** `src/db/**`
+- **Logical:** `database.connection`
+- **Tags:** `db`, `architecture`
+- **Criticality:** 0.8
+- **Confidence:** 0.85
+
+## Provenance
+
+- **Source:** agent
+- **Created:** 2026-05-20T09:00:00+00:00
+- **Updated:** 2026-05-20T09:00:00+00:00
+
+<!-- engramdb
+visibility: Shared
+accessed_at: 2026-05-20T09:00:00Z
+-->
+```
+
+Change a memory with `update` where you can. When you edit a file by hand,
+keep the block at the end intact: a file whose block does not parse is
+refused, and `doctor` lists it. Run `engramdb reindex` after the edit.
 
 ### Identity and timestamps
 

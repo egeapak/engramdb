@@ -36,6 +36,7 @@ fn runtime() -> tokio::runtime::Runtime {
 // ===========================================================================
 
 fn scope_benchmarks(c: &mut Criterion) {
+    engram_test_support::arm();
     let mut group = c.benchmark_group("scope");
 
     // --- Physical proximity ---

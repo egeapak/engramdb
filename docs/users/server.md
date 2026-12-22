@@ -86,12 +86,18 @@ docker run -d --name engramdb --restart unless-stopped \
   ghcr.io/egeapak/engramdb:latest
 ```
 
+`latest` is the newest release. When you upgrade a 0.10 server, do not pull it
+yet: see [Health, logs and upgrades](#health-logs-and-upgrades).
+
 Or with Compose: [`packaging/docker/compose.yaml`](../../packaging/docker/compose.yaml).
 
 - The image runs as uid 10001, not root. It is distroless
   (`gcr.io/distroless/cc-debian13`): it holds the `engramdb` binary, glibc
   and CA certificates, and no shell or package manager. Run any command
-  without a shell: `docker exec engramdb engramdb doctor`.
+  without a shell: `docker exec engramdb engramdb doctor`. Do not run it in a
+  second container on the same volumes (`docker run --rm -v …`): every
+  container's first process has the same process id, which the index's locks
+  tell processes apart by, so the second container's reads are refused.
 - Three volumes: `/data` (every store, op log and transcript copy), `/config`
   (the registry `registry.json`, which the server writes, and the optional
   global `config.toml`) and `/models` (the model cache, so a new container
@@ -180,7 +186,20 @@ transcripts = false
 ```
 
 `engramdb sync status` shows what is not sent yet; `engramdb sync verify` compares every store with
-the server's copy. A project that has no checkout on this machine can be
+the server's copy. In a git checkout, a memory file you deleted is sent as a
+delete only after git has answered: while git is missing, too slow or in the
+middle of a merge or a rebase, the delete waits, the command warns, and the next
+sync looks again. When git also removed or moved memory files since the last
+sync, a delete may not be sent at all: use `engramdb delete` to delete a memory
+for good. That also works for a memory that has no file in this checkout, by
+its id; `engramdb sync status` and `engramdb doctor` name those. The other way
+round, two kinds of git command look like a delete of your own, and the next
+sync **deletes the memories on every device**, also when you committed nothing:
+`git clean` of memory files that were never committed, and a command that puts
+an older version of the whole directory back (`git restore --source=<old>`,
+`git checkout --no-overlay <old> -- <dir>`, `git read-tree -m -u <old>`), for
+the memories that version lacks. Put the files back before the next sync, or
+leave `.engramdb/` out of the command. A project that has no checkout on this machine can be
 replicated with `engramdb sync attach-project <id>`.
 
 Two clones of one repository on the same machine share one project id.
@@ -228,10 +247,23 @@ secret out of any repository.
 - To upgrade, replace the binary (or pull the new image) and restart. The
   first start after an upgrade can migrate each store; `/readyz` waits for
   that.
+- **From 0.10 to 0.12, start 0.11 once in between.** 0.11 copies each store's
+  usage counts, statistics and vectors into the new index; 0.12 does not read
+  the old one, so a store that skipped 0.11 loses the counts and statistics
+  and is embedded again. Take a backup, start 0.11 on the same volumes
+  (`ghcr.io/egeapak/engramdb:0.11`), wait until `/readyz` answers 200, then
+  start 0.12.
 - Upgrade the server before or together with the devices. A device that
   receives a change in a newer format keeps it and passes it on unchanged.
 - Stopping takes a second or two. Every step is bounded: requests get 15 s,
   each background task 15 s, embeddings that are still running 10 s.
+
+**Open files.** An open store takes 4 file descriptors (8 with its usage
+statistics), and a query over every store opens them all for 30 seconds. The
+server raises its own soft limit to the hard limit when it starts. The
+systemd unit sets both to 65536. By hand or in a container, a hard limit
+(`ulimit -Hn`) of 8 times the number of stores and some spare is enough; over
+it, a query names the stores it could not open in `stores_unreadable`.
 
 ## Back up
 
@@ -281,6 +313,17 @@ A checkout's `.engramdb/` is written back only into a checkout that is on the
 machine. For a checkout that is not (not cloned yet, or another home
 directory), the report names the copy under `checkouts/` to put back after
 you clone it.
+
+A checkout that already has its own `.engramdb/` is left as it is: the restore
+does not rewind it, does not reindex it and says so. So you can try a backup on
+the machine that made it: set `ENGRAMDB_DATA_DIR` and `ENGRAMDB_CONFIG_DIR` to
+new directories, and the live checkouts and the live server's stores do not
+change. A hosted project is restored into the new data directory, and the
+restored registry names it there. On a machine that replaces the old one, where
+you cloned a repository with committed memories before the restore, either run
+`engramdb reindex` in that checkout after the restore, or restore with
+`--rewrite-checkouts`, which also reindexes such checkouts and, with `--until`,
+rewinds their memory files.
 
 The backup holds the machine's sync device id. Restore it onto the machine
 it came from, or onto a new server that replaces the old one. Do not restore

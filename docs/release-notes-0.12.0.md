@@ -96,12 +96,101 @@ then reports the folder as not copied and never deletes it.
   outside the index. The full numbers are in
   [docs/contributors/lmdb-backend-benchmarks.md](./contributors/lmdb-backend-benchmarks.md).
 
+- **Two clones of one repository.** They share one index. An upgrade or a
+  `reindex` in one clone removed the other's memories from it, and with them
+  the marks that keep their transcript copies from being deleted. Now each
+  clone's memories stay, and a clone whose memories are missing adds them
+  the first time a command opens it. Run a command in each clone once after
+  the upgrade, before `engramdb reindex` in either. A query finds only the
+  memories of the clone it runs in. `engramdb projects forget-checkout <path>`
+  forgets a clone deleted from a folder that looks like an unmounted drive.
+- **An interrupted `reindex`** leaves the old index whole.
+- **A damaged index file** is an error that names the file, not a crash.
+  `engramdb reindex` or `doctor --fix` moves it aside and builds a new index
+  from the memory files. `doctor` reported such a store as healthy before, and
+  a new session now says so too. The
+  conversations and usage counts are in other files, which no repair touches.
+- **`sync backup` fails** when a conversation index does not read, instead of
+  leaving its summaries out without a word.
+- **More open files.** The server, the daemon and the dashboard raise their
+  limit of open files at start, and the systemd unit sets `LimitNOFILE`.
 - **No fragment check.** `[maintenance] compaction_fragment_threshold` and
   `compaction_min_interval_secs` are still accepted in a config file but do
   nothing. The check they configured looked for LanceDB fragments; LMDB has
   none, yet the check still opened the store after each command, MCP
   `query` and daemon-served hook. LMDB's own compaction (`optimize`, run by
   the maintenance pass) is unchanged.
+
+- **Sync sends fewer deletes.** A memory file that is missing from a git
+  checkout is sent as a delete only when git shows that you removed it: you
+  deleted the file by hand, or you committed its removal. Before, a commit
+  followed by a checkout, a reset, a stash or a rebase could delete the memory
+  on every device. When git gives no answer, no delete is sent and the command
+  warns. When git cannot tell who removed a file, the memory stays on your
+  other devices: delete it with `engramdb delete` on one that still has it.
+- **An unreadable memory file is kept.** Sync and `reindex` no longer take a
+  file they cannot read, or one that is not UTF-8, for a deleted memory.
+  `doctor` names such files.
+- **`sync restore` leaves checkouts alone.** A checkout that already has its own
+  `.engramdb/` is not rewound and not reindexed, so a backup can be tried on
+  the machine that made it. On a machine that replaces the old one, where the
+  repositories were cloned first, run `engramdb reindex` in the checkout or
+  restore with `--rewrite-checkouts`.
+- **Other sync fixes.** The first sync stamps every memory with its own edit
+  time. An edit by hand in an ignored `.engramdb/` is sent after a checkout. A
+  removed conversation leaves no uploaded copy on the server. A device limits
+  how much it reads from the server.
+- **`engramdb train`.** `prepare` puts only memory text in the dataset, leaves
+  out handoffs and invalidated memories, and writes private files.
+  Prepare a dataset made with an older version again.
+- **`OLLAMA_HOST`** may be `host` or `host:port` without a scheme, as Ollama
+  itself accepts it.
+- **Deleting in a supersession chain.** For A replaced by B replaced by C,
+  deleting B now hands A to C instead of bringing A back beside C, and
+  deleting an invalidated memory that nothing replaced reopens nothing.
+  `resolve` and `review` delete like `delete`: what the memory superseded is
+  reopened.
+- **`resolve` and `review` update like `update`.** The corrected memory is
+  embedded again (it kept the old text's vectors), and the summary and
+  handoff rules apply. An update whose embedding fails is saved with a
+  warning instead of ending in an error.
+- **A blank id is refused** by every command and MCP tool. It matched the only
+  memory of a store, so `delete` with an empty id deleted it.
+- **Settled contradictions stay settled.** An MCP `update` looks for
+  contradictions only when the summary or the content changed, never
+  challenges a pair a reviewer rejected or confirmed, and never writes the
+  same challenge twice. An invalidated memory challenges nothing.
+- **A challenge that quotes a personal memory stays out of git.** Making such
+  a memory shared, or the quoted one personal, is refused until the
+  challenge is settled, and the background contradiction check no longer
+  writes one. `doctor` reports a file that already has one.
+- **CLI flags that were dropped now apply:** `update -e` with `--invalidate`,
+  `--premise` and the other flags when the file did not change, and
+  `add -e` / `add -i` with `--supersedes` and the decay flags.
+  `update --invalidate` alone needs no embedding model. When `add -e` or
+  `add -i` cannot save the memory, it keeps your text and prints the path.
+- **`setup` and `doctor` find Claude Code's files** through
+  `CLAUDE_CONFIG_DIR`, and count the plugin only when it is installed and
+  enabled for this project or for the user.
+- **`serve` finishes embeddings on SIGTERM and Ctrl-C** (up to 5 seconds), so a memory
+  created just before keeps its vectors. The exit code is 143 or 130, and a
+  second signal exits at once.
+- **Dashboard:** names such as `ENGRAMDB_DATA_DIR` and globs such as `*.rs`
+  keep every character on a memory's page, a new sign-in URL works in an open
+  tab, "Last write" is current, and the graph's banner gives the store's
+  total beside the number drawn.
+
+## Security fixes
+
+- **Linked state folders.** A cloned repository could commit `.engramdb/state/bash_retry` (or `hook_seen`, `handoff`, `state` itself) as a symlink to any directory; the SessionEnd hook then deleted the files older than two days in it. Nothing under `.engramdb/state/` is reached through a link any more: the hooks warn and leave it alone. Remove the link to get session records back.
+- **Edit warnings.** The "this edit may invalidate memory" hook text put a memory's summary into the agent's context as it was written, so a committed memory could imitate a harness instruction. It is now escaped, cut to one line of 200 characters, marked as stored data, and limited to five memories per edit.
+- **Links to devices.** `.engramdb/config.toml` or a memory file linked to `/dev/zero` made a hook, or the daemon serving it, read until memory ran out. These files must now be regular files of at most 1 MiB (settings) or 64 MiB (a memory). A linked settings file is still followed.
+- **Linked memory files.** A symlink in the place of a memory file (`.engramdb/memories/*.md`) is no longer read: a cloned repository could link any file of yours there, and its text then reached the agent, the index and the sync server. Such a memory is treated like a file that does not parse. Its index row and vectors stay, sync sends no delete and no edit, reading or updating it fails with the reason, and `reindex` and `doctor` name it. If you made such a link yourself, replace it with the file.
+- **Oversized files.** A few megabytes in git can check out as gigabytes, and hooks read the files under `.engramdb/state/` on every tool call. Session records are now read up to 4 MiB, the harvest ledger and the stats logs up to 32 MiB; a larger ledger reads as empty and refuses new entries, and a larger stats log is moved aside as `too_large.*`. An index rebuild reads at most 256 MiB of memory files per directory, smallest first; `reindex` lists the files it left out, and their index rows and vectors are kept.
+- **Linked stores.** A project whose `.engramdb` or `.engramdb/memories` is a symlink (on Windows also a junction) is no longer opened: a cloned repository could point it at another project's memories, and queries, updates and deletes then worked on that project. If you made such a link yourself, replace it with a real directory, and share memories with `engramdb groups subscribe` or `engramdb projects link`. A link above `.engramdb` (a linked checkout) still works, and a git worktree with such a link keeps using the main checkout's store. `engramdb doctor` fails and names the link (as it now does for any store that exists and does not open), and the SessionStart hook tells the agent once per session.
+- **MCP maintenance tools.** `doctor`, `projects_info`, `reindex` and `gc` returned stored text (memory summaries, the committed project name, quoted parse errors) as it was. They now start with a `trust` field and escape harness tags, and so do `projects_list` paths and all error messages.
+- **Terminal escapes.** `engramdb get`, `list`, `query`, `review` and the other commands printed control sequences found in a memory file, so a cloned repository could clear the screen or set the window title. Such characters, and the ones that reverse the order of the text around them, are now shown as `�`, also in error messages. Joiners, direction marks and emoji selectors stay, so text in any script is printed as written. `get --raw` writes the exact file when its output is redirected. Piped JSON is unchanged; on a terminal it holds these characters as `\uXXXX`.
+- **Files made through links.** Opening a store could create a small file wherever a dangling `.engramdb/.gitignore` or `config.toml` link pointed. It no longer does. `update -e` refuses a memory file that is a symlink, because the editor would have changed the file it points to.
 
 ## For contributors
 
@@ -113,5 +202,5 @@ then reports the folder as not copied and never deletes it.
 - The "Upgrade from 0.10.0" CI job is back. It builds a store with the
   released 0.10.0 binary and checks that this build rebuilds it, warns once,
   and embeds it again (`crates/engram-cli/tests/cli/upgrade.rs`).
-  The upgrade from 0.11 has no CI job yet: it needs a released 0.11.0
-  binary.
+  Once 0.11.0 is published it also runs the recommended way, 0.10.0 to
+  0.11.0 to this build, and expects every vector, summary and usage count.

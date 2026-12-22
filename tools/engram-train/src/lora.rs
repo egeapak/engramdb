@@ -26,6 +26,8 @@ use engram_infer::{Activation, EmbeddingTable, Encoder, Linear, ModelKind, NormK
 use serde::Deserialize;
 use tokenizers::{Tokenizer, TruncationParams, TruncationStrategy};
 
+use crate::ingest::{check_output_writable, write_private_file};
+
 const MAX_TRAIN_TOKENS: usize = 128;
 
 /// Which linear projections inside each transformer layer receive LoRA adapters.
@@ -542,47 +544,11 @@ pub fn is_engl_path(path: &std::path::Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("engl"))
 }
 
-fn write_file_atomic_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            bail!("refusing to overwrite symlink {}", path.display());
-        }
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    crate::ingest::ensure_private_dir(parent)?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("artifact");
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}"));
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .with_context(|| format!("create temp file {}", tmp_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-    }
-    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e).with_context(|| format!("write {}", tmp_path.display()));
-    }
-    drop(f);
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e)
-            .with_context(|| format!("rename {} -> {}", tmp_path.display(), path.display()));
+/// Fails before any work when an output of this run cannot be written.
+fn check_outputs(out_path: &str, cfg: &LoraTrainConfig) -> Result<()> {
+    for path in std::iter::once(out_path).chain(cfg.adapter_out.as_deref()) {
+        check_output_writable(std::path::Path::new(path))
+            .with_context(|| format!("output {path}"))?;
     }
     Ok(())
 }
@@ -594,7 +560,7 @@ fn write_engl_file(
 ) -> Result<()> {
     let bytes = adapter.to_bytes().context("serialize .engl adapter")?;
     let _ = engram_infer::LoraAdapter::from_bytes(&bytes).context("verify .engl adapter")?;
-    write_file_atomic_private(std::path::Path::new(path), &bytes)
+    write_private_file(std::path::Path::new(path), &bytes)
         .with_context(|| format!("write {path}"))?;
     println!(
         "Saved standalone LoRA adapter -> {path} ({:.1} KiB, entries={}, total {:.1}s)",
@@ -898,6 +864,7 @@ pub fn run_train(
     cfg: &LoraTrainConfig,
 ) -> Result<()> {
     let t_start = Instant::now();
+    check_outputs(out_engw_path, cfg)?;
     let base_bytes = fs::read(base_engw_path).with_context(|| format!("read {base_engw_path}"))?;
     let hdr = engram_infer::EngwReader::parse(&base_bytes)
         .context("parse base .engw header")?
@@ -1133,7 +1100,7 @@ pub fn run_train(
     let out_bytes = merged.to_engw(hdr.model_kind);
     // Round-trip verify before writing.
     let _ = Encoder::from_engw(&out_bytes).context("verify merged .engw")?;
-    write_file_atomic_private(std::path::Path::new(out_engw_path), &out_bytes)
+    write_private_file(std::path::Path::new(out_engw_path), &out_bytes)
         .with_context(|| format!("write {out_engw_path}"))?;
     println!(
         "Saved merged LoRA model -> {out_engw_path} ({:.2} MiB, quantize_u8={}, total {:.1}s)",
@@ -1155,6 +1122,7 @@ pub fn run_train_rerank(
     cfg: &LoraTrainConfig,
 ) -> Result<()> {
     let t_start = Instant::now();
+    check_outputs(out_engw_path, cfg)?;
     let base_bytes = fs::read(base_engw_path).with_context(|| format!("read {base_engw_path}"))?;
     let hdr = engram_infer::EngwReader::parse(&base_bytes)
         .context("parse base reranker .engw header")?
@@ -1422,7 +1390,7 @@ pub fn run_train_rerank(
     let out_bytes = merged_ce.to_engw(hdr.model_kind);
     let _ = engram_infer::CrossEncoder::from_engw(&out_bytes)
         .context("verify merged reranker .engw")?;
-    write_file_atomic_private(std::path::Path::new(out_engw_path), &out_bytes)
+    write_private_file(std::path::Path::new(out_engw_path), &out_bytes)
         .with_context(|| format!("write {out_engw_path}"))?;
     println!(
         "Saved merged LoRA reranker -> {out_engw_path} ({:.2} MiB, quantize_u8={}, total {:.1}s)",
@@ -1461,6 +1429,7 @@ pub fn run_train_nli(
     cfg: &LoraTrainConfig,
 ) -> Result<()> {
     let t_start = Instant::now();
+    check_outputs(out_engw_path, cfg)?;
     let base_bytes = fs::read(base_engw_path).with_context(|| format!("read {base_engw_path}"))?;
     let hdr = engram_infer::EngwReader::parse(&base_bytes)
         .context("parse base .engw header")?
@@ -1757,7 +1726,7 @@ pub fn run_train_nli(
     };
     let out_bytes = merged_ce.to_engw(hdr.model_kind);
     let _ = engram_infer::CrossEncoder::from_engw(&out_bytes).context("verify NLI .engw")?;
-    write_file_atomic_private(std::path::Path::new(out_engw_path), &out_bytes)
+    write_private_file(std::path::Path::new(out_engw_path), &out_bytes)
         .with_context(|| format!("write {out_engw_path}"))?;
     println!(
         "Saved <30M LoRA NLI model -> {out_engw_path} ({:.2} MiB, quantize_u8={}, total {:.1}s)",
@@ -1817,6 +1786,26 @@ mod tests {
         (0..len)
             .map(|i| (((i.wrapping_mul(31).wrapping_add(seed * 17)) % 97) as f32 - 48.0) * 0.015)
             .collect()
+    }
+
+    /// The output is checked first: not one of the inputs exists here.
+    #[test]
+    fn an_output_that_cannot_be_written_stops_the_run_before_training() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        fs::write(&file, "x").unwrap();
+        let bad = file.join("model.engw").to_string_lossy().into_owned();
+        let good = tmp.path().join("m.engw").to_string_lossy().into_owned();
+        let with_adapter = LoraTrainConfig {
+            adapter_out: Some(bad.clone()),
+            ..LoraTrainConfig::default()
+        };
+        for run in [run_train, run_train_rerank, run_train_nli] {
+            for (out, cfg) in [(&bad, &LoraTrainConfig::default()), (&good, &with_adapter)] {
+                let err = run("no-base", "no-tokenizer", "no-data", out, cfg).unwrap_err();
+                assert!(err.to_string().contains(&bad), "{err:#}");
+            }
+        }
     }
 
     fn tiny_encoder() -> Encoder {

@@ -150,7 +150,20 @@ async fn session(State(state): State<Arc<AppState>>) -> ApiResult {
 }
 
 async fn list_projects(State(state): State<Arc<AppState>>) -> ApiResult {
-    ok(&projects::catalog(state.current.as_ref()).await?)
+    let mut catalog = projects::catalog(state.current.as_ref()).await?;
+    // Whether an index owes a rebuild is recorded inside the index, which a
+    // listing does not open: a store that is open already can say so.
+    for p in catalog.projects.iter_mut().filter(|p| p.available) {
+        let location = Location {
+            id: p.id.clone(),
+            kind: p.kind,
+            root: p.path.clone().into(),
+        };
+        if let Some(store) = state.stores.current(&location).await {
+            p.schema = Some(store.schema_state().await);
+        }
+    }
+    ok(&catalog)
 }
 
 // ---------------------------------------------------------------------------

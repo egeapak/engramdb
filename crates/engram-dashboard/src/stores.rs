@@ -12,11 +12,12 @@ use std::time::{Duration, Instant};
 use engramdb::ops;
 use engramdb::ops::usage::{DailyUsage, UsageView};
 use engramdb::storage::index::IndexFilterable;
+use engramdb::storage::project_id::compute_project_id;
 use engramdb::storage::{MemoryStore, OpenMode, SchemaState, StorageError};
 use engramdb::types::{EngramConfig, Memory};
 use tokio::sync::Mutex;
 
-use crate::projects::Location;
+use crate::projects::{off_runtime, Location, StoreKind, ROW_TIMEOUT};
 use crate::ApiError;
 
 /// Open stores kept at once. Each holds an index handle; the dashboard
@@ -121,15 +122,23 @@ impl ReadStore {
         }
         let schema = self.schema_state().await;
         if schema.needs_migration {
+            // A rebuild can be owed while the version is current: an index
+            // that was lost, or whose rebuild was cut short.
+            let why = if schema.stored.as_deref() == Some(schema.current) {
+                "this store's index must be rebuilt".to_string()
+            } else {
+                format!(
+                    "this store's index is on schema {}, older than this binary's {}",
+                    schema.stored.as_deref().unwrap_or("unknown"),
+                    schema.current
+                )
+            };
             return ApiError::new(
                 axum::http::StatusCode::CONFLICT,
                 "schema_behind",
                 format!(
-                    "this store's index is on schema {}, older than this binary's {}; the \
-                     dashboard does not upgrade stores. Run `engramdb reindex` (or any \
-                     engramdb command) in {} to upgrade it. ({})",
-                    schema.stored.as_deref().unwrap_or("unknown"),
-                    schema.current,
+                    "{why}; the dashboard does not upgrade stores. Run `engramdb reindex` (or \
+                     any engramdb command) in {} to do it. ({})",
                     self.root().display(),
                     e.message
                 ),
@@ -405,6 +414,8 @@ impl ReadStore {
 /// use, files are read per request, and the schema state is re-read from
 /// the manifest each time. A failed open is never cached, so a store that is
 /// indexed (or comes back) after a failure is picked up on the next request.
+/// A project's store is keyed by the id its root has *now*, which changes
+/// when it gets a git remote: a handle under another id is opened again.
 pub struct StoreCache {
     capacity: usize,
     entries: Mutex<Vec<(Location, Arc<ReadStore>, Instant)>>,
@@ -418,19 +429,47 @@ impl StoreCache {
         }
     }
 
+    /// Whether the handle's id is no longer the one its root is keyed by.
+    /// Off the runtime workers, like every probe; one that does not answer
+    /// says nothing, and the handle is kept.
+    async fn id_changed(store: &ReadStore) -> bool {
+        if store.location.kind != StoreKind::Project {
+            return false;
+        }
+        let root = store.root().to_path_buf();
+        let current = off_runtime(format!("id:{}", root.display()), ROW_TIMEOUT, async move {
+            compute_project_id(&root)
+        })
+        .await;
+        current.is_ok_and(|id| id != store.store_id())
+    }
+
+    /// The open handle of `location`, if there is one that is still that
+    /// store's. Opens nothing. A handle under an id its root no longer has,
+    /// or whose index folder was deleted and created again (it maps the
+    /// unlinked file), is dropped.
+    pub async fn current(&self, location: &Location) -> Option<Arc<ReadStore>> {
+        let open = {
+            let entries = self.entries.lock().await;
+            entries.iter().find(|e| &e.0 == location)?.1.clone()
+        };
+        let stale = open.inner.index_replaced() || Self::id_changed(&open).await;
+        let mut entries = self.entries.lock().await;
+        // Another request may have replaced the entry meanwhile.
+        let i = entries.iter().position(|e| Arc::ptr_eq(&e.1, &open));
+        if stale {
+            i.map(|i| entries.swap_remove(i));
+            return None;
+        }
+        if let Some(i) = i {
+            entries[i].2 = Instant::now();
+        }
+        Some(open)
+    }
+
     pub async fn get(&self, location: &Location) -> Result<Arc<ReadStore>, ApiError> {
-        {
-            let mut entries = self.entries.lock().await;
-            if let Some(i) = entries.iter().position(|e| &e.0 == location) {
-                // An LMDB index folder deleted and created again is opened
-                // anew: the old handle maps the unlinked file.
-                if entries[i].1.inner.index_replaced() {
-                    entries.swap_remove(i);
-                } else {
-                    entries[i].2 = Instant::now();
-                    return Ok(entries[i].1.clone());
-                }
-            }
+        if let Some(open) = self.current(location).await {
+            return Ok(open);
         }
         // Opened outside the lock: a slow index open for one project
         // must not stall every other request.

@@ -10,7 +10,9 @@ use crate::nli::NliResult;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use engram_storage::MemoryStore;
-use engram_types::{Challenge, Epistemic, Memory, ProvenanceSource, Status, Visibility};
+use engram_types::{
+    Challenge, Epistemic, LinkKind, LinkStatus, Memory, ProvenanceSource, Status, Visibility,
+};
 
 /// Result of a challenge operation.
 pub struct ChallengeResult {
@@ -243,6 +245,21 @@ pub fn names_nli_contradiction_with(challenge: &Challenge, other_id: &str) -> bo
 /// propagate. Intended to run inside a `tokio::spawn`ed task or as the tail
 /// of one.
 ///
+/// Nothing is written for a pair that needs no (new) review:
+/// - `new_memory` was invalidated meanwhile: it is history, and would flag
+///   the memory that replaced it;
+/// - a `contradicts` edge between the two was already reviewed (rejected, or
+///   confirmed as both standing);
+/// - the challenged memory already carries an NLI challenge about the other;
+/// - the challenged memory is shared (its file is committed) and the other is
+///   personal. A visibility change checks the other direction under the same
+///   lock, so no order of the two leaves a committed file quoting a personal
+///   memory. Declared: an edit by hand, and changes merged from two synced
+///   devices, pass neither check; `doctor` reports what they leave.
+///
+/// When the edges cannot be read, a review cannot be ruled out, so no
+/// challenge is written (logged; the contradictions of this ingest are lost).
+///
 /// Note: every write goes through an atomic read-modify-write under the
 /// per-project write lock, so a challenge written by a background NLI task
 /// can never erase a concurrent user edit, and vice versa.
@@ -251,7 +268,46 @@ pub async fn challenge_for_contradictions(
     new_memory: &NewMemoryMeta,
     contradictions: &[(String, NliResult)],
 ) {
+    if contradictions.is_empty() {
+        return;
+    }
+    if matches!(store.get(&new_memory.id).await, Ok(m) if m.is_invalidated()) {
+        return;
+    }
+    let reviewed: std::collections::HashSet<String> =
+        match store.edges_touching(&new_memory.id).await {
+            Ok(rows) => rows
+                .into_iter()
+                .filter(|r| {
+                    r.kind == LinkKind::Contradicts
+                        && r.dst_store.is_none()
+                        && r.status != LinkStatus::Proposed
+                })
+                .map(|r| {
+                    if r.src_id == new_memory.id {
+                        r.dst_id
+                    } else {
+                        r.src_id
+                    }
+                })
+                .collect(),
+            Err(e) => {
+                tracing::warn!(
+                    memory_id = %new_memory.id,
+                    "NLI challenges skipped: cannot read the reviewed contradictions: {e}"
+                );
+                return;
+            }
+        };
+    let committed = !store.is_global() && !store.is_group();
     for (existing_id, nli_result) in contradictions {
+        if reviewed.contains(existing_id) {
+            tracing::debug!(
+                "NLI contradiction between {} and {existing_id}: already reviewed",
+                new_memory.id
+            );
+            continue;
+        }
         // Load the existing side for its class/provenance/anchor. Invalidated
         // candidates were already excluded by the caller's candidate set.
         let existing = match store.get(existing_id).await {
@@ -262,56 +318,76 @@ pub async fn challenge_for_contradictions(
             }
         };
 
-        let action = route_contradiction(new_memory, &existing, nli_result);
-        // The memory the write lands on, and the one its evidence names.
-        let (target, named) = match &action {
-            ConflictAction::ChallengeNew { .. } => (new_memory.visibility, existing.visibility),
-            _ => (existing.visibility, new_memory.visibility),
-        };
-        // A project's shared files are committed to its repository: one must
-        // never name a personal memory, let alone quote its summary (the
-        // rule `ops::links::check_privacy` enforces for edges). Skip the
-        // write; the pair still gets its proposed `contradicts` edge, which
-        // `link` places on the personal side.
-        if !store.is_global()
-            && !store.is_group()
-            && target == Visibility::Shared
-            && named == Visibility::Personal
-        {
-            tracing::debug!(
-                "NLI contradiction between {} and {existing_id}: no challenge written, \
-                 a shared memory must not name a personal one",
-                new_memory.id
-            );
-            continue;
-        }
-
-        let write_result = match action {
-            ConflictAction::ChallengeExisting { evidence } => {
-                challenge_memory(store, existing_id, &evidence, None)
-                    .await
-                    .map(|_| ())
-            }
-            ConflictAction::ChallengeNew { evidence } => {
-                challenge_memory(store, &new_memory.id, &evidence, None)
-                    .await
-                    .map(|_| ())
-            }
-            ConflictAction::SupersessionCandidate { evidence } => store
-                .update_with(existing_id, move |memory| {
-                    memory.add_challenge(Challenge::new(evidence.clone()));
-                    // add_challenge sets Challenged; supersession candidates
-                    // deliberately sit in NeedsReview instead — zero score
-                    // penalty, human confirms.
-                    memory.status = Status::NeedsReview;
+        // The memory the write lands on, the one its evidence names, and the
+        // status it gets. Supersession candidates deliberately sit in
+        // NeedsReview: zero score penalty, human confirms.
+        let (target, named, evidence, status) =
+            match route_contradiction(new_memory, &existing, nli_result) {
+                ConflictAction::ChallengeExisting { evidence } => {
+                    (existing_id, &new_memory.id, evidence, Status::Challenged)
+                }
+                ConflictAction::ChallengeNew { evidence } => {
+                    (&new_memory.id, existing_id, evidence, Status::Challenged)
+                }
+                ConflictAction::SupersessionCandidate { evidence } => {
+                    (existing_id, &new_memory.id, evidence, Status::NeedsReview)
+                }
+            };
+        // Both memories are read under the write lock: neither the ingest's
+        // snapshot nor `existing` says what they are by now. An error from
+        // the check writes nothing.
+        let mut skipped: Option<&str> = None;
+        let skip = &mut skipped;
+        let write_result = store
+            .update_checked(
+                target,
+                |memory| async move {
+                    let why = match store.get(named).await {
+                        // A project's shared files are committed to its
+                        // repository: one must never name a personal memory,
+                        // let alone quote its summary (the rule
+                        // `ops::links::check_privacy` enforces for edges).
+                        // The pair still gets its proposed `contradicts`
+                        // edge, which `link` places on the personal side.
+                        Ok(n)
+                            if committed
+                                && memory.visibility == Visibility::Shared
+                                && n.visibility == Visibility::Personal =>
+                        {
+                            "a shared memory must not name a personal one"
+                        }
+                        Ok(n) if n.is_invalidated() => "the other memory was invalidated",
+                        Ok(_)
+                            if memory
+                                .challenges
+                                .iter()
+                                .any(|c| names_nli_contradiction_with(c, named)) =>
+                        {
+                            "it already has one about the same memory"
+                        }
+                        Ok(_) => return Ok(()),
+                        // Deleted, or not readable: whether it is personal
+                        // is not known.
+                        Err(_) => "the other memory cannot be read",
+                    };
+                    *skip = Some(why);
+                    anyhow::bail!("{why}")
+                },
+                |memory| {
+                    memory.add_challenge(Challenge::new(evidence));
+                    memory.status = status;
                     Ok(())
-                })
-                .await
-                .map(|_| ())
-                .map_err(anyhow::Error::from),
-        };
-        if let Err(e) = write_result {
-            tracing::warn!("Failed to write NLI conflict action for {existing_id}: {e}");
+                },
+            )
+            .await;
+        match (skipped, write_result) {
+            (Some(why), _) => {
+                tracing::debug!("no NLI challenge about {named} on {target}: {why}")
+            }
+            (None, Err(e)) => {
+                tracing::warn!("Failed to write NLI conflict action for {target}: {e}")
+            }
+            (None, Ok(_)) => {}
         }
     }
 }
@@ -659,6 +735,9 @@ mod routing_tests {
         let mut old_decision = existing(Epistemic::Decision);
         old_decision.type_ = MemoryType::Decision;
         store.create(&old_decision).await.unwrap();
+        let mut new = existing(Epistemic::Decision);
+        new.id = "new-id".into();
+        store.create(&new).await.unwrap();
 
         challenge_for_contradictions(
             &store,
@@ -785,5 +864,98 @@ mod routing_tests {
         )
         .await;
         assert_eq!(store.get("personal-obs").await.unwrap().challenges.len(), 1);
+    }
+
+    /// The memory was made personal while its ingest was still running: the
+    /// snapshot the ingest holds says shared, the store does not.
+    #[tokio::test]
+    async fn a_memory_made_personal_during_its_ingest_is_not_quoted() {
+        let (_tmp, store) = contradicting_pair().await;
+        store
+            .update_with("new-id", |m| {
+                m.visibility = Visibility::Personal;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(ingest(&store).await.is_empty());
+    }
+
+    async fn contradicting_pair() -> (tempfile::TempDir, engram_storage::MemoryStore) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = MemoryStore::init(tmp.path(), &engram_storage::InMemoryRegistry::new())
+            .await
+            .unwrap();
+        store
+            .create(&existing(Epistemic::Observation))
+            .await
+            .unwrap();
+        let mut new_mem = Memory::new(
+            MemoryType::Context,
+            "new claim",
+            "content",
+            Provenance::agent("test"),
+        );
+        new_mem.id = "new-id".into();
+        store.create(&new_mem).await.unwrap();
+        (tmp, store)
+    }
+
+    async fn ingest(store: &MemoryStore) -> Vec<Challenge> {
+        challenge_for_contradictions(
+            store,
+            &new_meta(Epistemic::Observation),
+            &[("old-id".to_string(), nli(0.9))],
+        )
+        .await;
+        store.get("old-id").await.unwrap().challenges
+    }
+
+    /// The same contradiction found again adds no second challenge.
+    #[tokio::test]
+    async fn a_known_contradiction_is_challenged_once() {
+        let (_tmp, store) = contradicting_pair().await;
+        assert_eq!(ingest(&store).await.len(), 1);
+        assert_eq!(ingest(&store).await.len(), 1);
+    }
+
+    /// A reviewer settled the pair, either way: it is not flagged again. An
+    /// edge nobody reviewed settles nothing.
+    #[tokio::test]
+    async fn a_reviewed_contradiction_is_not_challenged_again() {
+        for (status, challenges) in [
+            (LinkStatus::Rejected, 0),
+            (LinkStatus::Confirmed, 0),
+            (LinkStatus::Proposed, 1),
+        ] {
+            let (_tmp, store) = contradicting_pair().await;
+            store
+                .update_with("new-id", |m| {
+                    m.links.push(engram_types::Link {
+                        status: status.clone(),
+                        ..engram_types::Link::new(
+                            "old-id",
+                            LinkKind::Contradicts,
+                            engram_types::LinkOrigin::Nli,
+                        )
+                    });
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert_eq!(ingest(&store).await.len(), challenges, "{status:?}");
+        }
+    }
+
+    /// An invalidated memory is history, and flags nothing that is current.
+    #[tokio::test]
+    async fn an_invalidated_memory_challenges_nothing() {
+        let (_tmp, store) = contradicting_pair().await;
+        store
+            .invalidate_with("new-id", Some("old-id".into()), Utc::now())
+            .await
+            .unwrap();
+        assert!(ingest(&store).await.is_empty());
+        assert_eq!(store.get("old-id").await.unwrap().status, Status::Active);
     }
 }

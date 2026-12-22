@@ -25,7 +25,7 @@ A change is on a hot path when it touches one of these:
 |---|---|---|
 | Hooks | `crates/engram-cli/src/commands/hook/`, `src/daemon/hooks.rs` | PreToolUse and PostToolUse run on every tool call. UserPromptSubmit runs on every prompt. |
 | Query and retrieval | `src/retrieval/`, `src/scoring/`, `src/scope/` | Every `query`, every hook that injects context. |
-| Index reads | `crates/engram-storage/src/backend/lance/memories.rs`, `store/list.rs` (`list_for_filtering*`, `get_batch`), `store/staleness.rs` (`check_staleness`) | Every query and every hook reads the index. |
+| Index reads | `crates/engram-storage/src/backend/lmdb/` (`memories.rs`, `rows.rs`, `vectors.rs`, `env.rs`), `store/list.rs` (`list_for_filtering*`, `get_batch`), `store/staleness.rs` (`check_staleness`) | Every query and every hook reads the index. |
 | Memory-file parse and write | `crates/engram-storage/src/memory_file/` | Every `get_batch`, `create`, `update` and `reindex`. |
 | Daemon request path | `src/daemon/server.rs`, `src/ops/provider_cache.rs`, `crates/engram-models/` | One process serves every session on the machine for days. |
 | Transcript digest and defang | `crates/engram-storage/src/transcripts.rs`, `src/ops/harvest.rs` | Runs over transcripts of 1–3 MB each. |
@@ -47,49 +47,67 @@ A change is on a hot path when it touches one of these:
   numbers to the matching document above. A rejected idea goes under
   "Rejected" so nobody tries it again.
 
-## Index reads (LanceDB)
+## Index reads (LMDB)
 
-### 1. Project columns with `project_columns`, never with `Select::Columns`
+The index is LMDB, through heed. A read is a key lookup or a scan in the
+memory map; there is no query planner. What costs is decoding values, one
+transaction and one blocking task per call, and a commit per write.
 
-Guard: `backend::lance::memories::tests::no_library_code_projects_with_select_columns`
-fails on any `Select::Columns` in library code (`src/` and `crates/*/src/`).
+### 1. Read from the database that holds only what you need
 
-Why: `Select::Columns` quotes each name. A quoted name goes through Lance's
-full SQL parser and a schema conversion per column, on every read. This was
-about 45% of a path query's allocations. The fix (c1) removed 55% of the
-allocations of a 100-memory text query and 63% of a path query.
+Why: a memory's row is split in two so that a query decodes less. `filter`
+holds the columns a query scan reads, and `memories` holds the rest (summary,
+sessions, digests). The vectors are a third database. The module docs of
+`crates/engram-storage/src/backend/lmdb/rows.rs` say which column is where.
 
-```rust
-// Don't
-table.query().select(lancedb::query::Select::Columns(vec!["id".into()]))
+- A query path reads `filter` only. Do not call `rest_of` there: it is one
+  more lookup and one more decode per row.
+- Put a new column that a filter or the scorer reads into `FilterRow`, and any
+  other column into `RestRow`.
 
-// Do (crates/engram-storage/src/backend/lance/memories.rs)
-table.query().select(crate::backend::lance::memories::project_columns(vec!["id".into()]))
-```
+### 1a. Keep transactions short, and never nest them
 
-`project_columns` accepts plain top-level column names only. It does not
-accept dotted names or expressions.
+Every transaction runs under its environment's gate, and growing the map
+waits until this process has no transaction open.
 
-### 2. Put every narrowing into the LanceDB query, never after it
+- **Never call `LmdbEnv::read` or `LmdbEnv::write` (or a method that calls
+  one) inside a closure passed to either.** The inner call can wait behind a
+  resize that waits for the outer one: a deadlock, which no test shows until
+  a map grows at that moment.
+- Do no file read, model call, lock or `await` in the closure. Encode the
+  values before a write transaction, as `upsert_batch` does. LMDB has one
+  writer at a time, and an open read transaction keeps old pages from being
+  reused.
+- A write closure can run twice (after the map grew), so it must write the
+  same thing each time.
+- LMDB calls block. Run them on the blocking pool (`LmdbIndex::blocking`),
+  not on a tokio worker.
+
+### 2. Put every narrowing into the scan, never after the top-k
 
 Why: a filter after a k-nearest-neighbour `limit` can return nothing when
 `limit` nearer rows do not match. The caller then reports an absence it
-cannot prove. A prefilter also reads fewer rows.
+cannot prove. A narrowing before the distance also computes fewer distances.
 
 ```rust
-// Don't: search with `limit`, then drop rows outside `since` in Rust.
+// Don't: search with `limit`, then drop rows outside `since`.
 
-// Do (crates/engram-storage/src/backend/lance/conversations.rs): resolve `since` to a
-// session-id set, then push it into the query. Emit the shorter list.
-Window::Only(format!("session_id IN ({})", quoted_list(&inside)))
-Window::Only(format!("session_id NOT IN ({})", quoted_list(&outside)))
+// Do (crates/engram-storage/src/backend/lmdb/conversations.rs, `search`):
+// skip the row in the scan, before its distance is computed.
+if !end.is_some_and(|end| end >= cutoff) {
+    continue;
+}
 ```
+
+The memory search does the same with `restrict_to`, and a row filter goes
+through `list_for_filtering_matching`.
 
 ### 3. Read only the columns and rows the caller needs
 
-Why: a projection costs per column per row (query-latency-profile R3). At
-10,000 memories, leaving out `keyword_stems` on a query without text took
-the scope-only Rank from 61 ms to 37 ms (R7).
+Why: a projection costs per column per row. The numbers here are from the
+LanceDB index of 0.10 (query-latency-profile R3, R7): at 10,000 memories,
+leaving out `keyword_stems` on a query without text took the scope-only Rank
+from 61 ms to 37 ms. On LMDB they are decoded only for `Full` (rule 19).
 
 - When the query has no text, read with `FilterProjection::NoStems`.
 - When the caller needs only memories with `watch_paths`, call
@@ -99,9 +117,9 @@ the scope-only Rank from 61 ms to 37 ms (R7).
 
 ### 4. Make one batched read, not one store call per item
 
-Why: each call opens the table, reads the manifest and plans a query. In a
-loop this is O(n²). `chunks_for_memory` in a loop took 13.5 s for 256
-memories. `chunks_for_memories` took 136 ms (98.7×).
+Why: each call is a task on the blocking pool and a read transaction of its
+own, and calls in a loop can see different commits. (On LanceDB the same loop
+took 13.5 s for 256 memories and the batched call 136 ms.)
 
 ```rust
 // Don't
@@ -109,33 +127,29 @@ for id in &ids {
     let v = index.chunks_for_memory(id).await?;
 }
 
-// Do (crates/engram-storage/src/backend/lance/memories.rs)
+// Do (crates/engram-storage/src/backend/lmdb/memories.rs)
 let by_id = index.chunks_for_memories(&id_refs).await?;
 ```
 
 Other batched calls: `MemoryStore::get_batch` (files),
-`MemoryStore::edges_touching_any` (edges), `delete_chunks_batch`. When an
-`IN (…)` list can be long, split it into chunks (500 ids for chunks and
-edges, `MAX_IN_LIST` = 512 for usage events). A scalar index does not fix a
-per-item loop. It removes only the row filter, not the open and the plan.
+`MemoryStore::edges_touching_any` (edges), `delete_chunks_batch`,
+`upsert_batch` (one transaction for all rows).
 
-### 5. Do not add LanceDB writes to read paths or hook paths
+### 5. Do not add index writes to read paths or hook paths
 
-Why: fragment count, not row count, sets query cost. At a fixed 400 rows,
-100 small writes made `list_for_filtering` 7.1× slower and a full query 5×
-slower (query-latency-profile R2).
+Why: a write takes the one writer lock and syncs to disk at its commit. It
+also moves the environment's generation, which drops the server's row and
+vector caches for that store.
 
 - When a write would change nothing, commit nothing. Example: the edge
-  write path reads `owns_any` first, because Lance creates a new version
-  even for a delete that matches no row.
+  write path compares the owner's rows first
+  (`crates/engram-storage/src/backend/lmdb/edges.rs`).
 - When a hook records an event, append a JSON line through `state_file` and
-  let `drain_to_table` move it into the table later. Do not write to
-  LanceDB once per hook.
-- There is no compaction trigger on the read or write path. The LanceDB
-  fragment trigger (`auto_compact`) was removed in 0.12: LMDB has no
-  fragments, and the check still opened the store on every command, MCP
-  `query` and daemon-served hook. LMDB compaction runs from the maintenance
-  pass (`optimize` marks a file, the next ordinary CLI open rewrites it).
+  let `drain_to_table` move it into the index later. Do not commit once per
+  hook.
+- There is no compaction on the read or write path. The maintenance pass
+  (`optimize`) marks a file that is a quarter free, and the next ordinary CLI
+  open rewrites it.
 
 ### 6. Keep the default staleness check cheap
 
@@ -368,10 +382,11 @@ Duration::new(secs, nanos as u32)
 Use `ok_or_else`, `unwrap_or_else` and `map_or_else` when the fallback
 allocates.
 
-### 19. Build Arrow rows from borrowed strings
+### 19. Decode a large value only when it is used
 
-Why: `entries_to_batch` cloned every string into the Arrow builders (c7).
-Push `&str` and `as_str()` instead. Arrow copies the bytes once anyway.
+Why: the keyword stems are the largest part of a row. `FilterRow` keeps them
+as bytes borrowed from the memory map (`RawBytes`), and only
+`FilterProjection::Full` decodes them. Store a new large column the same way.
 
 ## Models, daemon and memory
 
@@ -553,7 +568,6 @@ again unless the stated condition has changed.
 | Parse, stems, scoring, cosine, embedding batches | `benches/parallel_simd.rs` | `cargo bench --bench parallel_simd` |
 | Incremental `reindex` | `examples/reindex_incremental_bench.rs` | `cargo run --release --example reindex_incremental_bench` |
 | Graph and usage scoring (quality and latency) | `examples/graph_scoring_eval.rs` | `cargo run --profile eval --example graph_scoring_eval` |
-| Embedding model cost | `examples/embed_model_bench.rs` | see query-latency-profile.md R6 |
 | Inference kernels (int8 GEMM, attention, GELU, norms, quantization, a whole encoder pass), synthetic | `crates/engram-kernels/benches/kernels.rs` | `cargo bench -p engram-kernels --bench kernels`; see benchmarks.md |
 | Every local model end to end, and the `engw` encoder | `crates/engram-burn/benches/models.rs`, `crates/engram-infer/benches/encoder.rs` | `cargo bench -p engram-burn --no-default-features --bench models`, `cargo bench -p engram-infer --bench encoder` |
 | Dashboard handlers and layouts | `crates/engram-dashboard/benches/dashboard_graph.rs` | `cargo bench -p engram-dashboard --bench dashboard_graph` |
@@ -582,13 +596,10 @@ For a profile of where allocations come from, run
   allocation count.
 - CPU varies ±4–19% across reps on queries and hooks. When a CPU change is
   smaller than the spread, report it as noise.
-- Do not trust `create-1k` and `update-1k` CPU. Each rep adds fragments, so
-  the cost per operation rises from rep to rep. Report only their
-  allocation deltas.
+- Be careful with `create-1k` and `update-1k` CPU: most of it is the sync at
+  each commit. Trust their allocation deltas.
 - Compare only within one `ab` run. Close other heavy work first. Compare
   runs on one machine only.
-- Fragmented stores are slower. When you time queries, say whether the
-  store was compacted.
 
 ### Output pins
 

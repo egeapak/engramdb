@@ -28,7 +28,7 @@ use crate::index::edges::{EdgeField, EdgeRow};
 /// One stored row: an [`EdgeRow`] without its owner (the key), with every
 /// enum by name so a newer binary's kind, origin or status round-trips.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredEdge {
+pub(super) struct StoredEdge {
     src_id: String,
     dst_id: String,
     dst_store: Option<String>,
@@ -92,9 +92,31 @@ fn owned(txn: &RoTxn<'_>, dbs: Dbs, owner: &str) -> heed::Result<Option<Vec<Stor
     }
 }
 
+/// The stored rows of every owner `keep` accepts.
+pub(super) fn stored_by_owner(
+    txn: &RoTxn<'_>,
+    dbs: Dbs,
+    keep: impl Fn(&str) -> bool,
+) -> heed::Result<Vec<(String, Vec<StoredEdge>)>> {
+    let mut out = Vec::new();
+    for item in dbs.edges.iter(txn)? {
+        let (key, value) = item?;
+        let owner = key_str(key)?;
+        if keep(owner) {
+            out.push((owner.to_owned(), codec::decode(value)?));
+        }
+    }
+    Ok(out)
+}
+
 /// Replaces `owner`'s rows with `rows` (all of them `owner`'s), keeping
 /// `edge_ends` in step.
-fn put_owned(txn: &mut RwTxn<'_>, dbs: Dbs, owner: &str, rows: &[StoredEdge]) -> heed::Result<()> {
+pub(super) fn put_owned(
+    txn: &mut RwTxn<'_>,
+    dbs: Dbs,
+    owner: &str,
+    rows: &[StoredEdge],
+) -> heed::Result<()> {
     if let Some(old) = owned(txn, dbs, owner)? {
         for edge in &old {
             for end in [&edge.src_id, &edge.dst_id] {
@@ -124,7 +146,7 @@ const MAX_OWNER_BYTES: usize = 511 - 4 - MAX_KEYED_TAG_BYTES;
 /// id that is empty or too long for a key is left out with a warning (a
 /// declared loss: the table is derived, and no memory id is that long), so
 /// one bad id cannot fail the write for every other owner.
-fn by_owner(rows: &[EdgeRow]) -> BTreeMap<&str, Vec<StoredEdge>> {
+pub(super) fn by_owner(rows: &[EdgeRow]) -> BTreeMap<&str, Vec<StoredEdge>> {
     let mut out: BTreeMap<&str, Vec<StoredEdge>> = BTreeMap::new();
     for row in rows {
         let owner = row.owner_id.as_str();
@@ -261,8 +283,8 @@ impl LmdbIndex {
         .await
     }
 
-    /// Replaces every row with `rows` in one transaction (a full reindex).
-    /// Commits nothing when there were no rows and there are none.
+    #[cfg(any(test, feature = "test-support"))]
+    /// Replaces every row with `rows` in one transaction. Commits nothing when there were no rows and there are none.
     pub(crate) async fn edges_rebuild(&self, rows: &[EdgeRow]) -> Result<()> {
         let grouped: Vec<(String, Vec<StoredEdge>)> = by_owner(rows)
             .into_iter()
@@ -301,13 +323,7 @@ impl LmdbIndex {
         let stored = self
             .blocking(|this| {
                 this.read("lmdb edges", Vec::new, |txn, dbs| {
-                    let mut out = Vec::new();
-                    for item in dbs.edges.iter(txn)? {
-                        let (key, value) = item?;
-                        let rows: Vec<StoredEdge> = codec::decode(value)?;
-                        out.push((key_str(key)?.to_owned(), rows));
-                    }
-                    Ok(out)
+                    stored_by_owner(txn, dbs, |_| true)
                 })
             })
             .await?;

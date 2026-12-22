@@ -88,7 +88,10 @@ pub async fn run_serve(
                 flusher.abort();
                 engramdb::sync::agent::flush_hints(engramdb::sync::agent::HINT_TIMEOUT).await;
             }
-            result?;
+            if let Some(code) = result? {
+                // Ended by a signal, with stdin still open (see `run_stdio`).
+                std::process::exit(code);
+            }
             return Ok(());
         }
         ServeMode::LegacySse(port) => {
@@ -104,6 +107,7 @@ pub async fn run_serve(
             (None, vec![format!("127.0.0.1:{port}")])
         }
         ServeMode::Listen(flag) => {
+            engramdb::storage::raise_open_file_limit();
             // First thing in network mode: the server security profile and
             // the server flags, then the settings (flag > env > global file
             // > default).

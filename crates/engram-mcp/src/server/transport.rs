@@ -19,10 +19,20 @@ use super::*;
 /// (see [`DiscoverProbeFilter`] for why the retry failed too). Now the work
 /// runs in a background task, and tool calls and resource reads wait for it
 /// (see [`serve_with_deferred_startup`]).
+///
+/// A Ctrl-C or SIGTERM ends the session the way a closed stdin does, with
+/// shorter waits ([`ShutdownLimits::SIGNAL`]): the memory created just before
+/// still gets its vectors. That also holds for one that arrives while the
+/// session is already ending, and a second one exits at once
+/// ([`watch_signals`]). It returns
+/// `Some(exit code)` after a signal, and the caller
+/// must leave through [`std::process::exit`]: the read of the still-open
+/// stdin blocks a runtime thread, so returning from `main` would hang.
 pub async fn run_stdio(
     dir: PathBuf,
     embedding_backend: Option<EmbeddingBackend>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<i32>> {
+    let signalled = watch_signals();
     let stats_cfg = engramdb::types::EngramConfig::default().stats;
     let stats = engramdb::telemetry::StatsCollector::new(stats_cfg.clone());
 
@@ -52,10 +62,14 @@ pub async fn run_stdio(
         _,
     >::new(stdin, stdout));
     let reembed = server.legacy_reembed_task();
-    let (service, startup) = serve_with_deferred_startup(server, transport, |server| async move {
+    let serving = serve_with_deferred_startup(server, transport, |server| async move {
         server.run_startup().await
-    })
-    .await?;
+    });
+    let (service, startup) = tokio::select! {
+        served = serving => served?,
+        // No handshake yet, so no call has been answered: nothing to finish.
+        code = signal_seen(signalled.clone()) => return Ok(Some(code)),
+    };
     // `serve` consumes the server; the running service owns the remaining
     // `Arc<StatsCollector>` baked into it. `waiting` takes ownership and
     // consumes `service` on completion, so by the time it returns the rmcp
@@ -64,10 +78,23 @@ pub async fn run_stdio(
     // A `JoinError` (the rmcp service task panicked or was cancelled) still
     // runs the shutdown sequence: the ingest drain and the stats flush must
     // not depend on how the session ended. The error is returned after.
-    let waited = service.waiting().await;
-    finish_session(startup, &[&reembed], stats, flush_handle).await;
-    waited?;
-    Ok(())
+    let stop = service.cancellation_token();
+    let mut waiting = std::pin::pin!(service.waiting());
+    let waited = tokio::select! {
+        waited = &mut waiting => waited.map(drop),
+        _ = signal_seen(signalled.clone()) => {
+            tracing::info!("EngramDB: stopped by a signal; finishing background work");
+            stop.cancel();
+            let _ = tokio::time::timeout(ShutdownLimits::SIGNAL.startup, waiting).await;
+            Ok(())
+        }
+    };
+    finish_session_or_signal(&signalled, startup, &[&reembed], stats, flush_handle).await;
+    let code = *signalled.borrow();
+    if code.is_none() {
+        waited?;
+    }
+    Ok(code)
 }
 
 /// How long the shutdown sequence lets unfinished deferred startup work run.
@@ -84,6 +111,31 @@ pub const SHUTDOWN_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_s
 /// How long the shutdown sequence waits for the stats flush task.
 const SHUTDOWN_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The bound of each step of [`finish_session`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShutdownLimits {
+    startup: std::time::Duration,
+    drain: std::time::Duration,
+    flush: std::time::Duration,
+}
+
+impl ShutdownLimits {
+    /// After the client closed the session.
+    const SESSION: Self = Self {
+        startup: SHUTDOWN_STARTUP_WAIT,
+        drain: SHUTDOWN_DRAIN_WAIT,
+        flush: SHUTDOWN_FLUSH_WAIT,
+    };
+    /// After a signal: whoever sent it expects the process to be gone soon,
+    /// and may follow it with a SIGKILL. A second signal in this time exits
+    /// at once ([`watch_signals`]).
+    const SIGNAL: Self = Self {
+        startup: std::time::Duration::from_secs(1),
+        drain: std::time::Duration::from_secs(5),
+        flush: std::time::Duration::from_secs(1),
+    };
+}
+
 /// The shutdown sequence after the MCP session ended, in this order:
 ///
 /// 1. **Startup** (≤ [`SHUTDOWN_STARTUP_WAIT`]): let unfinished deferred
@@ -94,53 +146,96 @@ const SHUTDOWN_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(
 ///    start) and the detached ingest tasks
 ///    (`engramdb::retrieval::drain_ingests`), waited for together. This is the
 ///    one place further drains belong.
-/// 3. **Stats flush** (≤ [`SHUTDOWN_FLUSH_WAIT`]): drop the last
-///    `Arc<StatsCollector>` so the channel closes, then await the flush task.
+/// 3. **Stats flush** (≤ [`SHUTDOWN_FLUSH_WAIT`]): close the collector's
+///    channel, then await the flush task. Closed, not only dropped: a call
+///    or an ingest that outlived step 2 still holds a stats `Arc`.
 ///
-/// The startup task and the background tasks each hold a server clone (and
-/// so a stats `Arc`), which is why they all end before step 3.
+/// [`finish_session_or_signal`] is the same with the shorter limits once a
+/// signal arrives.
+#[cfg(test)]
 pub(crate) async fn finish_session(
+    startup: tokio::task::JoinHandle<()>,
+    background: &[&BackgroundTask],
+    stats: Arc<engramdb::telemetry::StatsCollector>,
+    flush_handle: Option<tokio::task::JoinHandle<()>>,
+) {
+    let (_never, signalled) = tokio::sync::watch::channel(None);
+    finish_session_or_signal(&signalled, startup, background, stats, flush_handle).await
+}
+
+/// Ends when a shutdown step has used up its time: its [`ShutdownLimits::SESSION`]
+/// limit, or its [`ShutdownLimits::SIGNAL`] limit counted from the signal,
+/// whichever comes first.
+async fn step_limit(
+    signalled: tokio::sync::watch::Receiver<Option<i32>>,
+    step: fn(&ShutdownLimits) -> std::time::Duration,
+) {
+    tokio::select! {
+        () = tokio::time::sleep(step(&ShutdownLimits::SESSION)) => {}
+        () = async {
+            signal_seen(signalled).await;
+            tokio::time::sleep(step(&ShutdownLimits::SIGNAL)).await;
+        } => {}
+    }
+}
+
+/// The steps of [`finish_session`], each cut to the signal's limit when one
+/// arrived before it or arrives during it.
+async fn finish_session_or_signal(
+    signalled: &tokio::sync::watch::Receiver<Option<i32>>,
     mut startup: tokio::task::JoinHandle<()>,
     background: &[&BackgroundTask],
     stats: Arc<engramdb::telemetry::StatsCollector>,
     flush_handle: Option<tokio::task::JoinHandle<()>>,
 ) {
+    let limit =
+        |step: fn(&ShutdownLimits) -> std::time::Duration| step_limit(signalled.clone(), step);
     // 1. Startup.
-    if tokio::time::timeout(SHUTDOWN_STARTUP_WAIT, &mut startup)
-        .await
-        .is_err()
-    {
-        tracing::warn!(
-            "EngramDB: startup work still running {SHUTDOWN_STARTUP_WAIT:?} after the session \
-             ended; stopping it"
-        );
-        startup.abort();
-        let _ = startup.await;
+    tokio::select! {
+        biased;
+        _ = &mut startup => {}
+        () = limit(|l| l.startup) => {
+            tracing::warn!(
+                "EngramDB: startup work still running after the session ended; stopping it"
+            );
+            startup.abort();
+            let _ = startup.await;
+        }
     }
 
     // 2. Drain: background work. The startup re-embed and the detached
     // ingests (`create`/`update` with `embed_async`) run concurrently, so
     // both share the one bound.
     let (_, left) = tokio::join!(
-        futures_util::future::join_all(background.iter().map(|t| t.wait(SHUTDOWN_DRAIN_WAIT))),
-        engramdb::retrieval::drain_ingests(SHUTDOWN_DRAIN_WAIT),
+        futures_util::future::join_all(background.iter().map(|t| t.wait_until(limit(|l| l.drain)))),
+        async {
+            tokio::select! {
+                left = engramdb::retrieval::drain_ingests(ShutdownLimits::SESSION.drain) => left,
+                // Asks only how many are left.
+                () = limit(|l| l.drain) => {
+                    engramdb::retrieval::drain_ingests(std::time::Duration::ZERO).await
+                }
+            }
+        },
     );
     if left > 0 {
         tracing::warn!(
-            "EngramDB: {left} memory embedding(s) still running {SHUTDOWN_DRAIN_WAIT:?} after the \
-             session ended; those memories have no vectors yet — run \
-             `engramdb reindex --embeddings-only`"
+            "EngramDB: {left} memory embedding(s) still running after the session ended; \
+             those memories have no vectors yet — run `engramdb reindex --embeddings-only`"
         );
     }
 
     // 3. Stats flush.
+    stats.close();
     drop(stats);
     if let Some(h) = flush_handle {
-        // Safety net: if some Arc clone unexpectedly outlives `stats` the
-        // channel never closes and `h.await` would hang forever. Bound
-        // the wait so a clean exit always happens; legitimate flushes
-        // complete in milliseconds.
-        let _ = tokio::time::timeout(SHUTDOWN_FLUSH_WAIT, h).await;
+        // Bounded, so a write that hangs cannot keep the process; legitimate
+        // flushes complete in milliseconds.
+        tokio::select! {
+            biased;
+            _ = h => {}
+            () = limit(|l| l.flush) => {}
+        }
     }
 }
 
@@ -338,32 +433,115 @@ pub struct HttpOptions {
     pub max_body_bytes: usize,
 }
 
-/// Resolves on Ctrl-C, or SIGTERM on Unix. If no handler can be installed it
-/// never resolves: the server then runs until it is killed.
-pub async fn shutdown_signal() {
-    let ctrl_c = async {
-        if let Err(e) = tokio::signal::ctrl_c().await {
-            tracing::warn!("cannot listen for Ctrl-C ({e})");
-            std::future::pending::<()>().await;
-        }
-    };
+/// How soon after the first signal the other one still belongs to the same
+/// request to stop: some clients send SIGINT and SIGTERM in a row.
+const SIGNAL_PAIR_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Watch for Ctrl-C and SIGTERM for the rest of the process: the first one
+/// puts its exit code in the channel, and the next request to stop
+/// ([`ShutdownSignals::recv_second`]) exits at once.
+fn watch_signals() -> tokio::sync::watch::Receiver<Option<i32>> {
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let mut signals = ShutdownSignals::listen();
+    tokio::spawn(async move {
+        let first = signals.recv().await;
+        let _ = tx.send(Some(first));
+        std::process::exit(signals.recv_second(first).await);
+    });
+    rx
+}
+
+/// Resolves with the exit code once a signal arrived; never when none does.
+async fn signal_seen(mut signalled: tokio::sync::watch::Receiver<Option<i32>>) -> i32 {
+    let code = signalled
+        .wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|c| *c);
+    match code {
+        Some(code) => code,
+        None => std::future::pending().await,
+    }
+}
+
+/// Listens for Ctrl-C, and SIGTERM on Unix. Keep one for the whole life of
+/// the server: a new listener does not see a signal that arrived before it
+/// existed, so one per wait would miss a signal between two waits.
+pub struct ShutdownSignals {
     #[cfg(unix)]
-    let term = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(e) => {
-                tracing::warn!("cannot listen for SIGTERM ({e})");
-                std::future::pending::<()>().await;
+    interrupt: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    terminate: Option<tokio::signal::unix::Signal>,
+    #[cfg(windows)]
+    ctrl_c: Option<tokio::signal::windows::CtrlC>,
+}
+
+impl ShutdownSignals {
+    /// Install the handlers. One that cannot be installed is warned about and
+    /// never fires: the server then runs until it is killed. Call it inside a
+    /// tokio runtime.
+    pub fn listen() -> Self {
+        fn installed<T>(name: &str, handler: std::io::Result<T>) -> Option<T> {
+            handler
+                .map_err(|e| tracing::warn!("cannot listen for {name} ({e})"))
+                .ok()
+        }
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            Self {
+                interrupt: installed("Ctrl-C", signal(SignalKind::interrupt())),
+                terminate: installed("SIGTERM", signal(SignalKind::terminate())),
             }
         }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! {
-        () = ctrl_c => {}
-        () = term => {}
+        #[cfg(windows)]
+        Self {
+            ctrl_c: installed("Ctrl-C", tokio::signal::windows::ctrl_c()),
+        }
+    }
+
+    /// Resolves on the next request to stop, called right after `first` came:
+    /// the other signal within [`SIGNAL_PAIR_WINDOW`] still belongs to that
+    /// one. The handlers replace the signals' default action, so a server
+    /// must exit on this one, or only a SIGKILL could stop a shutdown that
+    /// hangs.
+    pub async fn recv_second(&mut self, first: i32) -> i32 {
+        let at = tokio::time::Instant::now();
+        let code = self.recv().await;
+        if code != first && at.elapsed() < SIGNAL_PAIR_WINDOW {
+            return self.recv().await;
+        }
+        code
+    }
+
+    /// Resolves on the next signal with the exit code a shell gives a process
+    /// that the signal ended (128 + its number).
+    pub async fn recv(&mut self) -> i32 {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::Signal;
+            async fn next(signal: &mut Option<Signal>) {
+                if let Some(signal) = signal {
+                    if signal.recv().await.is_some() {
+                        return;
+                    }
+                }
+                std::future::pending().await
+            }
+            tokio::select! {
+                () = next(&mut self.interrupt) => 130,
+                () = next(&mut self.terminate) => 143,
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Some(ctrl_c) = &mut self.ctrl_c {
+                if ctrl_c.recv().await.is_some() {
+                    return 130;
+                }
+            }
+            std::future::pending().await
+        }
     }
 }
 
@@ -484,14 +662,12 @@ pub async fn run_http(
     // killed the process and the drain and flush below never ran.
     {
         let ct = ct.clone();
+        let mut signals = ShutdownSignals::listen();
         tokio::spawn(async move {
-            shutdown_signal().await;
+            let first = signals.recv().await;
             tracing::info!("EngramDB: shutting down (a second Ctrl-C stops at once)");
             ct.cancel();
-            // The handlers replaced the default action of the signal, so a
-            // second one must still be able to stop a shutdown that hangs.
-            shutdown_signal().await;
-            std::process::exit(130);
+            std::process::exit(signals.recv_second(first).await);
         });
     }
     on_ready();
@@ -557,14 +733,12 @@ pub async fn run_http(
         );
     }
 
-    // Drop the collector — closing the channel triggers the flush task to
-    // drain any buffered events and exit cleanly. Then await the task so
-    // tokio runtime teardown doesn't cancel it mid-`append_events`.
-    //
-    // Safety net: if any per-connection `EngramDbServer` Arc clone outlives
-    // `axum::serve` returning (e.g. via `LocalSessionManager` retention),
-    // the channel never closes and the await would hang. Bound the wait.
-    drop(stats);
+    // Closing the channel triggers the flush task to drain any buffered
+    // events and exit cleanly, also when a per-connection `EngramDbServer`
+    // clone outlives `axum::serve` (e.g. via `LocalSessionManager`
+    // retention). Then await the task so tokio runtime teardown doesn't
+    // cancel it mid-`append_events`; bounded, in case a write hangs.
+    stats.close();
     if let Some(h) = flush_handle {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), h).await;
     }

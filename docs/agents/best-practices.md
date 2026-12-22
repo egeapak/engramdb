@@ -36,7 +36,7 @@ The `summary` is the most-searched field. It's tokenized against semantic querie
 | "Database choice" | "Use PostgreSQL over SQLite for concurrent writes" |
 | "Auth tokens" | "JWT refresh tokens rotate every 7 days via background job" |
 | "Migrations" | "Migrations live in src/db/migrations and run via diesel" |
-| "I noticed that the connection pool leaks when..." | "Connection pool leaks when LanceDB session is dropped without close()" |
+| "I noticed that the connection pool leaks when..." | "Connection pool leaks when a Redis client is dropped without close()" |
 
 ## How to set `criticality`
 
@@ -139,4 +139,4 @@ The global store (`project: "global"`) is for things that apply across projects:
 - **Creating one memory per file.** Memories are about facts, not files. Multiple files can share a memory; multiple memories can apply to the same file.
 - **Using `tags` for everything.** Tags are for things that don't fit `type` or scope. Don't use them to encode the type (use `type` for that) or the scope (use `physical`/`logical` for that).
 - **Overlong `summary`.** It will be rejected by validation. If you can't fit it in the configured limit (200 chars by default), the memory is too broad — split it.
-- **Putting confidential data in memories.** They go into LanceDB (often under the global data dir) and shared memories live in `.engramdb/memories/` which is committed to git. Tokens, passwords, API keys — never.
+- **Putting confidential data in memories.** They go into the index (under the global data dir) and shared memories live in `.engramdb/memories/` which is committed to git. Tokens, passwords, API keys — never.

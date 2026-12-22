@@ -5,6 +5,8 @@
 
 use anyhow::Result;
 
+use crate::output::clean;
+
 /// Abstraction over interactive prompts for testability.
 pub trait Prompter: Send + Sync {
     /// Present a list of options and return the selected one.
@@ -21,30 +23,42 @@ pub trait Prompter: Send + Sync {
 }
 
 /// Production prompter backed by the `inquire` crate.
+///
+/// `inquire` writes to the terminal itself, past the formatter's filter, so
+/// every text handed to it goes through [`clean`] here: a question can name
+/// a folder or a memory. The answers are the caller's own strings.
 pub struct InquirePrompter;
 
 impl Prompter for InquirePrompter {
     fn select(&self, message: &str, options: &[&str]) -> Result<String> {
-        let selected = inquire::Select::new(message, options.to_vec()).prompt()?;
-        Ok(selected.to_string())
+        let shown = options.iter().map(|o| clean(o)).collect();
+        let selected = inquire::Select::new(&clean(message), shown).raw_prompt()?;
+        Ok(options[selected.index].to_string())
     }
 
     fn text(&self, message: &str, default: Option<&str>) -> Result<String> {
-        let mut prompt = inquire::Text::new(message);
-        if let Some(d) = default {
+        let message = clean(message);
+        let shown = default.map(clean);
+        let mut prompt = inquire::Text::new(&message);
+        if let Some(d) = &shown {
             prompt = prompt.with_default(d);
         }
-        Ok(prompt.prompt()?)
+        let answer = prompt.prompt()?;
+        // An accepted default is the caller's, not the text shown for it.
+        Ok(match default {
+            Some(d) if shown.as_deref() == Some(answer.as_str()) => d.to_string(),
+            _ => answer,
+        })
     }
 
     fn confirm(&self, message: &str, default: bool) -> Result<bool> {
-        Ok(inquire::Confirm::new(message)
+        Ok(inquire::Confirm::new(&clean(message))
             .with_default(default)
             .prompt()?)
     }
 
     fn float_validated(&self, message: &str, default: f64) -> Result<f64> {
-        let val = inquire::CustomType::<f64>::new(message)
+        let val = inquire::CustomType::<f64>::new(&clean(message))
             .with_default(default)
             .with_error_message("Please enter a number between 0.0 and 1.0")
             .with_validator(|val: &f64| {

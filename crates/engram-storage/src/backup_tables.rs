@@ -379,6 +379,26 @@ mod lmdb {
             }
         }
 
+        /// LM-4: a conversation index that does not read fails the backup.
+        /// It used to count as "no index", so the curated summaries, kept
+        /// nowhere else, were left out with exit 0.
+        #[tokio::test]
+        async fn a_damaged_conversation_index_fails_the_dump() {
+            let store = "00000000000000ad";
+            let db = db_dir(store).unwrap();
+            let index = LmdbConversationIndex::open_at(&db, 4).await.unwrap();
+            drop(index);
+            let out = tempfile::TempDir::new().unwrap();
+            let names = dump_tables(store, &out.path().join("good")).await.unwrap();
+            assert_eq!(names, [CONVERSATIONS]);
+
+            std::fs::write(db.join("conversations/data.mdb"), vec![0u8; 8192]).unwrap();
+            let err = dump_tables(store, &out.path().join("bad"))
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("conversations"), "{err:#}");
+        }
+
         /// A restore whose last table is damaged writes no table at all:
         /// every table is parsed and checked before the first is written.
         #[tokio::test]

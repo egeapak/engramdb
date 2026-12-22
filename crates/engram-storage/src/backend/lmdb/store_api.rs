@@ -4,9 +4,7 @@
 use anyhow::{bail, Result};
 
 use super::memories::LmdbIndex;
-use crate::index::{
-    FilterProjection, Fragmentation, IndexEntry, IndexForFiltering, IndexOptimizeStats,
-};
+use crate::index::{FilterProjection, Fragmentation, IndexForFiltering, IndexOptimizeStats};
 
 impl LmdbIndex {
     /// Every row's filtering projection. A predicate is LanceDB SQL, which
@@ -115,15 +113,5 @@ impl LmdbIndex {
     /// committed write moves (chunks too, unlike a Lance table version).
     pub(crate) async fn memories_version(&self) -> Result<u64> {
         self.generation().await
-    }
-
-    /// LanceDB's `snapshot_rows`: [`Self::snapshot_entries`].
-    pub(crate) async fn snapshot_rows(&self, ids: &[String]) -> Result<Vec<IndexEntry>> {
-        self.snapshot_entries(ids).await
-    }
-
-    /// LanceDB's `restore_rows`: [`Self::restore_entries`].
-    pub(crate) async fn restore_rows(&self, rows: Vec<IndexEntry>) -> Result<(usize, usize)> {
-        self.restore_entries(rows).await
     }
 }

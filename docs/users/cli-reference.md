@@ -69,7 +69,7 @@ Positional argument: content. Alternatively `-c, --content <text>`, or `-i, --in
 | `--decay-ttl <secs>` | TTL for any strategy. |
 | `--decay-floor <0..1>` | Minimum decay factor. |
 | `-i, --interactive` | Launch interactive prompts. |
-| `-e, --editor` | Open `$EDITOR` for the content. |
+| `-e, --editor` | Open `$EDITOR` for the content. When the memory is refused, the text is kept in a private file and the error names it (also with `-i`). |
 | `--global` | Write to the global cross-project store instead of this project. |
 | `--group <name>` | Write to a named group store instead of this project. Not with `--global`. See [`groups`](#groups--memory-shared-by-a-set-of-projects). |
 | `--audience <id,id,…>` | With `--group` or `--global` only: show the memory only to the listed project ids or group ids. See [`groups`](#groups--memory-shared-by-a-set-of-projects). |
@@ -167,6 +167,8 @@ engramdb delete <id> [-f] [--global]
 ```
 
 `-f, --force` skips the confirmation prompt. For a memory that *was* true but no longer is, prefer `engramdb update <id> --invalidate` — it keeps the history queryable.
+
+With [sync](#remote--sync--replicate-with-a-self-hosted-server) on, `delete` also accepts the id of a memory that is live in sync but has no file in this checkout, for example because it is on another branch. It is then deleted on every device. `sync status` and `doctor` name such memories.
 
 ## `verify` — confirm a memory is still accurate
 
@@ -325,7 +327,7 @@ Without a subcommand: full environment diagnostics (paths, embedding backend, da
 
 `doctor` exits non-zero when any check fails (see [Exit codes](#exit-codes)).
 
-Two store checks concern memory files and links. A memory file whose hidden `<!-- engramdb -->` block does not parse — typically an unresolved merge conflict — is listed by name under the store check: such a file is refused by `get`/`update` rather than read with its hidden fields silently reset, and `reindex` keeps its existing row, vectors and edges (and warns, naming it) instead of dropping it — resolve the conflict by hand, then reindex. **Memory edges** (shown only once the store has links) warns about dangling links (into a deleted memory), about a committed memory that names a personal one, and about an edges table out of step with the files (rebuilt by `reindex`); none of these changes the exit code.
+Two store checks concern memory files and links. A memory file whose hidden `<!-- engramdb -->` block does not parse — typically an unresolved merge conflict — is listed by name under the store check: such a file is refused by `get`/`update` rather than read with its hidden fields silently reset, and `reindex` keeps its existing row, vectors and edges (and warns, naming it) instead of dropping it — resolve the conflict by hand, then reindex. **Memory edges** (shown only once the store has links) warns about dangling links (into a deleted memory), about a committed memory that names a personal one, about a memory that is still open although another one supersedes it (two devices changed them between two syncs, or you reopened it), and about an edges table out of step with the files (rebuilt by `reindex`); none of these changes the exit code.
 
 ## `gc` — garbage collect
 
@@ -543,7 +545,7 @@ The server refuses two kinds of request with `403`:
 | `--max-concurrent-ingests <N>` | `server.max_concurrent_ingests` (default `2`): how many memories are embedded at once. |
 | `--fan-in-max-stores <N>` | `server.fan_in_max_stores` (default `1000`): the most stores one all-projects query searches. |
 | `--index-row-cache[=BOOL]` | `server.index_row_cache` (default `true`): keep each store's parsed index rows in memory between queries, rebuilt after any write. Same results either way. |
-| `--vector-cache[=BOOL]` | `server.vector_cache` (default `true`): keep each store's chunk vectors in memory for the vector search, same results as the index's own search. Costs about 1.5 KiB per chunk; turn it off on a server short of memory. |
+| `--vector-cache[=BOOL]` | `server.vector_cache` (default `true`): keep each store's chunk vectors in memory for the vector search, same results as the index's own search. Costs about 400 bytes per chunk (384 dimensions); turn it off on a server short of memory. |
 | `--heap-trim-interval-secs <SECS>` | `server.heap_trim_interval_secs` (default `10`): seconds between returns of freed heap memory to the OS (glibc `malloc_trim`), after caches unused for 10 minutes are dropped; `0` turns it off. |
 | `--keep-all-transcripts[=BOOL]` | `server.keep_all_transcripts` (default `true`): keep every transcript copy devices upload. With `false`, each project's maintenance pass applies its own `[harvest] archive_retention_days` and `archive_max_bytes`, as SessionEnd does on a device; copies a memory cites are kept. |
 | `--local-daemon[=BOOL]` | `server.local_daemon` (default `false`): also serve the daemon socket, so `engramdb` commands and hooks on this host use the server's models (and the server runs their hooks) instead of starting a daemon of their own. Only useful when the server runs as your own user: the socket admits only its own uid. When a daemon already serves the socket, it keeps serving and the server warns. |
@@ -619,7 +621,7 @@ engramdb setup [--global] [--no-plugin] [--dry-run]
 | `--no-plugin` | Global only. Does not try the plugin; writes the hooks and the MCP entry directly. |
 | `--dry-run` | Prints what would change, and writes nothing. |
 
-When the plugin is already installed, `setup` writes only the plugin's permission entries, `ENGRAM.md` and `CLAUDE.md`. `setup` does not create a store; run `engramdb init` for that. Details: [claude-code.md](./claude-code.md#option-b-engramdb-setup-no-plugin).
+When the plugin is already installed and enabled for this scope, `setup` writes only the plugin's permission entries, `ENGRAM.md` and `CLAUDE.md`. `setup` does not create a store; run `engramdb init` for that. Details: [claude-code.md](./claude-code.md#option-b-engramdb-setup-no-plugin).
 
 ## `hook` — Claude Code hook handlers
 
@@ -646,9 +648,23 @@ engramdb projects stats                         # cross-project aggregate stats
 engramdb projects delete <project_id> [-f] [--cascade] [--purge]
 engramdb projects link <child_id> --parent <parent_id>
 engramdb projects unlink <project_id>
+engramdb projects forget-checkout <path> [-y]   # a clone that is gone for good
 engramdb projects alias <from_id> <to_id>          # one project, two ids (sync server)
 engramdb projects prune [-f]
 ```
+
+`projects forget-checkout` is for a clone of this repository that you deleted
+from a folder that looks like an unmounted drive (under `/mnt`, `/media` or
+`/Volumes`). Clones share one index, and EngramDB cannot tell that clone from
+one on a drive you will plug in again, so `reindex` removes no memory and
+`harvest ledger prune` can refuse to run. Both messages name the command. It
+removes the record only, no file. From then on the transcript copies that only
+that clone's memories cite can be deleted, and `reindex` drops the memories
+only it had from the index. When the index does not hold all its memories, the
+next session end can already delete those copies, so the command asks first
+(`--yes` answers it; required with `--json`). Do not use it for a drive that is
+only unplugged. A path that
+is not recorded, or a clone that can be read, is refused.
 
 `projects alias` is for a project that has two ids on two machines (a
 folder with no git remote gets an id from its path). It needs sync on for
@@ -909,7 +925,7 @@ engramdb sync status
 engramdb sync attach-project <id>
 engramdb sync verify
 engramdb sync backup --out <dir>
-engramdb sync restore --from <dir> [--until <time>]
+engramdb sync restore --from <dir> [--until <time>] [--rewrite-checkouts]
 ```
 
 A device replicates its memories with a server that runs
@@ -920,11 +936,11 @@ A device replicates its memories with a server that runs
 | `remote attach <url>` | Checks that the server answers, writes `[remote] url` (and `headers_file`) to the global config, then runs the first sync. Every memory this device already has is pushed, and the server's memories are pulled. With `[sync] transcripts = true` (the default) the transcript copies the SessionEnd hook keeps (whole conversations, verbatim) are uploaded too, and the server keeps them; set `[sync] transcripts = false` in the global config first to keep them on this machine. `--no-sync` writes the settings only. |
 | `remote detach` | Removes `[remote] url` (`headers_file` stays). Sync stops; every memory stays on this device. While `ENGRAMDB_REMOTE_URL` is set, it still names the server; the command warns. |
 | `sync` | One push and pull with the server, in the foreground. Exits 1 when a store fails. |
-| `sync status` | Per store: local changes not sent yet, the last server sequence pulled, and when this device last pushed and pulled. Reads the local op logs only; no network. |
+| `sync status` | Per store: local changes not sent yet, the last server sequence pulled, when this device last pushed and pulled, and the memories that are live in sync but have no file in this checkout (up to 10 by name). Reads the local op logs only; no network. |
 | `sync attach-project <id>` | Replicates a project that has no checkout on this machine. The project's memories go to `hosted/<id>` in the data directory, and `engramdb --dir <data dir>/hosted/<id> …` opens them. Fails when the server does not hold the project. |
 | `sync verify` | Syncs, then compares each store with the server's copy, memory by memory. Exits 1 when a store differs; the output names the memories. A store whose server copy changed during the check is reported as "not compared": run it again. |
 | `sync backup --out <dir>` | Copies every store on this machine into a new directory: memory files, op logs, harvest ledgers, transcript copies, uploaded blobs, the usage, hook and conversation tables, the registry, the global config and each checkout's `.engramdb/`. Each store is copied under its write lock, so it can run while the server runs. The search index, a server's numbered feed and lock files are left out. The backup holds the device id: restore it only onto the machine it came from or a replacement. Fails when the directory is not empty. |
-| `sync restore --from <dir>` | Restores a backup into an empty data and config directory (it refuses a machine that already has stores, a registry or any file of the backup, before it writes anything; a `config.toml` that exists is kept). A checkout's `.engramdb/` is written back only into a checkout that is there and has none. A restore that stops partway leaves a partial copy: empty the data directory and delete the registry, then run it again. Then rebuilds every store's index from the memory files. A backup made by 0.11 or later holds the memory vectors, so nothing is embedded again. A 0.10 backup (LanceDB tables) is refused: restore it with 0.11, open every store there once, then take a new backup there. A restored server starts a new feed, so every device takes a full copy from it on its next sync and pushes back the changes the restored server lacks; a change only the server had is lost. `--until <time>` (RFC 3339) rewinds each store's memories to that time: the time must not be after the backup was taken nor before the last compaction of the backup's op logs, or the restore refuses before writing anything. Only memories are rewound, and devices then follow the server's rewound state instead of pushing back. See [server.md](./server.md#back-up). |
+| `sync restore --from <dir>` | Restores a backup into an empty data and config directory (it refuses a machine that already has stores, a registry or any file of the backup, before it writes anything; a `config.toml` that exists is kept). A checkout's `.engramdb/` is written back only into a checkout that is there and has none; one that has its own is not rewound or reindexed, unless you pass `--rewrite-checkouts` (for a machine that replaces the old one). A restore that stops partway leaves a partial copy: empty the data directory and delete the registry, then run it again. Then rebuilds every store's index from the memory files. A backup made by 0.11 or later holds the memory vectors, so nothing is embedded again. A 0.10 backup (LanceDB tables) is refused: restore it with 0.11, open every store there once, then take a new backup there. A restored server starts a new feed, so every device takes a full copy from it on its next sync and pushes back the changes the restored server lacks; a change only the server had is lost. `--until <time>` (RFC 3339) rewinds each store's memories to that time: the time must not be after the backup was taken nor before the last compaction of the backup's op logs, or the restore refuses before writing anything. Only memories are rewound, and devices then follow the server's rewound state instead of pushing back. See [server.md](./server.md#back-up). |
 
 The stores a device replicates are the global store, every group in its
 registry, and every registered project whose store is on this machine. A
@@ -1092,7 +1108,8 @@ and the old file is kept alongside as `harvest_ledger.jsonl.adopted`. Moving
 it aside is what commits the adoption, so a sub-project directory that cannot
 be written to adopts nothing (with a warning naming the path) rather than
 re-appending the same entries on every command — which would undo a
-`harvest reset` each time.
+`harvest reset` each time. An adoption cut short (a full disk) leaves
+`harvest_ledger.jsonl.adopting`; the next harvest command finishes it.
 
 **The ledger is an append-only log.** Every state change is one JSON line, and
 a line records only the fields that change — so the SessionEnd hook writing
@@ -1100,8 +1117,8 @@ where a transcript ended up cannot disturb a decision you recorded, and vice
 versa, without either side reading the file first. Reading folds the lines
 together in clock order (a hybrid logical clock, so a write made after a read wins even if the wall clock is behind), last write wins. A partial line left by a crash
 costs that line and nothing else. The file is also only ever read and written
-as a **plain file**: if `harvest_ledger.jsonl` is a symlink, a named pipe or
-anything else — which a repository you cloned can arrange, since `.engramdb/`
+as a **plain file** in plain folders: if `harvest_ledger.jsonl` is a symlink, a named pipe or
+anything else, or `.engramdb/state` is itself a symlink — which a repository you cloned can arrange, since `.engramdb/`
 is meant to be committed — every read folds as empty and every write is
 refused, each with a warning naming the path. Nothing is deleted for you;
 remove the planted path and the ledger works again. The file is rewritten from scratch once it
@@ -1237,7 +1254,9 @@ Delegates verbatim to the optional standalone `engram-train` binary so `engramdb
 2. Sibling `engram-train` executable next to `engramdb`.
 3. `engram-train` on `PATH`.
 
-Install `engram-train` from the release assets (`engram-train-*`) or build it from source with `cargo build --release -p engram-train`. Run `engramdb train --help` for the full set of training flags and `--config` options.
+Install `engram-train` from the release assets (`engram-train-*`) or build it from source with `cargo build --release -p engram-train`. `prepare` reads the memory files of each store in place. It leaves out handoffs, memories of a type it does not know, invalidated memories, and git worktrees of a project it already reads, and prints a warning for each file it cannot read: a damaged memory file (an unclosed frontmatter or metadata block, a merge conflict), a link, or a file over 64 MiB. A project whose `.engramdb` or `.engramdb/memories` is a link is skipped with a warning too. Files it writes are readable by you only (mode 0600). Commands that change the model manifest wait for each other.
+
+Run `engramdb train --help` for the full set of training flags and `--config` options.
 
 **Using an activated model.** `activate` (and `--activate`) records the version in `<data dir>/models/custom/manifest.toml` (`ENGRAMDB_CUSTOM_MODELS_DIR` overrides the directory). `engramdb` reads that manifest on every model lookup and, for each role with an active version that verifies, uses it instead of the built-in model:
 

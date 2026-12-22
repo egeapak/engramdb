@@ -38,7 +38,7 @@ When a daemon is running, the Claude Code hooks (`engramdb hook <event>`) run **
 - **A session with different data paths.** A hook runs with the daemon's environment. So the daemon runs a hook only when the session has the same values for the variables that decide where a hook reads and writes: `ENGRAMDB_DATA_DIR`, `ENGRAMDB_CONFIG_DIR`, `ENGRAMDB_REGISTRY_PATH`, `ENGRAMDB_MODEL_CACHE_DIR`, `ENGRAMDB_OFFLINE`, `ENGRAMDB_EMBEDDING_BACKEND`, `CLAUDE_CONFIG_DIR`, `HOME` and `XDG_DATA_HOME` / `XDG_CONFIG_HOME` / `XDG_CACHE_HOME`. If one differs, then the hook runs in-process, as it would with no daemon.
 - **Turning it off.** `--in-process`, `ENGRAMDB_IN_PROCESS=1`, `use_for_cli = false` or `enabled = false` in the global `[daemon]` all keep hooks in their own process.
 
-The daemon also records every hook it serves for `engramdb stats` (see [cli-reference](./cli-reference.md#stats--store-statistics)), and in the background keeps the project's tables compact.
+The daemon also records every hook it serves for `engramdb stats` (see [cli-reference](./cli-reference.md#stats--store-statistics)) and writes them to the project's telemetry tables in the background. It does not compact the index: the next ordinary `engramdb` command that finds no other process using it does that.
 
 ## Sync
 

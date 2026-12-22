@@ -764,3 +764,77 @@ fn process_cpu_secs() -> f64 {
         })
         .unwrap_or(0.0)
 }
+
+/// A removed conversation leaves the server whole: every copy a session
+/// uploaded (one each time it ended), also when the server's own copy was
+/// evicted before, and only that session's (SY-7).
+#[tokio::test]
+async fn a_removed_transcript_takes_every_blob_of_its_session() {
+    use engramdb::storage::transcript_archive::{archive_path, archive_transcript, sha256_hex};
+    let _models = no_models();
+    let f = fixture().await;
+    let project = "00000000000000ab";
+    let store = StoreKey::project(project).unwrap();
+    let record = |n: u16, session: &str, plain: Option<&[u8]>| {
+        let at = Hlc::new(1_765_000_000_000, n, DEVICE);
+        // The device's side, in a project of its own.
+        let blob = plain.map(|p| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let file = dir.path().join("t.jsonl");
+            std::fs::write(&file, p).unwrap();
+            archive_transcript("00000000000000ac", session, &file).unwrap();
+            std::fs::read(archive_path("00000000000000ac", session).unwrap()).unwrap()
+        });
+        let fields = match (&blob, plain) {
+            (Some(b), Some(p)) => json!({
+                "blob": sha256_hex(b), "bytes": b.len(), "original_bytes": p.len(),
+                "sha256": sha256_hex(p), "archived_at": "2026-12-01T00:00:00Z",
+            }),
+            _ => json!({}),
+        };
+        let op = Op::new(
+            at,
+            store.clone(),
+            engramdb::types::sync::OpBody::Record {
+                ns: "transcript".into(),
+                key: session.into(),
+                at,
+                fields: fields.as_object().unwrap().clone(),
+                remove: plain.is_none(),
+            },
+        );
+        (op, blob)
+    };
+    let sent = [
+        record(0, "s1", Some(b"{\"type\":\"user\"}\n")),
+        record(1, "s1", Some(b"{\"type\":\"user\"}\n{\"type\":\"user\"}\n")),
+        record(2, "s2", Some(b"{\"type\":\"assistant\"}\n")),
+    ];
+    let mut names = Vec::new();
+    for (op, blob) in sent {
+        let blob = blob.unwrap();
+        names.push(sha256_hex(&blob));
+        let u = url(&f, &format!("/sync/v1/blobs/{}", names.last().unwrap()));
+        assert!(http()
+            .put(u)
+            .body(blob)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        assert_eq!(push(&f, &store, &[op]).await.0, 200);
+    }
+    let held = |name: &String| engramdb::sync::blobs::read_blob(name).unwrap().is_some();
+    assert!(names.iter().all(held), "three copies are held");
+    // Retention evicted the server's copy.
+    let copy = archive_path(project, "s1").unwrap();
+    std::fs::remove_file(&copy).unwrap();
+
+    assert_eq!(push(&f, &store, &[record(3, "s1", None).0]).await.0, 200);
+    assert_eq!(
+        names.iter().map(held).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    assert!(archive_path(project, "s2").unwrap().exists());
+}

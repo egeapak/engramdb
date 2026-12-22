@@ -713,6 +713,7 @@ async fn initial_embed(
 }
 
 fn main() {
+    engram_test_support::arm();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let check = args.iter().any(|a| a == "--check");
     let large = args.iter().any(|a| a == "--large");

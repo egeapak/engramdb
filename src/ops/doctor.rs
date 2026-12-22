@@ -1,5 +1,6 @@
 //! Store health check operation.
 
+use super::claude_code::PluginState;
 use crate::storage::MemoryStore;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -73,9 +74,11 @@ pub async fn doctor(store: &MemoryStore) -> Result<DoctorResult> {
         .batch_exists(&ids)
         .await
         .map_err(|e| anyhow::anyhow!("batch existence check failed: {}", e))?;
+    // A row whose file another checkout of this project has is not stale.
+    let held = store.held_elsewhere().await?;
     let stale_entries: Vec<String> = ids
         .iter()
-        .filter(|id| !existing.contains(id.as_str()))
+        .filter(|id| !existing.contains(id.as_str()) && !held.covers(id))
         .cloned()
         .collect();
 
@@ -108,19 +111,31 @@ pub async fn doctor(store: &MemoryStore) -> Result<DoctorResult> {
     let (drifted_entries, undetermined) = check_content_drift(store).await;
 
     let mut unparseable = Vec::new();
-    let probes = orphaned_files
+    let mut probed = std::collections::HashSet::new();
+    let probes = undetermined
         .iter()
+        .chain(&orphaned_files)
         .chain(drifted_entries.iter().flatten())
+        .filter(|id| probed.insert(id.as_str()))
         .take(MAX_PARSE_PROBES);
     for id in probes {
-        if let Ok(Some(bytes)) = store.read_memory_bytes(id).await {
-            let text = String::from_utf8_lossy(&bytes);
-            if let Err(e) = crate::storage::memory_file::parse_memory_file(&text) {
-                unparseable.push(UnparseableFile {
-                    id: id.clone(),
-                    error: e.to_string(),
-                });
-            }
+        let error = match store.read_memory_bytes(id).await {
+            Ok(None) => None,
+            // A byte that is not UTF-8 is why such a file is not indexed.
+            Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
+                Ok(text) => crate::storage::memory_file::parse_memory_file(text)
+                    .err()
+                    .map(|e| e.to_string()),
+                Err(e) => Some(e.to_string()),
+            },
+            // A link in the file's place, no permission, too large.
+            Err(e) => Some(format!("cannot be read: {e}")),
+        };
+        if let Some(error) = error {
+            unparseable.push(UnparseableFile {
+                id: id.clone(),
+                error,
+            });
         }
     }
 
@@ -224,7 +239,8 @@ async fn check_content_drift(store: &MemoryStore) -> (Option<Vec<String>>, Vec<S
 /// legal states (`ops::links` module docs). The one finding worth a Warn
 /// beyond dangling edges is a committed file naming a personal memory — the
 /// leak the link rules prevent, reachable by a visibility change made after
-/// linking.
+/// linking. A challenge that names one is the same leak and is reported here
+/// too, also in a store with no edges.
 async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
     let health = match super::links::edge_health(store).await {
         Ok(h) => h,
@@ -239,7 +255,7 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
             })
         }
     };
-    if health.total == 0 && health.table_drift == 0 {
+    if health.total == 0 && health.table_drift == 0 && health.challenge_leaks.is_empty() {
         return None;
     }
     let mut details = vec![format!("edges: {}", health.total)];
@@ -264,6 +280,20 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
             e.src, e.kind, e.dst
         ));
     }
+    for (shared, personal) in &health.challenge_leaks {
+        details.push(format!(
+            "a challenge in the committed file of {shared} names personal memory {personal}"
+        ));
+    }
+    for (by, target) in health.open_superseded.iter().take(10) {
+        details.push(format!("still open: {target}, which {by} supersedes"));
+    }
+    if health.open_superseded.len() > 10 {
+        details.push(format!(
+            "… and {} more still open",
+            health.open_superseded.len() - 10
+        ));
+    }
     if health.unknown > 0 {
         details.push(format!(
             "unknown (target store not available here): {}",
@@ -276,8 +306,11 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
             health.unknown_kinds
         ));
     }
-    let warn =
-        !health.dangling.is_empty() || !health.personal_leaks.is_empty() || health.table_drift > 0;
+    let leaks = health.personal_leaks.len() + health.challenge_leaks.len();
+    let warn = !health.dangling.is_empty()
+        || leaks > 0
+        || health.table_drift > 0
+        || !health.open_superseded.is_empty();
     let message = if warn {
         let mut parts = Vec::new();
         if health.table_drift > 0 {
@@ -286,10 +319,15 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
         if !health.dangling.is_empty() {
             parts.push(format!("{} dangling", health.dangling.len()));
         }
-        if !health.personal_leaks.is_empty() {
+        if leaks > 0 {
             parts.push(format!(
-                "{} naming a personal memory from a committed file",
-                health.personal_leaks.len()
+                "{leaks} naming a personal memory from a committed file"
+            ));
+        }
+        if !health.open_superseded.is_empty() {
+            parts.push(format!(
+                "{} superseded but still open",
+                health.open_superseded.len()
             ));
         }
         parts.join(", ")
@@ -303,12 +341,70 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
         suggestion: warn.then(|| {
             "Dangling edges point at deleted memories and are hidden from queries; remove them \
              with `engramdb unlink`. A committed memory naming a personal one leaks that id into \
-             git: unlink it and re-link from the personal side. An edges table out of step \
+             git: unlink it and re-link from the personal side, or settle the challenge with \
+             `engramdb review`. An edges table out of step \
              with the files is rebuilt by `engramdb reindex`."
                 .to_string()
+                + if health.open_superseded.is_empty() {
+                    ""
+                } else {
+                    " A memory that is still open although another one supersedes it is closed \
+                     by `engramdb link <superseding> supersedes <open>`; if it is still true, \
+                     `engramdb unlink <superseding> supersedes <open>` keeps it open."
+                }
         }),
         details,
         status: warn.then_some(CheckStatus::Warn),
+    })
+}
+
+/// The "Memories without a file" check: live in sync, but git took the file
+/// out of this checkout and no delete was sent. `None` when there are none or
+/// sync is off. Normal on a branch that never had them, so Info: the point is
+/// that a removal the user meant is not lost without a word.
+async fn check_absent_memories(store: &MemoryStore) -> Option<EnvironmentCheck> {
+    const LISTED: usize = 10;
+    let absent = match store.absent_memories().await {
+        Ok(absent) => absent,
+        Err(e) => {
+            return Some(EnvironmentCheck {
+                name: "Memories without a file".to_string(),
+                passed: true,
+                message: format!("not checked: {e}"),
+                suggestion: None,
+                details: vec![],
+                status: Some(CheckStatus::Warn),
+            })
+        }
+    };
+    if absent.is_empty() {
+        return None;
+    }
+    let mut details: Vec<String> = absent
+        .iter()
+        .take(LISTED)
+        .map(|a| match &a.summary {
+            Some(summary) => format!("{} ({})", a.id, super::harvest::defang_metadata(summary)),
+            None => a.id.clone(),
+        })
+        .collect();
+    if absent.len() > LISTED {
+        details.push(format!("and {} more", absent.len() - LISTED));
+    }
+    Some(EnvironmentCheck {
+        name: "Memories without a file".to_string(),
+        passed: true,
+        message: format!(
+            "{} live in sync, but not in this checkout (git took the file away, for example \
+             with another branch)",
+            absent.len()
+        ),
+        suggestion: Some(
+            "If you meant to delete one: `engramdb delete <id>` deletes it on every device."
+                .to_string(),
+        ),
+        details,
+        status: Some(CheckStatus::Info),
     })
 }
 
@@ -558,9 +654,8 @@ pub async fn doctor_environment(
                     other.display()
                 ),
                 suggestion: Some(
-                    "Two checkouts of the same remote share one index; memories created \
-                     in the other checkout appear as stale entries here, and reindex runs \
-                     in non-destructive mode. Sync is off in this checkout: only the \
+                    "Two checkouts of the same remote share one index: it holds the \
+                     memories of both, and reindex here removes nothing. Sync is off in this checkout: only the \
                      registered one replicates. Prefer running engramdb from the registered \
                      checkout, or remove it and run `engramdb init` here to take over."
                         .to_string(),
@@ -671,6 +766,9 @@ pub async fn doctor_environment(
                 project_checks.push(check);
             }
             if let Some(check) = check_handoff_markers(s).await {
+                project_checks.push(check);
+            }
+            if let Some(check) = check_absent_memories(s).await {
                 project_checks.push(check);
             }
             if let Some(check) = check_cross_dir_duplicates(s).await {
@@ -791,7 +889,7 @@ pub async fn doctor_environment(
     let global_checks = vec![
         check_binary_on_path().await,
         check_global_gitignore(),
-        check_claude_plugin(),
+        check_claude_plugin(dir),
         check_hook_config(dir, supported_hooks),
         check_maintenance(dir).await,
         check_global_settings().await,
@@ -891,22 +989,16 @@ async fn check_binary_on_path() -> EnvironmentCheck {
     }
 }
 
-/// Whether the Claude Code plugin is installed for the current user.
+/// The Claude Code plugin's state for the project at `dir`.
 ///
 /// Shared by [`check_claude_plugin`] and the `.mcp.json` check: the plugin
-/// registers the MCP server globally, so a project with no `.mcp.json` is
-/// correctly configured when the plugin is present and warning about it is
-/// noise.
-fn claude_plugin_installed() -> bool {
-    dirs::home_dir()
-        .map(|h| {
-            h.join(".claude")
-                .join("plugins")
-                .join("installed_plugins.json")
-        })
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .map(|contents| contents.contains("engramdb"))
-        .unwrap_or(false)
+/// registers the MCP server itself, so a project it serves is correctly
+/// configured without an `.mcp.json` and warning about that is noise. The
+/// same answer `setup` acts on ([`super::claude_code::plugin_serves`]).
+fn claude_plugin(dir: &Path) -> PluginState {
+    crate::storage::transcripts::claude_home().map_or(PluginState::NotInstalled, |home| {
+        super::claude_code::plugin_state(&home, Some(dir))
+    })
 }
 
 /// How to install the plugin, as README.md and docs/users/claude-code.md give
@@ -914,25 +1006,31 @@ fn claude_plugin_installed() -> bool {
 /// the plugin in it `engram`.
 const PLUGIN_INSTALL_HINT: &str = "Install in Claude Code with `/plugin marketplace add egeapak/engramdb`, then `/plugin install engram@engramdb`";
 
-/// Check if the Claude Code plugin is installed.
-fn check_claude_plugin() -> EnvironmentCheck {
-    let found = claude_plugin_installed();
+/// Check if the Claude Code plugin serves this project.
+fn check_claude_plugin(dir: &Path) -> EnvironmentCheck {
+    plugin_check(claude_plugin(dir))
+}
 
+fn plugin_check(state: PluginState) -> EnvironmentCheck {
+    let (message, suggestion) = match state {
+        PluginState::Serves => ("installed", None),
+        PluginState::Disabled => (
+            "installed, but disabled for this project",
+            Some("Enable it with `/plugin` in Claude Code, or run `engramdb setup`"),
+        ),
+        PluginState::ElsewhereOnly => (
+            "installed for another project only",
+            Some("Install it for this project or for your user with `/plugin` in Claude Code, or run `engramdb setup`"),
+        ),
+        PluginState::NotInstalled => ("not found", Some(PLUGIN_INSTALL_HINT)),
+    };
     EnvironmentCheck {
         name: "Claude Code plugin".to_string(),
         passed: true,
-        message: if found {
-            "installed".to_string()
-        } else {
-            "not found".to_string()
-        },
-        suggestion: if found {
-            None
-        } else {
-            Some(PLUGIN_INSTALL_HINT.to_string())
-        },
+        message: message.to_string(),
+        suggestion: suggestion.map(str::to_string),
         details: vec![],
-        status: if found { None } else { Some(CheckStatus::Warn) },
+        status: (state != PluginState::Serves).then_some(CheckStatus::Warn),
     }
 }
 
@@ -1559,7 +1657,10 @@ fn collect_hooks_from(hooks: &serde_json::Value, source: &str, out: &mut Vec<Con
 
 /// Read a JSON file and harvest its top-level `hooks` object, if any.
 fn collect_hooks_from_file(path: &Path, source: &str, out: &mut Vec<ConfiguredHook>) {
-    let Ok(contents) = std::fs::read_to_string(path) else {
+    let Ok(contents) = crate::storage::bounded_read::read_text(
+        path,
+        crate::storage::bounded_read::MAX_CONFIG_BYTES,
+    ) else {
         return;
     };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&contents) else {
@@ -1607,17 +1708,15 @@ fn find_installed_plugin_manifests(plugins_dir: &Path, depth: usize, out: &mut V
 
 /// Gather every engramdb hook wiring Claude Code could act on for this project.
 ///
-/// Covers user scope (`~/.claude/`), project scope (`<dir>/.claude/`, written
+/// Covers user scope (`~/.claude/`, or `CLAUDE_CONFIG_DIR`), project scope (`<dir>/.claude/`, written
 /// by a plain `engramdb setup`), the `.local.json` overlays, and the installed
 /// plugin's manifest. The plugin is the source that most often runs ahead of
 /// the binary: `/plugin update` re-reads the repo while the binary only moves
 /// on an explicit reinstall.
 fn collect_configured_hooks(dir: &Path) -> Vec<ConfiguredHook> {
     let mut found = Vec::new();
-    let home = dirs::home_dir();
 
-    if let Some(home) = home.as_ref() {
-        let claude = home.join(".claude");
+    if let Ok(claude) = crate::storage::transcripts::claude_home() {
         collect_hooks_from_file(
             &claude.join("settings.json"),
             "~/.claude/settings.json",
@@ -3182,7 +3281,7 @@ async fn check_chunk_orphans(store: &MemoryStore) -> EnvironmentCheck {
 
 /// Deep validation of `.mcp.json` — parses JSON and checks structure.
 fn check_mcp_config_deep(dir: &Path) -> EnvironmentCheck {
-    check_mcp_config_deep_with(dir, claude_plugin_installed())
+    check_mcp_config_deep_with(dir, claude_plugin(dir) == PluginState::Serves)
 }
 
 /// [`check_mcp_config_deep`] with plugin presence injected, so tests are not
@@ -3190,7 +3289,10 @@ fn check_mcp_config_deep(dir: &Path) -> EnvironmentCheck {
 /// Claude Code plugin installed.
 fn check_mcp_config_deep_with(dir: &Path, plugin_installed: bool) -> EnvironmentCheck {
     let mcp_path = dir.join(".mcp.json");
-    let content = match std::fs::read_to_string(&mcp_path) {
+    let content = match crate::storage::bounded_read::read_text(
+        &mcp_path,
+        crate::storage::bounded_read::MAX_CONFIG_BYTES,
+    ) {
         Ok(c) => c,
         Err(_) => {
             // Advisory: a missing project `.mcp.json` just means the user
@@ -3623,7 +3725,10 @@ fn check_project_gitignore(dir: &Path) -> EnvironmentCheck {
         };
     }
 
-    let content = match std::fs::read_to_string(&gitignore_path) {
+    let content = match crate::storage::bounded_read::read_text(
+        &gitignore_path,
+        crate::storage::bounded_read::MAX_CONFIG_BYTES,
+    ) {
         Ok(c) => c,
         Err(_) => {
             return EnvironmentCheck {
@@ -3825,6 +3930,26 @@ mod tests {
         assert_eq!(check.message, "consistent");
     }
 
+    #[tokio::test]
+    async fn the_memory_edges_check_names_a_superseded_memory_that_is_open() {
+        let temp_dir = TempDir::new().unwrap();
+        let store = MemoryStore::init(temp_dir.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        let old = Memory::new(MemoryType::Decision, "old", "c", Provenance::human());
+        let mut new = Memory::new(MemoryType::Decision, "new", "c", Provenance::human());
+        new.supersedes = vec![old.id.clone()];
+        store.create(&old).await.unwrap();
+        store.create(&new).await.unwrap();
+        let check = check_memory_edges(&store).await.expect("an open target");
+        assert_eq!(check.status, Some(CheckStatus::Warn), "{check:?}");
+        assert_eq!(check.message, "1 superseded but still open");
+        let line = format!("still open: {}, which {} supersedes", old.id, new.id);
+        assert!(check.details.contains(&line), "{check:?}");
+        let repair = check.suggestion.unwrap();
+        assert!(repair.contains("engramdb link <superseding>"), "{repair}");
+    }
+
     /// Synthetic daemon check injected into `doctor_environment` in tests, so the
     /// `ops` test suite does not depend "upward" on `daemon` (the real probe is
     /// `daemon::doctor::check_daemon`, exercised from the CLI layer's tests).
@@ -3990,6 +4115,20 @@ mod tests {
         assert_eq!(result.unparseable[0].id, id);
         assert!(!result.healthy);
         assert_eq!(async_fs::read_to_string(&path).await.unwrap(), conflicted);
+
+        // A link in the file's place is named with the reason, too, and is
+        // no stale entry.
+        #[cfg(unix)]
+        {
+            let real = temp_dir.path().join("real.md");
+            async_fs::write(&real, &clean).await.unwrap();
+            async_fs::remove_file(&path).await.unwrap();
+            std::os::unix::fs::symlink(&real, &path).unwrap();
+            let result = doctor(&store).await.unwrap();
+            assert!(!result.healthy && result.stale_entries.is_empty());
+            assert_eq!(result.unparseable.len(), 1, "{result:?}");
+            assert!(result.unparseable[0].error.contains("a link"));
+        }
     }
 
     #[tokio::test]
@@ -5491,16 +5630,76 @@ mod tests {
         assert!(result.message.contains("configured"));
     }
 
+    /// "not found" is only said of a plugin that is not there.
+    #[test]
+    fn the_plugin_check_says_what_is_wrong() {
+        let said = |state| {
+            let c = plugin_check(state);
+            (c.message, c.suggestion.unwrap_or_default(), c.status)
+        };
+        assert_eq!(
+            said(PluginState::Serves),
+            ("installed".to_string(), String::new(), None)
+        );
+        let (message, suggestion, _) = said(PluginState::Disabled);
+        assert!(message.contains("disabled"), "{message}");
+        assert!(suggestion.starts_with("Enable it"), "{suggestion}");
+        let (message, _, _) = said(PluginState::ElsewhereOnly);
+        assert!(message.contains("another project"), "{message}");
+        assert_eq!(said(PluginState::NotInstalled).0, "not found");
+    }
+
+    /// A committed file that quotes a personal memory in a challenge is a
+    /// leak, also in a store with no edges.
+    #[tokio::test]
+    async fn doctor_reports_a_challenge_that_names_a_personal_memory() {
+        let temp_dir = TempDir::new().unwrap();
+        let store = MemoryStore::init(temp_dir.path(), &crate::storage::InMemoryRegistry::new())
+            .await
+            .unwrap();
+        for (id, visibility) in [
+            ("shared-1", crate::types::Visibility::Shared),
+            ("personal-1", crate::types::Visibility::Personal),
+        ] {
+            let mut m = crate::types::Memory::new(
+                crate::types::MemoryType::Debug,
+                id,
+                "text",
+                crate::types::Provenance::human(),
+            );
+            m.id = id.into();
+            m.visibility = visibility;
+            store.create(&m).await.unwrap();
+        }
+        assert!(check_memory_edges(&store).await.is_none());
+        store
+            .update_with("shared-1", |m| {
+                m.add_challenge(crate::types::Challenge::new(
+                    "contradicted by 'secret' (personal-1)".to_string(),
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let check = check_memory_edges(&store).await.expect("a leak");
+        assert_eq!(check.status, Some(CheckStatus::Warn));
+        let details = check.details.join("\n");
+        assert!(
+            details.contains("shared-1 names personal memory personal-1"),
+            "{details}"
+        );
+    }
+
     #[test]
     fn test_check_claude_plugin_warn_when_missing() {
-        let result = check_claude_plugin();
+        let result = check_claude_plugin(Path::new("."));
         assert_eq!(result.name, "Claude Code plugin");
         assert!(result.passed);
-        // When not found, status should be Warn; when found, None
-        if result.message == "not found" {
-            assert_eq!(result.status, Some(CheckStatus::Warn));
-        } else {
+        // Whatever is installed on this machine: Warn unless it serves here.
+        if result.message == "installed" {
             assert_eq!(result.status, None);
+        } else {
+            assert_eq!(result.status, Some(CheckStatus::Warn));
         }
     }
 

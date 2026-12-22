@@ -6,9 +6,9 @@ use crate::output::{
 };
 use crate::progress;
 use crate::prompter::Prompter;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use engramdb::ops::projects;
-use engramdb::storage::RegistryBackend;
+use engramdb::storage::{Forgotten, RegistryBackend};
 use engramdb::types::ProjectListGrouping;
 use std::path::Path;
 
@@ -235,6 +235,34 @@ pub async fn run_projects(
             formatter.print_success(&format!(
                 "Unlinked project '{}' (now a root project).",
                 project_id
+            ));
+        }
+        ProjectsCommand::ForgetCheckout { path, yes } => {
+            let path = std::path::absolute(&path)?;
+            let store = super::open_store(dir, false).await?;
+            if store.forget_checkout(&path, yes).await? == Forgotten::NeedsConsent {
+                let why = format!(
+                    "The index does not hold all memories of {}, so the conversation copies \
+                     that only they cite can be deleted as soon as it is forgotten.",
+                    path.display()
+                );
+                if formatter.is_json() {
+                    bail!("{why} Re-run with --yes to forget it");
+                }
+                let agreed = prompter
+                    .confirm(&format!("{why} Forget it?"), false)
+                    .with_context(|| format!("{why} Re-run with --yes to forget it"))?;
+                if !agreed {
+                    formatter.print_message("Nothing changed.");
+                    return Ok(());
+                }
+                let _ = store.forget_checkout(&path, true).await?;
+            }
+            formatter.print_success(&format!(
+                "Forgot the checkout at {}. Conversation copies that only its memories cite can \
+                 be deleted from now on. Run `engramdb reindex` to drop the memories only it \
+                 had from the index.",
+                path.display()
             ));
         }
         ProjectsCommand::Alias { from, to } => {

@@ -62,7 +62,7 @@ engramdb reindex --index-only
 engramdb reindex --global
 ```
 
-Use `--embeddings-only` when you've changed `[embeddings].provider` or `[embeddings].dimensions`. Use `--index-only` when you suspect the index is stale or corrupt but vectors are fine (e.g. after a process crash mid-write).
+Use `--embeddings-only` when you've changed `[embeddings].provider` or `[embeddings].dimensions`. Use `--index-only` when you suspect the index rows are stale but vectors are fine. A *damaged* index file loses its vectors too: use a plain `engramdb reindex` ([troubleshooting](./troubleshooting.md#data-and-migrations)).
 
 After a successful reindex, the stored fingerprint is updated to match.
 

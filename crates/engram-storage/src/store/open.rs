@@ -2,7 +2,55 @@
 
 use super::*;
 
+/// Refuse a project store whose `.engramdb` or `.engramdb/memories` is a
+/// link (on Windows also a junction).
+///
+/// Both are committed with a repository, so a clone could name another
+/// project's directory there: this project's queries would return that
+/// project's memories, and `update`, `delete` and `gc` would change its
+/// files, with no cross-project gate in the way because the caller named no
+/// other project. Links above `.engramdb` (a linked checkout, a linked
+/// `hosted/<id>`) are the user's own and stay fine. The global and group
+/// stores are not checked: nothing under the data directory comes from a
+/// repository.
+///
+/// Checked by path at every project open, and again each time the store got
+/// its write lock ([`MemoryStore::write_lock`]). Declared limits: a link put
+/// there after the open is seen by the next open or write only (the daemon
+/// asks again before it reuses a cached store). A single linked memory *file* does not
+/// stop the open: it does not read (`bounded_read`).
+pub fn refuse_linked_store(project_dir: &Path) -> Result<()> {
+    for dir in [
+        paths::project_dir(project_dir),
+        paths::memories_dir(project_dir),
+    ] {
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if crate::state_file::is_link(&meta) => {
+                return Err(StorageError::Validation(format!(
+                    "{} is a link, so this store is not opened: a repository can commit a \
+                     link that leads to another project's memories. Replace the link with a \
+                     real directory; to share memories between projects, use \
+                     `engramdb groups subscribe` or `engramdb projects link`",
+                    dir.display()
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl MemoryStore {
+    /// This store's write lock. Refuses a store that became a link since it
+    /// was opened, or while this waited.
+    pub(super) async fn write_lock(&self) -> Result<write_lock::WriteLockGuard> {
+        let lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        if !self.is_global() && !self.is_group() {
+            refuse_linked_store(&self.project_dir)?;
+        }
+        Ok(lock)
+    }
+
     /// Initialize a new EngramDB store in the given directory.
     ///
     /// Idempotent: re-running `init` on an already-initialized project is
@@ -12,6 +60,7 @@ impl MemoryStore {
     /// missing pieces are created.
     pub async fn init(dir: &Path, registry: &dyn RegistryBackend) -> Result<Self> {
         let engramdb_dir = paths::project_dir(dir);
+        refuse_linked_store(dir)?;
 
         // Compute the project ID up front so concurrent inits serialize on
         // the per-project advisory write lock. The lock file lives under the
@@ -20,6 +69,20 @@ impl MemoryStore {
         // bootstrap-ordering problem with the project dirs created below.
         let project_id = project_id::compute_project_id(dir);
         let _lock = write_lock::acquire_write_lock(&project_id).await?;
+        // The wait can be long.
+        refuse_linked_store(dir)?;
+
+        // A `.engramdb/` made again where the op log last scanned one (a
+        // `git clean -fdx`, a deleted folder): the memories it lacks were
+        // not deleted one by one, so the next scan must not send them as
+        // deletes. Marked before the directory exists: an `init` cut short
+        // must not leave an unmarked one.
+        if !engramdb_dir.try_exists()? {
+            let (id, checkout) = (project_id.clone(), dir.to_path_buf());
+            tokio::task::spawn_blocking(move || sync::checkout_made_again(&id, &checkout))
+                .await
+                .map_err(|e| StorageError::Validation(format!("op log: {e}")))??;
+        }
 
         // Create directory structure (create_dir_all is idempotent)
         async_fs::create_dir_all(&engramdb_dir).await?;
@@ -50,13 +113,11 @@ impl MemoryStore {
         // a user-customized config (a dimensions change alone would make the
         // next open build LmdbIndex against an incompatible chunks table).
         let config_path = engramdb_dir.join("config.toml");
-        if !config_path.exists() {
-            async_fs::write(
-                &config_path,
-                "# EngramDB configuration\n# See documentation for available settings\n",
-            )
-            .await?;
-        }
+        create_if_missing(
+            &config_path,
+            "# EngramDB configuration\n# See documentation for available settings\n",
+        )
+        .await?;
 
         // Create global index directory
         let index_path = crate::backend::index_dir(&paths::lancedb_dir(&project_id)?);
@@ -110,6 +171,7 @@ impl MemoryStore {
             project_id,
             index,
             sync,
+            index_shared: Default::default(),
         };
         // Release the init lock before migrating: the schema migration runs a
         // reindex, which re-acquires the per-project write lock (a second
@@ -149,13 +211,11 @@ impl MemoryStore {
 
         // Create empty config if missing
         let config_path = engramdb_dir.join("config.toml");
-        if !config_path.exists() {
-            async_fs::write(
-                &config_path,
-                "# EngramDB global configuration\n# See documentation for available settings\n",
-            )
-            .await?;
-        }
+        create_if_missing(
+            &config_path,
+            "# EngramDB global configuration\n# See documentation for available settings\n",
+        )
+        .await?;
 
         let config: engram_types::EngramConfig = load_config_or_default(&config_path).await;
         Self::open_writable_at(
@@ -233,13 +293,11 @@ impl MemoryStore {
 
         // Create empty config if missing
         let config_path = engramdb_dir.join("config.toml");
-        if !config_path.exists() {
-            async_fs::write(
-                &config_path,
-                "# EngramDB group configuration\n# See documentation for available settings\n",
-            )
-            .await?;
-        }
+        create_if_missing(
+            &config_path,
+            "# EngramDB group configuration\n# See documentation for available settings\n",
+        )
+        .await?;
 
         let config: engram_types::EngramConfig = load_config_or_default(&config_path).await;
         Self::open_writable_at(
@@ -287,6 +345,7 @@ impl MemoryStore {
         if !engramdb_dir.exists() {
             return Err(StorageError::NotInitialized);
         }
+        refuse_linked_store(dir)?;
 
         // Backfill on open, not just on init: every store created before the
         // `.gitignore` existed would otherwise keep `state/` tracked forever,
@@ -364,6 +423,7 @@ impl MemoryStore {
             project_id,
             index,
             sync,
+            index_shared: Default::default(),
         };
         drop(lock);
         store.migrate_schema_if_needed().await?;
@@ -501,6 +561,7 @@ impl MemoryStore {
         if !engramdb_dir.is_dir() {
             return Err(StorageError::NotInitialized);
         }
+        refuse_linked_store(dir)?;
         let project_id = project_id::compute_project_id(dir);
         let lance_path = paths::lancedb_dir(&project_id)?;
         Self::open_read_only_at(dir.to_path_buf(), project_id, &lance_path).await
@@ -553,12 +614,19 @@ impl MemoryStore {
                 project_dir.display()
             ))
         })?;
-        Ok(Self {
+        let store = Self {
             project_dir,
             project_id,
             index,
             sync: None,
-        })
+            index_shared: Default::default(),
+        };
+        if !store.is_global() && !store.is_group() {
+            if let Some(state) = store.index_state().await {
+                store.note_checkouts(&state);
+            }
+        }
+        Ok(store)
     }
 
     /// Where this store's on-disk schema stands against this binary's, read

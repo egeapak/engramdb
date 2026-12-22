@@ -18,11 +18,11 @@
 //! ended cleanly.
 
 use crate::error::Result;
-use crate::state_file::{append_state_file, read_state_file};
+use crate::state_file::{append_state_file, prune_state_dir, read_state_file, remove_state_file};
 use crate::transcripts::is_valid_session_id;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// Records older than this are pruned on SessionEnd: their session is over.
 const PRUNE_AFTER: Duration = Duration::from_secs(2 * 24 * 60 * 60);
@@ -81,32 +81,13 @@ pub fn clear_seen(project_dir: &Path, session_id: &str) -> Result<()> {
     let Some(path) = seen_path(project_dir, session_id) else {
         return Ok(());
     };
-    match std::fs::remove_file(&path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
-    }
+    remove_state_file(&path)?;
+    Ok(())
 }
 
 /// Delete records not written to for [`PRUNE_AFTER`]. Returns how many.
 pub fn prune_stale(project_dir: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(seen_dir(project_dir)) else {
-        return 0;
-    };
-    let now = SystemTime::now();
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let stale = entry
-            .metadata()
-            .ok()
-            .filter(|m| m.is_file())
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| now.duration_since(t).ok())
-            .is_some_and(|age| age > PRUNE_AFTER);
-        if stale && std::fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
+    prune_state_dir(&seen_dir(project_dir), |_| Some(PRUNE_AFTER))
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use serde::Deserialize;
 
-use engram_train::ingest::{discover_memory_dirs, ensure_private_dir, IngestOptions};
+use engram_train::ingest::{discover_memory_dirs, IngestOptions};
 use engram_train::lora::{LoraTargets, LoraTrainConfig};
 use engram_train::manifest::{CustomModelManifest, ModelRole};
 use engram_train::prepare::PrepareConfig;
@@ -349,7 +349,6 @@ fn main() -> Result<()> {
             exclude_eval,
             seed,
         } => {
-            ensure_private_dir(&out)?;
             let cfg = PrepareConfig {
                 val_ratio,
                 max_negatives,
@@ -372,25 +371,11 @@ fn main() -> Result<()> {
                 if dirs.is_empty() {
                     bail!("no memory directories found (pass --all-projects, --project <path>, or --source <path>)");
                 }
-                let staging = out.join(".staging_memories");
-                ensure_private_dir(&staging)?;
-                let mut copied = 0usize;
-                for (i, d) in dirs.iter().enumerate() {
-                    let sub = staging.join(format!("p{i:03}"));
-                    ensure_private_dir(&sub)?;
-                    copy_md_tree(d, &sub)?;
-                    copied += 1;
-                }
                 println!(
-                    "Discovered {copied} memory store(s) from registry.json; preparing leakage-free dataset..."
+                    "Reading {} memory store(s); preparing leakage-free dataset...",
+                    dirs.len()
                 );
-                let res = engram_train::prepare::run_prepare(
-                    &staging.to_string_lossy(),
-                    &out.to_string_lossy(),
-                    &cfg,
-                );
-                let _ = std::fs::remove_dir_all(&staging);
-                res?;
+                engram_train::prepare::run_prepare_stores(&dirs, &out.to_string_lossy(), &cfg)?;
             }
             Ok(())
         }
@@ -782,20 +767,4 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
-}
-
-fn copy_md_tree(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let ft = entry.file_type()?;
-        let p = entry.path();
-        if ft.is_dir() {
-            let sub = dst.join(entry.file_name());
-            ensure_private_dir(&sub)?;
-            copy_md_tree(&p, &sub)?;
-        } else if ft.is_file() && p.extension().is_some_and(|e| e == "md") {
-            std::fs::copy(&p, dst.join(entry.file_name()))?;
-        }
-    }
-    Ok(())
 }

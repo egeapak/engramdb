@@ -88,7 +88,7 @@ cargo codspeed build -m simulation -p engram-burn --no-default-features
 
 The other Criterion benches in the workspace (`benches/*.rs`,
 `engram-dashboard`'s `dashboard_graph`) also compile against the CodSpeed
-layer but are not in the workflow: they build LanceDB stores in their setup,
+layer but are not in the workflow: they build whole stores in their setup,
 which is slow under Valgrind, and much of what they time is file and index
 I/O, which the simulation does not count. Add a pure-CPU group of them to the
 workflow with a filter if one becomes worth tracking.

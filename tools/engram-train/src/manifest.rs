@@ -170,8 +170,29 @@ impl CustomModelManifest {
         Ok((dir, m))
     }
 
-    /// Atomically persists `manifest.toml` inside `dir` (temp file + sync + rename).
-    pub fn save_to(&self, dir: &Path) -> Result<()> {
+    /// Takes the lock every change of `dir`'s manifest runs under, and reads the
+    /// manifest again. A training that ran for hours may hold a copy from
+    /// before another run registered its version, and saving that copy would
+    /// drop the version. The lock ends when the returned file is dropped; it
+    /// must not be taken twice in one call chain.
+    fn lock_and_reload(&mut self, dir: &Path) -> Result<fs::File> {
+        ensure_private_dir(dir)?;
+        let path = dir.join("manifest.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        file.lock()
+            .with_context(|| format!("lock {}", path.display()))?;
+        *self = Self::load_from(dir)?;
+        Ok(file)
+    }
+
+    /// Atomically persists `manifest.toml` inside `dir` (temp file + sync +
+    /// rename). The caller holds the lock ([`Self::lock_and_reload`]).
+    fn save_to(&self, dir: &Path) -> Result<()> {
         ensure_private_dir(dir)?;
         let content = toml::to_string_pretty(self).context("serialize manifest.toml")?;
         write_atomic(dir, &dir.join("manifest.toml"), content.as_bytes())
@@ -230,6 +251,7 @@ impl CustomModelManifest {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let _lock = self.lock_and_reload(dir)?;
         let base_id = format!("v{now}-{}", &sha256[..8]);
 
         let rm = self.roles.entry(role.as_str().to_string()).or_default();
@@ -373,6 +395,7 @@ impl CustomModelManifest {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let _lock = self.lock_and_reload(dir)?;
         let base_id = format!("v{now}-lora-{}", &adapter_sha256[..8]);
 
         let rm = self.roles.entry(role.as_str().to_string()).or_default();
@@ -449,6 +472,11 @@ impl CustomModelManifest {
     /// Activates an existing registered version for `role` after verifying its
     /// relative paths, tokenizer presence, and SHA-256 checksum(s).
     pub fn activate(&mut self, dir: &Path, role: ModelRole, version_id: &str) -> Result<()> {
+        let _lock = self.lock_and_reload(dir)?;
+        self.activate_locked(dir, role, version_id)
+    }
+
+    fn activate_locked(&mut self, dir: &Path, role: ModelRole, version_id: &str) -> Result<()> {
         let rm = self.roles.get_mut(role.as_str()).with_context(|| {
             format!("no custom versions registered for role '{}'", role.as_str())
         })?;
@@ -527,8 +555,9 @@ impl CustomModelManifest {
         to_stock: bool,
         version: Option<&str>,
     ) -> Result<Option<String>> {
+        let _lock = self.lock_and_reload(dir)?;
         if let Some(vid) = version {
-            self.activate(dir, role, vid)?;
+            self.activate_locked(dir, role, vid)?;
             return Ok(Some(vid.to_string()));
         }
         if to_stock {
@@ -569,7 +598,7 @@ impl CustomModelManifest {
             .map(|v| v.id.clone());
         match prev {
             Some(vid) => {
-                self.activate(dir, role, &vid)?;
+                self.activate_locked(dir, role, &vid)?;
                 Ok(Some(vid))
             }
             None => {
@@ -619,6 +648,55 @@ mod tests {
             w.add_f32(format!("dummy{i}"), vec![4], &[1.0, 2.0, 3.0, 4.0]);
         }
         w.finish()
+    }
+
+    /// Two training runs that end at the same time: each read the manifest
+    /// before the other wrote it.
+    #[test]
+    fn concurrent_changes_keep_every_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_engw = tmp.path().join("src.engw");
+        let src_tok = tmp.path().join("tokenizer.json");
+        fs::write(&src_engw, tiny_engw_bytes()).unwrap();
+        fs::write(&src_tok, "{}").unwrap();
+        let models_dir = tmp.path().join("custom");
+        let start = std::sync::Barrier::new(8);
+        let ids: Vec<String> = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..8)
+                .map(|i| {
+                    let (start, models_dir) = (&start, &models_dir);
+                    let (src_engw, src_tok) = (&src_engw, &src_tok);
+                    scope.spawn(move || {
+                        let mut m = CustomModelManifest::load_from(models_dir).unwrap();
+                        start.wait();
+                        let role = if i % 2 == 0 {
+                            ModelRole::Embed
+                        } else {
+                            ModelRole::Rerank
+                        };
+                        m.register_version(models_dir, role, "base", src_engw, src_tok, true, "")
+                            .unwrap()
+                            .id
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        let m = CustomModelManifest::load_from(&models_dir).unwrap();
+        for (i, id) in ids.iter().enumerate() {
+            let role = if i % 2 == 0 { "embed" } else { "rerank" };
+            assert!(m.roles[role].versions.iter().any(|v| v.id == *id), "{id}");
+        }
+        for rm in m.roles.values() {
+            assert_eq!(rm.versions.len(), 4);
+            let active: Vec<_> = rm
+                .versions
+                .iter()
+                .filter(|v| v.status == "active")
+                .collect();
+            assert_eq!(active.len(), 1);
+            assert_eq!(Some(&active[0].id), rm.active.as_ref());
+        }
     }
 
     #[test]

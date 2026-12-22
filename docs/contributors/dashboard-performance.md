@@ -34,7 +34,7 @@ Three tools, from the server inward to the pixels:
    (target invalidated); 1 % of relations to a deleted memory; 2 %
    challenged and 3 % invalidated memories; read events drained into the
    usage table. It writes `.md` files and runs one `reindex`: no model, and
-   no per-memory LanceDB version.
+   no index commit per memory.
 2. **The handlers.** `cargo bench -p engram-dashboard --bench dashboard_graph`
    (Criterion) builds the same stores in a temp dir and drives the real
    router (security layers included) with `oneshot`, as `src/tests.rs` does:

@@ -91,7 +91,8 @@
 //! job, and [`adopt_ledger`] is what folds a log an older version left at a
 //! non-root path into the root's.
 
-use crate::error::Result;
+use crate::error::{Result, StorageError};
+use crate::state_file::MAX_LOG_BYTES;
 use chrono::{DateTime, Duration, Utc};
 use engram_types::sync::{DeviceId, Hlc, HlcClock};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -525,8 +526,8 @@ pub fn append_replicated(project_dir: &Path, patches: &[LedgerPatch]) -> Result<
             );
             continue;
         };
-        let encoded = serde_json::to_string(&line)
-            .map_err(|e| crate::error::StorageError::Validation(e.to_string()))?;
+        let encoded =
+            serde_json::to_string(&line).map_err(|e| StorageError::Validation(e.to_string()))?;
         body.push_str(&encoded);
         body.push('\n');
         n += 1;
@@ -534,7 +535,7 @@ pub fn append_replicated(project_dir: &Path, patches: &[LedgerPatch]) -> Result<
     if n == 0 {
         return Ok(0);
     }
-    crate::state_file::append_state_file(&ledger_path(project_dir), &body)?;
+    append_ledger(project_dir, &body)?;
     maybe_compact(project_dir);
     Ok(n)
 }
@@ -752,7 +753,7 @@ fn read_folded(project_dir: &Path) -> HashMap<String, Folded> {
 /// empty. The cost is that reviewed sessions are offered again until the
 /// planted path is removed — visible, recoverable, and preferable to reading it.
 fn read_ledger_text(path: &Path) -> String {
-    match crate::state_file::read_state_file(path) {
+    match crate::state_file::read_state_file_max(path, MAX_LOG_BYTES) {
         Ok(raw) => raw.unwrap_or_default(),
         Err(e) => {
             tracing::warn!(
@@ -1031,7 +1032,7 @@ pub fn mark_harvested(
     // (this is reachable from the MCP `harvest_mark` tool) would aim a later,
     // entirely innocent command at a file outside the store.
     if !crate::transcripts::is_valid_session_id(session_id) {
-        return Err(crate::error::StorageError::Validation(format!(
+        return Err(StorageError::Validation(format!(
             "cannot record a harvest for session id {session_id:?}: expected a \
              plain identifier (letters, digits, '-', '_', '.') that is not a path"
         )));
@@ -1044,7 +1045,7 @@ pub fn mark_harvested(
     // are both covered. Omitting the ids entirely is the supported way to
     // record a session that yielded nothing.
     if let Some(pos) = memory_ids.iter().position(|id| id.trim().is_empty()) {
-        return Err(crate::error::StorageError::Validation(format!(
+        return Err(StorageError::Validation(format!(
             "cannot record a harvest for session {session_id}: the memory id at \
              position {pos} is empty — omit it entirely (a zero-yield review is \
              recorded by passing no memory ids at all)"
@@ -1326,6 +1327,16 @@ pub fn clear_harvested(project_dir: &Path, session_id: &str) -> Result<ClearOutc
 /// what makes the source safe to read without a lock: once the live path is
 /// free, a concurrent writer recreates it with just its own line, which the
 /// next adoption picks up.
+///
+/// **An adoption cut short is finished, not forgotten** (ST-6). The ledger is
+/// first moved to `.jsonl.adopting`, and becomes `.jsonl.adopted` only once
+/// its lines are in the root's. A failed append (a full disk, a refused path)
+/// or a crash leaves the `.adopting` file, which the next adoption appends
+/// first; it used to be named `.adopted` already, which nothing reads and the
+/// next adoption renamed over. Appending the same lines twice is harmless:
+/// the fold is per stamp. Declared: two processes adopting one ledger while a
+/// third writes a new one can still, within microseconds, rename the new one
+/// over the first before it was read.
 pub fn adopt_ledger(sub_dir: &Path, root_dir: &Path) -> Result<()> {
     // Compare the resolved *directories*, not the spellings. A textual `==`
     // looks sufficient but is not: the shipped MCP entry is `serve --dir .`, so
@@ -1355,35 +1366,113 @@ pub fn adopt_ledger(sub_dir: &Path, root_dir: &Path) -> Result<()> {
     migrate_legacy_map(sub_dir);
 
     let legacy = ledger_path(sub_dir);
+    let adopting = legacy.with_extension("jsonl.adopting");
+    let adopted = legacy.with_extension("jsonl.adopted");
+    let unfinished = std::fs::symlink_metadata(&adopting).is_ok();
+    if !unfinished && !legacy.exists() {
+        return Ok(());
+    }
+    // The last move must be able to succeed before anything is appended (see
+    // above: a source that cannot be retired is appended again every time).
+    if adopted.is_dir() {
+        return Err(StorageError::Io(std::io::Error::other(format!(
+            "{} is a directory (move it away)",
+            adopted.display()
+        ))));
+    }
+    // An earlier adoption that did not reach the root's ledger.
+    if unfinished {
+        finish_adoption(&adopting, &adopted, root_dir)?;
+    }
     if !legacy.exists() {
         return Ok(());
     }
-    let adopted = legacy.with_extension("jsonl.adopted");
-    std::fs::rename(&legacy, &adopted)?;
+    // Neither side moves when the root's log cannot take the lines: a linked
+    // `state/`, a link or a FIFO at the log itself, or a log that would grow
+    // past what any reader accepts.
+    let root_len = match crate::state_file::open_state_file_for_read(&ledger_path(root_dir))? {
+        Some(file) => file.metadata()?.len(),
+        None => 0,
+    };
+    let sub_len = std::fs::symlink_metadata(&legacy)?.len();
+    if root_len.saturating_add(sub_len) >= MAX_LOG_BYTES {
+        let larger = if sub_len > root_len {
+            legacy
+        } else {
+            ledger_path(root_dir)
+        };
+        return Err(crate::state_file::too_large(&larger, MAX_LOG_BYTES));
+    }
+    crate::state_file::rename_state_file(&legacy, &adopting)?;
+    finish_adoption(&adopting, &adopted, root_dir)
+}
 
+/// The second half of [`adopt_ledger`]: append the moved ledger at `adopting`
+/// to the root's, then retire it to `adopted`.
+fn finish_adoption(adopting: &Path, adopted: &Path, root_dir: &Path) -> Result<()> {
     // The read, not the rename, is where a planted path bites: `rename(2)`
-    // moves a symlink rather than its target, so the `.adopted` file is still
+    // moves a symlink rather than its target, so the moved file is still
     // the symlink and reading *it* would follow. That is the arbitrary-file
     // read, and this function's own contract — "adoption is a concatenation" —
     // would then copy whatever it pointed at, verbatim, into the root
     // project's ledger. Refused rather than absorbed: adoption is
     // all-or-nothing and the caller already treats a failure as advisory.
-    let raw = crate::state_file::read_state_file(&adopted)?.unwrap_or_default();
-    if raw.trim().is_empty() {
-        return Ok(());
+    let raw = match crate::state_file::read_state_file_max(adopting, MAX_LOG_BYTES) {
+        Ok(raw) => raw.unwrap_or_default(),
+        Err(e) => {
+            // Something that is not a file never becomes readable: out of the
+            // way, or it blocks every later adoption. A file that failed to
+            // read stays for the next try.
+            if std::fs::symlink_metadata(adopting).is_ok_and(|m| !m.is_file()) {
+                crate::state_file::rename_state_file(adopting, adopted)?;
+            }
+            return Err(e);
+        }
+    };
+    if !raw.trim().is_empty() {
+        // Verbatim, so tombstones and clears travel too. The newline matters:
+        // if the adopted file's last line was torn, concatenating without one
+        // would splice it onto the next record appended to the root and take
+        // that record down with it. Terminated, the torn fragment is one
+        // skipped line.
+        let mut body = raw;
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        if let Err(e) = append_ledger(root_dir, &body) {
+            if !crate::state_file::is_too_large(&e) {
+                return Err(e);
+            }
+            // The append only names the root's ledger. The larger of the two
+            // is the one in the way, and until it is moved no later adoption
+            // gets past this one.
+            let root = ledger_path(root_dir);
+            let root_len = std::fs::symlink_metadata(&root).map_or(0, |m| m.len());
+            let larger = if body.len() as u64 > root_len {
+                adopting
+            } else {
+                &root
+            };
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                format!(
+                    "{} does not fit into {}: together they are over the {MAX_LOG_BYTES}-byte \
+                     limit; move {} away",
+                    adopting.display(),
+                    root.display(),
+                    larger.display()
+                ),
+            )));
+        }
+        replicate(root_dir, &parse_lines(&body));
+        maybe_compact(root_dir);
     }
-    // Verbatim, so tombstones and clears travel too. The newline matters: if
-    // the adopted file's last line was torn, concatenating without one would
-    // splice it onto the next record appended to the root and take that record
-    // down with it. Terminated, the torn fragment is one skipped line.
-    let mut body = raw;
-    if !body.ends_with('\n') {
-        body.push('\n');
+    match crate::state_file::rename_state_file(adopting, adopted) {
+        Ok(()) => Ok(()),
+        // Another process finished the same adoption.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
     }
-    crate::state_file::append_state_file(&ledger_path(root_dir), &body)?;
-    replicate(root_dir, &parse_lines(&body));
-    maybe_compact(root_dir);
-    Ok(())
 }
 
 /// Read the pre-log JSON map once, append it as lines, and retire the file.
@@ -1401,8 +1490,15 @@ fn migrate_legacy_map(project_dir: &Path) {
     if !legacy.exists() {
         return;
     }
+    if std::fs::symlink_metadata(&legacy).is_ok_and(|m| m.len() > MAX_LOG_BYTES) {
+        tracing::warn!(
+            "harvest ledger: {}; its review decisions are not in the log",
+            crate::state_file::too_large(&legacy, MAX_LOG_BYTES)
+        );
+        return;
+    }
     let retired = legacy.with_extension("json.migrated");
-    if let Err(e) = std::fs::rename(&legacy, &retired) {
+    if let Err(e) = crate::state_file::rename_state_file(&legacy, &retired) {
         tracing::warn!(
             "harvest ledger: could not retire the old map at {} ({e}); \
              its review decisions are not in the log yet",
@@ -1413,7 +1509,7 @@ fn migrate_legacy_map(project_dir: &Path) {
     // Same reasoning as [`adopt_ledger`]: the rename above moved a symlink
     // rather than its target, so this read is the one that would follow it —
     // and the entries it parses are appended straight into the log.
-    let raw = match crate::state_file::read_state_file(&retired) {
+    let raw = match crate::state_file::read_state_file_max(&retired, MAX_LOG_BYTES) {
         Ok(Some(raw)) => raw,
         Ok(None) => return,
         Err(e) => {
@@ -1522,15 +1618,22 @@ struct LegacyEntry {
 fn append(project_dir: &Path, lines: &[LedgerLine]) -> Result<()> {
     let mut body = String::new();
     for line in lines {
-        let encoded = serde_json::to_string(line)
-            .map_err(|e| crate::error::StorageError::Validation(e.to_string()))?;
+        let encoded =
+            serde_json::to_string(line).map_err(|e| StorageError::Validation(e.to_string()))?;
         body.push_str(&encoded);
         body.push('\n');
     }
-    crate::state_file::append_state_file(&ledger_path(project_dir), &body)?;
+    append_ledger(project_dir, &body)?;
     replicate(project_dir, lines);
     maybe_compact(project_dir);
     Ok(())
+}
+
+/// Append to the ledger, refusing one that reads refuse for its size, so
+/// that nothing is recorded against a ledger that folded as empty
+/// ([`read_ledger_text`]).
+fn append_ledger(project_dir: &Path, body: &str) -> Result<()> {
+    crate::state_file::append_state_file_max(&ledger_path(project_dir), body, MAX_LOG_BYTES)
 }
 
 /// The compaction lock, beside the ledger.
@@ -1585,7 +1688,8 @@ fn maybe_compact(project_dir: &Path) {
     let Ok(meta) = std::fs::metadata(&path) else {
         return;
     };
-    if meta.len() < COMPACT_MIN_BYTES {
+    // Above the limit it would be read whole, and it folds as empty anyway.
+    if meta.len() < COMPACT_MIN_BYTES || meta.len() > MAX_LOG_BYTES {
         return;
     }
     // Held until this function returns; released by the close.
@@ -2939,6 +3043,93 @@ mod tests {
         );
     }
 
+    /// The same for a ledger an earlier adoption already moved aside.
+    #[test]
+    fn an_unfinished_adoption_that_cannot_be_retired_appends_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let (sub, root) = (tmp.path().join("child"), tmp.path().join("root"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        mark_harvested(&sub, "s1", &[], HarvestDecision::Skipped, None).unwrap();
+        let path = ledger_path(&sub);
+        std::fs::rename(&path, path.with_extension("jsonl.adopting")).unwrap();
+        let adopted = path.with_extension("jsonl.adopted");
+        std::fs::create_dir(&adopted).unwrap();
+        for _ in 0..2 {
+            let e = adopt_ledger(&sub, &root).unwrap_err().to_string();
+            assert!(e.contains(&adopted.display().to_string()), "{e}");
+            assert!(!ledger_path(&root).exists(), "lines were appended");
+        }
+        std::fs::remove_dir(&adopted).unwrap();
+        adopt_ledger(&sub, &root).unwrap();
+        assert!(is_harvested(&root, "s1"));
+    }
+
+    /// The append can fail after the move aside (a full disk). Here the
+    /// ledger's invalid bytes, each three long once replaced, take it over
+    /// the size limit.
+    #[test]
+    fn a_ledger_that_grows_past_the_limit_when_read_is_kept() {
+        let tmp = TempDir::new().unwrap();
+        let (sub, root) = (tmp.path().join("child"), tmp.path().join("root"));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        mark_harvested(&sub, "s1", &[], HarvestDecision::Skipped, None).unwrap();
+        let path = ledger_path(&sub);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.resize(MAX_LOG_BYTES as usize / 3 + 1024, 0xff);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let adopting = path.with_extension("jsonl.adopting");
+        // The second time it is the `.adopting` file that does not fit.
+        for _ in 0..2 {
+            let e = adopt_ledger(&sub, &root).unwrap_err();
+            assert!(crate::state_file::is_too_large(&e), "{e}");
+            let hint = format!("move {} away", adopting.display());
+            assert!(e.to_string().contains(&hint), "{e}");
+        }
+        assert!(!ledger_path(&root).exists() || !is_harvested(&root, "s1"));
+        assert!(!path.with_extension("jsonl.adopted").exists());
+        let kept = std::fs::read(path.with_extension("jsonl.adopting")).unwrap();
+        assert!(kept == bytes, "the ledger changed");
+    }
+
+    /// ST-6: the ledger was moved aside before its lines were in the root's,
+    /// so a failed append left them where nothing reads, and the next
+    /// adoption renamed over them.
+    #[test]
+    fn an_adoption_whose_append_failed_is_finished_by_the_next_one() {
+        let tmp = TempDir::new().unwrap();
+        let sub = tmp.path().join("child");
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(&sub).unwrap();
+        mark_harvested(&sub, "s1", &[], HarvestDecision::Skipped, None).unwrap();
+
+        // The root's ledger cannot be appended to: a directory is there.
+        std::fs::create_dir_all(ledger_path(&root)).unwrap();
+        assert!(adopt_ledger(&sub, &root).is_err());
+
+        // The sub-project writes a new ledger meanwhile, and the root's
+        // becomes writable again.
+        mark_harvested(&sub, "s2", &[], HarvestDecision::Deferred, None).unwrap();
+        std::fs::remove_dir(ledger_path(&root)).unwrap();
+        adopt_ledger(&sub, &root).unwrap();
+
+        let merged = read_harvested(&root);
+        assert_eq!(
+            merged.get("s1").map(|e| e.decision()),
+            Some(HarvestDecision::Skipped),
+            "the lines of the failed adoption were lost"
+        );
+        assert_eq!(merged["s2"].decision(), HarvestDecision::Deferred);
+        assert!(!ledger_path(&sub).with_extension("jsonl.adopting").exists());
+
+        // Finished once: nothing is left to undo a later reset.
+        assert!(clear_harvested(&root, "s1").unwrap().changed());
+        adopt_ledger(&sub, &root).unwrap();
+        assert!(!is_harvested(&root, "s1"));
+    }
+
     #[test]
     fn a_dangling_archive_reference_stops_exempting_its_entry() {
         // The age exemption is written against the entry's *claim*, and nothing
@@ -3150,6 +3341,49 @@ mod tests {
                 .starts_with("-----BEGIN"),
             "a refused adoption must not delete what it refused"
         );
+    }
+
+    /// A linked `state/` directory is the same delivery one level up: neither
+    /// side of an adoption may reach through one, and a root that cannot take
+    /// the entries must leave them where they are (they used to be moved
+    /// aside first, and nothing reads an `.adopted` file again).
+    #[test]
+    fn adoption_never_goes_through_a_linked_state_directory() {
+        use crate::state_file::link_tests::{link_dir, tree};
+        for (linked_side, level) in [
+            ("child", ".engramdb"),
+            ("child", ".engramdb/state"),
+            ("root", ".engramdb"),
+            ("root", ".engramdb/state"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let sub = tmp.path().join("child");
+            let root = tmp.path().join("root");
+            let victim = tmp.path().join("victim");
+            for p in [&sub, &root] {
+                std::fs::create_dir_all(p).unwrap();
+            }
+            // The victim holds what the adoption looks for.
+            let donor = tmp.path().join("donor");
+            mark_harvested(&donor, "theirs", &[], HarvestDecision::Skipped, None).unwrap();
+            std::fs::write(legacy_path(&donor), "{}").unwrap();
+            std::fs::rename(donor.join(level), &victim).unwrap();
+            let link = tmp.path().join(linked_side).join(level);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            link_dir(&victim, &link);
+            if linked_side == "root" {
+                mark_harvested(&sub, "ours", &[], HarvestDecision::Skipped, None).unwrap();
+            }
+
+            let before = tree(&victim);
+            assert!(adopt_ledger(&sub, &root).is_err(), "{linked_side} {level}");
+            assert_eq!(tree(&victim), before, "{linked_side} {level}");
+            if linked_side == "root" {
+                assert!(is_harvested(&sub, "ours"), "the entry was moved aside");
+            } else {
+                assert!(!is_harvested(&root, "theirs"));
+            }
+        }
     }
 
     /// A symlink at the pre-log map is the same delivery one format older, and
@@ -3673,5 +3907,43 @@ mod hlc_tests {
             .collect();
         after.sort();
         assert_eq!(before, after);
+    }
+
+    /// A ledger over the size limit folds as empty, so nothing may be
+    /// recorded in it, compacted out of it or moved because of it.
+    #[test]
+    fn a_ledger_over_the_size_limit_is_never_changed() {
+        use crate::state_file::{is_too_large, link_tests::sparse};
+        let tmp = TempDir::new().unwrap();
+        let (root, sub) = (tmp.path().join("root"), tmp.path().join("sub"));
+        let huge = |path: &Path| sparse(path, MAX_LOG_BYTES + 1);
+        let untouched = |path: &Path| {
+            assert_eq!(std::fs::metadata(path).unwrap().len(), MAX_LOG_BYTES + 1);
+        };
+
+        huge(&ledger_path(&root));
+        assert!(read_harvested(&root).is_empty());
+        let e = mark_harvested(&root, "s-1", &[], HarvestDecision::Skipped, None).unwrap_err();
+        assert!(is_too_large(&e), "{e}");
+        maybe_compact(&root);
+        untouched(&ledger_path(&root));
+
+        // Adoption into it: the sub-project's own ledger stays in place.
+        mark_harvested(&sub, "s-2", &[], HarvestDecision::Skipped, None).unwrap();
+        let before = std::fs::read(ledger_path(&sub)).unwrap();
+        assert!(is_too_large(&adopt_ledger(&sub, &root).unwrap_err()));
+        assert_eq!(std::fs::read(ledger_path(&sub)).unwrap(), before);
+        untouched(&ledger_path(&root));
+
+        // Adoption out of one: neither ledger changes.
+        assert!(is_too_large(&adopt_ledger(&root, &sub).unwrap_err()));
+        assert_eq!(std::fs::read(ledger_path(&sub)).unwrap(), before);
+        untouched(&ledger_path(&root));
+
+        // The map from before the ledger is not retired unread.
+        let old = tmp.path().join("old");
+        huge(&legacy_path(&old));
+        assert!(read_harvested(&old).is_empty());
+        untouched(&legacy_path(&old));
     }
 }

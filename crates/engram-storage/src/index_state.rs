@@ -38,6 +38,7 @@
 use crate::error::{Result, StorageError};
 use crate::manifest::{self, EmbeddingFingerprint, Manifest, ManifestStats};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// What this machine's index of a store was built with.
@@ -60,6 +61,17 @@ pub struct IndexState {
     /// write.
     #[serde(default)]
     pub stats: ManifestStats,
+    /// Every checkout of the project that opened this store for writing, by
+    /// canonical path, and whether the index holds rows derived from its
+    /// files (`store::checkouts`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub checkouts: BTreeMap<String, bool>,
+    /// A copy of the record 0.11 left in the index that it imported
+    /// `lancedb/`, so that the rebuild of a damaged index can put it back
+    /// ([`crate::MemoryStore::rebuild_damaged_index`]). The index's own
+    /// record decides: this one follows it at every writable open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lance_import: Option<String>,
     /// Keys this binary does not know (a newer binary's), kept verbatim so
     /// a load-modify-save here does not erase them.
     #[serde(flatten)]
@@ -75,6 +87,8 @@ impl IndexState {
             normalizer: Some(engram_types::NORMALIZER_STAMP.to_string()),
             embedding: None,
             stats: ManifestStats::default(),
+            checkouts: BTreeMap::new(),
+            lance_import: None,
             extra: toml::Table::new(),
         }
     }
@@ -89,6 +103,8 @@ impl IndexState {
             normalizer: None,
             embedding: None,
             stats: ManifestStats::default(),
+            checkouts: BTreeMap::new(),
+            lance_import: None,
             extra: toml::Table::new(),
         }
     }
@@ -107,6 +123,8 @@ impl IndexState {
             normalizer: m.legacy_normalizer.clone(),
             embedding: m.legacy_embedding.clone(),
             stats: m.legacy_stats.clone().unwrap_or_default(),
+            checkouts: BTreeMap::new(),
+            lance_import: None,
             extra: toml::Table::new(),
         })
     }

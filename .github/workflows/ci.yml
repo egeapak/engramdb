@@ -328,6 +328,20 @@ jobs:
       - name: engram-storage's public API names no heed, LMDB, LanceDB or Arrow type
         run: python3 .github/scripts/check_storage_api.py
 
+  repo-checks:
+    name: Release rules and doc paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # release.yml runs this script only for a tag, so its cases run here.
+      - name: An older version never becomes "latest"
+        run: python3 .github/scripts/release_channels.py --self-test
+      - name: The doc path check detects what it is meant to detect
+        run: python3 .github/scripts/check_doc_paths.py --self-test
+      - name: Every file the contributor docs name exists
+        run: python3 .github/scripts/check_doc_paths.py
+
   # The dashboard frontend is vanilla ES modules with no bundler and no build
   # step, so no tool looked at the JavaScript before a browser did. Cheap
   # checks, no dependencies installed:
@@ -801,12 +815,13 @@ jobs:
   # LanceDB, opens it as a store that skipped 0.11: rows rebuilt from the
   # files, one warning naming the loss, `doctor` reporting it, and
   # `reindex --embeddings-only` bringing semantic search back; 0.10.0 still
-  # reads its untouched `lancedb/` afterwards. The test is `upgrade::` in
+  # reads its untouched `lancedb/` afterwards. The tests are `upgrade::` in
   # engram-cli's tier 2, ignored without `ENGRAMDB_UPGRADE_FROM`.
-  # Not covered yet: the upgrade from 0.11 (an imported store, its
-  # `lance_import` stamp and a deletable `lancedb/`). It needs a published
-  # 0.11.0 binary, so it is added once v0.11.0 is tagged; the unit tests in
-  # `legacy_lance` and `ops::maintenance` cover the same states meanwhile.
+  # The second test is the recommended way, 0.10.0 -> 0.11.0 -> this build,
+  # and expects nothing to be lost. It needs the published 0.11.0 binary
+  # (`ENGRAMDB_UPGRADE_VIA`): until v0.11.0 is released the job says so in a
+  # notice and leaves that test out; from then on it runs without a change
+  # here.
   upgrade:
     name: Upgrade from 0.10.0
     runs-on: ubuntu-latest
@@ -814,6 +829,7 @@ jobs:
     env:
       ENGRAMDB_TEST_REQUIRE_MODELS: "1"
       UPGRADE_FROM_TAG: v0.10.0
+      UPGRADE_VIA_TAG: v0.11.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -840,29 +856,44 @@ jobs:
           restore-keys: |
             models-v1-
 
-      - name: Download the released binary
+      - name: Download the released binaries
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/old"
-          cd "$RUNNER_TEMP/old"
-          asset=engramdb-x86_64-unknown-linux-gnu.tar.gz
-          gh release download "$UPGRADE_FROM_TAG" -R "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256"
-          sha256sum -c "$asset.sha256"
-          tar xzf "$asset"
-          ./engramdb --version
-          echo "ENGRAMDB_UPGRADE_FROM=$RUNNER_TEMP/old/engramdb" >> "$GITHUB_ENV"
+          # download <tag> <variable the tests read>
+          download() {
+            local dir="$RUNNER_TEMP/release-$1" asset=engramdb-x86_64-unknown-linux-gnu.tar.gz
+            mkdir -p "$dir"
+            gh release download "$1" -R "$GITHUB_REPOSITORY" -D "$dir" -p "$asset" -p "$asset.sha256"
+            (cd "$dir" && sha256sum -c "$asset.sha256" && tar xzf "$asset" && ./engramdb --version)
+            echo "$2=$dir/engramdb" >> "$GITHUB_ENV"
+          }
+          download "$UPGRADE_FROM_TAG" ENGRAMDB_UPGRADE_FROM
+          # Only "no such release" may leave the 0.11 test out. Any other
+          # failed request fails the job.
+          if err=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$UPGRADE_VIA_TAG" 2>&1 >/dev/null); then
+            download "$UPGRADE_VIA_TAG" ENGRAMDB_UPGRADE_VIA
+          elif grep -q "HTTP 404" <<< "$err"; then
+            msg="$UPGRADE_VIA_TAG is not released yet: the upgrade through 0.11 was NOT tested"
+            echo "::notice title=Upgrade through 0.11 skipped::$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::could not ask for $UPGRADE_VIA_TAG: $err"
+            exit 1
+          fi
 
       - name: Stage the models
         run: >-
           cargo nextest run -p engram-models --all-features --locked
           --run-ignored only -E 'test(=staging::stage_default_models)'
 
-      - name: Run the upgrade test
-        run: >-
-          cargo nextest run -p engram-cli --locked --test cli
-          --run-ignored only -E 'test(upgrade::)'
+      - name: Run the upgrade tests
+        run: |
+          set -euo pipefail
+          tests='test(upgrade::)'
+          [ -n "${ENGRAMDB_UPGRADE_VIA:-}" ] || tests="$tests - test(through_0_11)"
+          cargo nextest run -p engram-cli --locked --test cli --run-ignored only -E "$tests"
 
   # `ops::compress::dot_unit` is `fearless_simd`, whose `dispatch!` normalises
   # *up* to the best SIMD level the CPU supports and offers no runtime way down.
@@ -1175,14 +1206,7 @@ jobs:
 
       # A snapshot whose test was renamed or deleted still looks like a pinned
       # contract and pins nothing. See the script's header.
-      #
-      # NOT BLOCKING YET (`continue-on-error`): this comparison has never run,
-      # so the tree may hold dead snapshots today, and it is not yet confirmed
-      # that the references file is written under `cargo llvm-cov nextest`.
-      # A failure shows as annotations naming each file. After the first green
-      # run of this step, remove `continue-on-error`.
-      - name: Every committed snapshot was asserted by a test (not blocking yet)
-        continue-on-error: true
+      - name: Every committed snapshot was asserted by a test
         env:
           REFS: ${{ runner.temp }}/insta-snapshot-references.txt
         run: bash .github/scripts/check_unreferenced_snapshots.sh "$REFS"
@@ -1216,25 +1240,34 @@ jobs:
         # Exclude integration-test harness files and the test-isolation crate
         # from the denominator so the percentage tracks production code.
         #
-        # No `--fail-under-lines` floor, deliberately, for now. The lcov
-        # artifacts of recent runs list only the core crate's files (52 files
-        # under src/, none under crates/), about 94.5 % of their lines. A
-        # floor on that figure would guard 52 of about 190 source files and
-        # read as if it guarded all of them. First make the report cover the workspace
-        # (confirm what these two `report` calls need for that), read the
-        # real figure from a master run, then add a floor a couple of points
-        # under it.
+        # `--workspace`: without it `report` keeps only the files of the
+        # package in the current directory, the core, and leaves out all of
+        # crates/. The second step fails if that comes back.
+        #
+        # No `--fail-under-lines` floor yet: read the workspace's figure from
+        # a master run first, then add one a couple of points under it.
         env:
           IGNORE: '(/tests?/|test_support|engram-test-support|/benches/|/examples/|/fuzz/)'
         run: |
-          cargo llvm-cov report --lcov --output-path lcov.info --ignore-filename-regex "$IGNORE"
+          cargo llvm-cov report --workspace --lcov --output-path lcov.info --ignore-filename-regex "$IGNORE"
           {
             echo '## Coverage summary'
             echo ''
             echo '```'
-            cargo llvm-cov report --summary-only --ignore-filename-regex "$IGNORE"
+            cargo llvm-cov report --workspace --summary-only --ignore-filename-regex "$IGNORE"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: The report covers every crate of the product
+        run: |
+          set -euo pipefail
+          fail=0
+          for dir in src crates/*/src; do
+            case "$dir" in crates/engram-test-support/src) continue ;; esac
+            grep -q "^SF:$GITHUB_WORKSPACE/$dir/" lcov.info ||
+              { echo "::error::lcov.info has no file of $dir"; fail=1; }
+          done
+          exit $fail
 
       - name: Upload lcov report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1262,6 +1295,7 @@ jobs:
     if: always()
     needs:
       - storage-api
+      - repo-checks
       - manifest-version
       - fuzz-lockfile-parity
       - fuzz-check

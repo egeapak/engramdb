@@ -18,7 +18,7 @@
 
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { renameSync, writeFileSync } from 'node:fs';
+import { renameSync, utimesSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -226,6 +226,41 @@ async function readOnly(browser, url) {
   }
 }
 
+/**
+ * A dashboard restarted on the same port has the same address, so its new
+ * sign-in URL pasted into an open tab changes only the fragment: it signs in
+ * there all the same, from a page that works and from one that was refused.
+ */
+async function restarted(browser, port) {
+  const first = await startDashboard(port, false);
+  const gone = new Promise((r) => first.child.on('exit', r));
+  const works = await open(browser, first.url);
+  const refused = await (await browser.newContext()).newPage();
+  await refused.goto(first.url.replace(/#.*/, ''));
+  await refused.waitForSelector('#main .error-box');
+  const said = await refused.evaluate(() => document.querySelector('#main .error-box').textContent);
+  ok('a tab without a token says how to get a sign-in URL', said.includes('--no-open'), said);
+  first.child.kill();
+  await gone;
+  const { url, child } = await startDashboard(port, false);
+  try {
+    for (const [name, p] of [
+      ['signed in to the old run', works.p],
+      ['refused', refused],
+    ]) {
+      await p.evaluate((h) => (location.hash = h), new URL(url).hash);
+      const back = await p.waitForFunction(() => document.querySelector('#main .stats') && !location.hash.includes('token'), null, { timeout: 20000 }).then(() => true, () => false);
+      // The page that renders now is the new run's: it can fetch.
+      const project = await p.evaluate(() => (document.querySelector('#proj-select') || {}).value);
+      ok(`the new sign-in URL works in a tab that was ${name}`, back && !!project, { back, project });
+    }
+    await works.ctx.close();
+    await refused.context().close();
+  } finally {
+    child.kill();
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Write-enabled checks (they review proposed relations)
 // ---------------------------------------------------------------------------
@@ -255,6 +290,8 @@ const review = (p, label, key) =>
   );
 
 async function writable(browser, url) {
+  const yesterday = new Date(Date.now() - 864e5);
+  utimesSync(join(stores, 'sfault', '.engramdb', 'memories'), yesterday, yesterday);
   const t = await open(browser, url);
   await go(t, '', '.stats');
   ok('write-enabled overview renders', (await text(t, '.stats')).includes('Memories'));
@@ -271,6 +308,10 @@ async function writable(browser, url) {
     .catch(() => {});
   const focus = await t.p.evaluate(() => ({ id: document.activeElement.id, tag: document.activeElement.tagName }));
   ok('overview: a review refresh returns focus to the section heading', k1 && focus.id === 'attention-title', { reviewed: k1, focus });
+
+  // The review just made is the store's last write, and the page says so.
+  const wrote = await text(t, '#main');
+  ok('overview: a review moves the last write', wrote.includes('Last write just now'), (wrote.match(/Last write[^·]*/) || [])[0]);
 
   // E7: leaving within the 600 ms causes no second render of the Overview.
   let stats = 0;
@@ -326,6 +367,7 @@ try {
       child.kill();
     }
   }
+  await restarted(browser, port++);
 } finally {
   for (const c of children) c.kill();
   await browser.close();

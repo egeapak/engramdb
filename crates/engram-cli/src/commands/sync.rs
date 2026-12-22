@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use crate::app::{RemoteCommand, SyncCommand};
-use crate::output::{outln, OutputFormatter};
+use crate::output::{clean, outln, OutputFormatter};
 use anyhow::{Context, Result};
 use engramdb::storage::config::{load_global_config_or_default, set_global_key, set_global_keys};
 use engramdb::storage::{FileRegistry, RegistryBackend};
@@ -132,11 +132,20 @@ pub async fn run_sync(command: Option<SyncCommand>, formatter: &OutputFormatter)
             }
             Ok(())
         }
-        Some(SyncCommand::Restore { from, until }) => {
+        Some(SyncCommand::Restore {
+            from,
+            until,
+            rewrite_checkouts,
+        }) => {
             let cache = engramdb::ops::ProviderCache::new();
-            let report =
-                engramdb::sync::backup::restore(registry()?.as_ref(), &from, Some(&cache), until)
-                    .await?;
+            let report = engramdb::sync::backup::restore(
+                registry()?.as_ref(),
+                &from,
+                Some(&cache),
+                until,
+                rewrite_checkouts,
+            )
+            .await?;
             engramdb::retrieval::drain_ingests(EMBED_WAIT).await;
             if formatter.is_json() {
                 outln!(formatter, "{}", serde_json::to_string(&report)?);
@@ -281,6 +290,30 @@ pub async fn run_sync(command: Option<SyncCommand>, formatter: &OutputFormatter)
                     s.error
                         .map(|e| format!(" (error: {e})"))
                         .unwrap_or_default()
+                );
+                if s.absent == 0 {
+                    continue;
+                }
+                outln!(
+                    formatter,
+                    "    {} live in sync, but not in this checkout (git took the file away, \
+                     for example with another branch):",
+                    s.absent
+                );
+                for a in &s.absent_memories {
+                    match &a.summary {
+                        Some(summary) => outln!(formatter, "      {} ({})", a.id, clean(summary)),
+                        None => outln!(formatter, "      {}", a.id),
+                    }
+                }
+                if s.absent > s.absent_memories.len() {
+                    let more = s.absent - s.absent_memories.len();
+                    outln!(formatter, "      and {more} more");
+                }
+                outln!(
+                    formatter,
+                    "    If you meant to delete one: run `engramdb delete <id>` in that \
+                     project; it is deleted on every device."
                 );
             }
             Ok(())

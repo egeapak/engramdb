@@ -78,6 +78,89 @@ fn create_test_memory(id: &str, visibility: Visibility) -> Memory {
     memory
 }
 
+/// SEC-F4: a clone's `.engramdb` or `.engramdb/memories` may be a link to
+/// another project's; no project open follows it, and nothing there changes.
+#[tokio::test]
+async fn a_store_linked_to_another_projects_memories_is_refused() {
+    use crate::state_file::link_tests::{link_dir, tree};
+    let reg = InMemoryRegistry::new();
+    let victim = TempDir::new().unwrap();
+    let store = MemoryStore::init(victim.path(), &reg).await.unwrap();
+    store
+        .create(&create_test_memory("m-1", Visibility::Shared))
+        .await
+        .unwrap();
+    drop(store);
+    let before = tree(victim.path());
+
+    for memories_only in [false, true] {
+        let clone = TempDir::new().unwrap();
+        let link = paths::project_dir(clone.path());
+        if memories_only {
+            // Initialized first, so a read-only open has an index to open.
+            drop(MemoryStore::init(clone.path(), &reg).await.unwrap());
+            std::fs::remove_dir(link.join("memories")).unwrap();
+            link_dir(
+                &paths::memories_dir(victim.path()),
+                &paths::memories_dir(clone.path()),
+            );
+        } else {
+            link_dir(&paths::project_dir(victim.path()), &link);
+        }
+        for (what, opened) in [
+            ("init", MemoryStore::init(clone.path(), &reg).await),
+            ("open", MemoryStore::open(clone.path()).await),
+            ("read only", MemoryStore::open_read_only(clone.path()).await),
+        ] {
+            match opened {
+                Err(StorageError::Validation(msg)) => assert!(msg.contains("is a link"), "{msg}"),
+                Err(e) => panic!("{what}, memories only {memories_only}: {e}"),
+                Ok(_) => panic!("{what}, memories only {memories_only}: opened"),
+            }
+        }
+    }
+    assert_eq!(tree(victim.path()), before);
+
+    // A link above `.engramdb` is the user's own checkout.
+    let elsewhere = TempDir::new().unwrap();
+    let checkout = elsewhere.path().join("checkout");
+    link_dir(victim.path(), &checkout);
+    MemoryStore::open(&checkout)
+        .await
+        .unwrap()
+        .get("m-1")
+        .await
+        .unwrap();
+}
+
+/// SEC-F8: no open creates a file through a dangling link in the checkout.
+#[cfg(unix)]
+#[tokio::test]
+async fn no_open_writes_through_a_dangling_link() {
+    let reg = InMemoryRegistry::new();
+    let tmp = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let engramdb = paths::project_dir(tmp.path());
+    std::fs::create_dir(&engramdb).unwrap();
+    for name in [".gitignore", "config.toml", "manifest.toml"] {
+        std::os::unix::fs::symlink(outside.path().join(name), engramdb.join(name)).unwrap();
+    }
+    drop(MemoryStore::init(tmp.path(), &reg).await.unwrap());
+    drop(MemoryStore::open(tmp.path()).await.unwrap());
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+
+    // A missing file is still written, and an existing one kept.
+    let gitignore = engramdb.join(".gitignore");
+    std::fs::remove_file(&gitignore).unwrap();
+    drop(MemoryStore::open(tmp.path()).await.unwrap());
+    assert!(std::fs::read_to_string(&gitignore)
+        .unwrap()
+        .contains("state/"));
+    std::fs::write(&gitignore, "mine\n").unwrap();
+    drop(MemoryStore::open(tmp.path()).await.unwrap());
+    assert_eq!(std::fs::read_to_string(&gitignore).unwrap(), "mine\n");
+}
+
 /// Path of the index state file of the project store rooted at `dir`.
 fn index_state_of(dir: &Path) -> PathBuf {
     paths::index_state_path(&crate::project_id::compute_project_id(dir)).unwrap()
@@ -1352,6 +1435,130 @@ async fn reindex_keeps_row_vectors_and_edges_of_a_conflicted_file() {
 
     // The file itself is untouched throughout.
     assert_eq!(async_fs::read_to_string(&path).await.unwrap(), conflicted);
+}
+
+/// A pass holds every memory file it reads, and forty files at the limit of
+/// one file took 2.6 GB. The largest files past the total are left out; the
+/// ordinary ones are read, and what is left out keeps its row and vectors.
+#[tokio::test]
+async fn a_rebuild_reads_a_bounded_amount_and_keeps_what_it_leaves_out() {
+    use crate::bounded_read::MAX_SCAN_BYTES;
+    let tmp = TempDir::new().unwrap();
+    let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for n in 0..5 {
+        let m = Memory::new(
+            MemoryType::Decision,
+            format!("memory {n}"),
+            "content",
+            Provenance::human(),
+        );
+        store.create(&m).await.unwrap();
+        store
+            .upsert_chunks(&m.id, vec![vec![0.25f32; 384]])
+            .await
+            .unwrap();
+        ids.push((
+            m.id.clone(),
+            paths::memories_dir(tmp.path()).join(memory_file::memory_filename(&m)),
+        ));
+    }
+    ids.sort();
+    // Three files that fit one by one and not together, the first the
+    // largest; a file's padding is part of its content.
+    for (i, (_, path)) in ids[..3].iter().enumerate() {
+        let mut text = std::fs::read_to_string(path).unwrap();
+        text.push_str(&"x".repeat(MAX_SCAN_BYTES as usize / 3 * 2 - i * 1000));
+        std::fs::write(path, text).unwrap();
+    }
+
+    for incremental in [false, true] {
+        let counts = if incremental {
+            store.reindex_incremental().await.unwrap()
+        } else {
+            store.reindex_counted().await.unwrap()
+        };
+        let mut left_out: Vec<&str> = counts
+            .unparseable
+            .iter()
+            .map(|u| u.id.as_deref().unwrap())
+            .collect();
+        left_out.sort();
+        assert_eq!(left_out, [&ids[0].0, &ids[1].0], "{counts:?}");
+        assert!(counts.unparseable.iter().all(|u| u.preserved));
+        assert_eq!(store.list_ids().await.unwrap().len(), 5);
+        for (id, _) in &ids {
+            assert!(store.has_chunks_for(id).await.unwrap(), "{id}");
+        }
+    }
+}
+
+/// LM-5, ST-3: a reindex cleared the rows in one commit and wrote them back
+/// in others. A reader in between saw no memories (and so no harvest pins),
+/// and a kill there left the index empty. The rows now change in one commit,
+/// the unparseable file's included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_reader_ever_sees_a_reindex_half_done() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    for i in 0..60 {
+        let m = create_test_memory(
+            &format!("018f2a1b-3c4d-7e5f-8a9b-0000000000{i:02}"),
+            Visibility::Shared,
+        );
+        store.create(&m).await.unwrap();
+        if i == 0 {
+            let path = paths::memories_dir(tmp.path()).join(memory_file::memory_filename(&m));
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, text.replace("-->", "<<<<<<< HEAD\n-->")).unwrap();
+        }
+    }
+    let store = std::sync::Arc::new(store);
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let reader = {
+        let (store, done) = (store.clone(), done.clone());
+        tokio::spawn(async move {
+            let mut fewest = usize::MAX;
+            while !done.load(Ordering::SeqCst) {
+                fewest = fewest.min(store.list_ids().await.unwrap().len());
+            }
+            fewest
+        })
+    };
+    for _ in 0..20 {
+        let counts = store.reindex_counted().await.unwrap();
+        assert_eq!(counts.unparseable.len(), 1);
+    }
+    done.store(true, Ordering::SeqCst);
+    assert_eq!(reader.await.unwrap(), 60);
+}
+
+/// LM-5: a killed reindex of an earlier version left no row for a file that
+/// does not parse, and the next reindex then took its vectors for orphans.
+#[tokio::test]
+async fn an_unparseable_file_without_a_row_keeps_its_vectors() {
+    const ID: &str = "018f2a1b-3c4d-7e5f-8a9b-000000000077";
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    let m = create_test_memory(ID, Visibility::Shared);
+    store.create(&m).await.unwrap();
+    store
+        .upsert_chunks(ID, vec![vec![0.25f32; 384]])
+        .await
+        .unwrap();
+    let path = paths::memories_dir(tmp.path()).join(memory_file::memory_filename(&m));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("-->", "<<<<<<< HEAD\n-->")).unwrap();
+    store.index_for_test().delete(ID).await.unwrap();
+
+    let counts = store.reindex_counted().await.unwrap();
+    assert!(!counts.unparseable[0].preserved, "it has no row to keep");
+    assert!(store.has_chunks_for(ID).await.unwrap());
 }
 
 #[test]
@@ -4590,6 +4797,41 @@ async fn get_batch_of_nothing_scans_nothing() {
     assert!(store.get_batch(&none).await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn get_first_reads_only_what_it_needs() {
+    let tmp = TempDir::new().unwrap();
+    let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+        .await
+        .unwrap();
+    let ids: Vec<String> = (0..8).map(|n| format!("first-{n}")).collect();
+    for id in &ids {
+        store
+            .create(&create_test_memory(id, Visibility::Shared))
+            .await
+            .unwrap();
+    }
+    let file = |id: &str| {
+        std::fs::read_dir(paths::memories_dir(tmp.path()))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| stem_id(p) == Some(id))
+            .unwrap()
+    };
+    std::fs::remove_file(file("first-0")).unwrap();
+    std::fs::write(file("first-1"), "not a memory").unwrap();
+
+    let loaded = |got: &[(String, Memory)]| -> Vec<String> {
+        got.iter().map(|(id, _)| id.clone()).collect()
+    };
+    let (got, rest) = store.get_first(&ids, 2, 10).await.unwrap();
+    assert_eq!(loaded(&got), ids[2..4]);
+    assert_eq!(rest, ids[4..]);
+    // The unparseable file uses up a read; the missing one does not.
+    let (got, rest) = store.get_first(&ids, 5, 2).await.unwrap();
+    assert_eq!(loaded(&got), ids[2..3]);
+    assert_eq!(rest, ids[3..]);
+}
+
 // ---- file selection ----
 
 /// `<id>.bak` and `<id>.md.orig` are not the memory: `get` reads the
@@ -5673,4 +5915,59 @@ async fn a_stale_group_store_migrates_on_open() {
     assert!(!store.schema_state().await.needs_migration);
     assert_eq!(store.get("group-stale").await.unwrap().id, "group-stale");
     assert!(has_embedding_flag(&store, "group-stale").await);
+}
+
+/// A blank id is a prefix of every id, so in a store with one memory it used
+/// to name that memory: `delete ""` deleted it.
+#[tokio::test]
+async fn a_blank_id_never_names_the_only_memory() {
+    let tmp = TempDir::new().unwrap();
+    let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+        .await
+        .unwrap();
+    let memory = create_test_memory("abcd1234-5678-90ab-cdef-1234567890ab", Visibility::Shared);
+    store.create(&memory).await.unwrap();
+    for blank in ["", "  ", "\t"] {
+        let refused = |r: Result<()>, what: &str| match r {
+            Err(StorageError::BlankId { what: "memory" }) => {}
+            other => panic!("{what} with {blank:?}: {other:?}"),
+        };
+        refused(store.resolve_id(blank).await.map(|_| ()), "resolve_id");
+        refused(store.get(blank).await.map(|_| ()), "get");
+        refused(store.delete(blank).await.map(|_| ()), "delete");
+        refused(
+            store
+                .update(blank, engram_types::MemoryUpdate::new())
+                .await
+                .map(|_| ()),
+            "update",
+        );
+        refused(
+            store.update_with(blank, |_| Ok(())).await.map(|_| ()),
+            "update_with",
+        );
+    }
+    assert!(store.get(&memory.id).await.is_ok());
+}
+
+/// An open that arrives while another one is creating the store (its
+/// directory is there, its manifest is not) waits for it instead of failing.
+#[tokio::test]
+async fn an_open_during_the_creation_of_the_store_waits_for_it() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let engramdb_dir = paths::project_dir(&dir);
+    let id = project_id::compute_project_id(&dir);
+    let creating = write_lock::acquire_write_lock(&id).await.unwrap();
+    std::fs::create_dir_all(paths::memories_dir(&dir)).unwrap();
+    let open = tokio::spawn(async move { MemoryStore::open(&dir).await.map(|_| ()) });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    manifest::save_manifest(
+        &engramdb_dir.join("manifest.toml"),
+        &manifest::Manifest::default(),
+    )
+    .await
+    .unwrap();
+    drop(creating);
+    open.await.unwrap().unwrap();
 }

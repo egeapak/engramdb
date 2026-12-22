@@ -6,4 +6,7 @@ $ engramdb --no-maintenance --dir [PROJECT] add -e
 exit: 1
 --- stdout ---
 --- stderr ---
-Error: Summary is required
+Error: The memory was not saved; your text is kept in [ADD_TEMPLATE]
+
+Caused by:
+    Summary is required

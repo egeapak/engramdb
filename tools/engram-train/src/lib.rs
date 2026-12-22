@@ -6,5 +6,6 @@ pub mod eval;
 pub mod ingest;
 pub mod lora;
 pub mod manifest;
+mod memory_file;
 pub mod prepare;
 pub mod replace_file;

@@ -2591,3 +2591,138 @@ fn a_non_finite_score_reads_as_absent() {
     assert_eq!(parsed.criticality, 0.5);
     assert_eq!(parsed.confidence, 0.8);
 }
+
+/// ST-5: Windows editors that save "UTF-8 with BOM" put an invisible mark in
+/// front of the frontmatter, and the file then failed with "Missing
+/// frontmatter".
+#[test]
+fn a_byte_order_mark_before_the_frontmatter_is_ignored() {
+    let memory = full_memory();
+    let v2 = write_memory_file(&memory).unwrap();
+    let v1 = writer_for_version(None).write(&memory).unwrap();
+    for plain in [v2.clone(), v1, v2.replace('\n', "\r\n")] {
+        let marked = format!("\u{feff}{plain}");
+        let parsed = parse_memory_file(&marked).expect("a BOM must not make a memory unreadable");
+        assert_eq!(
+            write_memory_file(&parsed).unwrap(),
+            write_memory_file(&parse_memory_file(&plain).unwrap()).unwrap()
+        );
+        assert_eq!(
+            detect_format_version(&marked),
+            detect_format_version(&plain)
+        );
+    }
+
+    // A file that does not parse still gives its id from the frontmatter.
+    let id = "0190aaaa-bbbb-7ccc-8ddd-000000000001";
+    assert_eq!(
+        recover_id(
+            &format!("\u{feff}---\nid: {id}\n"),
+            std::path::Path::new("by-hand.md")
+        )
+        .as_deref(),
+        Some(id)
+    );
+}
+
+// ===========================================================================
+// The files engram-train's reader is tested on
+// ===========================================================================
+
+/// The memories behind `tools/engram-train/testdata/memories/`, by file name.
+fn train_reader_memories() -> Vec<(&'static str, Memory)> {
+    let titled = Memory {
+        id: "train-titled".to_string(),
+        type_: MemoryType::Decision,
+        epistemic: MemoryType::Decision.default_epistemic(),
+        title: Some("Retries: \"bounded\" #1".to_string()),
+        summary: "The Kafka consumer retries a failed batch three times, then parks it."
+            .to_string(),
+        content: "Retries use exponential backoff with jitter, capped at thirty seconds.\n\n\
+                  ## Not a section\n\n\
+                  > A quoted line that belongs to the content.\n\
+                  \\## An escaped heading the author typed."
+            .to_string(),
+        details: Some(
+            "Parked batches go to the dead letter topic for a manual replay.".to_string(),
+        ),
+        physical: vec!["src/kafka/**".to_string()],
+        logical: vec!["messaging.consumer".to_string()],
+        tags: vec!["kafka".to_string(), "retry, backoff".to_string()],
+        provenance: Provenance {
+            source: ProvenanceSource::Agent,
+            agent_id: Some("agent-secret".to_string()),
+            model: None,
+            session_id: Some("session-secret".to_string()),
+            reason: Some("reason-secret".to_string()),
+        },
+        source_sessions: vec!["harvest-secret".to_string()],
+        challenges: vec![engram_types::Challenge {
+            timestamp: "2026-01-16T10:00:00Z".parse().unwrap(),
+            ..engram_types::Challenge::new("challenge-secret")
+        }],
+        ..sample_memory()
+    };
+    let untitled = Memory {
+        id: "train-untitled".to_string(),
+        type_: MemoryType::Convention,
+        epistemic: MemoryType::Convention.default_epistemic(),
+        summary: "Every public function of the parser crate returns a typed error.".to_string(),
+        content: "Use the crate's own error enum and never a boxed one in a public signature."
+            .to_string(),
+        details: None,
+        visibility: Visibility::Personal,
+        ..sample_memory()
+    };
+    let invalidated = Memory {
+        id: "train-invalidated".to_string(),
+        summary: "The consumer retries a failed batch forever, which blocks the partition."
+            .to_string(),
+        invalidated_at: Some("2026-02-01T09:30:00Z".parse().unwrap()),
+        superseded_by: Some("train-titled".to_string()),
+        ..sample_memory()
+    };
+    let handoff = Memory {
+        id: "train-handoff".to_string(),
+        type_: MemoryType::Handoff,
+        epistemic: MemoryType::Handoff.default_epistemic(),
+        title: Some("fuzzy-sleeping-peach".to_string()),
+        summary: "Session notes on the consumer work, written for the next session.".to_string(),
+        handoff: Some(engram_types::HandoffMeta {
+            saved_at: "2026-01-15T10:00:00Z".parse().unwrap(),
+            ..engram_types::HandoffMeta::new("fuzzy-sleeping-peach", "agent")
+        }),
+        ..sample_memory()
+    };
+    vec![
+        ("titled.md", titled),
+        ("untitled.md", untitled),
+        ("invalidated.md", invalidated),
+        ("handoff.md", handoff),
+    ]
+}
+
+/// `engram-train` reads memory files with a reader of its own (it must not
+/// pull this crate in), and tests it on files this writer made. When this
+/// fails, the format moved: regenerate the files with
+/// `ENGRAMDB_TRAIN_FIXTURES_REGEN=1` and check that engram-train's
+/// `memory_file` tests still pass on them.
+#[test]
+fn engram_train_fixtures_match_the_writer() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/engram-train/testdata/memories");
+    for (name, memory) in train_reader_memories() {
+        let written = write_memory_file(&memory).unwrap();
+        let path = dir.join(name);
+        if std::env::var_os("ENGRAMDB_TRAIN_FIXTURES_REGEN").is_some() {
+            std::fs::write(&path, &written).unwrap();
+        }
+        let stored = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n");
+        assert_eq!(
+            stored, written,
+            "{name} is not what the writer writes now; see this test's doc comment"
+        );
+    }
+}

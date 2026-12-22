@@ -2,6 +2,7 @@
 
 use crate::output::OutputFormatter;
 use anyhow::{anyhow, Context, Result};
+use engramdb::storage::transcripts::{claude_home, claude_user_json};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -121,23 +122,19 @@ const SETTINGS_MCP_PREFIX: &str = "mcp__engramdb__";
 /// Resolve the base directory for `.claude/` files and `ENGRAM.md`.
 ///
 /// - Default: `<project>/.claude/` for settings, `<project>/ENGRAM.md` for directives
-/// - `--global`: `~/.claude/` for everything
+/// - `--global`: Claude Code's config directory (`CLAUDE_CONFIG_DIR`, else
+///   `~/.claude/`) for everything
 /// - `--claude-dir <path>`: custom override (useful for testing)
 fn resolve_claude_dir(
     project_dir: &Path,
     global: bool,
     claude_dir_override: Option<&Path>,
-) -> PathBuf {
-    if let Some(override_dir) = claude_dir_override {
-        return override_dir.to_path_buf();
-    }
-    if global {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".claude")
-    } else {
-        project_dir.join(".claude")
-    }
+) -> Result<PathBuf> {
+    Ok(match claude_dir_override {
+        Some(dir) => dir.to_path_buf(),
+        None if global => claude_home()?,
+        None => project_dir.join(".claude"),
+    })
 }
 
 /// Run the setup command.
@@ -175,9 +172,10 @@ async fn run_setup_inner(
     plugins_dir_override: Option<&Path>,
     formatter: &OutputFormatter,
 ) -> Result<()> {
-    let claude_dir = resolve_claude_dir(project_dir, global, claude_dir_override);
+    let claude_dir = resolve_claude_dir(project_dir, global, claude_dir_override)?;
     // Where Claude Code reads MCP servers from: `<project>/.mcp.json` for
-    // project scope, `~/.claude.json` for user scope. (NOT settings.json —
+    // project scope, `~/.claude.json` (or the one in `CLAUDE_CONFIG_DIR`) for
+    // user scope. (NOT settings.json —
     // an entry there is silently ignored, and the repo's own doctor checks
     // `.mcp.json`.) With a --claude-dir override, keep the file inside the
     // override so tests stay hermetic.
@@ -185,18 +183,18 @@ async fn run_setup_inner(
     let mcp_json_path = if let Some(dir) = claude_dir_override {
         dir.join(mcp_json_name)
     } else if global {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(mcp_json_name)
+        claude_user_json()?
     } else {
         project_dir.join(mcp_json_name)
     };
     let mut any_changes = false;
 
     // Step 1: Plugin install (or hooks + MCP fallback)
-    // If the plugin is already installed globally, skip hooks/MCP in all modes
-    // to avoid duplicate hooks and MCP servers.
-    let plugin_active = if is_plugin_installed_in(plugins_dir_override) {
+    // If the plugin already serves this scope, skip hooks/MCP to avoid
+    // duplicate hooks and MCP servers. One installed for another project does
+    // not serve this one.
+    let scope = (!global).then_some(project_dir);
+    let plugin_active = if is_plugin_installed_in(plugins_dir_override, scope) {
         formatter.print_message("Plugin already installed — skipping hooks and MCP setup.");
         true
     } else if global && !no_plugin {
@@ -236,39 +234,22 @@ async fn run_setup_inner(
     Ok(())
 }
 
-/// Check if the engramdb plugin is already installed by reading Claude Code's
-/// installed_plugins.json registry.
+/// Whether the engramdb plugin is already installed for `project` (`None` =
+/// for every project, what `--global` sets up).
 ///
-/// When `plugins_dir` is `None`, reads from `~/.claude/plugins/`.
-fn is_plugin_installed_in(plugins_dir: Option<&Path>) -> bool {
-    let installed_path = if let Some(dir) = plugins_dir {
-        dir.join("installed_plugins.json")
-    } else {
-        let Some(home) = dirs::home_dir() else {
-            return false;
-        };
-        home.join(".claude")
-            .join("plugins")
-            .join("installed_plugins.json")
+/// When `plugins_dir` is `None`, reads Claude Code's own config directory.
+fn is_plugin_installed_in(plugins_dir: Option<&Path>, project: Option<&Path>) -> bool {
+    let home = match plugins_dir {
+        Some(dir) => dir.parent().map(Path::to_path_buf),
+        None => claude_home().ok(),
     };
-    let Ok(content) = std::fs::read_to_string(&installed_path) else {
-        return false;
-    };
-    let Ok(data) = serde_json::from_str::<Value>(&content) else {
-        return false;
-    };
-    let Some(plugins) = data.get("plugins").and_then(|p| p.as_object()) else {
-        return false;
-    };
-    plugins
-        .keys()
-        .any(|key| key.starts_with("engramdb@") || key.starts_with("engram@"))
+    home.is_some_and(|home| engramdb::ops::claude_code::plugin_serves(&home, project))
 }
 
 /// What the fallback does: hooks go to settings.json, but the MCP server entry
 /// goes to `~/.claude.json` (Claude Code reads a user-scope server nowhere
 /// else). Only `setup --global` tries the plugin, so the fallback is user scope.
-const FALLBACK_NO_CLI: &str = "Claude CLI not found, falling back to writing the hooks to settings.json and the MCP server entry to ~/.claude.json.";
+const FALLBACK_NO_CLI: &str = "Claude CLI not found, falling back to writing the hooks to settings.json and the MCP server entry to Claude Code's .claude.json.";
 
 /// The plugin-install failure line, with the CLI's first stderr line (it used
 /// to be swallowed, hiding why the fallback ran).
@@ -283,7 +264,7 @@ fn install_failed_message(reason: Option<&str>) -> String {
         .filter(|r| !r.is_empty());
     let reason = reason.map(|r| format!(" ({r})")).unwrap_or_default();
     format!(
-        "Plugin install failed{reason}, falling back to writing the hooks to settings.json and the MCP server entry to ~/.claude.json."
+        "Plugin install failed{reason}, falling back to writing the hooks to settings.json and the MCP server entry to Claude Code's .claude.json."
     )
 }
 
@@ -362,12 +343,13 @@ fn try_install_plugin_with(
 
     match result {
         Ok(output) if output.status.success() => {
-            if is_plugin_installed_in(plugins_dir) {
+            // Only `--global` installs it.
+            if is_plugin_installed_in(plugins_dir, None) {
                 formatter.print_success("Installed the engram plugin.");
                 true
             } else {
                 formatter.print_message(&install_failed_message(Some(
-                    "the install reported success but Claude Code does not list the plugin",
+                    "the install reported success but Claude Code does not list the plugin as enabled for every project",
                 )));
                 false
             }
@@ -1246,7 +1228,7 @@ mod tests {
         let claude = fake_claude(
             &tmp,
             &format!(
-                "printf '%s' '{{\"version\":2,\"plugins\":{{\"engram@engramdb\":[]}}}}' > '{}'; exit 0",
+                "printf '%s' '{{\"version\":2,\"plugins\":{{\"engram@engramdb\":[{{\"scope\":\"user\"}}]}}}}' > '{}'; exit 0",
                 registry.display()
             ),
         );
@@ -1288,20 +1270,23 @@ mod tests {
     fn test_plugin_detection_finds_engramdb() {
         let tmp = TempDir::new().unwrap();
         let dir = fake_plugins_dir_with_engram(&tmp);
-        assert!(is_plugin_installed_in(Some(&dir)));
+        assert!(is_plugin_installed_in(Some(&dir), None));
     }
 
     #[test]
     fn test_plugin_detection_empty_registry() {
         let tmp = TempDir::new().unwrap();
         let dir = fake_plugins_dir(&tmp);
-        assert!(!is_plugin_installed_in(Some(&dir)));
+        assert!(!is_plugin_installed_in(Some(&dir), None));
     }
 
     #[test]
     fn test_plugin_detection_missing_file() {
         let tmp = TempDir::new().unwrap();
-        assert!(!is_plugin_installed_in(Some(tmp.path())));
+        assert!(!is_plugin_installed_in(
+            Some(&tmp.path().join("plugins")),
+            None
+        ));
     }
 
     // --- ENGRAM.md tests ---
@@ -1767,23 +1752,15 @@ mod tests {
     #[test]
     fn test_resolve_claude_dir_default() {
         let project = Path::new("/tmp/my-project");
-        let dir = resolve_claude_dir(project, false, None);
+        let dir = resolve_claude_dir(project, false, None).unwrap();
         assert_eq!(dir, PathBuf::from("/tmp/my-project/.claude"));
-    }
-
-    #[test]
-    fn test_resolve_claude_dir_global() {
-        let project = Path::new("/tmp/my-project");
-        let dir = resolve_claude_dir(project, true, None);
-        let home = dirs::home_dir().unwrap();
-        assert_eq!(dir, home.join(".claude"));
     }
 
     #[test]
     fn test_resolve_claude_dir_override() {
         let project = Path::new("/tmp/my-project");
         let override_dir = Path::new("/tmp/custom-claude");
-        let dir = resolve_claude_dir(project, false, Some(override_dir));
+        let dir = resolve_claude_dir(project, false, Some(override_dir)).unwrap();
         assert_eq!(dir, PathBuf::from("/tmp/custom-claude"));
     }
 
@@ -2031,6 +2008,39 @@ mod tests {
         let perms: Vec<&str> = allow.iter().filter_map(|v| v.as_str()).collect();
         assert!(perms.iter().any(|p| p.starts_with(PLUGIN_MCP_PREFIX)));
         assert!(!perms.iter().any(|p| p.starts_with(SETTINGS_MCP_PREFIX)));
+    }
+
+    /// The plugin installed for another project serves nothing here, so this
+    /// project gets its hooks and its server.
+    #[tokio::test]
+    async fn setup_writes_hooks_when_the_plugin_serves_only_another_project() {
+        let tmp = TempDir::new().unwrap();
+        let (here, other) = (tmp.path().join("here"), tmp.path().join("other"));
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let plugins_dir = fake_plugins_dir(&tmp);
+        std::fs::write(
+            plugins_dir.join("installed_plugins.json"),
+            json!({"version": 2, "plugins": {"engram@engramdb":
+                [{"scope": "project", "projectPath": other}]}})
+            .to_string(),
+        )
+        .unwrap();
+        run_setup_inner(
+            &here,
+            false,
+            false,
+            false,
+            None,
+            Some(&plugins_dir),
+            &test_formatter(),
+        )
+        .await
+        .unwrap();
+        let settings = std::fs::read_to_string(here.join(".claude/settings.json")).unwrap();
+        let settings: Value = serde_json::from_str(&settings).unwrap();
+        assert!(settings.get("hooks").is_some(), "{settings}");
+        assert!(here.join(".mcp.json").exists());
     }
 
     #[tokio::test]
@@ -2691,7 +2701,7 @@ mod tests {
         let msg = install_failed_message(Some("  error: unknown plugin 'engramdb'\x1b[0m  "));
         assert!(msg.contains("(error: unknown plugin 'engramdb'"), "{msg}");
         assert!(!msg.contains('\x1b'), "{msg}");
-        assert!(msg.contains("~/.claude.json"), "{msg}");
+        assert!(msg.contains("Claude Code's .claude.json"), "{msg}");
         assert!(!install_failed_message(None).contains("()"));
         assert!(!install_failed_message(Some("  ")).contains("()"));
     }

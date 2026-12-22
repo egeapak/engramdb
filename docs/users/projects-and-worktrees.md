@@ -10,7 +10,7 @@ For project `xyz` (a hypothetical 16-char ID):
 <project>/.engramdb/
   manifest.toml             # project name, description, creation time, parent link
   config.toml               # optional overrides
-  memories/                 # TOML-frontmatter markdown, one file per memory
+  memories/                 # markdown with YAML frontmatter, one file per memory
 
 <global_data_dir>/projects/xyz/
   db/                       # the index (LMDB): rows, vectors, conversations, telemetry
@@ -28,7 +28,7 @@ those fields; the first command run with 0.10 moves them into
 `index_state.toml` (no reindex) and removes them from `manifest.toml`. If a
 teammate on an older version writes them back, 0.10 ignores them.
 
-The registry lives at `<global_data_dir>/registry.toml`.
+The registry lives at `<config dir>/registry.json` (see [installation](./installation.md)).
 
 ## Project IDs
 
@@ -45,11 +45,27 @@ engramdb projects list
 engramdb projects info       # current project
 ```
 
+Two clones of one repository on one machine share an ID, an index and the
+personal memories; each has its own `.engramdb/memories/`. The index holds the
+memories of both. A clone adds its own the first time a command opens it, and
+`engramdb reindex` removes an entry only when neither clone has its file. A
+query in one clone finds only the memories whose files are there. A `reindex`
+by an engramdb older than 0.12 in one clone still removes the other's entries:
+run `engramdb reindex` in the other one when it warns. A clone you deleted from
+a folder that looks like an unmounted drive must be
+[forgotten by hand](./cli-reference.md): `engramdb projects forget-checkout
+<path>`. On Windows, a clone whose path is not valid Unicode is not recorded
+(a warning says so), so a `reindex` in another clone can remove its entries.
+
 ### How an ID is computed
 
 - With a git `origin` remote, the ID comes from the remote URL, so every clone of the repository has the same ID.
 - Without one, the ID comes from the directory's canonical path.
 - **Hosted projects** are the exception. A hosted project is a project with no checkout on this machine. Its store lives in `<data dir>/hosted/<id>/`, and its ID is that directory's name. The rule applies when the directory's name is 16 lowercase hex digits and it sits directly in the data directory's `hosted/` folder (a symlink there counts). A `hosted/<id>` folder anywhere else is an ordinary project. Nothing creates hosted projects yet; the self-hosted server and device sync will.
+
+## Linked stores
+
+A project's `.engramdb` and `.engramdb/memories` must be real directories. A symlink there (on Windows also a junction) is refused, because a cloned repository can commit one that leads to another project's memories. To share memories, use a [group](cli-reference.md) or `engramdb projects link`. A linked checkout directory is fine, and a git worktree uses the main checkout's store whatever its own `.engramdb` is.
 
 ## Personal vs shared visibility
 

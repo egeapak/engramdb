@@ -18,6 +18,9 @@ import { fmt, plural, shortId, label, score } from '../web/js/format.js';
 import { moreLink } from '../web/js/views/overview.js';
 import { typeOptions, nextTopScope } from '../web/js/views/memories.js';
 import { graphLink } from '../web/js/views/relations.js';
+import { renderMarkdown } from '../web/js/markdown.js';
+import { CORE } from '../web/js/graph/strings.js';
+import { schemaWords } from '../web/js/views/common.js';
 
 let failed = 0;
 let ran = 0;
@@ -195,10 +198,76 @@ export function ok(name, cond, detail) {
   eq('href round trip', parseHash(href('detail', 'p 1', 'm/2')).mid, 'm/2');
   const cat = { projects: [{ id: 'a', available: true }, { id: 'b', available: false }] };
   eq('needsCatalog: projects view', needsCatalog({ view: 'projects' }, cat), true);
-  eq('needsCatalog: an available project', needsCatalog({ view: 'overview', id: 'a' }, cat), false);
+  eq('needsCatalog: an available project', needsCatalog({ view: 'memories', id: 'a' }, cat), false);
+  eq('needsCatalog: the overview shows its last write', needsCatalog({ view: 'overview', id: 'a' }, cat), true);
   eq('needsCatalog: an unavailable project', needsCatalog({ view: 'memories', id: 'b' }, cat), true);
   eq('needsCatalog: an unknown project', needsCatalog({ view: 'graph', id: 'c' }, cat), true);
   eq('needsCatalog: no project', needsCatalog({ view: 'overview', id: null }, cat), false);
+}
+
+// ---------------------------------------------------------------------------
+// markdown.js, over the few DOM calls it makes
+// ---------------------------------------------------------------------------
+{
+  globalThis.Node = class {
+    constructor(tag, text) {
+      Object.assign(this, { tag, text, kids: [] });
+    }
+    appendChild(c) {
+      this.kids.push(c);
+    }
+    setAttribute() {}
+    toString() {
+      const inner = this.kids.join('');
+      return this.tag === undefined ? this.text : `<${this.tag}>${inner}</${this.tag}>`;
+    }
+  };
+  globalThis.document = { createElement: (tag) => new Node(tag), createTextNode: (text) => new Node(undefined, text) };
+  const md = (src) => renderMarkdown(src).join('');
+  for (const plain of [
+    'Set ENGRAMDB_DATA_DIR before the run; call foo_bar_baz() then.',
+    'Match *.rs and *.md files.',
+    'src/*.rs, tests/*.rs',
+    'src/** and tests/**/*.rs',
+    'a/**/b/**/c',
+    'src/**,tests/**',
+    '**/src/**',
+    'x**2 + y**2',
+    'f(**a) and g(**b)',
+    '(a)**2 + (b)**2',
+    'x[0]**2+y[0]**2',
+    '2**(n)+2**(m)',
+    'f(**a,**b)',
+    '{**a,**b}',
+    '(*.rs,*.md)',
+    'a * b * c, 2*3*4, x_1 _y',
+    'def __init__(self): a_ and _b_c',
+  ])
+    eq(`markdown: ${plain} stays as written`, md(plain), `<p>${plain.trim()}</p>`);
+  eq('markdown: emphasis around words', md('an _important_ word, *also* (_this_), **and** *this one*.'), '<p>an <em>important</em> word, <em>also</em> (<em>this</em>), <strong>and</strong> <em>this one</em>.</p>');
+  for (const [src, want] of [
+    ['**.env** must', '<strong>.env</strong> must'],
+    ['**Note:**text', '<strong>Note:</strong>text'],
+    ['**read**/**write**', '<strong>read</strong>/<strong>write</strong>'],
+    ['(**read**), **a,** b', '(<strong>read</strong>), <strong>a,</strong> b'],
+    ['key=**value**', 'key=<strong>value</strong>'],
+    ['→ **Fix**…', '→ <strong>Fix</strong>…'],
+    ['**粗体**文字', '<strong>粗体</strong>文字'],
+    ['**src/** holds it', '<strong>src/</strong> holds it'],
+  ])
+    eq(`markdown: bold in ${src}`, md(src), `<p>${want}</p>`);
+  eq('markdown: emphasis after a name with underscores', md('A_B_C is _set_'), '<p>A_B_C is <em>set</em></p>');
+  eq('markdown: nested', md('**bold _and_ code `a_b_c`**'), '<p><strong>bold <em>and</em> code <code>a_b_c</code></strong></p>');
+}
+
+// ---------------------------------------------------------------------------
+// graph/strings.js, views/common.js: counts and versions in words
+// ---------------------------------------------------------------------------
+{
+  eq('proposed contradictions: all shown', CORE.alertContradictions(1, 1), '1 proposed contradiction awaiting review.');
+  eq('proposed contradictions: some shown', CORE.alertContradictions(117, 505), '117 of 505 proposed contradictions awaiting review are shown here.');
+  ok('schema: an older index', /schema \(0\.8\.0\) is behind this binary's \(0\.9\.0\)/.test(schemaWords({ stored: '0.8.0', current: '0.9.0' })));
+  ok('schema: a current index that owes a rebuild', /index must be rebuilt/.test(schemaWords({ stored: '0.9.0', current: '0.9.0' })));
 }
 
 if (failed) {

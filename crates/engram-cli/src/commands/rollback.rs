@@ -57,6 +57,9 @@ pub async fn run_rollback(
         return Ok(());
     }
 
+    if !global {
+        engramdb::storage::store::refuse_linked_store(dir)?;
+    }
     let shared_dir = paths::memories_dir(dir);
 
     // Personal memories live under the store's project_id. The global store
@@ -217,7 +220,7 @@ async fn rollback_dir(
             continue;
         }
 
-        let raw = match std::fs::read_to_string(&path) {
+        let raw = match engramdb::storage::bounded_read::read_memory_text(&path) {
             Ok(c) => c,
             Err(e) => {
                 errors.push(format!("{}: read error: {e}", path.display()));
@@ -354,6 +357,31 @@ mod tests {
         .unwrap();
 
         // Guard kicked in: file is byte-identical.
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+    }
+
+    /// SEC-F4: neither rewrite command reaches another project's files
+    /// through a linked `memories`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_memories_folder_is_not_rewritten() {
+        use crate::commands::migrate::run_migrate;
+        let other = TempDir::new().unwrap();
+        let theirs = engramdb_layout(other.path());
+        let mem = make_memory();
+        let file = theirs.join(format!("{}.md", mem.id));
+        let content = V2Writer.write(&mem).unwrap();
+        std::fs::write(&file, &content).unwrap();
+
+        let tmp = TempDir::new().unwrap();
+        let ours = engramdb_layout(tmp.path());
+        std::fs::remove_dir(&ours).unwrap();
+        std::os::unix::fs::symlink(&theirs, &ours).unwrap();
+        let f = json_formatter();
+        assert!(run_rollback(tmp.path(), false, None, false, &f)
+            .await
+            .is_err());
+        assert!(run_migrate(tmp.path(), false, false, &f).await.is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
     }
 

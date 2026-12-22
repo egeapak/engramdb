@@ -172,18 +172,23 @@ pub(crate) struct LmdbConversationIndex {
 impl LmdbConversationIndex {
     /// Whether the store under `db_dir` (its `db/` folder) has a harvest
     /// index: an environment with a recorded width, so a dropped index is
-    /// absent. Creates nothing; a failed read is "no index", as on Lance.
-    /// Blocking: it opens the environment read-only.
-    pub(crate) fn exists_at(db_dir: &Path) -> bool {
-        match LmdbEnv::open_read_only(db_dir, &CONVERSATIONS) {
-            Ok(Some(env)) => env
-                .read("lmdb conversation width", |txn, t| match t.meta() {
-                    Some(meta) => stored_width(txn, meta),
-                    None => Ok(None),
-                })
-                .is_ok_and(|width| width.is_some()),
-            _ => false,
-        }
+    /// absent. Creates nothing. An environment that does not open or read is
+    /// an error, never "no index": the rows hold curated summaries kept
+    /// nowhere else, and a backup that took damage for absence left them out
+    /// without a word (LM-4). Blocking: it opens the environment read-only.
+    pub(crate) fn exists_at(db_dir: &Path) -> Result<bool> {
+        let env = match LmdbEnv::open_read_only(db_dir, &CONVERSATIONS) {
+            Ok(Some(env)) => env,
+            Ok(None) => return Ok(false),
+            // An older layout: there, and a writable open updates it.
+            Err(err) if err.is_index_behind() => return Ok(true),
+            Err(err) => return Err(err.into()),
+        };
+        let width = env.read("lmdb conversation width", |txn, t| match t.meta() {
+            Some(meta) => stored_width(txn, meta),
+            None => Ok(None),
+        })?;
+        Ok(width.is_some())
     }
 
     /// Opens (creating if absent) the index under `db_dir`, refusing one set
@@ -227,7 +232,7 @@ impl LmdbConversationIndex {
     pub(crate) async fn open_existing_at(db_dir: &Path) -> Result<Option<Self>> {
         let db_dir = db_dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            if !Self::exists_at(&db_dir) {
+            if !Self::exists_at(&db_dir)? {
                 return Ok(None);
             }
             let (env, _) = LmdbEnv::open_writable(&db_dir, &CONVERSATIONS)?;
@@ -803,9 +808,11 @@ impl ConversationIndex {
         Self::open_at(&root_db_dir(root_project_id)?, dimensions).await
     }
 
-    /// Whether this project already has a harvest index. Creates nothing.
-    pub fn exists(root_project_id: &str) -> bool {
-        root_db_dir(root_project_id).is_ok_and(|d| LmdbConversationIndex::exists_at(&d))
+    /// Whether this project already has a harvest index. Creates nothing. An
+    /// index that does not read is an error, so a caller cannot take it for
+    /// one that is not there.
+    pub fn exists(root_project_id: &str) -> Result<bool> {
+        LmdbConversationIndex::exists_at(&root_db_dir(root_project_id)?)
     }
 
     /// Where the index sits for a store whose `lancedb/` folder is

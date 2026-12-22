@@ -225,7 +225,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 /// Percent-decode one path segment. An invalid escape is kept as written.
-fn percent_decode(s: &str) -> String {
+pub(super) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -542,6 +542,8 @@ impl NetworkState {
     /// CLI on the server wrote is found too. The build runs outside the map
     /// lock, so hits never wait for it, and one build at a time.
     pub async fn locate(&self, id: &str) -> Result<StoreKey, String> {
+        engramdb::storage::StorageError::refuse_blank_id("memory", id)
+            .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))?;
         let fresh = {
             let map = self.id_map.lock().await;
             if let Some(found) = Self::lookup(&map, id)? {

@@ -1027,8 +1027,16 @@ pub async fn apply_replicated_summaries(
     project_id: &str,
     sessions: &[String],
 ) {
-    if sessions.is_empty() || !ConversationIndex::exists(project_id) {
+    if sessions.is_empty() {
         return;
+    }
+    match ConversationIndex::exists(project_id) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            tracing::warn!("curated summaries: the conversation index did not open ({e:#})");
+            return;
+        }
     }
     let pid = project_id.to_string();
     let snapshot = match tokio::task::spawn_blocking(move || summary_sync::snapshot(&pid)).await {
@@ -1285,13 +1293,23 @@ pub async fn search_other_projects(
         .await
         .map_err(|e| embedding_failure(engine, "conversations cannot be searched", e))?;
 
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut roots: Vec<String> = Vec::new();
+    let mut skipped = Vec::new();
     for entry in &registry.projects {
         let root = crate::storage::resolve_root_project_id(registry, &entry.project_id);
-        if root == own_root_id || roots.contains(&root) || !ConversationIndex::exists(&root) {
+        if root == own_root_id || !seen.insert(root.clone()) {
             continue;
         }
-        roots.push(root);
+        match ConversationIndex::exists(&root) {
+            Ok(true) => roots.push(root),
+            Ok(false) => {}
+            // Named, not passed over: its conversations were not searched.
+            Err(e) => skipped.push(SkippedProject {
+                project_id: root,
+                reason: format!("{e:#}"),
+            }),
+        }
     }
 
     // `buffered`, not `buffer_unordered`: the per-project results are
@@ -1334,7 +1352,6 @@ pub async fn search_other_projects(
     .await;
 
     let mut hits = Vec::new();
-    let mut skipped = Vec::new();
     for outcome in per_project {
         match outcome {
             Ok(found) => hits.extend(found),
@@ -2481,9 +2498,23 @@ mod tests {
             "every other project contributes exactly one hit, and the caller's own is excluded"
         );
         assert!(
-            !ConversationIndex::exists(&bare_id),
+            !ConversationIndex::exists(&bare_id).unwrap(),
             "a project with no table must not have one created just by being searched"
         );
+
+        // A project whose index is there and does not read is named, not
+        // passed over as one with no conversations (LM-4).
+        let broken = &with_tables[3];
+        let lancedb = crate::storage::paths::lancedb_dir(broken).unwrap();
+        let file = ConversationIndex::table_path_in(&lancedb).join("data.mdb");
+        std::fs::write(&file, vec![0u8; 8192]).unwrap();
+        let (hits, skipped) =
+            search_other_projects(&data, &with_tables[0], &engine, DIM, "lancedb", 50, None)
+                .await
+                .unwrap();
+        assert_eq!(hits.len(), 4);
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert_eq!(&skipped[0].project_id, broken);
     }
 
     #[tokio::test]
@@ -2791,7 +2822,7 @@ mod tests {
         let mut scope = scope_at(tmp.path());
         scope.root_project_id = "forget-none-proj".into();
         assert!(!forget_session(&scope, "s1").await.unwrap());
-        assert!(!ConversationIndex::exists(&scope.root_project_id));
+        assert!(!ConversationIndex::exists(&scope.root_project_id).unwrap());
     }
 
     // ---- the width-change repair ----

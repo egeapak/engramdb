@@ -41,7 +41,7 @@
    ┌──────────────────────────────────────────┐
    │  crates/engram-storage/                  │
    │   - MemoryStore (orchestrator)           │
-   │   - LanceDB index (metadata + vectors)   │
+   │   - LMDB index (metadata + vectors)      │
    │   - registry, manifest, paths            │
    │   - worktree routing, write locks        │
    └──────────────────────────────────────────┘
@@ -95,11 +95,10 @@ If you put logic in `crates/engram-cli/src/commands/add.rs` instead of `src/ops/
 `MemoryStore` (in `crates/engram-storage/src/store/`) is the orchestrator. It owns:
 
 - the project's `.engramdb/` directory,
-- the index: since 0.11 LMDB environments in a `db/` folder beside the
-  store's `lancedb/` (rows, vectors, edges, conversations, telemetry;
-  `crates/engram-storage/src/backend/lmdb/`), before that LanceDB tables in
-  `lancedb/`, which the first writable open of 0.11 copies
-  (`backend/lmdb/lance_import.rs`) and never writes,
+- the index: three LMDB environments in the `db/` folder of the store's data
+  directory (`index`: rows, vectors, tags, edges; `conversations`;
+  `telemetry`), in `crates/engram-storage/src/backend/lmdb/`. A `lancedb/`
+  folder beside it is what 0.10 left: 0.11 imports it, 0.12 does not read it,
 - the committed manifest (project identity only) and this machine's index
   state beside the index (`index_state.toml`: schema and normalizer stamps,
   the embedding fingerprint, the stats; `crate::index_state`),
@@ -114,14 +113,19 @@ all in one environment. A write of a row commits its two halves together;
 the synchronous create writes the row, then the vectors with the row's flag,
 in two transactions (a crash between them leaves a row with no vectors,
 which `doctor`'s "Memory vectors" check reports and `reindex` embeds).
-What follows describes the LanceDB layout of 0.10, which the LMDB backend
-keeps to through the same API (`parity_tests.rs`). The LanceDB table has both the columns we filter on (`type`, `tags`, `criticality`, `physical`, `logical`, `status`, …) and the vector column. Filtering happens at the LanceDB layer; vector search is the same table with an ANN query. The `IndexFilterable` / `VectorMatch` / `IndexSummary` row types are the API into that one table. They live in `crates/engram-storage/src/index/` and name no LanceDB type; the LanceDB code that reads and writes them is `crates/engram-storage/src/backend/lance/memories.rs`, private to the crate.
+
+Filtering is a scan of `filter` with an `IndexFilter`; vector search is an
+exact scan of `vectors`. The `IndexFilterable` / `VectorMatch` / `IndexSummary`
+row types are the API into the index. They live in
+`crates/engram-storage/src/index/` and name no LMDB type; the code that reads
+and writes them is `crates/engram-storage/src/backend/lmdb/memories.rs`,
+private to the crate.
 
 ### Concurrency model
 
 Mutating ops (`create`, `update`, `delete`, `reindex`, `upsert_chunks`, `delete_chunks`) take a **per-project** advisory `flock(2)` from `crates/engram-storage/src/write_lock.rs`. This serializes concurrent writes across processes — multiple Claude Code sessions can safely write to the same store.
 
-Reads are lock-free. LMDB's read transactions (and LanceDB's MVCC before 0.11) see one committed state each.
+Reads take no such lock. Each LMDB read transaction sees one committed state.
 
 File writes use atomic temp-then-rename to prevent partial reads — even a hard kill mid-write leaves either the old file or the new file, never half of each.
 
@@ -189,12 +193,12 @@ Two rules govern the block:
 
 ### The `edges` table
 
-`crates/engram-storage/src/backend/lance/edges.rs` keeps one LanceDB table per
+`crates/engram-storage/src/backend/lmdb/edges.rs` keeps one table per
 store (its rows are in `index/edges.rs`), derived from the files exactly like the memories table: rebuilt by `reindex`
 (and by the 0.9.0 schema migration), maintained on every write path under the
 write lock (`sync_edges_locked`, `delete_edges_locked`). Each row is owned by
 the file that declares it (`owner_id`), so a rewrite replaces precisely that
-file's rows in one `merge_insert`. `supersedes` / `superseded_by` are mirrored
+file's rows in one put; `edge_ends` finds them from either end. `supersedes` / `superseded_by` are mirrored
 in as edges of kind `supersedes` (the fields stay canonical); a pair declared
 from both ends is folded into one edge at read time. Symmetric kinds are
 stored once and queried from both ends. Reads (`list_edges`, `edges_touching`)
@@ -226,8 +230,8 @@ The daemon's settings (`[daemon]`) come only from the **global** config file (`e
 
 `RetrievalEngine::run` (in `src/retrieval/engine/mod.rs`) is the query pipeline:
 
-1. **Filter** — `apply_index_filters` applies hard filters (`types`, `tags`, `min_criticality`, `status`, `include_expired`) at the LanceDB layer.
-2. **Vector search** — if a query is present and embeddings are enabled, fetch top-K candidates by vector similarity from LanceDB.
+1. **Filter** — `apply_index_filters` applies hard filters (`types`, `tags`, `min_criticality`, `status`, `include_expired`) in the index scan (`IndexFilter`), and again in Rust.
+2. **Vector search** — if a query is present and embeddings are enabled, search the index's int8 chunk vectors for the K nearest memories. The search is exact: it reads every vector.
 3. **Scope scoring** — for each candidate, compute physical + logical proximity to the query context.
 4. **Composite scoring** — `composite_score` blends semantic similarity, scope proximity, criticality × decay, trust weight, and challenge penalty according to which scoring mode is active (`with_query`, `with_keyword`, `scope_only`, `degraded`).
 5. **Rerank (optional)** — if `[rerank].enabled`, the top-`top_n` results are re-scored by a cross-encoder model and blended with the original score.
@@ -244,7 +248,7 @@ Two rules keep this backward compatible:
 - **Type-derived defaults are frozen.** `MemoryType::default_epistemic()` (context/convention/relationship/hazard → Fact, debug → Observation, decision/intent/preference → Decision) is the compatibility anchor: pre-epistemic files parse to exactly these classes.
 - **Off-diagonal-only emission.** The file writer only emits `epistemic:` (and the validity fields) when they differ from the type-derived default. A memory that never uses the new fields round-trips **byte-identical** to its pre-epistemic form — golden tests in `crates/engram-storage/src/memory_file/tests.rs` enforce this.
 
-Validity is **bi-temporal** (`valid_from`, `invalidated_at`, `superseded_by` in the hidden frontmatter): a memory's window can be closed without deleting it. Windows close via supersession (`create`/`update` with `supersedes`), `resolve --action invalidate`, or consolidation (`compress` invalidates its sources). `update --clear-invalidated` reopens a window. Retrieval and `list` exclude closed-window memories by default (`include_invalidated: true` opts back in); GC reaps them only after `invalidated_retention_days`. A **future-dated** `invalidated_at` is still valid until that instant, mirroring `expires_at`.
+Validity is **bi-temporal** (`valid_from`, `invalidated_at`, `superseded_by` in the hidden frontmatter): a memory's window can be closed without deleting it. Windows close via supersession (`create`/`update` with `supersedes`), `resolve --action invalidate`, or consolidation (`compress` invalidates its sources). `update --clear-invalidated` reopens a window. Deleting the memory that superseded another reopens it one step, unless the deleted memory was itself superseded: then its successor takes over the target (rule: `src/ops/links.rs`, "A supersession chain"). Retrieval and `list` exclude closed-window memories by default (`include_invalidated: true` opts back in); GC reaps them only after `invalidated_retention_days`. A **future-dated** `invalidated_at` is still valid until that instant, mirroring `expires_at`.
 
 The `Validity` struct (`premise`, `invalidated_by`, `origin_task`, `generality`, `derived_from`) records *why* a claim holds and when to re-check it. It normalizes to `None` when empty so the off-diagonal rule above stays byte-exact.
 
@@ -267,8 +271,13 @@ Downstream effects, each in its own layer:
 | Mutating ops take `flock`, reads are lock-free | `crates/engram-storage/src/write_lock.rs`, `MemoryStore` impls | Cross-process write safety without read penalty. |
 | `MemoryType::default_epistemic()` mapping is frozen | `crates/engram-types/src/epistemic.rs` | Pre-epistemic files must keep parsing to the same classes forever. |
 | Diagonal memories serialize byte-identical to pre-epistemic files | `memory_file/v2.rs` writer + golden tests | Files untouched by the new fields never churn on rewrite. |
-| A memory's evidence link lives in the `.md` file, not a join table | `Memory::source_sessions`, `memory_file/v2.rs` hidden block | The schema migration rebuilds the memories table *from* those files, so a LanceDB-only relation would be destroyed by the mechanism that adds columns — silently unpinning every transcript copy. Memory files are also committed and travel with a clone; `lancedb/` does not. |
+| A memory's evidence link lives in the `.md` file, not a join table | `Memory::source_sessions`, `memory_file/v2.rs` hidden block | The schema migration rebuilds the memories table *from* those files, so an index-only relation would be destroyed by the mechanism that adds columns — silently unpinning every transcript copy. Memory files are also committed and travel with a clone; the index does not. |
 | A caller that cannot enumerate pins does not evict | `transcript_archive::prune_archives(.., pinned)`, `ops::harvest_pin::evidence_links` | An unknown pin is indistinguishable from an absent one until the transcript is gone. Storage takes the set as a parameter (it may not depend on `ops`), and the unattended SessionEnd sweep skips the pass rather than guessing. "Cannot enumerate" includes a scope path that will not *stat*: `MemoryStore::open` reports `NotInitialized` both for a git worktree with no `.engramdb/` of its own (a real answer) and for a linked sub-project that was moved, deleted, or lives on an unmounted volume (no answer at all), and `session_scope` deliberately keeps registered paths that no longer exist. The directory's own readability is what separates them. |
+| Nothing under `.engramdb/state/` is listed, opened, renamed or deleted through a linked directory | `state_file.rs::refuse_links`, `prune_state_dir`, `remove_state_file`, `rename_state_file` | `O_NOFOLLOW` checks the last component only. A committed `state/bash_retry -> ~/.ssh` made the SessionEnd prune delete the target's files. `the_state_modules_go_through_this_one` refuses a bare `std::fs` call in the modules that keep files there. |
+| The project config, the manifest and memory files are read through `bounded_read` | `crates/engram-storage/src/bounded_read.rs` | A clone chooses what these paths are. A plain read follows a link to `/dev/zero` until memory runs out, in a hook or in the shared daemon. |
+| A project store whose `.engramdb` or `memories` is a link is refused | `store::refuse_linked_store` (`crates/engram-storage/src/store/open.rs`) | A committed link could make this project's queries, updates and deletes work on another project's memories, past the cross-project gate. |
 | State files are read with `O_NOFOLLOW`, not only written with it | `crates/engram-storage/src/state_file.rs::read_state_file` | `.engramdb/` is committed and `git` checks a symlink out verbatim, so a planted ledger path is an arbitrary-file **read** whose bytes `adopt_ledger` then copies into the root project's log and the harvest tools hand to a model. Every open is also `O_NONBLOCK` + a regular-file check, because `O_NOFOLLOW` does not stop a FIFO and a `read` on one wedges the unattended SessionEnd hook. |
+| Reads under `.engramdb/state/` have a size limit, and a file over it is kept as it is | `state_file.rs::{MAX_RECORD_BYTES, MAX_LOG_BYTES, is_too_large}`; the op log and index state in the data dir have none | A clone can hold a file of gigabytes in a few megabytes of git. The reader sees an empty record, so a write, a compaction or an adoption that goes on would destroy what was refused: `append_ledger`, `maybe_compact`, `adopt_ledger` and `task_state` check first |
+| One directory pass of a rebuild or a scan holds at most `MAX_SCAN_BYTES` of memory files | `store/mod.rs::within_scan_budget` | It parses every file before it writes a row. What is left out is reported as `UnparseableMemoryFile`, so its row and vectors stay and it is not read as deleted |
 | The archive size budget is measured over *unpinned* copies | `transcript_archive::prune_archives` | Counting pinned bytes toward the cap would evict every unpinned copy to make room for files the sweep may not touch. Over-budget pinned bytes are reported, never enforced. |
 | Plugin manifest and settings fallback register the same hooks | `setup.rs::test_plugin_manifest_hooks_match_settings_fallback` | Both install paths must wire identical hook events. |
