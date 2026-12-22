@@ -38,6 +38,7 @@ pub mod apply;
 mod chunks;
 mod edges;
 mod fingerprint;
+mod git_replay;
 pub mod git_rule;
 mod list;
 mod open;
