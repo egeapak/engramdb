@@ -141,7 +141,7 @@ fn read_for_write(project_dir: &Path) -> HashMap<String, TaskEntry> {
             let aside = path.with_extension("json.malformed");
             // `rename` never dereferences its source, and replaces a planted
             // destination rather than following it.
-            if let Err(e) = std::fs::rename(&path, &aside) {
+            if let Err(e) = crate::state_file::rename_state_file(&path, &aside) {
                 tracing::warn!(
                     "session tasks: could not keep the malformed {} aside ({e}); it will be \
                      overwritten",

@@ -43,10 +43,156 @@
 //! error it can report. So every open here is `O_NONBLOCK` (a no-op on a
 //! regular file, the difference between "returns" and "blocks" on a FIFO) and
 //! every opened handle is checked to be a regular file before it is used.
+//!
+//! **The directories count as much as the file.** `O_NOFOLLOW` looks at the
+//! last component only, and git stores a link to a *directory* as readily as
+//! one to a file. With `.engramdb/state/bash_retry` committed as a link to
+//! `~/.ssh`, the SessionEnd prune listed that directory and deleted what it
+//! held. So every function here first refuses a path under `.engramdb/state/`
+//! when `.engramdb`, `state` or any directory below it is a link
+//! ([`refuse_links`]), and listing, renaming, deleting and pruning have their
+//! own functions ([`state_dir_entries`], [`rename_state_file`],
+//! [`remove_state_file`], [`prune_state_dir`]): `std::fs` on a path under
+//! `state/` is a defect. Directories *above* `.engramdb` are the user's
+//! (a linked checkout is normal) and are not looked at; neither are the data
+//! directory's, whose files (op log, index state) also use this module.
+//!
+//! Declared: the directories are checked by path just before the operation,
+//! not held open across it, so a process that swaps one for a link in between
+//! is not stopped. Such a process already runs as this user; a repository's
+//! content, which this defends against, does not move by itself.
 
 use crate::error::{Result, StorageError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+/// Whether `meta` (from `symlink_metadata`) is a link to somewhere else: a
+/// symlink, and on Windows also a junction, which needs no privilege to
+/// create (`is_symlink` answers for every name-surrogate reparse point).
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+/// Refuse `path` when a directory from `.engramdb` down to its parent is a
+/// link, for a path under `.engramdb/state/` (module docs). A directory that
+/// does not exist yet is fine: whatever creates it creates a real one.
+///
+/// Off Unix there is no `O_NOFOLLOW`, so the last component is checked here
+/// too, for every caller.
+fn refuse_links(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        refuse_linked_dirs(parent)?;
+    }
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path).is_ok_and(|m| is_link(&m)) {
+        return Err(link_refused(path));
+    }
+    Ok(())
+}
+
+/// [`refuse_links`] for a directory itself: `dir` is checked too.
+fn refuse_linked_dirs(dir: &Path) -> std::io::Result<()> {
+    let is = |p: &Path, name: &str| p.file_name().is_some_and(|n| n == name);
+    // From the innermost `.engramdb/state` down; a path without one (the
+    // data directory's files) has nothing to check.
+    let Some(state) = dir
+        .ancestors()
+        .find(|d| is(d, "state") && d.parent().is_some_and(|p| is(p, ".engramdb")))
+    else {
+        return Ok(());
+    };
+    let below = dir
+        .ancestors()
+        .take_while(|d| *d != state)
+        .chain([Some(state), state.parent()].into_iter().flatten());
+    for d in below {
+        if std::fs::symlink_metadata(d).is_ok_and(|m| is_link(&m)) {
+            return Err(link_refused(d));
+        }
+    }
+    Ok(())
+}
+
+fn link_refused(path: &Path) -> std::io::Error {
+    std::io::Error::other(format!(
+        "{} is a symlink; state files are never reached through one (remove the link)",
+        path.display()
+    ))
+}
+
+/// Create the directory a state file goes in, after [`refuse_links`].
+fn prepare_parent(path: &Path) -> std::io::Result<()> {
+    refuse_links(path)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+/// Delete a state file. `Ok(false)` when there was none. A link at the path
+/// itself is removed, never its target.
+pub(crate) fn remove_state_file(path: &Path) -> std::io::Result<bool> {
+    if let Some(parent) = path.parent() {
+        refuse_linked_dirs(parent)?;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Rename a state file within `state/`. `rename` never dereferences either
+/// end itself, so only the directories need the check.
+pub(crate) fn rename_state_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    for parent in [from.parent(), to.parent()].into_iter().flatten() {
+        refuse_linked_dirs(parent)?;
+    }
+    std::fs::rename(from, to)
+}
+
+/// List a directory under `state/`. `NotFound` when it does not exist.
+pub(crate) fn state_dir_entries(dir: &Path) -> std::io::Result<std::fs::ReadDir> {
+    refuse_linked_dirs(dir)?;
+    std::fs::read_dir(dir)
+}
+
+/// Delete the regular files directly in `dir` that were not written to for
+/// as long as `keep_for` answers for their name (`None`: never delete it).
+/// Returns how many were deleted; a linked directory is refused with a
+/// warning and nothing in it is touched.
+pub(crate) fn prune_state_dir(
+    dir: &Path,
+    keep_for: impl Fn(&std::ffi::OsStr) -> Option<std::time::Duration>,
+) -> usize {
+    let entries = match state_dir_entries(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(e) => {
+            tracing::warn!("not pruning {}: {e}", dir.display());
+            return 0;
+        }
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Some(keep) = keep_for(&entry.file_name()) else {
+            continue;
+        };
+        // `DirEntry::metadata` does not follow a link.
+        let stale = entry
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > keep);
+        if stale && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
 
 /// Write `contents` to a `.json` file under a state dir, atomically.
 ///
@@ -62,9 +208,7 @@ pub(crate) fn write_state_json(path: &Path, contents: &str) -> Result<()> {
 /// `Ok(true)` when this call created it, `Ok(false)` when another writer
 /// got there first (the caller reads that one).
 pub(crate) fn create_state_file_exclusive(path: &Path, contents: &str) -> Result<bool> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    prepare_parent(path)?;
     let (mut file, tmp) = create_temp(path)?;
     let linked = (|| -> std::io::Result<bool> {
         file.write_all(contents.as_bytes())?;
@@ -131,9 +275,7 @@ pub(crate) fn append_state_bytes(path: &Path, contents: &[u8]) -> Result<()> {
     if contents.is_empty() {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    prepare_parent(path)?;
     // Named rather than inlined: a bare ELOOP reads like a broken filesystem
     // instead of a planted file.
     let mut file = open_append(path).map_err(|e| {
@@ -157,9 +299,7 @@ pub(crate) fn append_state_bytes(path: &Path, contents: &[u8]) -> Result<()> {
 /// The op log's write-ahead order (§6.5 of the server plan) needs this: an
 /// op must be on disk before the `.md` file it describes changes.
 pub(crate) fn append_state_bytes_durable(path: &Path, contents: &[u8]) -> Result<u64> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    prepare_parent(path)?;
     let existed = std::fs::symlink_metadata(path).is_ok();
     let mut file = open_append(path).map_err(|e| {
         StorageError::Validation(format!(
@@ -191,9 +331,7 @@ pub(crate) fn append_state_bytes_durable(path: &Path, contents: &[u8]) -> Result
 /// directory is synced only when the call created the file.
 pub(crate) fn overwrite_state_bytes_durable(path: &Path, contents: &[u8]) -> Result<()> {
     use std::io::{Seek, SeekFrom};
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    prepare_parent(path)?;
     let existed = std::fs::symlink_metadata(path).is_ok();
     let mut file = open_overwrite(path).map_err(|e| {
         StorageError::Validation(format!(
@@ -281,9 +419,7 @@ pub(crate) fn lossy_text(bytes: Vec<u8>, path: &Path) -> String {
 /// file. The caller decides what a refusal means; for advisory state that is
 /// "proceed unlocked, with a warning".
 pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    prepare_parent(path)?;
     open_lock(path)
 }
 
@@ -314,7 +450,7 @@ fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
 /// state file incrementally (compaction re-reads the tail through a handle it
 /// held across the rewrite).
 pub(crate) fn open_state_file_for_read(path: &Path) -> Result<Option<std::fs::File>> {
-    match open_read(path) {
+    match refuse_links(path).and_then(|()| open_read(path)) {
         Ok(file) => Ok(Some(file)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(StorageError::Validation(format!(
@@ -414,9 +550,7 @@ fn write_via_temp(
     contents: &[u8],
     still_current: impl FnOnce() -> bool,
 ) -> Result<bool> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    prepare_parent(path)?;
     let (mut file, tmp) = create_temp(path)?;
     let written = (|| -> std::io::Result<bool> {
         file.write_all(contents)?;
@@ -450,7 +584,7 @@ fn write_via_temp(
 /// place, and not every filesystem lets a directory be synced.
 fn sync_parent_dir(path: &Path) {
     #[cfg(unix)]
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| refuse_linked_dirs(p).is_ok()) {
         if let Ok(dir) = std::fs::File::open(parent) {
             let _ = dir.sync_all();
         }
@@ -799,5 +933,216 @@ mod tests {
         std::os::unix::fs::symlink(&victim, &lock).unwrap();
         assert!(open_lock_file(&lock).is_err());
         assert!(!victim.exists(), "the open created the symlink's target");
+    }
+}
+
+/// Links at a *directory* above a state file. Not Unix-only: on Windows the
+/// link is a junction, which anyone may create.
+#[cfg(test)]
+pub(crate) mod link_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+    use tempfile::TempDir;
+
+    /// Make `link` a directory link to `target`.
+    pub(crate) fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "mklink /J: {out:?}");
+        }
+    }
+
+    /// Write a file last changed 40 days ago.
+    pub(crate) fn write_old(path: &Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60))
+            .unwrap();
+    }
+
+    /// Every file below `dir` with its bytes, sorted.
+    pub(crate) fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            if e.file_type().unwrap().is_dir() {
+                out.push((e.path(), Vec::new()));
+                out.extend(tree(&e.path()));
+            } else {
+                out.push((e.path(), std::fs::read(e.path()).unwrap()));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// A project whose `linked` directory (relative to it) is a link to a
+    /// victim directory that already holds everything a state operation
+    /// could find there: the path of `file` below the link, last written 40
+    /// days ago. Returns (tempdir, state file path, victim directory).
+    fn planted(linked: &str, file: &str) -> (TempDir, PathBuf, PathBuf) {
+        let tmp = TempDir::new().unwrap();
+        let project = tmp.path().join("clone");
+        let victim = tmp.path().join("victim");
+        let link = project.join(linked);
+        let path = project.join(file);
+        let at_target = victim.join(path.strip_prefix(&link).unwrap());
+        std::fs::create_dir_all(at_target.parent().unwrap()).unwrap();
+        write_old(&at_target, "{\"mine\":1}\n");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        link_dir(&victim, &link);
+        (tmp, path, victim)
+    }
+
+    /// No operation of this module reaches a file through a linked
+    /// `.engramdb`, `state` or subdirectory.
+    #[test]
+    fn no_operation_follows_a_linked_state_directory() {
+        const FILE: &str = ".engramdb/state/handoff/known_hosts";
+        type Op = fn(&Path) -> bool;
+        let refused: &[(&str, Op)] = &[
+            ("read", |p| read_state_file(p).is_err()),
+            ("read bytes", |p| read_state_bytes(p).is_err()),
+            ("open", |p| open_state_file_for_read(p).is_err()),
+            ("append", |p| append_state_file(p, "x\n").is_err()),
+            ("append new", |p| {
+                append_state_file(&p.with_file_name("new"), "x\n").is_err()
+            }),
+            ("durable append", |p| {
+                append_state_bytes_durable(p, b"x\n").is_err()
+            }),
+            ("overwrite", |p| {
+                overwrite_state_bytes_durable(p, b"x").is_err()
+            }),
+            ("replace", |p| write_state_file(p, "x").is_err()),
+            ("write json", |p| write_state_json(p, "x").is_err()),
+            ("create", |p| {
+                create_state_file_exclusive(&p.with_file_name("new"), "x").is_err()
+            }),
+            ("create below", |p| {
+                write_state_file(&p.with_file_name("sub").join("new"), "x").is_err()
+            }),
+            ("lock", |p| {
+                open_lock_file(&p.with_file_name("new.lock")).is_err()
+            }),
+            ("remove", |p| remove_state_file(p).is_err()),
+            ("rename", |p| {
+                rename_state_file(p, &p.with_file_name("moved")).is_err()
+            }),
+            ("list", |p| state_dir_entries(p.parent().unwrap()).is_err()),
+            ("prune", |p| {
+                prune_state_dir(p.parent().unwrap(), |_| Some(Duration::ZERO)) == 0
+            }),
+        ];
+        for linked in [".engramdb", ".engramdb/state", ".engramdb/state/handoff"] {
+            for (name, op) in refused {
+                let (_tmp, path, victim) = planted(linked, FILE);
+                let before = tree(&victim);
+                assert!(op(&path), "{name} was not refused through {linked}");
+                assert_eq!(tree(&victim), before, "{name} through {linked}");
+            }
+        }
+    }
+
+    /// A rename out of, or into, a linked directory is refused too.
+    #[test]
+    fn a_rename_checks_both_directories() {
+        let (_tmp, planted, victim) =
+            planted(".engramdb/state/handoff", ".engramdb/state/handoff/a");
+        let before = tree(&victim);
+        let here = planted.parent().unwrap().with_file_name("b");
+        std::fs::write(&here, "x").unwrap();
+        assert!(rename_state_file(&here, &planted).is_err());
+        assert!(rename_state_file(&planted, &here).is_err());
+        assert_eq!(tree(&victim), before);
+        assert_eq!(std::fs::read_to_string(&here).unwrap(), "x");
+    }
+
+    /// The three per-session records prune their folder at every session
+    /// end; a linked one lost the user every file older than two days.
+    #[test]
+    fn pruning_session_records_never_deletes_through_a_link() {
+        type Prune = fn(&Path) -> usize;
+        let records: &[(&str, Prune)] = &[
+            ("bash_retry", crate::bash_retry::prune_stale),
+            ("hook_seen", crate::hook_seen::prune_stale),
+            ("handoff", crate::handoff_state::prune_stale),
+        ];
+        for (dir, prune) in records {
+            let folder = format!(".engramdb/state/{dir}");
+            for linked in [".engramdb", ".engramdb/state", &folder] {
+                let (tmp, _, victim) = planted(linked, &format!("{folder}/id_ed25519"));
+                let before = tree(&victim);
+                assert_eq!(prune(&tmp.path().join("clone")), 0, "{dir} via {linked}");
+                assert_eq!(tree(&victim), before, "{dir} via {linked}");
+            }
+
+            // A real folder is still pruned, by age.
+            let tmp = TempDir::new().unwrap();
+            let real = tmp.path().join(&folder);
+            std::fs::create_dir_all(&real).unwrap();
+            write_old(&real.join("s-old"), "x");
+            std::fs::write(real.join("s-new"), "x").unwrap();
+            assert_eq!(prune(tmp.path()), 1, "{dir}");
+            assert!(real.join("s-new").exists() && !real.join("s-old").exists());
+        }
+    }
+
+    /// The checkout itself, and anything above it, may be a link.
+    #[test]
+    fn a_linked_checkout_still_works() {
+        let tmp = TempDir::new().unwrap();
+        let real = tmp.path().join("real");
+        let link = tmp.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        link_dir(&real, &link);
+        let path = link.join(".engramdb/state/log");
+        append_state_file(&path, "one\n").unwrap();
+        assert_eq!(read_state_file(&path).unwrap().as_deref(), Some("one\n"));
+        // So may a data directory: only `.engramdb/state/` is checked.
+        let data = tmp.path().join("data");
+        link_dir(&real, &data);
+        append_state_file(&data.join("oplog/seg"), "x\n").unwrap();
+        assert!(real.join("oplog/seg").exists());
+    }
+
+    /// `std::fs` on a path under `state/` skips every check above, so the
+    /// modules that keep files there must not list, rename or delete with it.
+    #[test]
+    fn the_state_modules_go_through_this_one() {
+        for (name, src) in [
+            ("bash_retry", include_str!("bash_retry.rs")),
+            ("hook_seen", include_str!("hook_seen.rs")),
+            ("handoff_state", include_str!("handoff_state.rs")),
+            ("harvest_state", include_str!("harvest_state.rs")),
+            ("task_state", include_str!("task_state.rs")),
+            ("jsonl_log", include_str!("telemetry/jsonl_log.rs")),
+        ] {
+            let code = src.split("\nmod tests {").next().unwrap();
+            for call in [
+                "fs::read_dir(",
+                "fs::rename(",
+                "fs::remove_file(",
+                "fs::remove_dir",
+                "fs::write(",
+                "fs::create_dir",
+                "fs::read(",
+                "File::open(",
+                "File::create(",
+                "OpenOptions",
+            ] {
+                assert!(!code.contains(call), "{name}.rs calls std::{call}");
+            }
+        }
     }
 }

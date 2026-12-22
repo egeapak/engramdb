@@ -1358,8 +1358,12 @@ pub fn adopt_ledger(sub_dir: &Path, root_dir: &Path) -> Result<()> {
     if !legacy.exists() {
         return Ok(());
     }
+    // The root's log has to be writable *before* anything moves: refused
+    // afterwards (a linked `state/`, a link or a FIFO at the log itself), the
+    // decisions would sit in an `.adopted` file that nothing reads again.
+    crate::state_file::open_state_file_for_read(&ledger_path(root_dir))?;
     let adopted = legacy.with_extension("jsonl.adopted");
-    std::fs::rename(&legacy, &adopted)?;
+    crate::state_file::rename_state_file(&legacy, &adopted)?;
 
     // The read, not the rename, is where a planted path bites: `rename(2)`
     // moves a symlink rather than its target, so the `.adopted` file is still
@@ -1402,7 +1406,7 @@ fn migrate_legacy_map(project_dir: &Path) {
         return;
     }
     let retired = legacy.with_extension("json.migrated");
-    if let Err(e) = std::fs::rename(&legacy, &retired) {
+    if let Err(e) = crate::state_file::rename_state_file(&legacy, &retired) {
         tracing::warn!(
             "harvest ledger: could not retire the old map at {} ({e}); \
              its review decisions are not in the log yet",
@@ -3150,6 +3154,49 @@ mod tests {
                 .starts_with("-----BEGIN"),
             "a refused adoption must not delete what it refused"
         );
+    }
+
+    /// A linked `state/` directory is the same delivery one level up: neither
+    /// side of an adoption may reach through one, and a root that cannot take
+    /// the entries must leave them where they are (they used to be moved
+    /// aside first, and nothing reads an `.adopted` file again).
+    #[test]
+    fn adoption_never_goes_through_a_linked_state_directory() {
+        use crate::state_file::link_tests::{link_dir, tree};
+        for (linked_side, level) in [
+            ("child", ".engramdb"),
+            ("child", ".engramdb/state"),
+            ("root", ".engramdb"),
+            ("root", ".engramdb/state"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let sub = tmp.path().join("child");
+            let root = tmp.path().join("root");
+            let victim = tmp.path().join("victim");
+            for p in [&sub, &root] {
+                std::fs::create_dir_all(p).unwrap();
+            }
+            // The victim holds what the adoption looks for.
+            let donor = tmp.path().join("donor");
+            mark_harvested(&donor, "theirs", &[], HarvestDecision::Skipped, None).unwrap();
+            std::fs::write(legacy_path(&donor), "{}").unwrap();
+            std::fs::rename(donor.join(level), &victim).unwrap();
+            let link = tmp.path().join(linked_side).join(level);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            link_dir(&victim, &link);
+            if linked_side == "root" {
+                mark_harvested(&sub, "ours", &[], HarvestDecision::Skipped, None).unwrap();
+            }
+
+            let before = tree(&victim);
+            assert!(adopt_ledger(&sub, &root).is_err(), "{linked_side} {level}");
+            assert_eq!(tree(&victim), before, "{linked_side} {level}");
+            if linked_side == "root" {
+                assert!(is_harvested(&sub, "ours"), "the entry was moved aside");
+            } else {
+                assert!(!is_harvested(&root, "theirs"));
+            }
+        }
     }
 
     /// A symlink at the pre-log map is the same delivery one format older, and

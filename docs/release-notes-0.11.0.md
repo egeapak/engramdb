@@ -24,6 +24,15 @@ breaking changes and what you can notice.
    0.12 removes LanceDB support, and after that you can delete the folder.
 5. **The store must be on a local disk.** See [Breaking](#breaking).
 
+## Security fixes
+
+- **Linked state folders.** A cloned repository could commit
+  `.engramdb/state/bash_retry` (or `hook_seen`, `handoff`, `state` itself) as
+  a symlink to any directory; the SessionEnd hook then deleted the files older
+  than two days in it. Nothing under `.engramdb/state/` is reached through a
+  link any more: the hooks warn and leave it alone. Remove the link to get
+  session records back.
+
 ## Breaking
 
 - **A store on a network or FUSE file system does not open.** LMDB maps

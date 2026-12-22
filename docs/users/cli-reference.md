@@ -1100,8 +1100,8 @@ where a transcript ended up cannot disturb a decision you recorded, and vice
 versa, without either side reading the file first. Reading folds the lines
 together in clock order (a hybrid logical clock, so a write made after a read wins even if the wall clock is behind), last write wins. A partial line left by a crash
 costs that line and nothing else. The file is also only ever read and written
-as a **plain file**: if `harvest_ledger.jsonl` is a symlink, a named pipe or
-anything else — which a repository you cloned can arrange, since `.engramdb/`
+as a **plain file** in plain folders: if `harvest_ledger.jsonl` is a symlink, a named pipe or
+anything else, or `.engramdb/state` is itself a symlink — which a repository you cloned can arrange, since `.engramdb/`
 is meant to be committed — every read folds as empty and every write is
 refused, each with a warning naming the path. Nothing is deleted for you;
 remove the planted path and the ledger works again. The file is rewritten from scratch once it

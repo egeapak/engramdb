@@ -38,7 +38,9 @@ use std::time::Duration;
 use chrono::Utc;
 
 use crate::error::Result;
-use crate::state_file::{append_state_file, read_state_file};
+use crate::state_file::{
+    append_state_file, read_state_file, remove_state_file, rename_state_file, state_dir_entries,
+};
 
 /// The file names one log uses under `.engramdb/state/`, plus the name of its
 /// drain lock in the store's global data dir.
@@ -82,7 +84,7 @@ impl JsonlLog {
                 let rotated = state_dir(project_root).join(self.rotated);
                 // ENOENT here means another writer rotated first (the
                 // rotation race in the module docs).
-                let _ = std::fs::rename(&live, &rotated);
+                let _ = rename_state_file(&live, &rotated);
             }
         }
         Ok(())
@@ -159,7 +161,7 @@ impl JsonlLog {
             );
             for (i, name) in [self.rotated, self.live].iter().enumerate() {
                 let target = dir.join(format!("{}{stamp}.{i}.jsonl", self.draining_prefix));
-                match std::fs::rename(dir.join(name), &target) {
+                match rename_state_file(&dir.join(name), &target) {
                     Ok(()) => claimed_new = true,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
@@ -200,9 +202,9 @@ impl JsonlLog {
         };
         let mut files = 0;
         for path in &claimed {
-            match std::fs::remove_file(path) {
-                Ok(()) => files += 1,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            match remove_state_file(path) {
+                Ok(true) => files += 1,
+                Ok(false) => {}
                 Err(e) => tracing::warn!("could not delete drained {}: {e}", path.display()),
             }
         }
@@ -211,7 +213,7 @@ impl JsonlLog {
 
     /// Every file under `dir` a drain has claimed and not deleted, sorted.
     fn claimed_files(&self, dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
-        let mut claimed: Vec<PathBuf> = match std::fs::read_dir(dir) {
+        let mut claimed: Vec<PathBuf> = match state_dir_entries(dir) {
             Ok(rd) => rd
                 .filter_map(|e| e.ok())
                 .map(|e| e.path())
