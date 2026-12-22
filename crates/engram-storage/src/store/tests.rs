@@ -5599,6 +5599,41 @@ async fn get_batch_of_nothing_scans_nothing() {
     assert!(store.get_batch(&none).await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn get_first_reads_only_what_it_needs() {
+    let tmp = TempDir::new().unwrap();
+    let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+        .await
+        .unwrap();
+    let ids: Vec<String> = (0..8).map(|n| format!("first-{n}")).collect();
+    for id in &ids {
+        store
+            .create(&create_test_memory(id, Visibility::Shared))
+            .await
+            .unwrap();
+    }
+    let file = |id: &str| {
+        std::fs::read_dir(paths::memories_dir(tmp.path()))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| stem_id(p) == Some(id))
+            .unwrap()
+    };
+    std::fs::remove_file(file("first-0")).unwrap();
+    std::fs::write(file("first-1"), "not a memory").unwrap();
+
+    let loaded = |got: &[(String, Memory)]| -> Vec<String> {
+        got.iter().map(|(id, _)| id.clone()).collect()
+    };
+    let (got, rest) = store.get_first(&ids, 2, 10).await.unwrap();
+    assert_eq!(loaded(&got), ids[2..4]);
+    assert_eq!(rest, ids[4..]);
+    // The unparseable file uses up a read; the missing one does not.
+    let (got, rest) = store.get_first(&ids, 5, 2).await.unwrap();
+    assert_eq!(loaded(&got), ids[2..3]);
+    assert_eq!(rest, ids[3..]);
+}
+
 // ---- file selection ----
 
 /// `<id>.bak` and `<id>.md.orig` are not the memory: `get` reads the
