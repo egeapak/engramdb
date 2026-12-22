@@ -224,7 +224,8 @@ async fn check_content_drift(store: &MemoryStore) -> (Option<Vec<String>>, Vec<S
 /// legal states (`ops::links` module docs). The one finding worth a Warn
 /// beyond dangling edges is a committed file naming a personal memory — the
 /// leak the link rules prevent, reachable by a visibility change made after
-/// linking.
+/// linking. A challenge that names one is the same leak and is reported here
+/// too, also in a store with no edges.
 async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
     let health = match super::links::edge_health(store).await {
         Ok(h) => h,
@@ -239,7 +240,7 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
             })
         }
     };
-    if health.total == 0 && health.table_drift == 0 {
+    if health.total == 0 && health.table_drift == 0 && health.challenge_leaks.is_empty() {
         return None;
     }
     let mut details = vec![format!("edges: {}", health.total)];
@@ -264,6 +265,11 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
             e.src, e.kind, e.dst
         ));
     }
+    for (shared, personal) in &health.challenge_leaks {
+        details.push(format!(
+            "a challenge in the committed file of {shared} names personal memory {personal}"
+        ));
+    }
     if health.unknown > 0 {
         details.push(format!(
             "unknown (target store not available here): {}",
@@ -276,8 +282,8 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
             health.unknown_kinds
         ));
     }
-    let warn =
-        !health.dangling.is_empty() || !health.personal_leaks.is_empty() || health.table_drift > 0;
+    let leaks = health.personal_leaks.len() + health.challenge_leaks.len();
+    let warn = !health.dangling.is_empty() || leaks > 0 || health.table_drift > 0;
     let message = if warn {
         let mut parts = Vec::new();
         if health.table_drift > 0 {
@@ -286,10 +292,9 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
         if !health.dangling.is_empty() {
             parts.push(format!("{} dangling", health.dangling.len()));
         }
-        if !health.personal_leaks.is_empty() {
+        if leaks > 0 {
             parts.push(format!(
-                "{} naming a personal memory from a committed file",
-                health.personal_leaks.len()
+                "{leaks} naming a personal memory from a committed file"
             ));
         }
         parts.join(", ")
@@ -303,7 +308,8 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
         suggestion: warn.then(|| {
             "Dangling edges point at deleted memories and are hidden from queries; remove them \
              with `engramdb unlink`. A committed memory naming a personal one leaks that id into \
-             git: unlink it and re-link from the personal side. An edges table out of step \
+             git: unlink it and re-link from the personal side, or settle the challenge with \
+             `engramdb review`. An edges table out of step \
              with the files is rebuilt by `engramdb reindex`."
                 .to_string()
         }),
@@ -5480,6 +5486,47 @@ mod tests {
         let result = check_hook_config(temp_dir.path(), &test_supported_hooks());
         assert_ne!(result.message, "not configured");
         assert!(result.message.contains("configured"));
+    }
+
+    /// A committed file that quotes a personal memory in a challenge is a
+    /// leak, also in a store with no edges.
+    #[tokio::test]
+    async fn doctor_reports_a_challenge_that_names_a_personal_memory() {
+        let temp_dir = TempDir::new().unwrap();
+        let store = MemoryStore::init(temp_dir.path(), &crate::storage::InMemoryRegistry::new())
+            .await
+            .unwrap();
+        for (id, visibility) in [
+            ("shared-1", crate::types::Visibility::Shared),
+            ("personal-1", crate::types::Visibility::Personal),
+        ] {
+            let mut m = crate::types::Memory::new(
+                crate::types::MemoryType::Debug,
+                id,
+                "text",
+                crate::types::Provenance::human(),
+            );
+            m.id = id.into();
+            m.visibility = visibility;
+            store.create(&m).await.unwrap();
+        }
+        assert!(check_memory_edges(&store).await.is_none());
+        store
+            .update_with("shared-1", |m| {
+                m.add_challenge(crate::types::Challenge::new(
+                    "contradicted by 'secret' (personal-1)".to_string(),
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let check = check_memory_edges(&store).await.expect("a leak");
+        assert_eq!(check.status, Some(CheckStatus::Warn));
+        let details = check.details.join("\n");
+        assert!(
+            details.contains("shared-1 names personal memory personal-1"),
+            "{details}"
+        );
     }
 
     #[test]

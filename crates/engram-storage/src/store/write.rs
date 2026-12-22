@@ -420,12 +420,32 @@ impl MemoryStore {
     where
         F: FnOnce(&mut Memory) -> anyhow::Result<()>,
     {
+        self.update_checked(id, |_| async { Ok(()) }, f).await
+    }
+
+    /// [`Self::update_with`] that first runs `check` on the memory, under the
+    /// same lock. For a rule about *other* memories (a committed file must
+    /// not quote a personal one): what `check` reads from the store cannot
+    /// change before the write, since every local write takes this lock.
+    ///
+    /// An error from `check` writes nothing. `check` may only read: the lock
+    /// is not reentrant, so a write in it waits for itself.
+    pub async fn update_checked<C, Fut, F>(&self, id: &str, check: C, f: F) -> Result<Memory>
+    where
+        C: FnOnce(Memory) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+        F: FnOnce(&mut Memory) -> anyhow::Result<()>,
+    {
         let _lock = self.lock_for_local_write().await?;
 
         // Re-read inside the lock so `f` sees the latest persisted state.
         let mut memory = self.get(id).await?;
         refuse_unknown_type(&memory)?;
         let old_visibility = memory.visibility;
+
+        check(memory.clone())
+            .await
+            .map_err(|e| StorageError::Validation(format!("{:#}", e)))?;
 
         f(&mut memory).map_err(|e| StorageError::Validation(format!("{:#}", e)))?;
         memory.mark_updated();

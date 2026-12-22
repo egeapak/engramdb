@@ -250,7 +250,12 @@ pub fn names_nli_contradiction_with(challenge: &Challenge, other_id: &str) -> bo
 ///   the memory that replaced it;
 /// - a `contradicts` edge between the two was already reviewed (rejected, or
 ///   confirmed as both standing);
-/// - the challenged memory already carries an NLI challenge about the other.
+/// - the challenged memory already carries an NLI challenge about the other;
+/// - the challenged memory is shared (its file is committed) and the other is
+///   personal. A visibility change checks the other direction under the same
+///   lock, so no order of the two leaves a committed file quoting a personal
+///   memory. Declared: an edit by hand, and changes merged from two synced
+///   devices, pass neither check; `doctor` reports what they leave.
 ///
 /// When the edges cannot be read, a review cannot be ruled out, so no
 /// challenge is written (logged; the contradictions of this ingest are lost).
@@ -316,61 +321,64 @@ pub async fn challenge_for_contradictions(
         // The memory the write lands on, the one its evidence names, and the
         // status it gets. Supersession candidates deliberately sit in
         // NeedsReview: zero score penalty, human confirms.
-        let (target, named, named_visibility, evidence, status) =
+        let (target, named, evidence, status) =
             match route_contradiction(new_memory, &existing, nli_result) {
-                ConflictAction::ChallengeExisting { evidence } => (
-                    existing_id,
-                    &new_memory.id,
-                    new_memory.visibility,
-                    evidence,
-                    Status::Challenged,
-                ),
-                ConflictAction::ChallengeNew { evidence } => (
-                    &new_memory.id,
-                    existing_id,
-                    existing.visibility,
-                    evidence,
-                    Status::Challenged,
-                ),
-                ConflictAction::SupersessionCandidate { evidence } => (
-                    existing_id,
-                    &new_memory.id,
-                    new_memory.visibility,
-                    evidence,
-                    Status::NeedsReview,
-                ),
+                ConflictAction::ChallengeExisting { evidence } => {
+                    (existing_id, &new_memory.id, evidence, Status::Challenged)
+                }
+                ConflictAction::ChallengeNew { evidence } => {
+                    (&new_memory.id, existing_id, evidence, Status::Challenged)
+                }
+                ConflictAction::SupersessionCandidate { evidence } => {
+                    (existing_id, &new_memory.id, evidence, Status::NeedsReview)
+                }
             };
-        // Checked on the target as it is under the write lock, where a
-        // concurrent ingest or visibility change cannot slip in between. An
-        // error from the closure writes nothing.
+        // Both memories are read under the write lock: neither the ingest's
+        // snapshot nor `existing` says what they are by now. An error from
+        // the check writes nothing.
         let mut skipped: Option<&str> = None;
+        let skip = &mut skipped;
         let write_result = store
-            .update_with(target, |memory| {
-                // A project's shared files are committed to its repository:
-                // one must never name a personal memory, let alone quote its
-                // summary (the rule `ops::links::check_privacy` enforces for
-                // edges). The pair still gets its proposed `contradicts`
-                // edge, which `link` places on the personal side.
-                if committed
-                    && memory.visibility == Visibility::Shared
-                    && named_visibility == Visibility::Personal
-                {
-                    skipped = Some("a shared memory must not name a personal one");
-                }
-                if memory
-                    .challenges
-                    .iter()
-                    .any(|c| names_nli_contradiction_with(c, named))
-                {
-                    skipped = Some("it already has one about the same memory");
-                }
-                if let Some(why) = skipped {
-                    anyhow::bail!("{why}");
-                }
-                memory.add_challenge(Challenge::new(evidence));
-                memory.status = status;
-                Ok(())
-            })
+            .update_checked(
+                target,
+                |memory| async move {
+                    let why = match store.get(named).await {
+                        // A project's shared files are committed to its
+                        // repository: one must never name a personal memory,
+                        // let alone quote its summary (the rule
+                        // `ops::links::check_privacy` enforces for edges).
+                        // The pair still gets its proposed `contradicts`
+                        // edge, which `link` places on the personal side.
+                        Ok(n)
+                            if committed
+                                && memory.visibility == Visibility::Shared
+                                && n.visibility == Visibility::Personal =>
+                        {
+                            "a shared memory must not name a personal one"
+                        }
+                        Ok(n) if n.is_invalidated() => "the other memory was invalidated",
+                        Ok(_)
+                            if memory
+                                .challenges
+                                .iter()
+                                .any(|c| names_nli_contradiction_with(c, named)) =>
+                        {
+                            "it already has one about the same memory"
+                        }
+                        Ok(_) => return Ok(()),
+                        // Deleted, or not readable: whether it is personal
+                        // is not known.
+                        Err(_) => "the other memory cannot be read",
+                    };
+                    *skip = Some(why);
+                    anyhow::bail!("{why}")
+                },
+                |memory| {
+                    memory.add_challenge(Challenge::new(evidence));
+                    memory.status = status;
+                    Ok(())
+                },
+            )
             .await;
         match (skipped, write_result) {
             (Some(why), _) => {
@@ -727,6 +735,9 @@ mod routing_tests {
         let mut old_decision = existing(Epistemic::Decision);
         old_decision.type_ = MemoryType::Decision;
         store.create(&old_decision).await.unwrap();
+        let mut new = existing(Epistemic::Decision);
+        new.id = "new-id".into();
+        store.create(&new).await.unwrap();
 
         challenge_for_contradictions(
             &store,
@@ -853,6 +864,21 @@ mod routing_tests {
         )
         .await;
         assert_eq!(store.get("personal-obs").await.unwrap().challenges.len(), 1);
+    }
+
+    /// The memory was made personal while its ingest was still running: the
+    /// snapshot the ingest holds says shared, the store does not.
+    #[tokio::test]
+    async fn a_memory_made_personal_during_its_ingest_is_not_quoted() {
+        let (_tmp, store) = contradicting_pair().await;
+        store
+            .update_with("new-id", |m| {
+                m.visibility = Visibility::Personal;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(ingest(&store).await.is_empty());
     }
 
     async fn contradicting_pair() -> (tempfile::TempDir, engram_storage::MemoryStore) {

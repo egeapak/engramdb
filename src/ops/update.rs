@@ -292,9 +292,6 @@ async fn update_memory_unrecorded(
             current.visibility == Visibility::Shared && visibility == Visibility::Personal,
         )
         .await?;
-        if current.visibility == Visibility::Personal && visibility == Visibility::Shared {
-            super::links::check_challenge_privacy(store, &current).await?;
-        }
     }
 
     // Keep a copy for the post-update supersession pass (§2.4 writer 1) —
@@ -314,8 +311,21 @@ async fn update_memory_unrecorded(
     // something new.
     let mut previous_claim = (String::new(), String::new());
     let claim_slot = &mut previous_claim;
-    let saved = store
-        .update_with(id, move |memory| {
+    let to = params.visibility;
+    let mut refused: Option<anyhow::Error> = None;
+    let refusal = &mut refused;
+    let check = |current: crate::types::Memory| async move {
+        let Some(to) = to else { return Ok(()) };
+        if let Err(e) = super::links::check_visibility_change(store, &current, to).await {
+            let text = format!("{e:#}");
+            // Kept typed: a refusal is the caller's error, not the store's.
+            *refusal = Some(e);
+            anyhow::bail!(text);
+        }
+        Ok(())
+    };
+    let written = store
+        .update_checked(id, check, move |memory| {
             *previous_slot = memory.supersedes.clone();
             *claim_slot = (memory.summary.clone(), memory.content.clone());
             // Apply direct field updates
@@ -450,7 +460,11 @@ async fn update_memory_unrecorded(
 
             Ok(())
         })
-        .await?;
+        .await;
+    let saved = match (refused, written) {
+        (Some(e), _) => return Err(e),
+        (None, written) => written?,
+    };
 
     // Supersession via update closes windows exactly like create (§2.4
     // writer 1). Ids already invalidated (e.g. listed on a previous update)
@@ -674,6 +688,13 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let err = update_memory(&store, "quoted-1", set(Visibility::Personal), None, cli)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("holder-1"), "{err:#}");
+        // The check under the lock sees a challenge written after the first
+        // checks passed.
+        let quoted = store.get("quoted-1").await.unwrap();
+        let err = crate::ops::links::check_visibility_change(&store, &quoted, Visibility::Personal)
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("holder-1"), "{err:#}");

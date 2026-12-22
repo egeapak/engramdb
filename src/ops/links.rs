@@ -40,16 +40,19 @@
 //!   committed file that acquired such an edge some other way (a visibility
 //!   change after linking). The text of a challenge follows the rule too: an
 //!   NLI challenge quotes the other memory, so a visibility change that would
-//!   leave a committed file quoting a personal memory is refused.
+//!   leave a committed file quoting a personal memory is refused, and the
+//!   background contradiction check writes no such challenge. Both read the
+//!   memories under the write lock, so neither slips past the other.
 //!
 //!   **Declared gap:** the check reads the other end's visibility *before*
 //!   the write lock is taken, and it spans two files. A `link` racing an
 //!   `update --visibility personal` of its target can therefore both pass —
 //!   the link saw the target shared, the visibility change saw no edge yet —
-//!   leaving a committed file that names a personal memory. Re-reading under
-//!   the lock would not close it, since the visibility change checks outside
-//!   the lock too. `doctor`'s leak check (`EdgeHealth::personal_leaks`)
-//!   reports the result, and `unlink` removes it.
+//!   leaving a committed file that names a personal memory: the visibility
+//!   change checks again under the lock, `link` does not. An edit by hand and
+//!   changes merged from two synced devices pass no check at all. `doctor`'s
+//!   leak check (`EdgeHealth::personal_leaks`, `challenge_leaks`) reports the
+//!   result; `unlink`, or settling the challenge, removes it.
 //! - **Dangling is legal.** Deleting a memory leaves edges into it; reads
 //!   filter them out by default and `doctor` reports them. A cross-store
 //!   target whose store cannot be opened here is `Unknown`, never `Dangling`
@@ -447,8 +450,8 @@ pub(crate) async fn check_privacy(
 /// the file is about to be committed. An NLI challenge about a memory this
 /// store no longer has is refused too, since what it was cannot be checked.
 /// The challenge is not dropped here: it is an open review question.
-pub(crate) async fn check_challenge_privacy(store: &MemoryStore, memory: &Memory) -> Result<()> {
-    if store.is_global() || store.is_group() || memory.challenges.is_empty() {
+async fn check_challenge_privacy(store: &MemoryStore, memory: &Memory) -> Result<()> {
+    if memory.challenges.is_empty() {
         return Ok(());
     }
     let others: Vec<(String, Visibility)> = store
@@ -480,6 +483,32 @@ pub(crate) async fn check_challenge_privacy(store: &MemoryStore, memory: &Memory
                 }
             );
         }
+    }
+    Ok(())
+}
+
+/// The part of a visibility change of `memory` to `to` that depends on other
+/// memories' files, for [`MemoryStore::update_checked`]: run under the write
+/// lock, where a background contradiction check cannot add a challenge in
+/// between. [`check_privacy`] has already run before the lock.
+pub(crate) async fn check_visibility_change(
+    store: &MemoryStore,
+    memory: &Memory,
+    to: Visibility,
+) -> Result<()> {
+    if store.is_global() || store.is_group() || memory.visibility == to {
+        return Ok(());
+    }
+    if to == Visibility::Shared {
+        return check_challenge_privacy(store, memory).await;
+    }
+    if let Some(m) = shared_file_naming(store, &memory.id).await? {
+        refuse!(
+            "refusing to make {} personal: shared memory {}'s committed file names it (an \
+             edge, a supersession, `derived_from` or a challenge). Remove that reference first",
+            memory.id,
+            m.id
+        );
     }
     Ok(())
 }
@@ -2456,6 +2485,9 @@ pub struct EdgeHealth {
     /// **un-deduplicated** rows: dedupe folds a `superseded_by` mirror into
     /// its `supersedes` row, and that mirror is the one in the other file.
     pub personal_leaks: Vec<DanglingEdge>,
+    /// `(shared memory, personal memory)`: a committed file with a challenge
+    /// that names the personal memory, and usually quotes its summary.
+    pub challenge_leaks: Vec<(String, String)>,
     /// Edges of a kind this binary does not know (a newer binary wrote them).
     pub unknown_kinds: usize,
     /// Rows the edges table should hold but does not, plus rows it holds that
@@ -2492,7 +2524,15 @@ pub async fn edge_health(store: &MemoryStore) -> Result<EdgeHealth> {
         table_drift,
         ..Default::default()
     };
-    if edges.is_empty() {
+    let committed_store = !store.is_global() && !store.is_group();
+    let challenged: Vec<&Memory> = memories
+        .iter()
+        .map(|(_, m)| m)
+        .filter(|m| {
+            committed_store && m.visibility == Visibility::Shared && !m.challenges.is_empty()
+        })
+        .collect();
+    if edges.is_empty() && challenged.is_empty() {
         return Ok(health);
     }
     let visibility: HashMap<String, Visibility> = store
@@ -2501,7 +2541,16 @@ pub async fn edge_health(store: &MemoryStore) -> Result<EdgeHealth> {
         .into_iter()
         .map(|r| (r.id, r.visibility))
         .collect();
-    let committed_store = !store.is_global() && !store.is_group();
+    for m in challenged {
+        for (id, _) in visibility
+            .iter()
+            .filter(|(_, v)| **v == Visibility::Personal)
+            .filter(|(id, _)| m.challenges.iter().any(|c| c.evidence.contains(*id)))
+        {
+            health.challenge_leaks.push((m.id.clone(), id.clone()));
+        }
+    }
+    health.challenge_leaks.sort();
     let mut foreign: HashMap<String, Vec<String>> = HashMap::new();
     for e in &edges {
         if !e.kind.is_known() {
