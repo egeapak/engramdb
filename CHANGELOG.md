@@ -33,6 +33,8 @@ Upgrade steps and the full detail of the index change:
 
 - A store upgraded from 0.9 straight to 0.11 keeps the record of the model
   that made its vectors.
+- `harvest ledger rm` says when the conversation can still be read in the
+  `lancedb/` folder of 0.10, which no command changes.
 
 ### Changed
 

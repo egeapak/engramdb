@@ -1173,6 +1173,10 @@ reference, and with it the exemption, on the next harvest command.
 `harvest ledger rm` deletes one — it confirms first, since once Claude Code has pruned its own transcript the stored copy is the only one left; `--force` skips the prompt and is **required** under `--format json`, which never prompts. `harvest ledger export` restores one, verifying it against the SHA-256
 recorded when it was written.
 
+After an upgrade from 0.10 the store's old `lancedb/` folder still holds the
+first prompt and summary of every session indexed before it. No command changes
+that folder: `harvest ledger rm` names it, and deleting it is up to you.
+
 A conversation lives in **three** places, and `harvest ledger rm <id>` (without
 `--archive-only`) removes all three: the ledger entry, the transcript copy,
 and the conversation **search row** — which stores the session's first prompt

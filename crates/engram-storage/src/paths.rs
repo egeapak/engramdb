@@ -439,6 +439,22 @@ pub fn index_state_path(store_id: &str) -> Result<PathBuf> {
     Ok(store_data_dir(store_id)?.join(INDEX_STATE_FILE))
 }
 
+/// The LanceDB conversation table an upgraded store still has beside its
+/// index, `None` when there is none. 0.11 copies it and never writes it, so
+/// a conversation deleted here is still in it, word for word; `harvest
+/// ledger rm` says so.
+pub fn legacy_conversations_dir(store_id: &str) -> Option<PathBuf> {
+    if !cfg!(feature = "store-lmdb") {
+        // On LanceDB this is the index itself.
+        return None;
+    }
+    let table = store_data_dir(store_id)
+        .ok()?
+        .join("lancedb")
+        .join("conversations.lance");
+    table.is_dir().then_some(table)
+}
+
 /// Compute a stable group ID from a human-readable group name.
 ///
 /// The ID is 16 characters (matching the project ID width) but carries a

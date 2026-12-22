@@ -1133,6 +1133,18 @@ citation{}.",
                         (false, false) => "ledger entry",
                     }
                 ));
+                if let Some(table) =
+                    engramdb::storage::paths::legacy_conversations_dir(&scope.root_project_id)
+                {
+                    formatter.print_warning(&format!(
+                        "The search index of engramdb 0.10 is still on disk and is not changed. \
+If this conversation was indexed before the upgrade, its first prompt and summary \
+can still be read in {}, and deleting the store's db/ folder copies them back. To remove them for good, \
+delete the lancedb/ folder once `engramdb doctor` says that everything in it is copied and you \
+no longer need to go back to 0.10.",
+                        table.display()
+                    ));
+                }
             }
         }
 

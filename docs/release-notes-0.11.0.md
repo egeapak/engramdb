@@ -92,6 +92,11 @@ write that failed is tried again on the next open. Neither stops the command.
   miss what 0.11 created, changed or deleted. Run `engramdb reindex` on
   0.10: it rebuilds the rows from the memory files and embeds the memories
   that have no vectors.
+- **A conversation deleted with `harvest ledger rm`** is deleted from the new
+  index. `lancedb/` is never written, so if the session was indexed before the
+  upgrade, its first prompt and summary can still be read there, and deleting
+  `db/` copies them back. The command says so. To remove them for good, delete
+  `lancedb/` once `doctor` says that everything is copied.
 - **Sync** between 0.10 and 0.11 devices and servers works as before. The
   op log and the protocol did not change.
 
