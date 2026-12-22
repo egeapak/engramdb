@@ -4,8 +4,6 @@ use super::staleness_config;
 use crate::output::{outln, outraw, OutputFormatter};
 use anyhow::{Context, Result};
 use engramdb::ops::get_memory;
-use engramdb::storage::paths;
-use engramdb::types::Visibility;
 use std::path::Path;
 use tokio::fs;
 
@@ -49,20 +47,9 @@ pub async fn run_get(
     // Looked up by id, never built from the title: a hand edit changes the
     // title and leaves the file its old name until the next write.
     if path_only || raw {
-        let shared = paths::memories_dir(&store.project_dir);
-        let personal = paths::personal_memories_dir(&store.project_id)?;
-        let dirs = match memory.visibility {
-            Visibility::Shared => [shared, personal],
-            Visibility::Personal => [personal, shared],
-        };
-        let mut file = None;
-        for dir in &dirs {
-            file = paths::find_memory_in_dir(dir, &memory.id).await;
-            if file.is_some() {
-                break;
-            }
-        }
-        let file = file.with_context(|| format!("no file found for memory {}", memory.id))?;
+        let file = super::memory_file(&store, &memory.id, memory.visibility)
+            .await?
+            .with_context(|| format!("no file found for memory {}", memory.id))?;
         if path_only {
             outln!(formatter, "{}", file.display());
         } else {

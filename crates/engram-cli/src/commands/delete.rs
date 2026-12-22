@@ -2,7 +2,9 @@
 
 use crate::output::{errraw, OutputFormatter};
 use anyhow::Result;
-use engramdb::ops::{delete_memory, get_memory};
+use engramdb::ops::delete_memory;
+use engramdb::storage::StorageError;
+use engramdb::types::Visibility;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -25,7 +27,26 @@ pub async fn run_delete(
     let store = super::open_store(dir, global).await?;
 
     // Get the memory to confirm what we're deleting
-    let memory = get_memory(&store, id).await?;
+    let (id, what) = match store.get(id).await {
+        Ok(memory) => (memory.id, memory.summary),
+        Err(
+            e @ (StorageError::NotFound(_)
+            | StorageError::BlankId { .. }
+            | StorageError::AmbiguousId { .. }),
+        ) => return Err(e.into()),
+        // A file that does not parse has no summary to show; it can be
+        // deleted all the same, as over MCP.
+        Err(e) => {
+            let id = store.resolve_id(id).await?;
+            let file = super::memory_file(&store, &id, Visibility::Shared).await?;
+            let name = file.as_deref().and_then(Path::file_name);
+            let Some(name) = name else {
+                return Err(e.into());
+            };
+            let what = format!("{}, which cannot be read", name.to_string_lossy());
+            (id, what)
+        }
+    };
 
     // Confirm deletion unless --force
     if !force {
@@ -36,12 +57,7 @@ pub async fn run_delete(
         }
 
         // Prompt on stderr so a piped/redirected stdout stays clean.
-        errraw!(
-            formatter,
-            "Delete memory {} ({})? [y/N] ",
-            memory.id,
-            memory.summary
-        );
+        errraw!(formatter, "Delete memory {id} ({what})? [y/N] ");
         io::stderr().flush()?;
 
         let mut input = String::new();
@@ -59,8 +75,8 @@ pub async fn run_delete(
         }
     }
 
-    delete_memory(&store, &memory.id, engramdb::ops::Surface::Cli).await?;
+    delete_memory(&store, &id, engramdb::ops::Surface::Cli).await?;
 
-    formatter.print_success(&format!("Deleted memory {}", memory.id));
+    formatter.print_success(&format!("Deleted memory {id}"));
     Ok(())
 }
