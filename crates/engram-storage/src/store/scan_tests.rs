@@ -2249,3 +2249,23 @@ async fn a_deletion_picked_without_a_commit_is_held() {
     }
     assert!(!f.deleted_in_log(&ids[0]));
 }
+
+/// Seed 5475: a squash of someone's deletion, committed, and a rebase onto
+/// the branch it came from: HEAD then is the very commit that deletes.
+#[tokio::test]
+async fn a_squashed_deletion_rebased_onto_its_source_sends_no_delete() {
+    let Some((f, ids)) = two_committed().await else {
+        return;
+    };
+    let path = f.path_of(&ids[0]).await;
+    f.git(&["checkout", "-q", "-b", "team"]);
+    f.git(&["rm", "-q", "--cached", path.to_str().unwrap()]);
+    f.git(&["commit", "-q", "-m", "drop"]);
+    f.git(&["checkout", "-q", "-f", "main"]);
+    f.scan().await;
+    f.git(&["merge", "-q", "--squash", "team"]);
+    f.git(&["commit", "-q", "-m", "mine"]);
+    f.git(&["rebase", "-q", "team"]);
+    assert!(!f.is_on_disk(&ids[0]).await);
+    f.scan_sends_nothing(&ids, "rebased").await;
+}
