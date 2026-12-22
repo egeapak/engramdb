@@ -1114,8 +1114,7 @@ pub(crate) async fn superseded_by_rows(
     let rows = store.list_edge_rows_touching(id).await?;
     let mut targets: Vec<String> = Vec::new();
     let mut by = None;
-    // Whether its own rows say it is closed; `None` when it has none left.
-    let mut own: Option<bool> = None;
+    let mut closed = false;
     for r in rows
         .into_iter()
         .filter(|r| r.kind == LinkKind::Supersedes && r.dst_store.is_none())
@@ -1123,7 +1122,7 @@ pub(crate) async fn superseded_by_rows(
         if r.src_id == id {
             // The target's mirror row does not know it.
             if r.owner_id == id {
-                own = Some(r.src_invalidated);
+                closed |= r.src_invalidated;
             }
             if !targets.contains(&r.dst_id) {
                 targets.push(r.dst_id);
@@ -1132,7 +1131,9 @@ pub(crate) async fn superseded_by_rows(
             by = Some(r.src_id);
         }
     }
-    let closed = own.unwrap_or(by.is_some());
+    // Its own rows can be older than the memory that replaced it: a file that
+    // does not parse is not rewritten, so neither are they.
+    closed |= by.is_some();
     let heir = heir_from(store, id, closed, by.as_deref()).await;
     Ok((targets, heir))
 }

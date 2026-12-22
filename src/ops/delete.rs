@@ -292,17 +292,35 @@ mod tests {
     #[tokio::test]
     async fn deleting_an_unparseable_superseder_reopens_its_target() {
         let (tmp, store) = chain(&["a-1", "b-1"]).await;
+        break_file(&tmp, &store, "b-1").await;
+        delete(&store, "b-1").await;
+        assert_eq!(state(&store, "a-1").await, (false, None));
+    }
+
+    /// The memory was replaced after its file broke, so its own edge rows
+    /// still call it current: its replacement takes the target over.
+    #[tokio::test]
+    async fn deleting_an_unparseable_memory_replaced_since_hands_its_target_over() {
+        let (tmp, store) = chain(&["a-1", "b-1"]).await;
+        break_file(&tmp, &store, "b-1").await;
+        let mut c = Memory::new(MemoryType::Decision, "c-1", "C", Provenance::human());
+        c.id = "c-1".into();
+        c.supersedes = vec!["b-1".into()];
+        store.create(&c).await.unwrap();
+        delete(&store, "b-1").await;
+        assert_eq!(state(&store, "a-1").await, (true, Some("c-1".into())));
+    }
+
+    async fn break_file(tmp: &TempDir, store: &MemoryStore, id: &str) {
         let dir = tmp.path().join(".engramdb/memories");
-        let file = crate::storage::paths::find_memory_in_dir(&dir, "b-1")
+        let file = crate::storage::paths::find_memory_in_dir(&dir, id)
             .await
             .unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         let broken = text.replace("<!-- engramdb", "<!-- engramdb\n<<<<<<< HEAD");
         assert_ne!(text, broken);
         std::fs::write(&file, broken).unwrap();
-        assert!(store.get("b-1").await.is_err(), "the file does not parse");
-        delete(&store, "b-1").await;
-        assert_eq!(state(&store, "a-1").await, (false, None));
+        assert!(store.get(id).await.is_err(), "the file does not parse");
     }
 
     /// `resolve`'s delete is the same delete.
