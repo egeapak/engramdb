@@ -277,6 +277,7 @@ impl FilterRow<'_> {
 
     /// The whole row back as an [`IndexEntry`] (a snapshot to restore).
     /// Stems that do not decode come back empty.
+    #[cfg(test)]
     pub(crate) fn entry(&self, id: &str, rest: &RestRow) -> Result<IndexEntry> {
         let decay = match &self.decay {
             None => None,

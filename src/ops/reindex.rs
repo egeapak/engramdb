@@ -408,15 +408,24 @@ pub async fn reindex(
             // only the ids backed by a local file so they aren't reported as
             // per-memory errors.
             let ids = store.list_ids().await?;
-            let ids: Vec<String> = if foreign_checkout.is_some() {
-                let local = store
-                    .batch_exists(&ids)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("batch existence check failed: {}", e))?;
-                ids.into_iter().filter(|id| local.contains(id)).collect()
-            } else {
-                ids
-            };
+            // The registered checkout does the same for the memories another
+            // checkout has (`elsewhere`), and keeps or drops their vectors by
+            // the rule for a file that does not parse.
+            let held = store.held_elsewhere().await?;
+            let (ids, elsewhere): (Vec<String>, Vec<String>) =
+                if foreign_checkout.is_some() || !held.is_empty() {
+                    let local = store
+                        .batch_exists(&ids)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("batch existence check failed: {}", e))?;
+                    let (here, not_here): (Vec<String>, Vec<String>) =
+                        ids.into_iter().partition(|id| {
+                            local.contains(id) || (foreign_checkout.is_none() && !held.covers(id))
+                        });
+                    (here, not_here)
+                } else {
+                    (ids, Vec::new())
+                };
             // Single batched load (one dir scan) instead of a per-ID
             // `store.get` (one full dir scan each — O(N²) dirent work over
             // the whole store, and reindex by definition runs over the whole
@@ -465,9 +474,19 @@ pub async fn reindex(
                 && engine.embedding_fingerprint().is_some()
                 && store.embedding_fingerprint().await.ok().flatten()
                     == engine.embedding_fingerprint();
+            let drop_elsewhere = stored_dims.is_some() && !same_model && foreign_checkout.is_none();
+            if drop_elsewhere && !elsewhere.is_empty() {
+                warnings.push(format!(
+                    "{} memories only another checkout of this project has lost their vectors, \
+                     because the embedding model changed or was never recorded; run \
+                     `engramdb reindex` there",
+                    elsewhere.len()
+                ));
+            }
             if full_rebuild && foreign_checkout.is_none() {
-                if same_model && !broken.is_empty() {
-                    store.clear_chunks_keeping(&broken).await?;
+                let keep = [broken.as_slice(), elsewhere.as_slice()].concat();
+                if same_model && !keep.is_empty() {
+                    store.clear_chunks_keeping(&keep).await?;
                 } else {
                     store.clear_chunks().await?;
                 }
@@ -485,17 +504,20 @@ pub async fn reindex(
                         )
                     });
                 }
-            } else if !same_model
-                && stored_dims.is_some()
-                && !broken.is_empty()
-                && foreign_checkout.is_none()
-            {
+            } else if drop_elsewhere && !(broken.is_empty() && elsewhere.is_empty()) {
                 // Not a full rebuild, but the model changed at the same width
                 // (`all-minilm-l12` -> `all-minilm-l6`): every parseable
                 // memory is re-embedded below (the digest is salted with the
                 // model id) and the new fingerprint is stamped, so a broken
                 // file's old-model vectors would otherwise stay under it.
                 // Drop them, as the forced path does.
+                for id in &elsewhere {
+                    if let Err(e) = store.delete_chunks(id).await {
+                        errors.push(format!(
+                            "{id}: its old-model vectors could not be dropped: {e}"
+                        ));
+                    }
+                }
                 for id in &broken {
                     match store.delete_chunks(id).await {
                         Ok(()) => warnings.push(format!(
@@ -1790,6 +1812,75 @@ mod tests {
         // metadata + content under the default composition).
         let b_chunks = store_b.export_chunks(&mem_b.id).await.unwrap();
         assert_eq!(b_chunks, vec![vec![0.5f32; 384], vec![0.5f32; 384]]);
+    }
+
+    /// ST-1: the registered clone's reindex keeps the vectors of a memory
+    /// only the other clone has, also with `--force`, while the model is the
+    /// same, and does not report it as an error.
+    #[tokio::test]
+    async fn reindex_in_the_registered_clone_keeps_the_other_ones_vectors() {
+        let tmp = TempDir::new().unwrap();
+        let a = make_clone(tmp.path(), "clone-a", "ops-reindex-registered");
+        let b = make_clone(tmp.path(), "clone-b", "ops-reindex-registered");
+        let registry = crate::storage::FileRegistry::global().unwrap();
+        let store_a = MemoryStore::init(&a, &registry).await.unwrap();
+        let store_b = MemoryStore::init(&b, &registry).await.unwrap();
+        let mem_a = Memory::new(MemoryType::Decision, "A", "C", Provenance::human());
+        store_a.create(&mem_a).await.unwrap();
+        let mem_b = Memory::new(MemoryType::Decision, "B", "C", Provenance::human());
+        store_b.create(&mem_b).await.unwrap();
+
+        let engine = RetrievalEngine::new(
+            MemoryStore::open(&a).await.unwrap(),
+            EngramConfig::default(),
+        )
+        .with_embedding_provider(Arc::new(StubEmbeddingProvider));
+        // Records the model.
+        let first = reindex(&store_a, Some(&engine), ReindexOptions::default())
+            .await
+            .unwrap();
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        store_b
+            .upsert_chunks(&mem_b.id, vec![vec![0.25f32; 384]])
+            .await
+            .unwrap();
+
+        for force in [false, true] {
+            let options = ReindexOptions {
+                force,
+                ..ReindexOptions::default()
+            };
+            let result = reindex(&store_a, Some(&engine), options).await.unwrap();
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+            assert_eq!(result.indexed, 1);
+            assert!(store_a.list_ids().await.unwrap().contains(&mem_b.id));
+            assert_eq!(
+                store_a.export_chunks(&mem_b.id).await.unwrap(),
+                vec![vec![0.25f32; 384]],
+                "force: {force}"
+            );
+        }
+        // Not a leftover to `doctor` either.
+        let report = crate::ops::doctor(&store_a).await.unwrap();
+        assert!(report.healthy, "{report:?}");
+        // Another model: its vectors would answer with noise.
+        store_a
+            .set_embedding_fingerprint(EmbeddingFingerprint {
+                model: "onnx/another".into(),
+                dimensions: 384,
+                composition: None,
+            })
+            .await
+            .unwrap();
+        let result = reindex(&store_a, Some(&engine), ReindexOptions::default())
+            .await
+            .unwrap();
+        assert!(result
+            .warnings
+            .iter()
+            .any(|w| w.contains("lost their vectors")));
+        assert!(store_a.export_chunks(&mem_b.id).await.unwrap().is_empty());
     }
 
     /// CRITICAL guard: on a partial (here: total) embedding failure, the

@@ -1,0 +1,423 @@
+//! The checkouts that share one project's index.
+//!
+//! Two clones of one git remote have one project id, so one index, one index
+//! state and one personal directory, while each has its own
+//! `.engramdb/memories/`. The index holds the union of both, and nothing in
+//! a row says whose file it came from. A clone that rebuilt the index from
+//! its own files alone therefore removed the other's memories from it, and
+//! the other never noticed: the stamps that say "rebuilt" are shared (ST-1).
+//!
+//! So the index state records every checkout that opened the store for
+//! writing ([`IndexState::checkouts`]), with whether the index holds rows
+//! derived from its files:
+//!
+//! - a migration takes no memory out of the index and marks every other
+//!   checkout as owed;
+//! - a checkout that is owed, or not recorded, adds its rows at its next
+//!   writable open ([`MemoryStore::settle_checkout`]) and removes nothing;
+//! - an explicit reindex removes a row with no file here only when no other
+//!   recorded checkout has the file, and removes none while one of them
+//!   cannot be read (an unmounted drive).
+//!
+//! **Declared limit.** A clone no version from 0.12 on has opened yet is not
+//! recorded. An explicit reindex elsewhere removes its rows, unless it is
+//! the registered checkout; its first open puts them back (not the vectors).
+
+use std::collections::BTreeMap;
+
+use super::*;
+use crate::backend::lmdb::rebuild::Keep;
+use crate::index::SourceSessionLink;
+use crate::index_state::IndexState;
+
+/// The other checkouts a store's index state and the registry name.
+#[derive(Debug, Default)]
+pub(super) struct Others {
+    /// Readable, with this project id.
+    live: Vec<PathBuf>,
+    /// There or not, their files cannot be read now (an unmounted drive, a
+    /// permission error).
+    unreadable: Vec<PathBuf>,
+    /// Deleted, or another project now.
+    gone: Vec<String>,
+}
+
+impl Others {
+    fn is_empty(&self) -> bool {
+        self.live.is_empty() && self.unreadable.is_empty()
+    }
+}
+
+/// The memories other checkouts of a project may have files for.
+#[derive(Debug, Default)]
+pub struct HeldElsewhere {
+    ids: HashSet<String>,
+    /// A checkout cannot be read, so any memory may be its own.
+    unknown: Vec<PathBuf>,
+}
+
+impl HeldElsewhere {
+    /// Whether another checkout has, or may have, a file for `id`. A row
+    /// with no file here is then not a leftover.
+    pub fn covers(&self, id: &str) -> bool {
+        !self.unknown.is_empty() || self.ids.contains(id)
+    }
+
+    /// Whether no other checkout is known, so [`Self::covers`] is always no.
+    pub fn is_empty(&self) -> bool {
+        self.unknown.is_empty() && self.ids.is_empty()
+    }
+}
+
+/// One `.md` file of a memory directory.
+struct FileOnDisk {
+    path: PathBuf,
+    id: String,
+    len: u64,
+}
+
+/// The memory files directly in `dir`; none when it does not exist. Any
+/// other failure is an error: a file that cannot be listed is not absent.
+fn memory_files(dir: &Path) -> std::io::Result<Vec<FileOnDisk>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let id = memory_file::extract_id_from_stem(stem).to_string();
+        let len = match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            Ok(_) => continue,
+            // Deleted or renamed since the listing.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        out.push(FileOnDisk { path, id, len });
+    }
+    Ok(out)
+}
+
+/// Sorts the recorded checkouts into live, unreadable and gone.
+fn classify(project_id: &str, paths: Vec<String>) -> Others {
+    let mut others = Others::default();
+    for path in paths {
+        let dir = PathBuf::from(&path);
+        match std::fs::metadata(paths::project_dir(&dir)) {
+            Ok(_) if project_id::compute_project_id(&dir) == project_id => {
+                match std::fs::read_dir(paths::memories_dir(&dir)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        others.unreadable.push(dir)
+                    }
+                    _ => others.live.push(dir),
+                }
+            }
+            // Its remote changed: its memories are another project's now.
+            Ok(_) => others.gone.push(path),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !crate::volume::on_unmounted_volume(&dir) =>
+            {
+                others.gone.push(path)
+            }
+            Err(_) => others.unreadable.push(dir),
+        }
+    }
+    others
+}
+
+async fn blocking<T: Send + 'static>(
+    what: &'static str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| StorageError::Validation(format!("{what}: {e}")))
+}
+
+impl MemoryStore {
+    /// This checkout's key in [`IndexState::checkouts`]: its canonical path.
+    /// `None` for a store only one directory has (global, groups) and for a
+    /// linked git worktree, whose memories are the main checkout's.
+    fn checkout_key(&self) -> Option<String> {
+        if self.is_global()
+            || self.is_group()
+            || project_id::detect_worktree_main(&self.project_dir).is_some()
+        {
+            return None;
+        }
+        let path = std::fs::canonicalize(&self.project_dir).ok()?;
+        path.to_str().map(str::to_owned)
+    }
+
+    /// The other checkouts recorded in `state`, and the registered one.
+    pub(super) async fn other_checkouts(&self, state: Option<&IndexState>) -> Result<Others> {
+        let me = self.checkout_key();
+        let mut paths: Vec<String> = state
+            .map(|s| s.checkouts.keys().cloned().collect())
+            .unwrap_or_default();
+        if let Some(registered) = self.checkout_conflict().await {
+            paths.extend(registered.to_str().map(str::to_owned));
+        }
+        paths.retain(|p| Some(p) != me.as_ref());
+        paths.sort();
+        paths.dedup();
+        if paths.is_empty() {
+            return Ok(Others::default());
+        }
+        let id = self.project_id.clone();
+        blocking("reading the project's other checkouts", move || {
+            classify(&id, paths)
+        })
+        .await
+    }
+
+    /// The memories other checkouts of this project may have files for. A
+    /// reader that finds a row without a file here asks this before it calls
+    /// the row stale. Creates nothing.
+    pub async fn held_elsewhere(&self) -> Result<HeldElsewhere> {
+        let state = self.index_state().await;
+        self.held_by(self.other_checkouts(state.as_ref()).await?)
+            .await
+    }
+
+    async fn held_by(&self, others: Others) -> Result<HeldElsewhere> {
+        if others.is_empty() {
+            return Ok(HeldElsewhere::default());
+        }
+        blocking("listing the project's other checkouts", move || {
+            let mut held = HeldElsewhere {
+                ids: HashSet::new(),
+                unknown: others.unreadable,
+            };
+            for dir in others.live {
+                match memory_files(&paths::memories_dir(&dir)) {
+                    Ok(files) => held.ids.extend(files.into_iter().map(|f| f.id)),
+                    Err(_) => held.unknown.push(dir),
+                }
+            }
+            held
+        })
+        .await
+    }
+
+    /// What a reindex keeps of the rows it has no file for: `unparseable`,
+    /// and the other checkouts' memories.
+    pub(super) async fn keep_for_reindex(
+        &self,
+        state: &IndexState,
+        unparseable: Vec<String>,
+    ) -> Result<Keep> {
+        let others = self.other_checkouts(Some(state)).await?;
+        let held = self.held_by(others).await?;
+        if !held.unknown.is_empty() {
+            tracing::warn!(
+                "another checkout of this project cannot be read ({}): no memory is removed \
+                 from the index",
+                held.unknown
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            return Ok(Keep::All);
+        }
+        let mut ids = held.ids;
+        ids.extend(unparseable);
+        Ok(Keep::Ids(ids))
+    }
+
+    /// Records, under the write lock the caller holds, that every other
+    /// checkout's rows must be derived again. Written before the rebuild
+    /// that makes it true, so a kill in between owes too much, not too
+    /// little.
+    pub(super) async fn owe_other_checkouts(&self) -> Result<()> {
+        let (path, mut state) = self.index_state_for_update().await?;
+        if state.checkouts.values().all(|current| !current) {
+            return Ok(());
+        }
+        state.checkouts.values_mut().for_each(|c| *c = false);
+        crate::index_state::save(&path, &state).await
+    }
+
+    /// Records that the index holds this checkout's rows, and forgets the
+    /// checkouts that are gone when `forget_gone`. The caller holds the
+    /// write lock.
+    pub(super) async fn checkout_is_current(&self, forget_gone: bool) -> Result<()> {
+        let (path, mut state) = self.index_state_for_update().await?;
+        let before: BTreeMap<String, bool> = state.checkouts.clone();
+        if forget_gone && !state.checkouts.is_empty() {
+            for gone in self.other_checkouts(Some(&state)).await?.gone {
+                state.checkouts.remove(&gone);
+            }
+        }
+        if let Some(me) = self.checkout_key() {
+            state.checkouts.insert(me, true);
+        }
+        if state.checkouts == before {
+            return Ok(());
+        }
+        crate::index_state::save(&path, &state).await
+    }
+
+    /// Adds this checkout's memories to the index when the index state does
+    /// not say it holds them: another checkout migrated the store, or this
+    /// one opens it for the first time. Never removes a row, and leaves the
+    /// row of a memory another checkout also has. `state` is what the open
+    /// read; it decides the common case without a lock or a listing.
+    ///
+    /// A failure is a warning: the store works, and the next open tries
+    /// again.
+    pub(super) async fn settle_checkout(&self, state: &IndexState) {
+        let Some(me) = self.checkout_key() else {
+            return;
+        };
+        if state.checkouts.get(&me) == Some(&true) {
+            return;
+        }
+        if let Err(e) = self.settle_checkout_now(&me).await {
+            tracing::warn!(
+                "could not bring this checkout's memories into the index it shares with other \
+                 checkouts of the project ({e}); run `engramdb reindex` here"
+            );
+        }
+    }
+
+    async fn settle_checkout_now(&self, me: &str) -> Result<()> {
+        let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
+        let (_, state) = self.index_state_for_update().await?;
+        if state.checkouts.get(me) == Some(&true) {
+            return Ok(());
+        }
+        let others = self.other_checkouts(Some(&state)).await?;
+        // The usual store: one checkout, made or upgraded just now. Its rows
+        // are the ones a check would find, so it is only recorded. (What it
+        // lacks because of a `git pull` is the staleness check's to say.)
+        if others.is_empty() && !state.checkouts.contains_key(me) {
+            return self.checkout_is_current(false).await;
+        }
+        let before = self.list_ids().await?.len();
+        self.reindex_locked(Pass::Adopt).await?;
+        let added = self.list_ids().await?.len().saturating_sub(before);
+        if added > 0 {
+            tracing::info!(
+                "added {added} memories of this checkout to the index it shares with other \
+                 checkouts of the project (`engramdb reindex` embeds them)"
+            );
+        }
+        Ok(())
+    }
+
+    /// List every memory in this store that cites a source session (schema
+    /// v0.7.0), complete or an error.
+    ///
+    /// The caller deletes the transcript copies nobody cites, so an answer
+    /// that misses a citation destroys evidence. The index alone can miss
+    /// one: a rebuild is owed, a file is newer than its row, another
+    /// checkout's rows were not derived yet (ST-1, ST-3). So the rows are
+    /// checked against the files of this checkout, the personal directory
+    /// and every other known checkout, and a file whose row is missing or
+    /// was built from another length is read. A file that does not read and
+    /// has no row is an error, never "cites nothing". Writes nothing.
+    ///
+    /// Declared limits: an edit that swaps one session id for another of the
+    /// same length and was not reindexed, and a clone this binary has never
+    /// opened.
+    pub async fn list_source_session_links(&self) -> Result<Vec<SourceSessionLink>> {
+        let state = self.index_state().await;
+        let others = self.other_checkouts(state.as_ref()).await?;
+        if let Some(state) = &state {
+            if let Some(owed) = others.unreadable.iter().find(|dir| {
+                dir.to_str()
+                    .is_none_or(|dir| state.checkouts.get(dir) != Some(&true))
+            }) {
+                return Err(StorageError::Validation(format!(
+                    "the checkout of this project at {} cannot be read and its memories are not \
+                     all in the index, so which conversations they cite is unknown",
+                    owed.display()
+                )));
+            }
+        }
+        let mut dirs = vec![
+            paths::memories_dir(&self.project_dir),
+            paths::personal_memories_dir(&self.project_id)?,
+        ];
+        dirs.extend(others.live.iter().map(|dir| paths::memories_dir(dir)));
+        // Files first, then rows: a memory written in between has both.
+        let files = blocking("listing memory files", move || {
+            let mut files = Vec::new();
+            for dir in &dirs {
+                files.extend(memory_files(dir).map_err(|e| {
+                    StorageError::Validation(format!("{} does not read: {e}", dir.display()))
+                })?);
+            }
+            Ok::<_, StorageError>(files)
+        })
+        .await??;
+        let mut links = self
+            .index
+            .list_source_session_links()
+            .await
+            .map_err(StorageError::index("source-session scan"))?;
+        let rows: HashMap<String, Option<u64>> = self
+            .index_digests()
+            .await?
+            .into_iter()
+            .map(|row| (row.memory_id, row.content_len))
+            .collect();
+        let unsettled: Vec<(FileOnDisk, bool)> = files
+            .into_iter()
+            .filter(|f| rows.get(&f.id) != Some(&Some(f.len)))
+            .map(|f| {
+                let has_row = rows.contains_key(&f.id);
+                (f, has_row)
+            })
+            .collect();
+        links.extend(blocking("reading memory files", move || read_links(unsettled)).await??);
+        Ok(links)
+    }
+}
+
+/// The citations of files the index does not describe.
+fn read_links(files: Vec<(FileOnDisk, bool)>) -> Result<Vec<SourceSessionLink>> {
+    let mut links = Vec::new();
+    for (file, has_row) in files {
+        let read = match std::fs::read_to_string(&file.path) {
+            Ok(text) => memory_file::parse_memory_file(&text).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => Err(e.to_string()),
+        };
+        match read {
+            Ok(memory) if !memory.source_sessions.is_empty() => links.push(SourceSessionLink {
+                memory_id: memory.id,
+                sessions: memory.source_sessions,
+            }),
+            Ok(_) => {}
+            // Its row still says what it cited.
+            Err(e) if has_row => tracing::debug!(
+                "{} does not parse ({e}); going by its index row",
+                file.path.display()
+            ),
+            Err(e) => {
+                return Err(StorageError::Validation(format!(
+                    "{} does not parse ({e}) and is not in the index, so which conversations it \
+                     cites is unknown; fix the file",
+                    file.path.display()
+                )))
+            }
+        }
+    }
+    Ok(links)
+}
+
+#[cfg(test)]
+#[path = "checkouts_tests.rs"]
+mod tests;

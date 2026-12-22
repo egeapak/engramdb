@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use tokio::fs as async_fs;
 
 pub mod apply;
+mod checkouts;
 mod chunks;
 mod edges;
 mod fingerprint;
@@ -46,6 +47,8 @@ pub mod scan;
 mod staleness;
 pub mod sync;
 mod write;
+pub use checkouts::HeldElsewhere;
+use reindex::Pass;
 pub use write::SuccessorView;
 
 /// How many memory-file reads may be in flight at once.

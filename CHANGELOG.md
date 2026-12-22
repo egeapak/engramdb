@@ -59,6 +59,12 @@ Upgrade steps and the full detail:
 - `serve --listen`, the daemon and the dashboard raise their limit of open
   files, and the systemd unit sets `LimitNOFILE`. A server with more than
   about 250 stores (60 on macOS) could not open the rest.
+- With two clones of one repository on a machine, an upgrade or a `reindex` in
+  one clone keeps the other's memories in the index they share. They were
+  removed without a word.
+- Transcript copies that a memory cites are not deleted when the memory is
+  missing from the index: the memory files are checked too, and the cleanup
+  is skipped when a file cannot be read.
 - A `reindex` that is killed leaves the old index whole. It left an empty one
   that no later command repaired, and lost the index rows of files that do
   not parse.

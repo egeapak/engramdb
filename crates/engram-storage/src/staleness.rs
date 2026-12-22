@@ -81,6 +81,14 @@ impl StalenessFindings {
             && self.changed.is_empty()
     }
 
+    /// Drops the rows with no file here that `elsewhere` explains (another
+    /// checkout of the project has the file).
+    pub fn forgive_missing(&mut self, elsewhere: impl Fn(&str) -> bool) {
+        let rows = self.missing_from_disk.len();
+        self.missing_from_disk.retain(|id| !elsewhere(id));
+        self.lance_count -= rows - self.missing_from_disk.len();
+    }
+
     /// Keep only what a second pass saw too.
     ///
     /// This is what turns a torn read into a no-op instead of a warning; see

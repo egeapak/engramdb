@@ -24,8 +24,8 @@ use crate::index::IndexEntry;
 pub(crate) struct Rebuild {
     /// The rows derived from this checkout's files.
     pub rows: Vec<IndexEntry>,
-    /// Every memory that has a parsed file here. An incremental pass leaves
-    /// the current ones out of `rows`; their rows stay.
+    /// Every memory that has a parsed file here. The row of one that is not
+    /// in `rows` stays.
     pub local: HashSet<String>,
     /// Every edge a memory of `local` owns.
     pub edges: Vec<EdgeRow>,
@@ -82,6 +82,7 @@ impl LmdbIndex {
             .map(|(owner, rows)| (owner.to_owned(), rows))
             .collect();
         self.blocking(move |this| {
+            let derived: HashSet<&str> = rows.iter().map(|(id, _, _)| id.as_str()).collect();
             this.write("lmdb rebuild index", |txn, dbs| {
                 let gone = |id: &str| !local.contains(id) && !keep.has(id);
 
@@ -90,7 +91,7 @@ impl LmdbIndex {
                     for item in dbs.filter.iter(txn)? {
                         let (key, value) = item?;
                         let id = key_str(key)?;
-                        if local.contains(id) || gone(id) {
+                        if derived.contains(id) || gone(id) {
                             continue;
                         }
                         kept.push(KeptRow {

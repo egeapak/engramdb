@@ -3,25 +3,38 @@
 use super::*;
 use crate::backend::lmdb::rebuild::{Keep, Rebuild};
 
+/// What a reindex is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pass {
+    /// Derives every row, and removes the rows of deleted memories.
+    Full,
+    /// [`Pass::Full`], leaving a row whose file still hashes to the digest
+    /// it records.
+    Incremental,
+    /// The index is behind (its layout, a stamp): derives every row and
+    /// removes none, since another checkout's memories have no file here.
+    Migrate,
+    /// Adds this checkout's memories (`store::checkouts`): removes none, and
+    /// leaves the row of one another checkout also has.
+    Adopt,
+}
+
 impl MemoryStore {
     /// Rebuild the metadata index from memory files on disk.
     ///
     /// Rebuilds the memories (metadata) table, in one transaction with the
-    /// edges and the orphan vectors. Existing embedding vectors in the chunks table are preserved — chunks are
-    /// keyed by `memory_id`, so a metadata rebuild does not invalidate
-    /// them. Chunk rows whose `memory_id` no longer corresponds to a file
+    /// edges and the orphan vectors. Existing embedding vectors in the
+    /// chunks table are preserved — chunks are keyed by `memory_id`, so a
+    /// metadata rebuild does not invalidate them. Chunk rows whose `memory_id` no longer corresponds to a file
     /// on disk are deleted, keeping the chunks table consistent. Callers
     /// that intend to re-embed everything (and only those) should follow
     /// up with [`Self::clear_chunks`].
     ///
-    /// **Shared-ID guard:** when [`Self::checkout_conflict`] detects that a
-    /// different, still-existing checkout owns this project ID (two clones
-    /// of the same git remote share one index but have separate
-    /// `.engramdb/memories/` trees), the rebuild degrades to a
-    /// non-destructive, upsert-only pass: the table is not cleared and
-    /// orphan chunks are not pruned, so the other checkout's rows and
-    /// vectors survive. Index rows have no per-checkout ownership column,
-    /// so a clear here would be unrecoverable data loss for the other clone.
+    /// **Shared ids:** two clones of one git remote share one index but have
+    /// separate `.engramdb/memories/` trees; what a pass may remove then is
+    /// in `store::checkouts`. When [`Self::checkout_conflict`] names another
+    /// registered checkout, an explicit pass removes nothing.
+    ///
     /// Migrate the on-disk index schema when this machine's index state records an older
     /// [`manifest::CURRENT_SCHEMA_VERSION`].
     ///
@@ -81,6 +94,7 @@ impl MemoryStore {
             normalizer_stale,
             columns_missing,
         ) {
+            self.settle_checkout(&state).await;
             return Ok(());
         }
 
@@ -110,6 +124,8 @@ impl MemoryStore {
             if !columns_missing {
                 self.index.forget_opened_behind();
             }
+            drop(_lock);
+            self.settle_checkout(&state).await;
             return Ok(());
         }
         #[cfg(test)]
@@ -133,7 +149,7 @@ impl MemoryStore {
 
         // `reindex_locked`, not `reindex_with`: the lock is already held and
         // is not reentrant.
-        self.reindex_locked(false).await?;
+        self.reindex_locked(Pass::Migrate).await?;
         // reindex's `update_manifest_stats` rewrote the stats but kept the old
         // `schema_version`; stamp the new one now that the rebuild succeeded
         // (mirrors how the embedding fingerprint is stamped only on success).
@@ -248,20 +264,25 @@ impl MemoryStore {
             }
         }
         let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
-        self.reindex_locked(incremental).await
+        let pass = if incremental {
+            Pass::Incremental
+        } else {
+            Pass::Full
+        };
+        self.reindex_locked(pass).await
     }
 
     /// [`Self::reindex_with`] for a caller that already holds the project
     /// write lock (the schema migration). Nothing in here may acquire it:
     /// `flock` on a fresh descriptor blocks in the same process too.
-    async fn reindex_locked(&self, incremental: bool) -> Result<ReindexCounts> {
+    pub(super) async fn reindex_locked(&self, pass: Pass) -> Result<ReindexCounts> {
         // What each row was built from, read before any file is touched. Empty
         // in full-rebuild mode, which makes every file a miss and every row a
         // rewrite — the same work the unconditional path always did. A row
         // without a digest records nothing about its file and never matches;
         // it is still removed when its file is gone, which the rebuild's
         // write decides from every row, not from this map.
-        let recorded: HashMap<String, RowIdentity> = if incremental {
+        let recorded: HashMap<String, RowIdentity> = if pass == Pass::Incremental {
             self.index
                 .list_digests()
                 .await
@@ -378,7 +399,7 @@ impl MemoryStore {
         drop(parsed_ids);
 
         let foreign_checkout = self.checkout_conflict().await;
-        if let Some(other) = &foreign_checkout {
+        if let (Some(other), Pass::Full | Pass::Incremental) = (&foreign_checkout, pass) {
             tracing::warn!(
                 "Project ID is shared with another checkout at {} — running a \
                  non-destructive (upsert-only) reindex; index rows and vectors \
@@ -386,7 +407,19 @@ impl MemoryStore {
                 other.display()
             );
         }
-        let existing: HashSet<String> = if kept_ids.is_empty() {
+        // Rows this pass cannot derive are behind when the index is: their
+        // checkouts must do it. (An explicit reindex can find the rebuild
+        // owed too, when another process cleared the index meanwhile.)
+        let owed = pass == Pass::Migrate
+            || self
+                .index
+                .rebuild_pending()
+                .await
+                .map_err(StorageError::index("rebuild pending"))?;
+        if owed {
+            self.owe_other_checkouts().await?;
+        }
+        let existing: HashSet<String> = if kept_ids.is_empty() && pass != Pass::Adopt {
             HashSet::new()
         } else {
             self.index
@@ -435,15 +468,22 @@ impl MemoryStore {
         // Counted as indexed: their rows stay.
         indexed_ids.extend(kept_ids.iter().filter(|id| existing.contains(*id)).cloned());
 
-        // The unparseable files' rows, vectors and edges stay, and with
-        // another checkout sharing the index every row this one has no file
-        // for: that checkout's files are not visible here, so all of its
-        // memories would look deleted.
-        let keep = if foreign_checkout.is_some() {
-            Keep::All
-        } else {
-            Keep::Ids(kept_ids.into_iter().collect())
+        // The unparseable files' rows, vectors and edges stay, and so do
+        // those of the project's other checkouts: their files are not here,
+        // so every memory of theirs would look deleted. The checkout that is
+        // not the registered one removes nothing at all.
+        let keep = match pass {
+            Pass::Migrate | Pass::Adopt => Keep::All,
+            _ if foreign_checkout.is_some() => Keep::All,
+            _ => {
+                let (_, state) = self.index_state_for_update().await?;
+                self.keep_for_reindex(&state, kept_ids).await?
+            }
         };
+        if pass == Pass::Adopt {
+            let held = self.held_elsewhere().await?;
+            rows.retain(|row: &IndexEntry| !(existing.contains(&row.id) && held.covers(&row.id)));
+        }
         // Rows, tags, vectors and edges in one transaction: a reader sees the
         // old index or the new one, never an empty one (which also reads as
         // "no harvest pins"), and a kill leaves the old one whole.
@@ -453,20 +493,20 @@ impl MemoryStore {
                 local,
                 edges,
                 keep,
-                fresh: !incremental,
+                fresh: pass != Pass::Incremental,
             })
             .await
             .map_err(StorageError::index("rebuild"))?;
 
-        // A full pass rebuilt every row from the files: a rebuild the index
-        // owed (`rebuild_pending` on LMDB) is done. Not with another checkout
-        // sharing the index, whose rows this pass cannot see.
-        if !incremental && foreign_checkout.is_none() {
+        // Every row was derived again: a rebuild the index owed is done. (A
+        // migration says so itself, after its stamp.)
+        if pass == Pass::Full {
             self.index
                 .schema_rebuilt()
                 .await
                 .map_err(StorageError::index("index rebuild record"))?;
         }
+        self.checkout_is_current(pass == Pass::Full).await?;
 
         // Update manifest stats
         self.update_manifest_stats().await?;

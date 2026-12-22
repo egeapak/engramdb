@@ -354,15 +354,6 @@ impl MemoryStore {
             .map_err(StorageError::index("list_ids"))
     }
 
-    /// List every memory in this store that cites a source session
-    /// (schema v0.7.0). See `LmdbIndex::list_source_session_links`.
-    pub async fn list_source_session_links(&self) -> Result<Vec<crate::index::SourceSessionLink>> {
-        self.index
-            .list_source_session_links()
-            .await
-            .map_err(StorageError::index("source-session scan"))
-    }
-
     /// How many uncompacted fragments this store's tables carry. Always none
     /// on LMDB, which has no fragments; kept for the callers that decide
     /// whether compaction is due.

@@ -45,6 +45,11 @@ engramdb projects list
 engramdb projects info       # current project
 ```
 
+Two clones of one repository on one machine share an ID, an index and the
+personal memories; each has its own `.engramdb/memories/`. The index holds the
+memories of both. A clone adds its own the first time a command opens it, and
+`engramdb reindex` removes an entry only when neither clone has its file.
+
 ### How an ID is computed
 
 - With a git `origin` remote, the ID comes from the remote URL, so every clone of the repository has the same ID.

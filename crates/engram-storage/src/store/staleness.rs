@@ -21,23 +21,48 @@ impl MemoryStore {
     /// strongest tier that can rather than silently reporting a clean store.
     /// An error here means the index itself could not be counted.
     pub async fn check_staleness(&self, cfg: &IndexConfig) -> Result<Option<String>> {
-        // A shared project id means two checkouts legitimately hold different
-        // bytes for the same ids, and the index holds the union. Every tier
-        // would fire, permanently and unrepairably: reindex degrades to a
-        // non-destructive upsert under conflict by design, so the warning would
-        // never clear.
-        if self.checkout_conflict().await.is_some() {
+        let first = self.staleness_pass(cfg).await?;
+        if first.is_clean() {
             return Ok(None);
         }
-
-        let first = self.staleness_pass(cfg).await?;
+        // Two clones of one remote share this index, which holds the union
+        // of their memories: a row whose file the other one has is not
+        // drift, and no reindex here would remove it. The counts say nothing
+        // then, so ids are compared at every tier. In the clone that is not
+        // the registered one, which removes nothing and shares each common
+        // row's version with the other, only a memory of its own that is not
+        // indexed is worth a warning.
+        let conflict = self.checkout_conflict().await.is_some();
+        let held = self.held_elsewhere().await?;
+        let shared = conflict || !held.is_empty();
+        let forgive = |mut findings: StalenessFindings| {
+            findings.forgive_missing(|id| conflict || held.covers(id));
+            if conflict {
+                findings.changed.clear();
+            }
+            findings
+        };
+        let by_id = IndexConfig {
+            staleness_check: StalenessCheck::Size,
+            ..cfg.clone()
+        };
+        let cfg = if shared && cfg.staleness_check == StalenessCheck::Counts {
+            &by_id
+        } else {
+            cfg
+        };
+        let first = if shared {
+            forgive(self.staleness_pass(cfg).await?)
+        } else {
+            first
+        };
         if first.is_clean() {
             return Ok(None);
         }
         // Something was found — which on a lock-free read path is as likely to
         // be a write committing across the pass as it is real drift. Pay for a
         // second pass only here, and report only what both agree on.
-        let second = self.staleness_pass(cfg).await?;
+        let second = forgive(self.staleness_pass(cfg).await?);
         Ok(first.confirmed_by(&second).message(cfg.staleness_check))
     }
 
