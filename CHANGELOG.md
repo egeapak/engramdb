@@ -41,6 +41,18 @@ Upgrade steps and the full detail:
   the store for writing on every command, an MCP `query` and every
   daemon-served hook.
 
+### Fixed
+
+- `engram-train prepare` reads memory files by their real format (hidden
+  blocks, provenance and escapes no longer reach the dataset) and leaves out
+  handoffs and invalidated memories.
+- `engram-train` writes datasets and models with mode 0600, checks its output
+  paths before it trains, and copies no memory files into a staging folder.
+- `engram-train prepare --all-projects` skips only real git worktrees and names
+  them; commands that change the model manifest wait for each other.
+- `OLLAMA_HOST` works in every form Ollama accepts (`host`, `host:port`,
+  `0.0.0.0`, a URL with a path), and messages never show its password.
+
 ## [0.11.0] - 2026-12-21
 
 Upgrade steps and the full detail of the index change:

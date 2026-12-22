@@ -103,6 +103,12 @@ then reports the folder as not copied and never deletes it.
   `query` and daemon-served hook. LMDB's own compaction (`optimize`, run by
   the maintenance pass) is unchanged.
 
+- **`engramdb train`.** `prepare` puts only memory text in the dataset, leaves
+  out handoffs and invalidated memories, and writes private files.
+  Prepare a dataset made with an older version again.
+- **`OLLAMA_HOST`** may be `host` or `host:port` without a scheme, as Ollama
+  itself accepts it.
+
 ## For contributors
 
 - Building no longer needs `protoc`. CI checks that no crate depends on

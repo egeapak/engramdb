@@ -543,7 +543,7 @@ The server refuses two kinds of request with `403`:
 | `--max-concurrent-ingests <N>` | `server.max_concurrent_ingests` (default `2`): how many memories are embedded at once. |
 | `--fan-in-max-stores <N>` | `server.fan_in_max_stores` (default `1000`): the most stores one all-projects query searches. |
 | `--index-row-cache[=BOOL]` | `server.index_row_cache` (default `true`): keep each store's parsed index rows in memory between queries, rebuilt after any write. Same results either way. |
-| `--vector-cache[=BOOL]` | `server.vector_cache` (default `true`): keep each store's chunk vectors in memory for the vector search, same results as the index's own search. Costs about 1.5 KiB per chunk; turn it off on a server short of memory. |
+| `--vector-cache[=BOOL]` | `server.vector_cache` (default `true`): keep each store's chunk vectors in memory for the vector search, same results as the index's own search. Costs about 400 bytes per chunk (384 dimensions); turn it off on a server short of memory. |
 | `--heap-trim-interval-secs <SECS>` | `server.heap_trim_interval_secs` (default `10`): seconds between returns of freed heap memory to the OS (glibc `malloc_trim`), after caches unused for 10 minutes are dropped; `0` turns it off. |
 | `--keep-all-transcripts[=BOOL]` | `server.keep_all_transcripts` (default `true`): keep every transcript copy devices upload. With `false`, each project's maintenance pass applies its own `[harvest] archive_retention_days` and `archive_max_bytes`, as SessionEnd does on a device; copies a memory cites are kept. |
 | `--local-daemon[=BOOL]` | `server.local_daemon` (default `false`): also serve the daemon socket, so `engramdb` commands and hooks on this host use the server's models (and the server runs their hooks) instead of starting a daemon of their own. Only useful when the server runs as your own user: the socket admits only its own uid. When a daemon already serves the socket, it keeps serving and the server warns. |
@@ -1237,7 +1237,9 @@ Delegates verbatim to the optional standalone `engram-train` binary so `engramdb
 2. Sibling `engram-train` executable next to `engramdb`.
 3. `engram-train` on `PATH`.
 
-Install `engram-train` from the release assets (`engram-train-*`) or build it from source with `cargo build --release -p engram-train`. Run `engramdb train --help` for the full set of training flags and `--config` options.
+Install `engram-train` from the release assets (`engram-train-*`) or build it from source with `cargo build --release -p engram-train`. `prepare` reads the memory files of each store in place. It leaves out handoffs, memories of a type it does not know, invalidated memories, and git worktrees of a project it already reads, and prints a warning for each file it cannot read. Files it writes are readable by you only (mode 0600). Commands that change the model manifest wait for each other.
+
+Run `engramdb train --help` for the full set of training flags and `--config` options.
 
 **Using an activated model.** `activate` (and `--activate`) records the version in `<data dir>/models/custom/manifest.toml` (`ENGRAMDB_CUSTOM_MODELS_DIR` overrides the directory). `engramdb` reads that manifest on every model lookup and, for each role with an active version that verifies, uses it instead of the built-in model:
 
