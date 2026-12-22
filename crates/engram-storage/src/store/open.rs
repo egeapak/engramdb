@@ -88,13 +88,11 @@ impl MemoryStore {
         // a user-customized config (a dimensions change alone would make the
         // next open build LanceIndex against an incompatible chunks table).
         let config_path = engramdb_dir.join("config.toml");
-        if !config_path.exists() {
-            async_fs::write(
-                &config_path,
-                "# EngramDB configuration\n# See documentation for available settings\n",
-            )
-            .await?;
-        }
+        create_if_missing(
+            &config_path,
+            "# EngramDB configuration\n# See documentation for available settings\n",
+        )
+        .await?;
 
         // Create global LanceDB directory
         let index_path = crate::backend::index_dir(&paths::lancedb_dir(&project_id)?);
@@ -192,13 +190,11 @@ impl MemoryStore {
 
         // Create empty config if missing
         let config_path = engramdb_dir.join("config.toml");
-        if !config_path.exists() {
-            async_fs::write(
-                &config_path,
-                "# EngramDB global configuration\n# See documentation for available settings\n",
-            )
-            .await?;
-        }
+        create_if_missing(
+            &config_path,
+            "# EngramDB global configuration\n# See documentation for available settings\n",
+        )
+        .await?;
 
         let config: engram_types::EngramConfig = load_config_or_default(&config_path).await;
         Self::open_writable_at(
@@ -276,13 +272,11 @@ impl MemoryStore {
 
         // Create empty config if missing
         let config_path = engramdb_dir.join("config.toml");
-        if !config_path.exists() {
-            async_fs::write(
-                &config_path,
-                "# EngramDB group configuration\n# See documentation for available settings\n",
-            )
-            .await?;
-        }
+        create_if_missing(
+            &config_path,
+            "# EngramDB group configuration\n# See documentation for available settings\n",
+        )
+        .await?;
 
         let config: engram_types::EngramConfig = load_config_or_default(&config_path).await;
         Self::open_writable_at(
