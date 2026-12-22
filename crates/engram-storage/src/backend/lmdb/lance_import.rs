@@ -47,7 +47,8 @@
 //! (`MemoryStore::retry_lance_import`). A failed **write** here (a full disk, a refused layout) records
 //! nothing, so the next open tries that table again. Two `stats_events`
 //! rows identical to the microsecond become one (they have no id; declared).
-//! A table that holds what it cannot take (another vector width) is
+//! A table that holds what it cannot take (another vector width, the
+//! conversations of another embedding model) is
 //! recorded as left unread, with the reason `doctor` shows.
 
 use std::collections::{BTreeMap, HashSet};
@@ -86,8 +87,8 @@ pub(crate) struct TableStamp {
     /// first copy).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) again: u64,
-    /// Why the table was left unread on purpose (a width that does not
-    /// match), for `doctor`.
+    /// Why the table was left unread on purpose (a width or a model that
+    /// does not match), for `doctor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) skipped: Option<String>,
     /// What a newer binary records here, kept through every rewrite.
@@ -739,7 +740,24 @@ async fn import_conversations(
     }
     let model = read(table.stored_model().await)?;
     let target = write(LmdbConversationIndex::open_at(db_dir, table.dimensions()).await)?;
-    write(target.fill_missing(&rows, model).await).map(Ok)
+    let filled = write(target.fill_missing(&rows, model).await)?;
+    let Some(why) = filled.refused else {
+        return Ok(Ok(filled.rows));
+    };
+    // Recorded as not read, like another width: 0.12 offers to delete a
+    // folder whose tables were all copied, and this one still holds
+    // conversations that are nowhere else.
+    tracing::warn!(
+        "{}: {why}; they are not imported, except the curated summaries of {} conversation(s) \
+         indexed here (`engramdb reindex --archive-only` rebuilds the index from the transcript \
+         copies)",
+        lance_dir.display(),
+        filled.rows
+    );
+    Ok(Err(match filled.rows {
+        0 => why,
+        n => format!("{why} (the curated summaries of {n} conversation(s) here were copied)"),
+    }))
 }
 
 /// Imports one telemetry group ([`TELEMETRY_GROUPS`], named by its first

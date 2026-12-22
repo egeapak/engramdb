@@ -3108,7 +3108,7 @@ fn storage_migration_check(status: &crate::storage::StorageMigration) -> Environ
             passed: true,
             message: format!(
                 "{} LanceDB table(s) in lancedb/ were not copied because their vector width \
-                 does not match: {}",
+                 or embedding model does not match: {}",
                 skipped.len(),
                 skipped
                     .iter()
@@ -3117,10 +3117,12 @@ fn storage_migration_check(status: &crate::storage::StorageMigration) -> Environ
                     .join(", ")
             ),
             suggestion: Some(
-                "To copy them, set `[embeddings].dimensions` back to their width. To go on \
-                 at the new width instead, run `engramdb reindex --embeddings-only` (embeds \
+                "To copy them, set `[embeddings]` back to their width or model and run \
+                 `engramdb reindex` (`--archive-only` for conversations). To go on with the \
+                 new one instead, run `engramdb reindex --embeddings-only` (embeds \
                  memories that have no vectors) and `engramdb reindex --archive-only` \
-                 (rebuilds the conversation index from the transcript copies); this note \
+                 (rebuilds the conversation index from the transcript copies). Do not delete \
+                 lancedb/ while it holds conversations you need; this note \
                  stays while lancedb/ holds them, and the \"Memory vectors\" check says \
                  whether memories still lack vectors"
                     .to_string(),
@@ -3886,7 +3888,7 @@ mod tests {
         assert!(
             skipped
                 .message
-                .contains("vector width does not match: chunks"),
+                .contains("vector width or embedding model does not match: chunks"),
             "{}",
             skipped.message
         );

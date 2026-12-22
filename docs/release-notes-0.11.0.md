@@ -61,7 +61,9 @@ writable open, 0.11:
   comes too, also from a store last opened by 0.9, which kept it in
   `manifest.toml`.
 - Copies the harvest index (`conversations`): the curated summaries and both
-  vectors of each indexed session, with the model that made them.
+  vectors of each indexed session, with the model that made them. When the
+  new conversation index already belongs to another model, only the summaries
+  of sessions it holds are copied, and `doctor` says that the table was not.
 - Copies the telemetry: usage events and each memory's usage counts, hook
   call stats, tool call stats and the newest daemon metrics.
 

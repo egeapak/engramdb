@@ -397,8 +397,8 @@ pub struct MigratedTable {
     pub rows: u64,
     /// Rows later reads copied (an older process kept writing).
     pub again: u64,
-    /// Why it was left unread on purpose (a vector width that does not
-    /// match); `None` when it was not.
+    /// Why it was left unread on purpose (a vector width or an embedding
+    /// model that does not match); `None` when it was not.
     pub skipped: Option<String>,
 }
 

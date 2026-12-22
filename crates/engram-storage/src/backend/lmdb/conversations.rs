@@ -163,6 +163,15 @@ fn dropped() -> anyhow::Error {
     )
 }
 
+/// What [`LmdbConversationIndex::fill_missing`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Filled {
+    /// Rows written, a row that only took a summary included.
+    pub(crate) rows: usize,
+    /// Why the rows themselves were not taken (another embedding model).
+    pub(crate) refused: Option<String>,
+}
+
 /// Handle on one project's harvest index in LMDB.
 #[derive(Clone)]
 pub(crate) struct LmdbConversationIndex {
@@ -433,8 +442,10 @@ impl LmdbConversationIndex {
 
     /// Writes each row whose session has none here (when its `bool` allows
     /// a new row), in one transaction, and records `model` when no model is
-    /// recorded (rows of another model than the recorded one are not
-    /// written); returns how many rows were written. The import of an
+    /// recorded; returns how many rows were written. With another model than
+    /// the recorded one no row is written and no vector is taken, only the
+    /// text of a curated summary for a session that has a row here, and the
+    /// reason is returned ([`Filled::refused`]). The import of an
     /// upgraded store's LanceDB rows (plan phase 3), which never replaces a
     /// row this index already holds, except its curated summary: a row here
     /// whose summary is older than the imported row's (or which has none)
@@ -445,7 +456,7 @@ impl LmdbConversationIndex {
         &self,
         rows: &[(ConversationRow, bool)],
         model: Option<String>,
-    ) -> Result<usize> {
+    ) -> Result<Filled> {
         let mut values = Vec::with_capacity(rows.len());
         for (row, may_insert) in rows {
             if super::memories::id_key(&row.session_id).is_none() {
@@ -468,19 +479,18 @@ impl LmdbConversationIndex {
                     Some(_) => {}
                     None => return Err(to_heed(dropped())),
                 }
+                let mut refused = None;
                 if let Some(model) = &model {
                     match dbs.meta.get(txn, MODEL_KEY)? {
                         None => dbs.meta.put(txn, MODEL_KEY, model.as_bytes())?,
                         // Rows of another model would be searched as if
                         // they were this one's: they are left out.
                         Some(stored) if stored != model.as_bytes() => {
-                            tracing::warn!(
-                                "the LanceDB conversations were embedded by {model}, this \
-                                 index by {}; they are not imported (`engramdb reindex \
-                                 --archive-only` rebuilds them from the transcript copies)",
+                            refused = Some(format!(
+                                "its conversations were embedded by {model} and the \
+                                 conversation index here by {}",
                                 String::from_utf8_lossy(stored)
-                            );
-                            return Ok(0);
+                            ));
                         }
                         Some(_) => {}
                     }
@@ -488,7 +498,7 @@ impl LmdbConversationIndex {
                 let mut n = 0;
                 for (id, may_insert, value) in &values {
                     let Some(here) = get_id(dbs.rows, txn, id)? else {
-                        if *may_insert {
+                        if *may_insert && refused.is_none() {
                             dbs.rows.put(txn, put_key(id)?, value)?;
                             n += 1;
                         }
@@ -508,13 +518,16 @@ impl LmdbConversationIndex {
                     let merged = codec::encode(&Stored {
                         summary: imported.summary,
                         summary_updated_at: imported.summary_updated_at,
-                        summary_vec: imported.summary_vec,
+                        // Another model's vector would be searched as if it
+                        // were this one's; `reindex --archive-only` embeds
+                        // the text.
+                        summary_vec: imported.summary_vec.filter(|_| refused.is_none()),
                         ..here
                     })?;
                     dbs.rows.put(txn, put_key(id)?, &merged)?;
                     n += 1;
                 }
-                Ok(n)
+                Ok(Filled { rows: n, refused })
             })
         })
         .await

@@ -961,3 +961,58 @@ async fn a_failed_table_is_read_again(explicit: bool) {
         "the row's flag follows its vectors"
     );
 }
+
+/// LI-3: conversations another model embedded are not taken as rows, and
+/// the table is recorded as not copied (0.12 offers to delete a folder whose
+/// tables were all copied); a curated summary still reaches the session's
+/// row here, as text.
+#[tokio::test]
+async fn conversations_of_another_model_are_recorded_as_not_read() {
+    let tmp = TempDir::new().unwrap();
+    let reg = InMemoryRegistry::new();
+    let store = MemoryStore::init(tmp.path(), &reg).await.unwrap();
+    let dims = store.index.dimensions();
+    let lance_dir = paths::lancedb_dir(&store.project_id).unwrap();
+    drop(store);
+    let table = lance::conversations::ConversationIndex::open_at(&lance_dir, dims)
+        .await
+        .unwrap();
+    let mut summarized = conversation("sess-a", dims);
+    summarized.summary_updated_at = Some(Utc::now());
+    table.upsert(&summarized).await.unwrap();
+    table.upsert(&conversation("sess-b", dims)).await.unwrap();
+    table.record_model("model-old").await.unwrap();
+    drop(table);
+    forget_lmdb(&lance_dir).await;
+    // This index was set up by another model before the import.
+    let db = crate::backend::lmdb::db_dir_beside(&lance_dir);
+    let here = LmdbConversationIndex::open_at(&db, dims).await.unwrap();
+    let mut plain = conversation("sess-a", dims);
+    plain.summary = None;
+    plain.summary_vec = None;
+    here.upsert(&plain).await.unwrap();
+    here.record_model("model-new").await.unwrap();
+
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    let conv = migrated(&store).await["conversations"].clone();
+    assert!(
+        !conv.failed && !conv.changed && conv.read_at.is_none(),
+        "{conv:?}"
+    );
+    let why = conv.skipped.expect("the reason is recorded");
+    assert!(
+        why.contains("model-old") && why.contains("model-new"),
+        "{why}"
+    );
+    assert!(here.fetch("sess-b").await.unwrap().is_none());
+    let a = here.fetch("sess-a").await.unwrap().unwrap();
+    assert_eq!(a.summary.as_deref(), Some("a summary"));
+    assert!(
+        a.summary_vec.is_none(),
+        "the other model's vector does not come with it"
+    );
+    assert_eq!(
+        here.stored_model().await.unwrap().as_deref(),
+        Some("model-new")
+    );
+}
