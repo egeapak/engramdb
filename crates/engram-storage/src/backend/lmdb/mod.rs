@@ -20,6 +20,7 @@ pub(crate) mod env;
 pub(crate) mod export;
 mod file_length;
 pub(crate) mod memories;
+pub(crate) mod rebuild;
 pub(crate) mod rows;
 pub(crate) mod spec;
 mod store_api;

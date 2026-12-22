@@ -59,6 +59,9 @@ Upgrade steps and the full detail:
 - `serve --listen`, the daemon and the dashboard raise their limit of open
   files, and the systemd unit sets `LimitNOFILE`. A server with more than
   about 250 stores (60 on macOS) could not open the rest.
+- A `reindex` that is killed leaves the old index whole. It left an empty one
+  that no later command repaired, and lost the index rows of files that do
+  not parse.
 
 ## [0.11.0] - 2026-12-21
 

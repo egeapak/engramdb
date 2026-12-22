@@ -143,7 +143,7 @@ pub(crate) fn row_id_fits(id: &str) -> bool {
 
 /// [`row_id_fits`], warning about an id that does not: its row and its
 /// vectors are left out of the index, never a failed batch.
-fn indexable(id: &str, what: &str) -> bool {
+pub(super) fn indexable(id: &str, what: &str) -> bool {
     let fits = row_id_fits(id);
     if !fits {
         tracing::warn!(
@@ -559,13 +559,8 @@ impl LmdbIndex {
         }
         self.blocking(move |this| {
             this.write("lmdb upsert rows", |txn, dbs| {
-                for (id, (filter, rest), tags) in &encoded {
-                    drop_tags(txn, dbs, id)?;
-                    dbs.filter.put(txn, put_key(id)?, filter)?;
-                    dbs.memories.put(txn, put_key(id)?, rest)?;
-                    for tag in tags {
-                        dbs.tags.put(txn, &tag_key(tag, id), &[])?;
-                    }
+                for (id, value, tags) in &encoded {
+                    put_row(txn, dbs, id, value, tags)?;
                 }
                 Ok(())
             })
@@ -587,9 +582,7 @@ impl LmdbIndex {
         self.blocking(move |this| {
             this.write("lmdb delete rows", |txn, dbs| {
                 for id in &ids {
-                    drop_tags(txn, dbs, id)?;
-                    delete_id(dbs.filter, txn, id)?;
-                    delete_id(dbs.memories, txn, id)?;
+                    delete_row(txn, dbs, id)?;
                 }
                 Ok(())
             })
@@ -910,8 +903,9 @@ impl LmdbIndex {
         .await
     }
 
+    #[cfg(test)]
     /// The rows of `ids` as entries, to put back with
-    /// [`Self::restore_entries`] (what `snapshot_rows` is to LanceDB).
+    /// [`Self::restore_entries`].
     pub(crate) async fn snapshot_entries(&self, ids: &[String]) -> Result<Vec<IndexEntry>> {
         let ids = ids.to_vec();
         self.blocking(move |this| {
@@ -930,6 +924,7 @@ impl LmdbIndex {
         .await
     }
 
+    #[cfg(test)]
     /// Puts back rows [`Self::snapshot_entries`] took. The layout never
     /// changes under a snapshot (a new layout clears the environment); a
     /// row whose id the index cannot key is the one loss. Returns
@@ -941,6 +936,7 @@ impl LmdbIndex {
         Ok((kept, lost))
     }
 
+    #[cfg(test)]
     /// Empties the rows and tags (the vectors stay).
     pub(crate) async fn clear_memories(&self) -> Result<()> {
         self.blocking(|this| {
@@ -1518,6 +1514,38 @@ fn rest_of(txn: &RoTxn<'_>, dbs: Dbs, key: &[u8]) -> heed::Result<rows::RestRow>
         )
     })?;
     decode_rest(value).map_err(to_heed)
+}
+
+/// Inserts or replaces the row of `id`: its two values and its tag keys.
+pub(super) fn put_row(
+    txn: &mut RwTxn<'_>,
+    dbs: Dbs,
+    id: &str,
+    (filter, rest): &(Vec<u8>, Vec<u8>),
+    tags: &[String],
+) -> heed::Result<()> {
+    drop_tags(txn, dbs, id)?;
+    dbs.filter.put(txn, put_key(id)?, filter)?;
+    dbs.memories.put(txn, put_key(id)?, rest)?;
+    for tag in tags {
+        dbs.tags.put(txn, &tag_key(tag, id), &[])?;
+    }
+    Ok(())
+}
+
+/// Deletes the row of `id` and its tag keys.
+pub(super) fn delete_row(txn: &mut RwTxn<'_>, dbs: Dbs, id: &str) -> heed::Result<()> {
+    drop_tags(txn, dbs, id)?;
+    delete_id(dbs.filter, txn, id)?;
+    delete_id(dbs.memories, txn, id)?;
+    Ok(())
+}
+
+/// The tags of a stored row; none for one that does not decode.
+pub(super) fn tags_of(filter: &[u8]) -> Vec<String> {
+    decode_filter(filter)
+        .map(|row| row.tags)
+        .unwrap_or_default()
 }
 
 /// Deletes the tag keys of the row `id` holds now.

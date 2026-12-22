@@ -1,12 +1,13 @@
 //! Schema migration and the index rebuild from the memory files.
 
 use super::*;
+use crate::backend::lmdb::rebuild::{Keep, Rebuild};
 
 impl MemoryStore {
     /// Rebuild the metadata index from memory files on disk.
     ///
-    /// Clears and rebuilds only the memories (metadata) table. Existing
-    /// embedding vectors in the chunks table are preserved — chunks are
+    /// Rebuilds the memories (metadata) table, in one transaction with the
+    /// edges and the orphan vectors. Existing embedding vectors in the chunks table are preserved — chunks are
     /// keyed by `memory_id`, so a metadata rebuild does not invalidate
     /// them. Chunk rows whose `memory_id` no longer corresponds to a file
     /// on disk are deleted, keeping the chunks table consistent. Callers
@@ -36,12 +37,9 @@ impl MemoryStore {
     /// rather than silently half-migrated.
     ///
     /// **Cancellation.** A migration (or any reindex) whose task is aborted
-    /// midway is restart-safe: the files are never modified, the table is
-    /// emptied by one overwrite commit and refilled by upserts, and the
-    /// index state is stamped last. An aborted run leaves a table with some rows
-    /// missing and the old stamp, so the next open migrates again; an aborted
-    /// plain `reindex` leaves rows missing until the next `reindex` (the
-    /// staleness check reports the count mismatch meanwhile).
+    /// midway is restart-safe: the index is written in one transaction
+    /// ([`Rebuild`]), so an aborted run leaves the old one, and the index
+    /// state is stamped last, so the next open migrates again.
     ///
     /// The stamps are read from this machine's index state
     /// ([`crate::index_state`]), seeded on the first writable open with this
@@ -133,13 +131,9 @@ impl MemoryStore {
             .await
             .map_err(StorageError::index("chunks-table column add"))?;
 
-        // `force_schema_reset`: a schema migration must recreate the memories
-        // table with the current columns. The default (upsert-only) reindex path
-        // taken under a foreign checkout can't add columns and would fail on a
-        // schema mismatch, so migration forces the table rebuild even then.
         // `reindex_locked`, not `reindex_with`: the lock is already held and
         // is not reentrant.
-        self.reindex_locked(true, false).await?;
+        self.reindex_locked(false).await?;
         // reindex's `update_manifest_stats` rewrote the stats but kept the old
         // `schema_version`; stamp the new one now that the rebuild succeeded
         // (mirrors how the embedding fingerprint is stamped only on success).
@@ -181,13 +175,13 @@ impl MemoryStore {
     }
 
     pub async fn reindex(&self) -> Result<usize> {
-        Ok(self.reindex_with(false, false).await?.indexed)
+        Ok(self.reindex_with(false).await?.indexed)
     }
 
     /// [`Self::reindex`] with the full counts — including the files that did
     /// not parse, which a surface must report.
     pub async fn reindex_counted(&self) -> Result<ReindexCounts> {
-        self.reindex_with(false, false).await
+        self.reindex_with(false).await
     }
 
     /// Rebuild only the rows whose file has changed since it was indexed.
@@ -204,7 +198,7 @@ impl MemoryStore {
     /// case that needs rebuilding. The returned `skipped` is zero on that path.
     pub async fn reindex_incremental(&self) -> Result<ReindexCounts> {
         let safe = self.incremental_is_safe().await;
-        self.reindex_with(false, safe).await
+        self.reindex_with(safe).await
     }
 
     /// Whether row-level skipping may be trusted for this store.
@@ -235,21 +229,8 @@ impl MemoryStore {
     /// Rebuild the memories table from the on-disk `.md` files, preserving
     /// vectors.
     ///
-    /// `force_schema_reset` controls the foreign-checkout case: normally
-    /// (`false`) a store whose project ID is shared with another live checkout
-    /// runs a non-destructive, upsert-only rebuild so the other checkout's rows
-    /// survive. A schema migration passes `true`: the memories table must be
-    /// recreated with the current column set (upsert-only can't add columns and
-    /// would fail on a schema mismatch), so the table is rebuilt from this
-    /// checkout's files even under a conflict. The other checkout's **vectors**
-    /// are still preserved (the chunks table is never dropped and orphan-pruning
-    /// stays skipped); its index rows are rebuilt when it runs its own migration.
-    ///
     /// `incremental` skips rewriting a row whose file still hashes to the
-    /// digest that row records. It implies upsert-only mode — clearing the
-    /// table would destroy precisely the rows it is about to decide to keep —
-    /// so deletions are reconciled explicitly instead, by removing rows for ids
-    /// no longer present on disk.
+    /// digest that row records, and removes the rows whose file is gone.
     ///
     /// **The lock only excludes other EngramDB processes.** A `git checkout` or
     /// a hand edit landing between the hash in phase 3 and the upsert in phase 5
@@ -257,11 +238,7 @@ impl MemoryStore {
     /// the class of writer this feature exists to notice. It is self-correcting
     /// (the next `doctor` or staleness check reports the drift) but it is not
     /// excluded, and cannot be with an advisory lock.
-    async fn reindex_with(
-        &self,
-        force_schema_reset: bool,
-        incremental: bool,
-    ) -> Result<ReindexCounts> {
+    async fn reindex_with(&self, incremental: bool) -> Result<ReindexCounts> {
         // With sync on, external edits become ops first (§6.6): the rebuild
         // below makes every row match its file, after which the scan could
         // no longer tell an edited file from one EngramDB wrote.
@@ -271,36 +248,24 @@ impl MemoryStore {
             }
         }
         let _lock = write_lock::acquire_write_lock(&self.project_id).await?;
-        self.reindex_locked(force_schema_reset, incremental).await
+        self.reindex_locked(incremental).await
     }
 
     /// [`Self::reindex_with`] for a caller that already holds the project
     /// write lock (the schema migration). Nothing in here may acquire it:
     /// `flock` on a fresh descriptor blocks in the same process too.
-    async fn reindex_locked(
-        &self,
-        force_schema_reset: bool,
-        incremental: bool,
-    ) -> Result<ReindexCounts> {
+    async fn reindex_locked(&self, incremental: bool) -> Result<ReindexCounts> {
         // What each row was built from, read before any file is touched. Empty
         // in full-rebuild mode, which makes every file a miss and every row a
-        // rewrite — the same work the unconditional path always did.
-        // Two views of the same read, and they must stay separate.
-        //
-        // `recorded` drives the skip and holds only rows that HAVE a digest —
-        // a row without one records nothing about its file and can never
-        // match. `existing_ids` drives the deletion reconciliation and holds
-        // EVERY row: deriving deletions from `recorded` instead would leave a
-        // digest-less row whose file is gone in the index permanently, since
-        // it is absent from the map that decides what to remove.
-        let (recorded, existing_ids): (HashMap<String, RowIdentity>, Vec<String>) = if incremental {
-            let rows = self
-                .index
+        // rewrite — the same work the unconditional path always did. A row
+        // without a digest records nothing about its file and never matches;
+        // it is still removed when its file is gone, which the rebuild's
+        // write decides from every row, not from this map.
+        let recorded: HashMap<String, RowIdentity> = if incremental {
+            self.index
                 .list_digests()
                 .await
-                .map_err(StorageError::index("list_digests"))?;
-            let ids = rows.iter().map(|r| r.memory_id.clone()).collect();
-            let map = rows
+                .map_err(StorageError::index("list_digests"))?
                 .into_iter()
                 .filter_map(|row| {
                     let sha = row.content_sha256?;
@@ -314,14 +279,13 @@ impl MemoryStore {
                         },
                     ))
                 })
-                .collect();
-            (map, ids)
+                .collect()
         } else {
-            (HashMap::new(), Vec::new())
+            HashMap::new()
         };
 
-        // Parse everything BEFORE touching the table: the files that do not
-        // parse decide which existing rows must survive the rebuild.
+        // Parse everything first: the files that do not parse decide which
+        // existing rows must survive the rebuild.
         let shared_dir = paths::memories_dir(&self.project_dir);
         let personal_dir = paths::personal_memories_dir(&self.project_id)?;
         let mut shared = if shared_dir.exists() {
@@ -414,110 +378,34 @@ impl MemoryStore {
         drop(parsed_ids);
 
         let foreign_checkout = self.checkout_conflict().await;
-        let will_clear = !incremental && (foreign_checkout.is_none() || force_schema_reset);
-        let existing_kept: Vec<String> = if kept_ids.is_empty() {
-            Vec::new()
+        if let Some(other) = &foreign_checkout {
+            tracing::warn!(
+                "Project ID is shared with another checkout at {} — running a \
+                 non-destructive (upsert-only) reindex; index rows and vectors \
+                 belonging to the other checkout are preserved",
+                other.display()
+            );
+        }
+        let existing: HashSet<String> = if kept_ids.is_empty() {
+            HashSet::new()
         } else {
-            let all: std::collections::HashSet<String> = self
-                .index
+            self.index
                 .list_ids()
                 .await
                 .map_err(StorageError::index("list_ids"))?
                 .into_iter()
-                .collect();
-            kept_ids
-                .iter()
-                .filter(|id| all.contains(*id))
-                .cloned()
                 .collect()
         };
         for u in &mut unparseable {
-            u.preserved = u.id.as_ref().is_some_and(|id| existing_kept.contains(id));
-        }
-        let kept_rows = if will_clear {
-            self.index
-                .snapshot_rows(&existing_kept)
-                .await
-                .map_err(StorageError::index("snapshot"))?
-        } else {
-            Vec::new()
-        };
-        // Their edges cannot be re-derived either; keep the rows they own.
-        // A failed read is fatal, before anything is cleared: the rebuild
-        // below overwrites the whole table, so carrying on would delete the
-        // rows these files own until each is fixed and reindexed again.
-        let kept_edges: Vec<crate::index::edges::EdgeRow> = if existing_kept.is_empty() {
-            Vec::new()
-        } else {
-            let owners: std::collections::HashSet<&str> =
-                existing_kept.iter().map(String::as_str).collect();
-            self.index
-                .edges_load_all()
-                .await
-                .map_err(StorageError::index(
-                    "edges read for the unparseable memories (their rows would be lost by \
-                     the rebuild; reindex refused)",
-                ))?
-                .into_iter()
-                .filter(|r| owners.contains(r.owner_id.as_str()))
-                .collect()
-        };
-        let kept_ids = existing_kept;
-        let mut cleared = false;
-        if incremental {
-            // No clear: the surviving rows ARE the result. Deletions are
-            // reconciled after the dir passes below.
-        } else if let Some(other) = &foreign_checkout {
-            if force_schema_reset {
-                // Order matters in the shared-table case: the OTHER checkout's
-                // rows rebuild on its next open only if it hasn't migrated yet
-                // (its manifest is per-checkout, so its own migration re-runs
-                // this clear+rebuild). A checkout that already migrated won't
-                // migrate again, so THIS clear leaves it unindexed until it
-                // runs `engramdb reindex` — say so instead of promising a
-                // self-heal that only holds for the first migrator.
-                tracing::warn!(
-                    "Project ID is shared with another checkout at {} — migrating the \
-                     shared memories table to the current schema; that checkout's vectors \
-                     are preserved, and its index rows rebuild on its next open (or via \
-                     `engramdb reindex` there if it already migrated)",
-                    other.display()
-                );
-                self.index
-                    .clear_memories()
-                    .await
-                    .map_err(StorageError::index("clear"))?;
-                cleared = true;
-            } else {
-                tracing::warn!(
-                    "Project ID is shared with another checkout at {} — running a \
-                     non-destructive (upsert-only) reindex; index rows and vectors \
-                     belonging to the other checkout are preserved",
-                    other.display()
-                );
-            }
-        } else {
-            // Clear only the metadata table — never the vectors. Dropping the
-            // chunks table here would silently destroy all embeddings whenever
-            // no provider is available to rebuild them afterwards.
-            self.index
-                .clear_memories()
-                .await
-                .map_err(StorageError::index("clear"))?;
-            cleared = true;
+            u.preserved =
+                u.id.as_ref()
+                    .is_some_and(|id| existing.contains(id) && kept_ids.binary_search(id).is_ok());
         }
 
-        debug_assert_eq!(
-            cleared, will_clear,
-            "snapshot taken iff the table is cleared"
-        );
-        let mut indexed_ids = Vec::new();
-
-        // The set of memories that currently have embedding chunks. Gathered
-        // once, up front (the chunks table is untouched by the metadata
-        // rebuild), and used both to stamp each rebuilt row's `has_embedding`
-        // flag (R3) and to prune orphan chunks below.
-        let chunk_ids: std::collections::HashSet<String> = self
+        // The set of memories that currently have embedding chunks (the
+        // rebuild leaves the vectors of every memory it keeps), to stamp each
+        // rebuilt row's `has_embedding` flag (R3).
+        let chunk_ids: HashSet<String> = self
             .index
             .list_chunk_memory_ids()
             .await
@@ -525,105 +413,50 @@ impl MemoryStore {
             .into_iter()
             .collect();
 
+        let mut indexed_ids = Vec::new();
+        let mut rows = Vec::new();
+        let mut edges = Vec::new();
         let mut skipped = 0;
-        let mut edges: Vec<crate::index::edges::EdgeRow> = Vec::new();
-
-        skipped += self
-            .write_dir(
-                &shared.owned,
-                Visibility::Shared,
+        for (side, visibility) in [
+            (&shared.owned, Visibility::Shared),
+            (&personal.owned, Visibility::Personal),
+        ] {
+            skipped += Self::derive_rows(
+                side,
+                visibility,
                 &chunk_ids,
                 &mut indexed_ids,
                 &recorded,
+                &mut rows,
                 &mut edges,
-            )
-            .await?;
-        skipped += self
-            .write_dir(
-                &personal.owned,
-                Visibility::Personal,
-                &chunk_ids,
-                &mut indexed_ids,
-                &recorded,
-                &mut edges,
-            )
-            .await?;
-
-        // Carry the unparseable files' rows across the clear, and count them
-        // as indexed so neither the deletion reconciliation nor the orphan
-        // prune below takes their row or their vectors.
-        if !kept_rows.is_empty() {
-            let (_, lost) = self
-                .index
-                .restore_rows(kept_rows)
-                .await
-                .map_err(StorageError::index("restore of unparseable rows"))?;
-            if lost > 0 {
-                tracing::warn!(
-                    "{lost} unparseable memory row(s) could not be carried across this schema \
-                     change; they reappear once their files are fixed and reindexed"
-                );
-            }
+            );
         }
-        indexed_ids.extend(kept_ids.iter().cloned());
-        edges.extend(kept_edges);
+        let local: HashSet<String> = indexed_ids.iter().cloned().collect();
+        // Counted as indexed: their rows stay.
+        indexed_ids.extend(kept_ids.iter().filter(|id| existing.contains(*id)).cloned());
 
-        // Reconcile deletions. The unconditional path gets this free by
-        // clearing the table first; the incremental path never clears, so a row
-        // whose file is gone would survive forever and keep answering queries
-        // with a memory that no longer exists.
-        //
-        // Skipped under a checkout conflict for the same reason the orphan
-        // prune is: the other clone's files are not visible here, so all of its
-        // rows would look deleted.
-        if incremental && foreign_checkout.is_none() {
-            let on_disk: std::collections::HashSet<&str> =
-                indexed_ids.iter().map(|s| s.as_str()).collect();
-            let removed: Vec<String> = existing_ids
-                .iter()
-                .filter(|id| !on_disk.contains(id.as_str()))
-                .cloned()
-                .collect();
-            if !removed.is_empty() {
-                self.index
-                    .delete_batch(&removed)
-                    .await
-                    .map_err(StorageError::index("delete_batch"))?;
-            }
-        }
-
-        // Prune chunks for memories that no longer exist on disk, so the
-        // preserved chunks table stays consistent with the rebuilt index.
-        // Skipped under a checkout conflict: the other clone's memory files
-        // are not visible from here, so its chunk rows would all look like
-        // orphans and be deleted.
-        if foreign_checkout.is_none() {
-            let indexed_set: std::collections::HashSet<&str> =
-                indexed_ids.iter().map(|s| s.as_str()).collect();
-            let orphans: Vec<String> = chunk_ids
-                .iter()
-                .filter(|id| !indexed_set.contains(id.as_str()))
-                .cloned()
-                .collect();
-            // One IN-list delete commit for all orphans, not one per ID.
-            self.index
-                .delete_chunks_batch(&orphans)
-                .await
-                .map_err(StorageError::index("delete_chunks"))?;
-        }
-
-        // The derived edges table (schema 0.9.0). Rebuilt whole in one commit
-        // unless another checkout shares this index: its files are invisible
-        // here, so its memories' rows would all look deleted — replace only
-        // the rows this checkout's memories own, like the upsert-only rows
-        // above. That same per-owner path is also correct for an incremental
-        // pass, whose removed ids were reconciled above; their rows go too.
-        let edge_result = if foreign_checkout.is_none() {
-            self.index.edges_rebuild(&edges).await
+        // The unparseable files' rows, vectors and edges stay, and with
+        // another checkout sharing the index every row this one has no file
+        // for: that checkout's files are not visible here, so all of its
+        // memories would look deleted.
+        let keep = if foreign_checkout.is_some() {
+            Keep::All
         } else {
-            self.index.edges_replace_owned(&indexed_ids, &edges).await
+            Keep::Ids(kept_ids.into_iter().collect())
         };
-        edge_result.map_err(StorageError::index("edges rebuild"))?;
+        // Rows, tags, vectors and edges in one transaction: a reader sees the
+        // old index or the new one, never an empty one (which also reads as
+        // "no harvest pins"), and a kill leaves the old one whole.
+        self.index
+            .rebuild(Rebuild {
+                rows,
+                local,
+                edges,
+                keep,
+                fresh: !incremental,
+            })
+            .await
+            .map_err(StorageError::index("rebuild"))?;
 
         // A full pass rebuilt every row from the files: a rebuild the index
         // owed (`rebuild_pending` on LMDB) is done. Not with another checkout
