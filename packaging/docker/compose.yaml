@@ -7,6 +7,9 @@
 # put an authenticating proxy in front of it (see packaging/proxy/).
 services:
   engramdb:
+    # Coming from 0.10? Set the tag to 0.11 first, start it, wait until /readyz
+    # answers 200, then go back to latest. 0.12 cannot read 0.10's index (see
+    # docs/users/server.md, "Health, logs and upgrades").
     image: ghcr.io/egeapak/engramdb:latest
     # To build from this checkout instead of pulling:
     # build:

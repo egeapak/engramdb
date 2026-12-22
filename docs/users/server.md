@@ -86,6 +86,9 @@ docker run -d --name engramdb --restart unless-stopped \
   ghcr.io/egeapak/engramdb:latest
 ```
 
+`latest` is the newest release. When you upgrade a 0.10 server, do not pull it
+yet: see [Health, logs and upgrades](#health-logs-and-upgrades).
+
 Or with Compose: [`packaging/docker/compose.yaml`](../../packaging/docker/compose.yaml).
 
 - The image runs as uid 10001, not root. It is distroless
@@ -228,6 +231,12 @@ secret out of any repository.
 - To upgrade, replace the binary (or pull the new image) and restart. The
   first start after an upgrade can migrate each store; `/readyz` waits for
   that.
+- **From 0.10 to 0.12, start 0.11 once in between.** 0.11 copies each store's
+  usage counts, statistics and vectors into the new index; 0.12 does not read
+  the old one, so a store that skipped 0.11 loses the counts and statistics
+  and is embedded again. Take a backup, start 0.11 on the same volumes
+  (`ghcr.io/egeapak/engramdb:0.11`), wait until `/readyz` answers 200, then
+  start 0.12.
 - Upgrade the server before or together with the devices. A device that
   receives a change in a newer format keeps it and passes it on unchanged.
 - Stopping takes a second or two. Every step is bounded: requests get 15 s,
