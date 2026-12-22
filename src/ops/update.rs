@@ -270,6 +270,9 @@ async fn update_memory_unrecorded(
             current.visibility == Visibility::Shared && visibility == Visibility::Personal,
         )
         .await?;
+        if current.visibility == Visibility::Personal && visibility == Visibility::Shared {
+            super::links::check_challenge_privacy(store, &current).await?;
+        }
     }
 
     // Keep a copy for the post-update supersession pass (§2.4 writer 1) —
@@ -485,6 +488,49 @@ pub(crate) mod tests {
         let mut m = Memory::new(MemoryType::Decision, id, "content", Provenance::human());
         m.id = id.to_string();
         store.create(&m).await.unwrap();
+    }
+
+    /// A challenge that quotes a personal memory never reaches a committed
+    /// file through a visibility change, from either side.
+    #[tokio::test]
+    async fn a_visibility_change_never_commits_a_quoted_personal_memory() {
+        let (_temp, store) = setup_test_store().await;
+        for id in ["quoted-1", "holder-1"] {
+            let mut m = Memory::new(MemoryType::Decision, id, "content", Provenance::human());
+            m.id = id.into();
+            m.visibility = Visibility::Personal;
+            store.create(&m).await.unwrap();
+        }
+        let evidence = "NLI contradiction (0.90) with memory quoted-1: \"secret\"";
+        crate::ops::challenge_memory(&store, "holder-1", evidence, None, crate::ops::Surface::Cli)
+            .await
+            .unwrap();
+        let set = |v: Visibility| {
+            let mut p = empty_update_params();
+            p.visibility = Some(v);
+            p
+        };
+        let cli = crate::ops::Surface::Cli;
+        let err = update_memory(&store, "holder-1", set(Visibility::Shared), None, cli)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("quoted-1"), "{err:#}");
+        assert_eq!(
+            store.get("holder-1").await.unwrap().visibility,
+            Visibility::Personal
+        );
+
+        // Both shared: nothing to hide. Then the quoted one cannot go back.
+        update_memory(&store, "quoted-1", set(Visibility::Shared), None, cli)
+            .await
+            .unwrap();
+        update_memory(&store, "holder-1", set(Visibility::Shared), None, cli)
+            .await
+            .unwrap();
+        let err = update_memory(&store, "quoted-1", set(Visibility::Personal), None, cli)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("holder-1"), "{err:#}");
     }
 
     #[tokio::test]

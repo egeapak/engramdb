@@ -223,7 +223,8 @@ a memory you cannot see is dropped too. Hooks never expand.
   personal memory either way (each file names the other), including through
   `--winner` and `add --supersedes`. Changing a memory's visibility is refused
   when it would break the rule: personal → shared while its links name a
-  personal memory, shared → personal while a shared file names it. Group and
+  personal memory or one of its challenges quotes one, shared → personal while
+  a shared file names it. Group and
   global stores are not in a repository, so the rule does not apply there.
 - **Other stores.** `--store global`, `--store group:<name>` or `--store
   <project-id>` points a link at a memory in another store. Give the full id;

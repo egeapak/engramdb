@@ -25,7 +25,9 @@
 //!   refused with the remedy. Group and global stores are not in any
 //!   repository, so the rule does not apply there. `doctor` reports a
 //!   committed file that acquired such an edge some other way (a visibility
-//!   change after linking).
+//!   change after linking). The text of a challenge follows the rule too: an
+//!   NLI challenge quotes the other memory, so a visibility change that would
+//!   leave a committed file quoting a personal memory is refused.
 //!
 //!   **Declared gap:** the check reads the other end's visibility *before*
 //!   the write lock is taken, and it spans two files. A `link` racing an
@@ -416,8 +418,8 @@ pub(crate) async fn check_privacy(
                 if let Some(m) = shared_file_naming(store, hid).await? {
                     refuse!(
                         "refusing to make {hid} personal: shared memory {}'s committed file \
-                         names it (an edge, a supersession or `derived_from`). Remove that \
-                         reference first",
+                         names it (an edge, a supersession, `derived_from` or a challenge). \
+                         Remove that reference first",
                         m.id
                     );
                 }
@@ -427,8 +429,51 @@ pub(crate) async fn check_privacy(
     Ok(())
 }
 
+/// Refuse to make `memory` shared while one of its challenges names a
+/// personal memory: an NLI challenge quotes the other memory's summary, and
+/// the file is about to be committed. An NLI challenge about a memory this
+/// store no longer has is refused too, since what it was cannot be checked.
+/// The challenge is not dropped here: it is an open review question.
+pub(crate) async fn check_challenge_privacy(store: &MemoryStore, memory: &Memory) -> Result<()> {
+    if store.is_global() || store.is_group() || memory.challenges.is_empty() {
+        return Ok(());
+    }
+    let others: Vec<(String, Visibility)> = store
+        .list_filterable()
+        .await?
+        .into_iter()
+        .filter(|e| e.id != memory.id)
+        .map(|e| (e.id, e.visibility))
+        .collect();
+    for c in &memory.challenges {
+        let personal = others
+            .iter()
+            .find(|(id, v)| *v == Visibility::Personal && c.evidence.contains(id.as_str()));
+        let unknown = c.evidence.contains("NLI")
+            && c.evidence
+                .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
+                .filter(|t| t.len() == 36 && uuid::Uuid::parse_str(t).is_ok())
+                .any(|t| t != memory.id && !others.iter().any(|(id, _)| id == t));
+        if personal.is_some() || unknown {
+            refuse!(
+                "refusing to make {} shared: its file would be committed to git with a challenge \
+                 that quotes {}. Settle the challenge first (`engramdb review`, or the `resolve` \
+                 tool with action `keep`)",
+                memory.id,
+                match personal {
+                    Some((id, _)) => format!("personal memory {id}"),
+                    None => "a memory this store no longer has, which may have been personal"
+                        .to_string(),
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A shared memory of `store` whose file names `id`: a same-store link,
-/// `supersedes`, `superseded_by` or `valid_while.derived_from`. Read from the
+/// `supersedes`, `superseded_by`, `valid_while.derived_from` or the evidence
+/// of a challenge. Read from the
 /// files, not the derived edges table.
 async fn shared_file_naming(store: &MemoryStore, id: &str) -> Result<Option<Memory>> {
     let shared: Vec<String> = store
@@ -449,6 +494,7 @@ async fn shared_file_naming(store: &MemoryStore, id: &str) -> Result<Option<Memo
                 && (m.links.iter().any(|l| l.to == id && l.store.is_none())
                     || m.supersedes.iter().any(|s| s == id)
                     || m.superseded_by.as_deref() == Some(id)
+                    || m.challenges.iter().any(|c| c.evidence.contains(id))
                     || m.valid_while
                         .as_ref()
                         .is_some_and(|v| v.derived_from.iter().any(|d| d == id)))
