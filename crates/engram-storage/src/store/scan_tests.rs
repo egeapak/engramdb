@@ -2217,3 +2217,35 @@ async fn an_ignored_file_that_an_aborted_cherry_pick_took_is_not_deleted() {
     std::fs::create_dir_all(paths::memories_dir(&f.project())).unwrap();
     f.scan_sends_nothing(&[id], "aborted").await;
 }
+
+/// Seed 5124: `cherry-pick -n` of someone's deletion, whose branch is gone
+/// by the time of the scan. Git's message for the commit to come is what is
+/// left.
+#[tokio::test]
+async fn a_deletion_picked_without_a_commit_is_held() {
+    let Some((f, ids)) = two_committed().await else {
+        return;
+    };
+    // Made in another checkout, and fetched.
+    let path = f.path_of(&ids[0]).await;
+    let name = path.strip_prefix(f.project()).unwrap().to_str().unwrap();
+    let project = f.project();
+    let project = project.to_str().unwrap();
+    let other = f.tmp.path().join("other");
+    git_in(f.tmp.path(), &["clone", "-q", project, "other"]);
+    git_in(&other, &["rm", "-q", name]);
+    git_in(&other, &["commit", "-q", "-m", "drop"]);
+    f.git(&["fetch", "-q", other.to_str().unwrap(), "main:team"]);
+    f.git(&["cherry-pick", "-n", "team"]);
+    f.git(&["branch", "-q", "-D", "team"]);
+    std::fs::remove_file(f.git_file("FETCH_HEAD")).unwrap();
+    for unstage in [false, true] {
+        if unstage {
+            f.git(&["restore", "--staged", "."]);
+        }
+        let report = f.scan().await;
+        assert!(report.deleted.is_empty(), "{report:?}");
+        assert!(!f.is_on_disk(&ids[0]).await);
+    }
+    assert!(!f.deleted_in_log(&ids[0]));
+}
