@@ -1,7 +1,7 @@
 //! Get a single memory by ID.
 
 use super::staleness_config;
-use crate::output::{outln, outraw, OutputFormatter};
+use crate::output::{outln, OutputFormatter};
 use anyhow::Result;
 use engramdb::ops::get_memory;
 use engramdb::storage::{memory_file, paths};
@@ -65,7 +65,7 @@ pub async fn run_get(
     if raw {
         let content =
             engramdb::storage::bounded_read::read_memory_file(&memory_file_path()?).await?;
-        outraw!(formatter, "{}", content);
+        formatter.print_file_verbatim(&content);
         return Ok(());
     }
 

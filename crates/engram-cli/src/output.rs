@@ -11,7 +11,7 @@
 use crate::project_tree::{build_render_model, RenderLine};
 use engramdb::ops::links::{Direction, EdgeState, EdgeView, LinksView};
 use engramdb::retrieval::engine::{RetrievalResult, ScoredMemory};
-use engramdb::storage::transcripts::sanitize_one_line;
+use engramdb::storage::transcripts::{sanitize_for_terminal, sanitize_one_line};
 use engramdb::storage::IndexFilterable;
 use engramdb::types::{Memory, MemoryType, ProjectListGrouping, Status};
 use owo_colors::{OwoColorize, Stream};
@@ -199,11 +199,68 @@ fn edge_state_suffix(e: &EdgeView) -> String {
     }
 }
 
-/// Every string in an edge row comes from a memory file, which is committed
-/// and hand-editable: an `Other` kind/status/origin, a store id or a target
-/// id can carry terminal escapes or a newline that forges a row.
-fn clean(s: &str) -> std::borrow::Cow<'_, str> {
+/// A stored string on one line. Every string of a memory comes from its
+/// file, which is committed and hand-editable: a summary, a tag, an edge's
+/// `Other` kind or a target id can carry terminal escapes or a newline that
+/// forges a row.
+pub(crate) fn clean(s: &str) -> std::borrow::Cow<'_, str> {
     sanitize_one_line(s)
+}
+
+/// [`clean`] for a list field.
+fn clean_list(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|s| clean(s))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Stored text of several lines: escapes go, newlines and tabs stay. A CRLF
+/// file's `\r` goes too, or each of its lines would end in a replacement
+/// character.
+fn clean_text(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains("\r\n") {
+        sanitize_for_terminal(&s.replace("\r\n", "\n"))
+            .into_owned()
+            .into()
+    } else {
+        sanitize_for_terminal(s)
+    }
+}
+
+/// The colour sequences this crate writes (owo-colors' and their resets).
+const OWN_STYLES: [&str; 11] = [
+    "\x1b[0m", "\x1b[1m", "\x1b[2m", "\x1b[22m", "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[34m",
+    "\x1b[36m", "\x1b[39m", "\x1b[m",
+];
+
+/// The backstop behind every write of a human-readable line: whatever a
+/// renderer forgot to pass through [`clean`], no control sequence but the
+/// crate's own colours (and those only when `styled`) reaches the terminal.
+fn terminal_safe(text: String, styled: bool) -> String {
+    if !styled || !text.contains('\x1b') {
+        return clean_text(&text).into_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find('\x1b') {
+        out.push_str(&clean_text(&rest[..at]));
+        rest = &rest[at..];
+        let len = match OWN_STYLES.iter().find(|s| rest.starts_with(**s)) {
+            Some(style) => {
+                out.push_str(style);
+                style.len()
+            }
+            None => {
+                out.push('\u{fffd}');
+                1
+            }
+        };
+        rest = &rest[len..];
+    }
+    out.push_str(&clean_text(rest));
+    out
 }
 
 fn edge_pretty_line(e: &EdgeView) -> String {
@@ -336,16 +393,16 @@ fn epistemic_tags(
 fn print_validity_lines(f: &OutputFormatter, memory: &Memory) {
     if let Some(v) = &memory.valid_while {
         if let Some(premise) = &v.premise {
-            outln!(f, "Premise: {}", premise);
+            outln!(f, "Premise: {}", clean(premise));
         }
         if !v.invalidated_by.is_empty() {
-            outln!(f, "Invalidated by: {}", v.invalidated_by.join(", "));
+            outln!(f, "Invalidated by: {}", clean_list(&v.invalidated_by));
         }
         if let Some(task) = &v.origin_task {
             outln!(
                 f,
                 "Origin task: {} (generality: {})",
-                task,
+                clean(task),
                 v.generality.as_str()
             );
         }
@@ -530,7 +587,12 @@ impl OutputFormatter {
         if self.silent {
             return;
         }
-        self.out.line(args);
+        if self.is_json() {
+            // A machine reads this; its strings are JSON-escaped.
+            self.out.line(args);
+        } else {
+            self.out.line(format_args!("{}", self.safe(args)));
+        }
     }
 
     /// Write to the stdout sink with no trailing newline. See [`outraw!`].
@@ -540,17 +602,38 @@ impl OutputFormatter {
         if self.silent {
             return;
         }
-        self.out.raw(args);
+        if self.is_json() {
+            self.out.raw(args);
+        } else {
+            self.out.raw(format_args!("{}", self.safe(args)));
+        }
+    }
+
+    fn safe(&self, args: std::fmt::Arguments<'_>) -> String {
+        terminal_safe(args.to_string(), self.styled())
+    }
+
+    /// Print a stored file byte for byte (`get --raw`), so that a redirected
+    /// copy is the file. On a terminal its escapes are neutralized.
+    pub(crate) fn print_file_verbatim(&self, content: &str) {
+        if self.silent {
+            return;
+        }
+        if io::stdout().is_terminal() {
+            self.out.raw(format_args!("{}", clean_text(content)));
+        } else {
+            self.out.raw(format_args!("{content}"));
+        }
     }
 
     /// Write a line to the stderr sink. See [`errln!`].
     pub(crate) fn write_err_line(&self, args: std::fmt::Arguments<'_>) {
-        self.err.line(args);
+        self.err.line(format_args!("{}", self.safe(args)));
     }
 
     /// Write to the stderr sink with no trailing newline. See [`errraw!`].
     pub(crate) fn write_err_raw(&self, args: std::fmt::Arguments<'_>) {
-        self.err.raw(args);
+        self.err.raw(format_args!("{}", self.safe(args)));
     }
 
     /// Whether output is JSON (machine-consumed; never prompt interactively).
@@ -944,23 +1027,23 @@ impl OutputFormatter {
                 chrono::Utc::now()
             )
         );
-        outln!(self, "Summary: {}", memory.summary);
-        outln!(self, "Content: {}", memory.content);
+        outln!(self, "Summary: {}", clean(&memory.summary));
+        outln!(self, "Content: {}", clean_text(&memory.content));
 
         if let Some(ref details) = memory.details {
-            outln!(self, "Details: {}", details);
+            outln!(self, "Details: {}", clean_text(details));
         }
 
         if !memory.physical.is_empty() {
-            outln!(self, "Physical: {}", memory.physical.join(", "));
+            outln!(self, "Physical: {}", clean_list(&memory.physical));
         }
 
         if !memory.logical.is_empty() {
-            outln!(self, "Logical: {}", memory.logical.join(", "));
+            outln!(self, "Logical: {}", clean_list(&memory.logical));
         }
 
         if !memory.tags.is_empty() {
-            outln!(self, "Tags: {}", memory.tags.join(", "));
+            outln!(self, "Tags: {}", clean_list(&memory.tags));
         }
 
         outln!(self, "Criticality: {:.2}", memory.criticality);
@@ -993,23 +1076,23 @@ impl OutputFormatter {
                 chrono::Utc::now()
             )
         );
-        outln!(self, "Summary: {}", memory.summary);
-        outln!(self, "Content: {}", memory.content);
+        outln!(self, "Summary: {}", clean(&memory.summary));
+        outln!(self, "Content: {}", clean_text(&memory.content));
 
         if let Some(ref details) = memory.details {
-            outln!(self, "Details: {}", details);
+            outln!(self, "Details: {}", clean_text(details));
         }
 
         if !memory.physical.is_empty() {
-            outln!(self, "Physical: {}", memory.physical.join(", "));
+            outln!(self, "Physical: {}", clean_list(&memory.physical));
         }
 
         if !memory.logical.is_empty() {
-            outln!(self, "Logical: {}", memory.logical.join(", "));
+            outln!(self, "Logical: {}", clean_list(&memory.logical));
         }
 
         if !memory.tags.is_empty() {
-            outln!(self, "Tags: {}", memory.tags.join(", "));
+            outln!(self, "Tags: {}", clean_list(&memory.tags));
         }
 
         outln!(self, "Criticality: {:.2}", memory.criticality);
@@ -1070,7 +1153,7 @@ impl OutputFormatter {
                     score_str.if_supports_color(Stream::Stdout, |text| text.green()),
                     id_short.if_supports_color(Stream::Stdout, |text| text.cyan()),
                     type_str.if_supports_color(Stream::Stdout, |text| text.yellow()),
-                    sm.memory.summary
+                    clean(&sm.memory.summary)
                 );
             } else {
                 outln!(
@@ -1079,7 +1162,7 @@ impl OutputFormatter {
                     score_str,
                     id_short,
                     type_str,
-                    sm.memory.summary
+                    clean(&sm.memory.summary)
                 );
             }
         }
@@ -1103,7 +1186,7 @@ impl OutputFormatter {
                 score_str,
                 id_short,
                 type_str,
-                sm.memory.summary
+                clean(&sm.memory.summary)
             );
         }
     }
@@ -1196,7 +1279,7 @@ impl OutputFormatter {
                         id_short.if_supports_color(Stream::Stdout, |text| text.cyan()),
                         type_str.if_supports_color(Stream::Stdout, |text| text.yellow()),
                         tags,
-                        sm.memory.summary
+                        clean(&sm.memory.summary)
                     );
                 } else {
                     outln!(
@@ -1206,7 +1289,7 @@ impl OutputFormatter {
                         id_short,
                         type_str,
                         tags,
-                        sm.memory.summary
+                        clean(&sm.memory.summary)
                     );
                 }
             } else if self.styled() {
@@ -1216,7 +1299,7 @@ impl OutputFormatter {
                     id_short.if_supports_color(Stream::Stdout, |text| text.cyan()),
                     type_str.if_supports_color(Stream::Stdout, |text| text.yellow()),
                     tags,
-                    sm.memory.summary
+                    clean(&sm.memory.summary)
                 );
             } else {
                 outln!(
@@ -1225,7 +1308,7 @@ impl OutputFormatter {
                     id_short,
                     type_str,
                     tags,
-                    sm.memory.summary
+                    clean(&sm.memory.summary)
                 );
             }
             for line in retrieval_annotations(&sm.score_breakdown, show_scores) {
@@ -1267,7 +1350,7 @@ impl OutputFormatter {
                     id_short,
                     type_str,
                     tags,
-                    sm.memory.summary
+                    clean(&sm.memory.summary)
                 );
             } else {
                 outln!(
@@ -1276,7 +1359,7 @@ impl OutputFormatter {
                     id_short,
                     type_str,
                     tags,
-                    sm.memory.summary
+                    clean(&sm.memory.summary)
                 );
             }
             for line in retrieval_annotations(&sm.score_breakdown, show_scores) {
@@ -1338,7 +1421,7 @@ impl OutputFormatter {
                     entry.invalidated_at,
                     chrono::Utc::now()
                 ),
-                entry.summary
+                clean(&entry.summary)
             );
 
             if verbose {
@@ -1350,7 +1433,7 @@ impl OutputFormatter {
                     entry.visibility
                 );
                 if !entry.tags.is_empty() {
-                    outln!(self, "    Tags: {}", entry.tags.join(", "));
+                    outln!(self, "    Tags: {}", clean_list(&entry.tags));
                 }
             }
         }
@@ -1375,7 +1458,7 @@ impl OutputFormatter {
                     entry.invalidated_at,
                     chrono::Utc::now()
                 ),
-                entry.summary
+                clean(&entry.summary)
             );
 
             if verbose {
@@ -1387,7 +1470,7 @@ impl OutputFormatter {
                     entry.visibility
                 );
                 if !entry.tags.is_empty() {
-                    outln!(self, "    Tags: {}", entry.tags.join(", "));
+                    outln!(self, "    Tags: {}", clean_list(&entry.tags));
                 }
             }
         }
@@ -1813,7 +1896,7 @@ impl OutputFormatter {
                 } else {
                     info.project_id.clone()
                 };
-                outln!(self, "Project: {}", info.project_name);
+                outln!(self, "Project: {}", clean(&info.project_name));
                 outln!(self, "ID: {}", id_display);
                 if let Some(parent) = info.parent_project_id.as_deref() {
                     let parent_display = if self.styled() {
@@ -1828,7 +1911,7 @@ impl OutputFormatter {
                 outln!(self, "Path: {}", info.project_path);
                 outln!(self, "Memories: {}", info.memory_count);
                 if !info.logical_scopes.is_empty() {
-                    outln!(self, "Scopes: {}", info.logical_scopes.join(", "));
+                    outln!(self, "Scopes: {}", clean_list(&info.logical_scopes));
                 }
                 outln!(
                     self,
@@ -1837,7 +1920,7 @@ impl OutputFormatter {
                 );
             }
             OutputFormat::Plain => {
-                outln!(self, "Project: {}", info.project_name);
+                outln!(self, "Project: {}", clean(&info.project_name));
                 outln!(self, "ID: {}", info.project_id);
                 if let Some(parent) = info.parent_project_id.as_deref() {
                     outln!(self, "Parent: {}", parent);
@@ -1845,7 +1928,7 @@ impl OutputFormatter {
                 outln!(self, "Path: {}", info.project_path);
                 outln!(self, "Memories: {}", info.memory_count);
                 if !info.logical_scopes.is_empty() {
-                    outln!(self, "Scopes: {}", info.logical_scopes.join(", "));
+                    outln!(self, "Scopes: {}", clean_list(&info.logical_scopes));
                 }
                 outln!(
                     self,
@@ -2167,7 +2250,7 @@ fn print_top_used_pretty(f: &OutputFormatter, top: &TopUsedView) {
             "  {}. {} {}",
             i + 1,
             id,
-            m.summary.as_deref().unwrap_or("(deleted)")
+            clean(m.summary.as_deref().unwrap_or("(deleted)"))
         );
         outln!(
             f,
@@ -2693,6 +2776,86 @@ mod tests {
             criticality: 0.8,
             ..Default::default()
         }
+    }
+
+    /// Sets the title, colours, clears the screen, C1 CSI.
+    const HOSTILE: &str = "a\x1b]0;PWN\x07b\x1b[31mc\x1b[2Jd\u{9b}2Je";
+
+    /// SEC-F6: no stored string reaches the terminal with a control
+    /// sequence in it, not even one of the colours the CLI uses itself.
+    #[test]
+    fn stored_text_never_carries_an_escape_to_the_terminal() {
+        let h = || HOSTILE.to_string();
+        let mut memory = rich_memory();
+        memory.summary = h();
+        memory.content = format!("line one\r\n\tline {HOSTILE}\nend");
+        memory.details = Some(h());
+        memory.physical = vec![h()];
+        memory.logical = vec![h()];
+        memory.tags = vec![h()];
+        if let Some(v) = &mut memory.valid_while {
+            v.premise = Some(h());
+            v.invalidated_by = vec![h()];
+            v.origin_task = Some(h());
+        }
+        let mut entry = test_index_entry();
+        entry.summary = h();
+        entry.tags = vec![h()];
+
+        for format in [OutputFormat::Pretty, OutputFormat::Plain] {
+            for colored in [false, true] {
+                let render = |body: &dyn Fn(&OutputFormatter)| {
+                    let (f, cap) = OutputFormatter::capturing_inner(format, colored);
+                    owo_colors::with_override(colored, || body(&f));
+                    let mut text = cap.transcript();
+                    if colored {
+                        // The renderer's own cyan id and yellow type.
+                        for own in ["\x1b[36m", "\x1b[33m", "\x1b[39m"] {
+                            text = text.replace(own, "");
+                        }
+                    }
+                    let bad = |c: char| c.is_control() && c != '\n' && c != '\t';
+                    assert!(!text.contains(bad), "{format:?} {colored}: {text:?}");
+                    text
+                };
+                let text = render(&|f| f.print_memory(&memory));
+                assert!(
+                    text.contains("Content: line one\n\tline a\u{fffd}]0;PWN"),
+                    "newlines and tabs stay, a CRLF leaves no mark: {text:?}"
+                );
+                render(&|f| f.print_memory_list(std::slice::from_ref(&entry), true));
+                // The backstop, for a renderer that forgot to clean.
+                let text = render(&|f| {
+                    let bare = HOSTILE.replace("\x1b[31m", "");
+                    outln!(f, "{}", bare);
+                    errln!(f, "{}", bare);
+                    outraw!(f, "{}", bare);
+                });
+                assert_eq!(text.matches("PWN").count(), 3);
+            }
+        }
+        // JSON is for machines and keeps the exact string.
+        let (f, cap) = OutputFormatter::capturing(OutputFormat::Json);
+        f.print_memory(&memory);
+        let text = cap.out.lock().unwrap().clone();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["summary"], HOSTILE);
+    }
+
+    #[test]
+    fn every_style_the_formatter_uses_passes_the_backstop() {
+        let styled = format!(
+            "{}{}{}{}{}{}{}",
+            "r".red(),
+            "g".green(),
+            "y".yellow(),
+            "b".blue(),
+            "c".cyan(),
+            "B".bold(),
+            "d".dimmed()
+        );
+        assert_eq!(terminal_safe(styled.clone(), true), styled);
+        assert!(!terminal_safe(styled, false).contains('\x1b'));
     }
 
     fn test_index_entry() -> IndexFilterable {
