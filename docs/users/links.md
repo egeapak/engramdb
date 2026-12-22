@@ -86,10 +86,11 @@ either way, or reject.
 
 ## Automatic proposals
 
-When a memory is created (and when an MCP `update` re-embeds it), EngramDB
-compares it with its nearest neighbours by embedding and may *propose* links.
-Nothing it proposes is trusted until someone reviews it: a proposed link
-changes no score and no retrieval result, even with the
+When a memory is created (and when an MCP `update` or `resolve` changes its
+summary or content), EngramDB compares it with its nearest neighbours by
+embedding and may *propose* links. Nothing it proposes is trusted until
+someone reviews it: a proposed link changes no score and no retrieval result,
+even with the
 [retrieval settings](#links-in-retrieval-opt-in) on.
 
 - **Contradictions** — when `[nli].enabled` is on, the same NLI check that
@@ -225,8 +226,12 @@ a memory you cannot see is dropped too. Hooks never expand.
   `--winner` and `add --supersedes`. Changing a memory's visibility is refused
   when it would break the rule: personal → shared while its links name a
   personal memory or one of its challenges quotes one, shared → personal while
-  a shared file names it. Group and
-  global stores are not in a repository, so the rule does not apply there.
+  a shared file names it. A challenge that names a memory since deleted also
+  refuses personal → shared, because what that memory was can no longer be
+  checked: settle the challenge first (`engramdb review`). An edit by hand, or
+  a merge of two synced devices, can still break the rule; `engramdb doctor`
+  reports it. Group and global stores are not in a repository, so the rule
+  does not apply there.
 - **Other stores.** `--store global`, `--store group:<name>` or `--store
   <project-id>` points a link at a memory in another store. Give the full id;
   if that store cannot be opened on this machine the link is still recorded
@@ -235,6 +240,10 @@ a memory you cannot see is dropped too. Hooks never expand.
   default, listed by `links --all`, and reported by `engramdb doctor` (Memory
   edges, a warning). Nothing prunes them automatically — a memory deleted on
   one branch can come back with a checkout.
+- **Deleting what superseded a memory reopens it in a second write.** Two
+  deletes in one chain at the same moment, or a crash between the writes, can
+  leave a memory closed. Nothing is lost: `engramdb update <id>
+  --clear-invalidated` reopens it.
 - **Invalidated memories keep their links**, hidden by default. A link into a
   superseded memory names its successor.
 - **Links are not challenges.** Resolving a challenge with *keep* (the MCP `resolve`

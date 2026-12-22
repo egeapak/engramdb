@@ -44,7 +44,9 @@ Upgrade steps and the full detail:
   successor; deleting an invalidated memory with no successor reopens nothing.
 - An update whose embedding fails is saved with a warning, not an error.
 - `serve` over stdio finishes embeddings on SIGTERM and Ctrl-C before it exits,
-  with code 143 or 130.
+  with code 143 or 130; a second signal exits at once.
+- `add -e` and `add -i` keep the text in a private file when the memory is
+  refused, and check every flag before they ask for anything.
 
 ### Fixed
 
@@ -54,7 +56,12 @@ Upgrade steps and the full detail:
   store, and `delete` deleted it.
 - An MCP update no longer brings back a contradiction a reviewer settled, nor
   repeats a challenge.
-- A visibility change never commits a challenge that quotes a personal memory.
+- Neither a visibility change nor a background contradiction check writes a
+  challenge that quotes a personal memory into a committed file; `doctor`
+  reports one that got there by hand or by sync.
+- `doctor` says when the plugin is disabled, or installed for another project
+  only, instead of "not found".
+- MCP `get` and `update` answer a blank id with `VALIDATION_ERROR`.
 - `update -e` applies every flag when the file did not change, `add -e` and
   `add -i` apply `--supersedes` and the decay flags, and
   `update --invalidate` needs no embedding model.

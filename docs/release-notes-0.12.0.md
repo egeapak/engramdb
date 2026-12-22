@@ -120,16 +120,19 @@ then reports the folder as not copied and never deletes it.
   same challenge twice. An invalidated memory challenges nothing.
 - **A challenge that quotes a personal memory stays out of git.** Making such
   a memory shared, or the quoted one personal, is refused until the
-  challenge is settled.
+  challenge is settled, and the background contradiction check no longer
+  writes one. `doctor` reports a file that already has one.
 - **CLI flags that were dropped now apply:** `update -e` with `--invalidate`,
   `--premise` and the other flags when the file did not change, and
   `add -e` / `add -i` with `--supersedes` and the decay flags.
-  `update --invalidate` alone needs no embedding model.
+  `update --invalidate` alone needs no embedding model. When `add -e` or
+  `add -i` cannot save the memory, it keeps your text and prints the path.
 - **`setup` and `doctor` find Claude Code's files** through
   `CLAUDE_CONFIG_DIR`, and count the plugin only when it is installed and
   enabled for this project or for the user.
 - **`serve` finishes embeddings on SIGTERM and Ctrl-C** (up to 5 seconds), so a memory
-  created just before keeps its vectors. The exit code is 143 or 130.
+  created just before keeps its vectors. The exit code is 143 or 130, and a
+  second signal exits at once.
 - **Dashboard:** names such as `ENGRAMDB_DATA_DIR` and globs such as `*.rs`
   keep every character on a memory's page, a new sign-in URL works in an open
   tab, "Last write" is current, and the graph's banner gives the store's
