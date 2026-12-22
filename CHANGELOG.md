@@ -45,6 +45,7 @@ Upgrade steps and the full detail:
 
 - `update -e` never opens an editor's backup (`.md~`, `.bak`) instead of the
   memory.
+- A memory file saved as "UTF-8 with BOM" is read like any other.
 
 ## [0.11.0] - 2026-12-21
 
