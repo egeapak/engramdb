@@ -27,6 +27,9 @@ pub async fn run_migrate(
         anyhow::bail!("No .engramdb directory found. Run `engramdb init` first.");
     }
 
+    if !global {
+        engramdb::storage::store::refuse_linked_store(dir)?;
+    }
     let shared_dir = paths::memories_dir(dir);
 
     // Personal memories live under the store's project_id. The global store

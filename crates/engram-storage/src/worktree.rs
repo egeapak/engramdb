@@ -384,17 +384,6 @@ pub async fn consolidate_worktree_into_main(worktree_dir: &Path, main_dir: &Path
     .await
 }
 
-/// Whether the `.engramdb` of a worktree, or its `memories`, is a link (on
-/// Windows also a junction).
-fn store_is_linked(worktree_dir: &Path) -> bool {
-    [
-        paths::project_dir(worktree_dir),
-        paths::memories_dir(worktree_dir),
-    ]
-    .iter()
-    .any(|dir| std::fs::symlink_metadata(dir).is_ok_and(|m| crate::state_file::is_link(&m)))
-}
-
 /// [`consolidate_worktree_into_main`] with the git question injectable.
 pub(crate) async fn consolidate_with<F, Fut>(
     worktree_dir: &Path,
@@ -419,7 +408,7 @@ where
 
     let verdict = if std::fs::symlink_metadata(&wt_engramdb).is_err() {
         WorktreeStore::Absent
-    } else if store_is_linked(worktree_dir) {
+    } else if crate::store::refuse_linked_store(worktree_dir).is_err() {
         // A linked `.engramdb` or `memories` (to the main checkout's own
         // store, say) is not a stray store of this worktree: consolidating
         // it would move, then delete, the files of whatever it leads to.

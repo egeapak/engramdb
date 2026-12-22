@@ -91,6 +91,61 @@ fn index_reads() -> (usize, usize, usize) {
     )
 }
 
+/// SEC-F4: a clone's `.engramdb` or `.engramdb/memories` may be a link to
+/// another project's; no project open follows it, and nothing there changes.
+#[tokio::test]
+async fn a_store_linked_to_another_projects_memories_is_refused() {
+    use crate::state_file::link_tests::{link_dir, tree};
+    let reg = InMemoryRegistry::new();
+    let victim = TempDir::new().unwrap();
+    let store = MemoryStore::init(victim.path(), &reg).await.unwrap();
+    store
+        .create(&create_test_memory("m-1", Visibility::Shared))
+        .await
+        .unwrap();
+    drop(store);
+    let before = tree(victim.path());
+
+    for memories_only in [false, true] {
+        let clone = TempDir::new().unwrap();
+        let link = paths::project_dir(clone.path());
+        if memories_only {
+            // Initialized first, so a read-only open has an index to open.
+            drop(MemoryStore::init(clone.path(), &reg).await.unwrap());
+            std::fs::remove_dir(link.join("memories")).unwrap();
+            link_dir(
+                &paths::memories_dir(victim.path()),
+                &paths::memories_dir(clone.path()),
+            );
+        } else {
+            link_dir(&paths::project_dir(victim.path()), &link);
+        }
+        for (what, opened) in [
+            ("init", MemoryStore::init(clone.path(), &reg).await),
+            ("open", MemoryStore::open(clone.path()).await),
+            ("read only", MemoryStore::open_read_only(clone.path()).await),
+        ] {
+            match opened {
+                Err(StorageError::Validation(msg)) => assert!(msg.contains("is a link"), "{msg}"),
+                Err(e) => panic!("{what}, memories only {memories_only}: {e}"),
+                Ok(_) => panic!("{what}, memories only {memories_only}: opened"),
+            }
+        }
+    }
+    assert_eq!(tree(victim.path()), before);
+
+    // A link above `.engramdb` is the user's own checkout.
+    let elsewhere = TempDir::new().unwrap();
+    let checkout = elsewhere.path().join("checkout");
+    link_dir(victim.path(), &checkout);
+    MemoryStore::open(&checkout)
+        .await
+        .unwrap()
+        .get("m-1")
+        .await
+        .unwrap();
+}
+
 /// Path of the index state file of the project store rooted at `dir`.
 fn index_state_of(dir: &Path) -> PathBuf {
     paths::index_state_path(&crate::project_id::compute_project_id(dir)).unwrap()
