@@ -426,8 +426,12 @@ fn serve_with_an_embed_running(delay: Duration) -> (TempDir, String, Server) {
 #[cfg(unix)]
 impl Server {
     fn terminate(&self) {
+        self.signal("-TERM");
+    }
+
+    fn signal(&self, signal: &str) {
         let kill = std::process::Command::new("kill")
-            .args(["-TERM", &self.child.id().to_string()])
+            .args([signal, &self.child.id().to_string()])
             .status()
             .unwrap();
         assert!(kill.success());
@@ -475,6 +479,25 @@ fn serve_exits_at_once_on_a_second_signal() {
     assert_eq!(status.code(), Some(143), "{status:?}");
     let took = signalled.elapsed();
     assert!(took < Duration::from_secs(3), "took {took:?}");
+}
+
+/// The other signal right after the first is one request to stop: the embed
+/// still finishes. Later it is a second one.
+#[cfg(unix)]
+#[test]
+fn serve_takes_sigint_then_sigterm_as_one_request() {
+    let (_project, _url, mut s) = serve_with_an_embed_running(Duration::from_secs(60));
+    s.signal("-INT");
+    std::thread::sleep(Duration::from_millis(100));
+    s.terminate();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(s.child.try_wait().unwrap().is_none(), "the drain was cut");
+    let signalled = Instant::now();
+    s.terminate();
+    let status = s.wait_for_exit();
+    assert_eq!(status.code(), Some(143), "{status:?}");
+    let took = signalled.elapsed();
+    assert!(took < Duration::from_secs(2), "took {took:?}");
 }
 
 /// A SIGTERM right after `create` lets the memory's embed finish, although

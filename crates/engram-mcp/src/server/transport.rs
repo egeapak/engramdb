@@ -23,7 +23,8 @@ use super::*;
 /// A Ctrl-C or SIGTERM ends the session the way a closed stdin does, with
 /// shorter waits ([`ShutdownLimits::SIGNAL`]): the memory created just before
 /// still gets its vectors. That also holds for one that arrives while the
-/// session is already ending, and a second one exits at once. It returns
+/// session is already ending, and a second one exits at once
+/// ([`watch_signals`]). It returns
 /// `Some(exit code)` after a signal, and the caller
 /// must leave through [`std::process::exit`]: the read of the still-open
 /// stdin blocks a runtime thread, so returning from `main` would hang.
@@ -432,15 +433,26 @@ pub struct HttpOptions {
     pub max_body_bytes: usize,
 }
 
+/// How soon after the first signal the other one still belongs to the same
+/// request to stop: some clients send SIGINT and SIGTERM in a row.
+const SIGNAL_PAIR_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Watch for Ctrl-C and SIGTERM for the rest of the process: the first one
-/// puts its exit code in the channel, a second one exits at once. The
-/// handlers replace the signals' default action, so without the second part
-/// nothing but a SIGKILL could stop a shutdown that takes long.
+/// puts its exit code in the channel, and the next one exits at once, unless
+/// it is the other signal within [`SIGNAL_PAIR_WINDOW`]. The handlers replace
+/// the signals' default action, so without the second part nothing but a
+/// SIGKILL could stop a shutdown that takes long.
 fn watch_signals() -> tokio::sync::watch::Receiver<Option<i32>> {
     let (tx, rx) = tokio::sync::watch::channel(None);
     tokio::spawn(async move {
-        let _ = tx.send(Some(shutdown_signal_code().await));
-        std::process::exit(shutdown_signal_code().await);
+        let first = shutdown_signal_code().await;
+        let at = tokio::time::Instant::now();
+        let _ = tx.send(Some(first));
+        let mut code = shutdown_signal_code().await;
+        if code != first && at.elapsed() < SIGNAL_PAIR_WINDOW {
+            code = shutdown_signal_code().await;
+        }
+        std::process::exit(code);
     });
     rx
 }
