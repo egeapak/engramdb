@@ -448,3 +448,21 @@ fn update_editor_refuses_a_change_to_handoff() {
         "{get}"
     );
 }
+
+/// Flags given beside an editor that changed nothing are still applied: a
+/// flag missing from the "anything to do?" check was dropped with exit 0.
+#[test]
+fn update_editor_applies_every_flag_when_the_file_is_unchanged() {
+    let f = Fixture::new();
+    f.init();
+    let id = add_one(&f);
+    let editor = f.fake_editor("look-only.sh", "cat \"$1\" > /dev/null\n");
+    let editor = editor_arg(&editor);
+    f.run_with_editor(&["update", &id, "-e", "--premise", "imports stay"], &editor);
+    let raw = f.run(&["get", &id, "--raw"]);
+    assert!(raw.contains("imports stay"), "{raw}");
+    let out = f.run_with_editor(&["update", &id, "-e", "--invalidate"], &editor);
+    assert!(out.contains("Invalidated memory"), "{out}");
+    let raw = f.run(&["get", &id, "--raw"]);
+    assert!(raw.contains("invalidated_at"), "{raw}");
+}

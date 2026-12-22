@@ -468,3 +468,54 @@ fn update_invalid_decay_strategy_fails() {
         stderr
     );
 }
+
+/// A listener standing in for the Ollama server, and the arguments that make
+/// the store at `dir` use it.
+fn use_ollama_at(dir: &std::path::Path) -> (std::net::TcpListener, String) {
+    std::fs::write(
+        dir.join(".engramdb/config.toml"),
+        "[embeddings]\nbackend = \"ollama\"\nprovider = \"all-minilm\"\n\
+         [title]\nstrategy = \"keyword\"\n",
+    )
+    .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    (listener, url)
+}
+
+/// `--invalidate` changes no text, so it asks nothing of the embedding
+/// server; an update that changes text asks (the control), and is still saved
+/// when the server does not answer.
+#[test]
+fn update_invalidate_never_calls_the_embedding_server() {
+    let dir = TempDir::new().unwrap();
+    helpers::init_store(dir.path());
+    let id = helpers::add_memory(dir.path(), "decision", "Was true", "Content");
+    let (server, url) = use_ollama_at(dir.path());
+    let asked = |s: &std::net::TcpListener| s.accept().is_ok();
+
+    helpers::cmd()
+        .env("OLLAMA_HOST", &url)
+        .args(["--dir", dir.path().to_str().unwrap(), "update", &id])
+        .arg("--invalidate")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Invalidated memory"));
+    assert!(!asked(&server), "--invalidate called the embedding server");
+
+    // Nothing listens there any more: the connection is refused at once.
+    drop(server);
+    helpers::cmd()
+        .env("OLLAMA_HOST", &url)
+        .args(["--dir", dir.path().to_str().unwrap(), "update", &id])
+        .args(["--content", "Changed all the same"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("embedding failed"));
+    helpers::cmd()
+        .args(["--dir", dir.path().to_str().unwrap(), "get", &id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Changed all the same"));
+}
