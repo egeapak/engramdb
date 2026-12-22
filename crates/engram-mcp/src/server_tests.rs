@@ -8872,6 +8872,28 @@ async fn the_startup_reembed_creates_no_store() {
     assert!(!group.exists(), "the check created a group store");
 }
 
+/// The flush task ends, and so writes what it holds, although a call or an
+/// ingest the shutdown did not wait for still has a handle to the collector.
+#[tokio::test]
+async fn shutdown_flushes_the_stats_although_a_handle_is_left() {
+    let stats = engramdb::telemetry::StatsCollector::new(Default::default());
+    let mut rx = stats.take_receiver().unwrap();
+    let in_flight = stats.clone();
+    in_flight.record_tool_call("p1", "create", 1.0, true, None);
+    let (written, flushed) = tokio::sync::oneshot::channel();
+    let flush = tokio::spawn(async move {
+        let mut rows = 0;
+        while rx.recv().await.is_some() {
+            rows += 1;
+        }
+        let _ = written.send(rows);
+    });
+    finish_session(tokio::spawn(async {}), &[], stats, Some(flush)).await;
+    let mut flushed = flushed;
+    assert_eq!(flushed.try_recv(), Ok(1), "the flush task did not end");
+    drop(in_flight);
+}
+
 /// A background task still running when the session ends (the startup
 /// re-embed of a large store) is aborted at the drain bound, and the
 /// shutdown sequence still returns.

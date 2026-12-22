@@ -17,7 +17,8 @@ const DEADLINE: Duration = Duration::from_secs(30);
 /// A running `serve`, killed when dropped.
 struct Server {
     child: Child,
-    stdin: ChildStdin,
+    /// `None` once a test closed it.
+    stdin: Option<ChildStdin>,
     lines: Receiver<String>,
     deadline: Instant,
 }
@@ -49,7 +50,7 @@ impl Server {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mut child = c.spawn().expect("spawn serve");
-        let stdin = child.stdin.take().unwrap();
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
         let (tx, lines) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -71,8 +72,12 @@ impl Server {
     /// Write `msg` and its newline in one write, as a pipe holds what a
     /// client sent while the server was not reading yet.
     fn send(&mut self, msg: &str) {
-        self.stdin.write_all(format!("{msg}\n").as_bytes()).unwrap();
-        self.stdin.flush().unwrap();
+        self.stdin
+            .as_mut()
+            .unwrap()
+            .write_all(format!("{msg}\n").as_bytes())
+            .unwrap();
+        self.stdin.as_mut().unwrap().flush().unwrap();
     }
 
     /// The next message from the server, within the deadline.
@@ -390,12 +395,10 @@ fn slow_ollama(delay: Duration) -> (String, Receiver<()>) {
     (url, requests)
 }
 
-/// A SIGTERM right after `create` lets the memory's embed finish, although
-/// stdin is still open: the memory keeps its vectors, and the process ends by
-/// itself with the signal's exit code.
+/// A `serve` that just created a memory whose embed takes `delay`, and has
+/// asked the Ollama stand-in for it.
 #[cfg(unix)]
-#[test]
-fn serve_finishes_the_embed_of_a_new_memory_when_it_is_terminated() {
+fn serve_with_an_embed_running(delay: Duration) -> (TempDir, String, Server) {
     let project = project();
     std::fs::write(
         project.path().join(".engramdb/config.toml"),
@@ -403,7 +406,7 @@ fn serve_finishes_the_embed_of_a_new_memory_when_it_is_terminated() {
          [title]\nstrategy = \"keyword\"\n",
     )
     .unwrap();
-    let (url, requests) = slow_ollama(Duration::from_millis(1500));
+    let (url, requests) = slow_ollama(delay);
     let mut s = Server::start_with(
         project.path(),
         &[("OLLAMA_HOST", &url), ("ENGRAMDB_DAEMON_ENABLED", "false")],
@@ -417,20 +420,73 @@ fn serve_finishes_the_embed_of_a_new_memory_when_it_is_terminated() {
     let created = s.response(serde_json::json!(3));
     assert!(created["result"]["isError"] != true, "{created}");
     requests.recv_timeout(DEADLINE).expect("the embed started");
+    (project, url, s)
+}
 
-    let pid = s.child.id().to_string();
-    let kill = std::process::Command::new("kill")
-        .args(["-TERM", &pid])
-        .status()
-        .unwrap();
-    assert!(kill.success());
-    let status = loop {
-        if let Some(status) = s.child.try_wait().unwrap() {
-            break status;
+#[cfg(unix)]
+impl Server {
+    fn terminate(&self) {
+        let kill = std::process::Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(kill.success());
+    }
+
+    fn wait_for_exit(&mut self) -> std::process::ExitStatus {
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < self.deadline, "serve did not end");
+            std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(Instant::now() < s.deadline, "serve did not end on SIGTERM");
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    }
+}
+
+/// A SIGTERM while a closed session finishes its background work ends the
+/// process within the signal's limits, not the session's 10 s and more.
+#[cfg(unix)]
+#[test]
+fn serve_hears_a_sigterm_after_stdin_closed() {
+    let (_project, _url, mut s) = serve_with_an_embed_running(Duration::from_secs(60));
+    s.stdin = None;
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(s.child.try_wait().unwrap().is_none(), "still finishing");
+    let signalled = Instant::now();
+    s.terminate();
+    let status = s.wait_for_exit();
+    assert_eq!(status.code(), Some(143), "{status:?}");
+    let took = signalled.elapsed();
+    assert!(took < Duration::from_secs(8), "took {took:?}");
+}
+
+/// A second signal does not wait for anything.
+#[cfg(unix)]
+#[test]
+fn serve_exits_at_once_on_a_second_signal() {
+    let (_project, _url, mut s) = serve_with_an_embed_running(Duration::from_secs(60));
+    s.terminate();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(s.child.try_wait().unwrap().is_none(), "still finishing");
+    let signalled = Instant::now();
+    s.terminate();
+    let status = s.wait_for_exit();
+    assert_eq!(status.code(), Some(143), "{status:?}");
+    let took = signalled.elapsed();
+    assert!(took < Duration::from_secs(3), "took {took:?}");
+}
+
+/// A SIGTERM right after `create` lets the memory's embed finish, although
+/// stdin is still open: the memory keeps its vectors, and the process ends by
+/// itself with the signal's exit code.
+#[cfg(unix)]
+#[test]
+fn serve_finishes_the_embed_of_a_new_memory_when_it_is_terminated() {
+    let (project, url, mut s) = serve_with_an_embed_running(Duration::from_millis(1500));
+
+    s.terminate();
+    let status = s.wait_for_exit();
     assert_eq!(status.code(), Some(143), "{status:?}");
 
     let doctor = crate::helpers::cmd()

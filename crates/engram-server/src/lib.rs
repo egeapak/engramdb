@@ -612,11 +612,11 @@ impl Server {
                  have no vectors yet — run `engramdb reindex --embeddings-only`"
             );
         }
-        // Dropping the collector closes its channel, so the flush task
-        // drains and exits. Bounded: a request's server that outlives the
-        // listeners keeps a clone, and the channel would never close.
+        // Closing the collector's channel lets the flush task drain and
+        // exit, also when a request's server that outlives the listeners
+        // keeps a clone. Bounded, in case a write hangs.
         drop(self.router);
-        drop(self.stats);
+        self.stats.close();
         if let Some(h) = self.flush {
             let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
         }

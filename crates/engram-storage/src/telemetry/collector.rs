@@ -268,10 +268,10 @@ pub struct StatsCollector {
     since: DateTime<Utc>,
     config: StatsConfig,
     inner: Mutex<Inner>,
-    /// Persistence event sender. Always present; the matching receiver is
-    /// stored in `inner.rx_slot` until [`take_receiver`] hands it to the
-    /// flush task.
-    tx: mpsc::UnboundedSender<(String /* project_id */, EventRow)>,
+    /// Persistence event sender, `None` once [`Self::close`] ran; the
+    /// matching receiver is stored in `inner.rx_slot` until
+    /// [`take_receiver`] hands it to the flush task.
+    tx: Mutex<Option<mpsc::UnboundedSender<(String /* project_id */, EventRow)>>>,
     /// Count of `stats_events` write failures observed by the persistence
     /// layer. Surfaced in the runtime snapshot so operators have a signal
     /// that telemetry is silently dropping rows.
@@ -302,7 +302,7 @@ impl StatsCollector {
                 by_project: HashMap::new(),
                 rx_slot: Some(rx),
             }),
-            tx,
+            tx: Mutex::new(Some(tx)),
             persistence_failures: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -369,7 +369,18 @@ impl StatsCollector {
         // Errors here mean the receiver was dropped without the channel
         // being closed by us — there's nothing we can do, and telemetry
         // must never break a tool call.
-        let _ = self.tx.send((project_id.to_string(), row));
+        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = tx.as_ref() {
+            let _ = tx.send((project_id.to_string(), row));
+        }
+    }
+
+    /// End the persistence channel: the flush task writes what it holds and
+    /// ends, although other handles to this collector still exist (a call or
+    /// an ingest that a shutdown did not wait for). An event recorded after
+    /// this is counted in memory and not persisted.
+    pub fn close(&self) {
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
     fn note_session(p: &mut ProjectStats, session_id: Option<&str>) {
@@ -1207,6 +1218,20 @@ mod tests {
         assert_eq!(snap.view.usage.total_calls, 1, "calls don't double");
         assert_eq!(snap.view.queries.total, 1, "queries don't double");
         assert_eq!(snap.view.queries.hits, 1);
+    }
+
+    /// `close` ends the channel while another handle lives, after the events
+    /// already sent.
+    #[tokio::test]
+    async fn close_ends_the_channel_although_a_handle_is_left() {
+        let c = StatsCollector::new(StatsConfig::default());
+        let mut rx = c.take_receiver().unwrap();
+        let in_flight = c.clone();
+        c.record_tool_call("p1", "query", 1.0, true, None);
+        c.close();
+        in_flight.record_tool_call("p1", "query", 1.0, true, None);
+        assert!(rx.recv().await.is_some(), "the event before the close");
+        assert!(rx.recv().await.is_none(), "the channel ended");
     }
 
     /// `take_receiver` returns the receiver exactly once. Subsequent

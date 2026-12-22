@@ -205,11 +205,20 @@ impl BackgroundTask {
     /// cancelled this way loses its open transaction: commits are atomic,
     /// and the next pass redoes the work.
     async fn wait(&self, limit: std::time::Duration) {
+        self.wait_until(tokio::time::sleep(limit)).await
+    }
+
+    /// [`Self::wait`], until `stop` ends.
+    async fn wait_until(&self, stop: impl std::future::Future<Output = ()>) {
         let handle = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut handle) = handle {
-            if tokio::time::timeout(limit, &mut handle).await.is_err() {
-                handle.abort();
-                let _ = handle.await;
+            tokio::select! {
+                biased;
+                _ = &mut handle => {}
+                () = stop => {
+                    handle.abort();
+                    let _ = handle.await;
+                }
             }
         }
     }
