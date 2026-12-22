@@ -500,7 +500,9 @@ async fn run(seed: u64) -> Option<Tally> {
 
 #[tokio::test]
 async fn random_git_work_sends_no_delete_the_user_did_not_ask_for() {
-    let seeds: Vec<u64> = match std::env::var("ENGRAMDB_GIT_SEEDS") {
+    let given = std::env::var("ENGRAMDB_GIT_SEEDS");
+    let fixed = given.is_err();
+    let seeds: Vec<u64> = match given {
         Ok(range) => {
             let (from, to) = range.split_once("..").expect("<from>..<to>");
             (from.parse().unwrap()..to.parse().unwrap()).collect()
@@ -518,4 +520,6 @@ async fn random_git_work_sends_no_delete_the_user_did_not_ask_for() {
         all.kept += tally.kept;
     }
     eprintln!("real removals: {} sent, {} kept", all.sent, all.kept);
+    // A rule that never sends a delete would pass everything above.
+    assert!(!fixed || all.sent > 0, "no real removal was sent");
 }
