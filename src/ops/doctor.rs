@@ -1197,7 +1197,13 @@ async fn load_registry_info(dir: &Path) -> RegistryInfo {
                             continue;
                         }
                         let id = entry.file_name().to_string_lossy().into_owned();
-                        if crate::ops::projects::is_orphan_dir(&id, &path).await {
+                        if crate::ops::projects::is_orphan_dir(
+                            &id,
+                            &path,
+                            crate::ops::projects::PruneBy::Doctor,
+                        )
+                        .await
+                        {
                             orphan_dirs += 1;
                         }
                     }

@@ -262,7 +262,7 @@ impl MemoryStore {
     /// not an opaque I/O failure.
     async fn read_found_file(path: &Path, id: &str) -> Result<Memory> {
         match crate::bounded_read::read_memory_file(path).await {
-            Ok(content) => memory_file::parse_memory_file_from(&content, path),
+            Ok(content) => super::parse_located(&content, path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Err(StorageError::NotFound(id.to_string()))
             }

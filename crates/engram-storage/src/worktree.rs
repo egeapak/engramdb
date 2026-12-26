@@ -73,6 +73,12 @@ async fn migrate_dir(
             .to_str()
             .is_some_and(crate::store::is_set_aside)
         {
+            tracing::warn!(
+                "{} is kept because it has the id of another memory. Give it a new id and a \
+                 `.md` name to keep it as a memory, or delete it; until then this worktree's \
+                 own store stays",
+                path.display()
+            );
             left_behind += 1;
             continue;
         }
@@ -91,7 +97,16 @@ async fn migrate_dir(
         // older one is moved aside when it holds anything else.
         if let Some(at) = pending.iter().position(|(_, m)| m.id == memory.id) {
             let same = crate::store::says_the_same(&pending[at].1, &memory);
-            let loser = if memory.updated_at > pending[at].1.updated_at {
+            // The newer one is the memory; between two of one time, the file
+            // whose name carries the id.
+            let carries = |p: &Path| {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| memory_file::extract_id_from_stem(s) == memory.id)
+            };
+            let wins = (memory.updated_at, carries(&path))
+                > (pending[at].1.updated_at, carries(&pending[at].0));
+            let loser = if wins {
                 std::mem::replace(&mut pending[at], (path, memory)).0
             } else {
                 path

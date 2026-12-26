@@ -60,7 +60,7 @@ pub use init::run_init;
 pub use link::{run_link, run_links, run_unlink, LinkArgs};
 pub use list::run_list;
 pub use migrate::run_migrate;
-pub use projects::run_projects;
+pub use projects::{run_projects, run_prune};
 pub use query::{run_query, QueryParams};
 pub use reindex::run_reindex;
 pub use repair::run_repair;

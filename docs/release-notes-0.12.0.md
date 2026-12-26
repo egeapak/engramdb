@@ -124,9 +124,10 @@ then reports the folder as not copied and never deletes it.
   automatic maintenance keeps it while a checkout exists or may exist, and for
   30 days after the last use when every checkout is gone, such as after you
   rename the folder. `projects prune` asks first. It keeps the data while a
-  checkout that 0.12 recorded exists; 0.11 and older recorded none, so run one
-  command in each project you still use before the first `projects prune`. That
-  command also registers the project.
+  checkout that 0.12 recorded exists; 0.11 and older recorded none, and it says
+  how many directories that is. Run one command in each project you still use
+  before the first `projects prune`. That command also registers the project.
+  `doctor --fix` leaves those directories alone.
 - **No circles of supersession.** Two memories that superseded each other were
   both hidden. The call that would close a circle is refused, and `doctor`
   names a circle an older version made.

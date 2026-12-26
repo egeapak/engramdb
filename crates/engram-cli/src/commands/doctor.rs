@@ -1,6 +1,6 @@
 //! Doctor (health check) command.
 
-use crate::app::{DoctorCommand, ProjectsCommand};
+use crate::app::DoctorCommand;
 use crate::output::{errln, outln, short_id, OutputFormatter};
 use crate::prompter::Prompter;
 use anyhow::Result;
@@ -583,13 +583,12 @@ impl FixAction {
                 let registry = engramdb::storage::FileRegistry::global()?;
                 // `force: true` — the doctor already reported the findings and
                 // the user just confirmed this fix, so don't double-prompt.
-                crate::commands::run_projects(
-                    dir,
+                crate::commands::run_prune(
                     &registry,
-                    Some(ProjectsCommand::Prune { force: true }),
+                    true,
+                    engramdb::ops::projects::PruneBy::Doctor,
                     formatter,
                     &crate::prompter::InquirePrompter,
-                    engramdb::types::ProjectListGrouping::default(),
                 )
                 .await
             }

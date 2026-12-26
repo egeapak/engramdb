@@ -34,13 +34,10 @@ exit: 0
           "name": "Registered projects",
           "passed": true,
           "message": "0 registered",
-          "suggestion": "Run `engramdb projects prune` to clean up",
           "details": [
             "registered: 0",
-            "reachable: 0",
-            "orphan data dirs: 1"
-          ],
-          "status": "warn"
+            "reachable: 0"
+          ]
         },
         {
           "name": "Project hierarchy",
@@ -182,7 +179,6 @@ exit: 0
   "store_check": null
 }
 --- stderr ---
-{"warning":"3 fixable issue(s) found. Re-run with `--fix --yes` to apply them:"}
-  - Prune stale/orphaned projects from the registry (engramdb projects prune)?
+{"warning":"2 fixable issue(s) found. Re-run with `--fix --yes` to apply them:"}
   - Re-embed memories with the current model (engramdb reindex --embeddings-only)?
   - Download the embedding model now?

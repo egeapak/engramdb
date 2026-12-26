@@ -89,7 +89,7 @@ fn parse_batch(read: Vec<(String, PathBuf, String)>) -> Vec<(String, Memory)> {
     use rayon::prelude::*;
 
     fn parse_one(id: String, path: &Path, content: &str) -> Option<(String, Memory)> {
-        match memory_file::parse_memory_file_from(content, path) {
+        match parse_located(content, path) {
             Ok(memory) => Some((id, memory)),
             Err(e) => {
                 tracing::warn!(
@@ -1239,11 +1239,36 @@ fn wins_id(id: &str, a: (std::time::SystemTime, &Path), b: (std::time::SystemTim
 /// name is taken ([`set_duplicate_aside`]).
 const DUPLICATE_SUFFIX: &str = ".md.duplicate";
 
-/// Whether two memories say the same: equal text, whatever their hidden
-/// fields and times. A crashed visibility change leaves such a pair.
+/// Whether two memories are the same but for their visibility and the time of
+/// their last change. A crashed visibility change leaves such a pair.
 pub(crate) fn says_the_same(a: &Memory, b: &Memory) -> bool {
-    (a.type_, &a.title, &a.summary, &a.content, &a.details)
-        == (b.type_, &b.title, &b.summary, &b.content, &b.details)
+    let mut b = b.clone();
+    b.visibility = a.visibility;
+    b.updated_at = a.updated_at;
+    match (
+        memory_file::write_memory_file(a),
+        memory_file::write_memory_file(&b),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Parses the memory file at `path`, found in one of the store's two memory
+/// directories. The directory says who sees the memory, as it does for its
+/// index row: a file copied from one directory to the other still names the
+/// first in its hidden block, and an update that believed it would write
+/// over the first one's file.
+fn parse_located(content: &str, path: &Path) -> Result<Memory> {
+    let mut memory = memory_file::parse_memory_file_from(content, path)?;
+    // `.engramdb/memories/` and `personal/memories/`.
+    let dir = path.parent().and_then(Path::parent);
+    match dir.and_then(Path::file_name).and_then(|n| n.to_str()) {
+        Some(".engramdb") => memory.visibility = Visibility::Shared,
+        Some("personal") => memory.visibility = Visibility::Personal,
+        _ => {}
+    }
+    Ok(memory)
 }
 
 /// Whether `name` is the name of a file [`set_duplicate_aside`] made.

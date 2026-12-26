@@ -79,7 +79,12 @@ Most of the security, sync and storage fixes below are also in 0.11.0.
   that is not in the registry (a clone used only from the command line) while
   one of its checkouts exists or none is recorded, and for 30 days after the
   last use when they are all gone (a renamed folder). `projects prune` keeps
-  them while a recorded checkout exists. engramdb 0.11 and older recorded none.
+  them while a recorded checkout exists, and says how many of the directories
+  it would remove record none (0.11 and older recorded none). `doctor` neither
+  counts nor removes those.
+- A memory file copied by hand from the shared to the personal directory is a
+  personal memory, whatever its hidden block says. An update of it overwrote
+  the shared file.
 - A memory can no longer supersede one that supersedes it, directly or through
   others: both were hidden from every query. `doctor` names a circle made by an
   older version.

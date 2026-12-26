@@ -4841,6 +4841,50 @@ async fn an_update_removes_the_other_directorys_copy() {
     assert!(store.files_set_aside().await.unwrap().is_empty());
 }
 
+/// A file copied by hand into the personal directory still says "shared" in
+/// its hidden block. An update of it wrote over the shared file.
+#[tokio::test]
+async fn an_update_of_a_personal_copy_keeps_the_shared_file() {
+    let tmp = TempDir::new().unwrap();
+    let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+        .await
+        .unwrap();
+    let id = "018f2a1b-3c4d-7e5f-8a9b-0000000000d1";
+    let first = create_test_memory(id, Visibility::Shared);
+    store.create(&first).await.unwrap();
+    let mut second = first.clone();
+    second.summary = "Only in the copy".into();
+    let personal = paths::personal_memories_dir(&store.project_id).unwrap();
+    std::fs::create_dir_all(&personal).unwrap();
+    std::fs::write(
+        personal.join(memory_file::memory_filename(&second)),
+        memory_file::write_memory_file(&second).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        store.get(id).await.unwrap().visibility,
+        Visibility::Personal
+    );
+    store
+        .update_with(id, |m| {
+            m.criticality = 0.9;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let got = store.get(id).await.unwrap();
+    assert_eq!(got.summary, "Only in the copy");
+    assert_eq!(got.visibility, Visibility::Personal);
+    let aside = store.files_set_aside().await.unwrap();
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert!(aside[0].starts_with(paths::memories_dir(tmp.path())));
+    assert!(std::fs::read_to_string(&aside[0])
+        .unwrap()
+        .contains(&first.summary));
+}
+
 /// Deleting stopped at the first directory that had a copy, so the other
 /// copy survived and the next reindex brought the memory back.
 #[tokio::test]

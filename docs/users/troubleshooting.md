@@ -116,7 +116,7 @@ If a worktree was init'd before this routing was added, you may have a stray `.e
 **`projects prune` lists projects I want to keep.**
 Those projects' on-disk paths no longer exist. Either restore the path, or accept the prune. Memories aren't lost: prune keeps any data directory still holding personal memories, transcript copies or conversation summaries, whole — those it lists as `retained_irreplaceable` — and reclaims only the ones that hold nothing but rebuildable data. Shared memories live in the project tree and are never touched.
 
-Automatic maintenance removes less than `projects prune`: it also keeps the data directory of a project that no recorded checkout names, and one that was used in the last 30 days. `doctor` counts those directories, because `projects prune` removes them.
+Automatic maintenance removes less than `projects prune`: it also keeps a data directory that records no project folder (engramdb 0.11 and older recorded none), and one that was used in the last 30 days. `projects prune` removes both kinds, and says how many record no folder. To keep the index of a project you still use, run any command in that project first. `doctor` counts only directories whose recorded folders are all gone.
 
 If `doctor` keeps reporting the same reclaimable orphan after a prune, check
 prune's `failed_to_reclaim` — a directory it could not unlink (owned by another

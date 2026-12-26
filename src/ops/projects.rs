@@ -631,7 +631,7 @@ pub async fn repair_hierarchy(registry: &dyn RegistryBackend) -> Result<Hierarch
 /// `engramdb projects prune`" forever against a prune that removes nothing.
 /// That is the same divergence `protected_project_ids` was introduced to end,
 /// one rule further down.
-pub async fn count_orphan_dirs(registry: &dyn RegistryBackend) -> Result<usize> {
+pub async fn count_orphan_dirs(registry: &dyn RegistryBackend, by: PruneBy) -> Result<usize> {
     let reg = registry.load().await?;
     // Recorded IDs are not enough: a project re-keyed by a git remote added
     // after `init` still owns the data dir named by its *live* ID. See
@@ -650,7 +650,8 @@ pub async fn count_orphan_dirs(registry: &dyn RegistryBackend) -> Result<usize> 
                 continue;
             }
             let dir_name = entry.file_name().to_string_lossy().to_string();
-            if !registered_ids.contains(&dir_name) && is_orphan_dir(&dir_name, &entry.path()).await
+            if !registered_ids.contains(&dir_name)
+                && is_orphan_dir(&dir_name, &entry.path(), by).await
             {
                 count += 1;
             }
@@ -664,16 +665,18 @@ pub async fn count_orphan_dirs(registry: &dyn RegistryBackend) -> Result<usize> 
 /// (`id`) is one [`prune_stale_projects`] removes: it holds nothing that has
 /// no other copy, and no checkout that uses it is still there. Shared with
 /// `doctor`'s orphan count.
-pub(crate) async fn is_orphan_dir(id: &str, path: &Path) -> bool {
-    !crate::storage::paths::holds_irreplaceable_data(path).await
-        && !is_in_use(id, path, PruneBy::User).await
+pub(crate) async fn is_orphan_dir(id: &str, path: &Path, by: PruneBy) -> bool {
+    !crate::storage::paths::holds_irreplaceable_data(path).await && !is_in_use(id, path, by).await
 }
 
 /// Who asked for a prune.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PruneBy {
-    /// `projects prune` or `doctor --fix`: a person saw the count and agreed.
+pub enum PruneBy {
+    /// `projects prune`, which says how many directories name no checkout.
     User,
+    /// `doctor --fix`: one of several repairs somebody agreed to, so only
+    /// what is known to be left over.
+    Doctor,
     /// A maintenance pass, which nobody watches.
     Maintenance,
 }
@@ -691,7 +694,7 @@ async fn is_in_use(id: &str, path: &Path, by: PruneBy) -> bool {
         DataDirUse::InUse => true,
         // engramdb 0.11 and older recorded no checkout, so this may be the
         // index of a project that is still there.
-        DataDirUse::Unknown => by == PruneBy::Maintenance,
+        DataDirUse::Unknown => by != PruneBy::User,
         DataDirUse::Gone => by == PruneBy::Maintenance && used_within(path, UNATTENDED_GRACE),
     }
 }
@@ -777,7 +780,8 @@ pub async fn prune_unattended(registry: &dyn RegistryBackend) -> Result<PruneRes
     prune(registry, PruneBy::Maintenance, |_| {}).await
 }
 
-async fn prune(
+/// [`prune_stale_projects`], keeping what `by` may not remove.
+pub async fn prune(
     registry: &dyn RegistryBackend,
     by: PruneBy,
     on_progress: impl Fn(PrunePhase) + Send + Sync,
@@ -1763,7 +1767,7 @@ mod tests {
         .await
         .unwrap();
 
-        let counted = count_orphan_dirs(&registry).await.unwrap();
+        let counted = count_orphan_dirs(&registry, PruneBy::User).await.unwrap();
         let result = prune_stale_projects(&registry, |_| {}).await.unwrap();
 
         assert_eq!(
@@ -2389,7 +2393,10 @@ mod tests {
 
         // Nobody registered it.
         let registry = InMemoryRegistry::new();
-        assert_eq!(count_orphan_dirs(&registry).await.unwrap(), 0);
+        assert_eq!(
+            count_orphan_dirs(&registry, PruneBy::User).await.unwrap(),
+            0
+        );
         let result = prune_stale_projects(&registry, |_| {}).await.unwrap();
         assert_eq!(result.orphans_removed, 0);
         assert!(data.exists());
@@ -2452,7 +2459,17 @@ mod tests {
         age();
         prune_unattended(&registry).await.unwrap();
         assert!(data.exists(), "no recorded checkout");
-        assert_eq!(count_orphan_dirs(&registry).await.unwrap(), 1);
+        assert_eq!(
+            count_orphan_dirs(&registry, PruneBy::User).await.unwrap(),
+            1
+        );
+        // `doctor` neither counts it nor removes it.
+        assert_eq!(
+            count_orphan_dirs(&registry, PruneBy::Doctor).await.unwrap(),
+            0
+        );
+        prune(&registry, PruneBy::Doctor, |_| {}).await.unwrap();
+        assert!(data.exists());
 
         // A renamed folder: every recorded checkout is gone, but not long ago.
         std::fs::write(&state_path, &recorded).unwrap();
