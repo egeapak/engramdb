@@ -484,6 +484,7 @@ impl MemoryStore {
                 match memory_file::parse_memory_file_at(&content, mtime.into()) {
                     Ok(memory) => {
                         let digest = FileDigest::of(content.as_bytes());
+                        let memory = visibility_of_its_dir(memory, &path);
                         Ok((path, mtime, memory, digest))
                     }
                     Err(e) => {
@@ -1254,13 +1255,19 @@ pub(crate) fn says_the_same(a: &Memory, b: &Memory) -> bool {
     }
 }
 
-/// Parses the memory file at `path`, found in one of the store's two memory
-/// directories. The directory says who sees the memory, as it does for its
-/// index row: a file copied from one directory to the other still names the
-/// first in its hidden block, and an update that believed it would write
-/// over the first one's file.
-fn parse_located(content: &str, path: &Path) -> Result<Memory> {
-    let mut memory = memory_file::parse_memory_file_from(content, path)?;
+/// Parses the memory file at `path` ([`visibility_of_its_dir`]).
+pub(crate) fn parse_located(content: &str, path: &Path) -> Result<Memory> {
+    let memory = memory_file::parse_memory_file_from(content, path)?;
+    Ok(visibility_of_its_dir(memory, path))
+}
+
+/// `memory`, read from `path` in one of a store's two memory directories, with
+/// the visibility of that directory. The directory says who sees the memory,
+/// as it does for its index row: a file copied from one directory to the
+/// other still names the first in its hidden block, and an update that
+/// believed it would write over the first one's file, a sync scan send the
+/// personal text as shared.
+fn visibility_of_its_dir(mut memory: Memory, path: &Path) -> Memory {
     // `.engramdb/memories/` and `personal/memories/`.
     let dir = path.parent().and_then(Path::parent);
     match dir.and_then(Path::file_name).and_then(|n| n.to_str()) {
@@ -1268,7 +1275,7 @@ fn parse_located(content: &str, path: &Path) -> Result<Memory> {
         Some("personal") => memory.visibility = Visibility::Personal,
         _ => {}
     }
-    Ok(memory)
+    memory
 }
 
 /// Whether `name` is the name of a file [`set_duplicate_aside`] made.

@@ -463,6 +463,7 @@ impl MemoryStore {
         let mut out = ApplyOutcome::default();
         let mut digests: HashMap<String, crate::digest::FileDigest> = HashMap::new();
         let shared_dir = self.get_memories_dir(&Visibility::Shared)?;
+        let personal_dir = self.get_memories_dir(&Visibility::Personal)?;
         let sync = self.sync.clone();
         // Exact ids: every id here is a whole id from the fold.
         let mut listings = super::Listings::exact();
@@ -529,11 +530,17 @@ impl MemoryStore {
                 Some(memory) => {
                     // Whichever directory holds the file now is the "old"
                     // one, so a visibility change moves it without the
-                    // "second copy" warning.
-                    let old = if listings.find(&shared_dir, &a.id).await?.is_empty() {
-                        Visibility::Personal
-                    } else {
-                        Visibility::Shared
+                    // "second copy" warning. With one in both, it is the one
+                    // a read takes: the other one's text is moved aside.
+                    let shared = listings.find(&shared_dir, &a.id).await?;
+                    let personal = listings.find(&personal_dir, &a.id).await?;
+                    let old = match (shared.first(), personal.first()) {
+                        (Some(s), Some(p)) => match super::cross_dir_winner(s, p).await {
+                            super::CrossDirWinner::Shared => Visibility::Shared,
+                            super::CrossDirWinner::Personal => Visibility::Personal,
+                        },
+                        (Some(_), None) => Visibility::Shared,
+                        _ => Visibility::Personal,
                     };
                     #[cfg(test)]
                     let injected = test_fail_writes::fails(&a.id);
