@@ -76,7 +76,7 @@ exit: 0
           "message": "[SIZE]",
           "details": [
             "shared: 0 B (0 memories)",
-            "personal: 566 B (1 memories)",
+            "personal: [SIZE] (1 memories)",
             "index: [SIZE]"
           ]
         }
