@@ -85,6 +85,13 @@ enum Links {
     Refuse,
 }
 
+/// Opens the regular file at `path` (links are followed) for a reader that
+/// bounds itself, and gives its length. Anything else, such as a FIFO, whose
+/// open or read would wait for ever, is an error.
+pub(crate) fn open(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
+    open_regular(path, Links::Follow)
+}
+
 /// Open without blocking and require a regular file; also its length.
 fn open_regular(path: &Path, links: Links) -> std::io::Result<(std::fs::File, u64)> {
     let refuse = links == Links::Refuse;
@@ -195,6 +202,12 @@ mod tests {
         // SAFETY: a valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         assert!(read(&fifo, 5).is_err(), "a FIFO was read");
+        // A transcript path comes from a hook's JSON: opening a FIFO there
+        // would block until somebody writes to it.
+        let opts = crate::transcripts::ParseOptions::default();
+        assert!(crate::transcripts::parse_session(&fifo, opts).is_err());
+        assert_eq!(crate::transcripts::last_assistant_text(&fifo, 5), None);
+        assert!(crate::transcript_archive::archive_transcript("p1", "s-1", &fifo).is_err());
 
         let real = tmp.path().join("real");
         std::fs::write(&real, "ok").unwrap();
@@ -277,10 +290,6 @@ mod tests {
         (
             "crates/engram-storage/src/transcript_archive.rs",
             "transcripts and their copies",
-        ),
-        (
-            "crates/engram-storage/src/transcripts.rs",
-            "Claude Code's transcripts",
         ),
         (
             "crates/engram-types/src/config.rs",

@@ -156,7 +156,7 @@ Per-process model load. Use the daemon (the global `[daemon].enabled = true`, th
 ## Data and migrations
 
 **Migrating from a previous EngramDB version.**
-`engramdb migrate --dry-run` first to see what would change. Then `engramdb migrate`. To revert, `engramdb rollback --target-version <N> --dry-run` then `engramdb rollback`.
+`engramdb migrate --dry-run` first to see what would change. Then `engramdb migrate`. To revert, `engramdb rollback --target-version <N> --dry-run` then `engramdb rollback --target-version <N>` (it asks first; `--yes` skips the question).
 
 **Lost / corrupted manifest.**
 `.engramdb/manifest.toml` holds only the project's name, description, creation time and parent link (a merge conflict in it is safe to resolve by hand). Or delete it and re-init. Memory files themselves are the source of truth.
@@ -170,6 +170,7 @@ Per-process model load. Use the daemon (the global `[daemon].enabled = true`, th
 **"data.mdb is damaged".**
 A disk error or a partial copy broke an index file. The error names the file.
 - `db/index/data.mdb` holds only what the memory files and the model can give back. `engramdb reindex` (or `engramdb doctor --fix`) moves it to `data.mdb.damaged` beside it, builds a new index and embeds every memory again. If it says that another process still has the file open, run `engramdb daemon stop`, close the agent sessions, the dashboard and the server, then run it again. Delete `data.mdb.damaged` when you like. In a repository with several clones on this machine, run any command in each of the others once afterwards, so that their own memories are indexed again.
+- If every command, `reindex` too, ends with `Bus error`, `Aborted` or `Segmentation fault` (exit code 134, 135 or 139), then the damage ends the process before EngramDB can name it. Run `engramdb reindex --discard-index` (with `--global` for the global store). It moves the file aside without reading it and does the same rebuild.
 - `db/conversations/data.mdb` and `db/telemetry/data.mdb` hold curated summaries and usage counts that are stored nowhere else. No command moves or rebuilds them: restore the file from a backup, or move it away by hand to start an empty one.
 
 **Lost / corrupted index.**

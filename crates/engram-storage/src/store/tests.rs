@@ -1150,8 +1150,8 @@ async fn reindex_backfills_content_digest_from_disk() {
     );
 }
 
-/// When two files claim one ID, `reindex_dir` deletes the loser. The row
-/// must carry the digest of the file left on disk — recording the deleted
+/// When two files claim one ID, `scan_dir` moves the loser aside. The row
+/// must carry the digest of the file left on disk — recording the moved
 /// one would report permanent drift against a file that no longer exists.
 #[tokio::test]
 async fn content_digest_follows_winner_of_duplicate_id_resolution() {
@@ -1175,7 +1175,7 @@ async fn content_digest_follows_winner_of_duplicate_id_resolution() {
 
     store.reindex().await.unwrap();
 
-    assert!(!stale_path.exists(), "the older duplicate is removed");
+    assert!(!stale_path.exists(), "the older duplicate is moved aside");
     assert_eq!(
         row_digest(&store, "0190cdcd-bbbb-7ccc-8ddd-000000000002").await,
         Some(disk_digest(&store, "0190cdcd-bbbb-7ccc-8ddd-000000000002").await),
@@ -2288,6 +2288,11 @@ async fn test_update_cleans_up_stale_duplicate() {
         "update must sweep the stale duplicate"
     );
     assert!(!stale_path.exists());
+    assert_eq!(
+        store.files_set_aside().await.unwrap().len(),
+        1,
+        "a file with other content is moved aside, not deleted"
+    );
     let got = store.get(id).await.unwrap();
     assert_eq!(got.content, "Post-crash content");
 }
@@ -2319,13 +2324,70 @@ async fn test_reindex_dedupes_and_removes_stale_duplicate() {
     assert_eq!(count, 1, "duplicate files for one id must index once");
     assert!(
         !stale_path.exists(),
-        "reindex must remove the stale duplicate"
+        "reindex must move the stale duplicate aside"
     );
+    let aside = store.files_set_aside().await.unwrap();
+    assert_eq!(aside.len(), 1, "its content is kept");
+    assert!(std::fs::read_to_string(&aside[0])
+        .unwrap()
+        .contains("Stale summary"));
     assert_eq!(files_matching_id(&dir, id).len(), 1);
 
     let got = store.get(id).await.unwrap();
     assert_eq!(got.summary, "Current summary");
     assert_eq!(store.list_ids().await.unwrap(), vec![id.to_string()]);
+}
+
+/// A memory file copied by hand keeps the `id` line, so two different
+/// memories claim one id. Neither may be lost: reindex used to delete the
+/// older file, which is the original.
+#[tokio::test]
+async fn a_hand_copy_never_costs_the_original_its_file() {
+    let temp_dir = TempDir::new().unwrap();
+    let store = MemoryStore::init(temp_dir.path(), &InMemoryRegistry::new())
+        .await
+        .unwrap();
+    let id = "abab1111-2222-3333-4444-555566667777";
+    let mut original = create_test_memory(id, Visibility::Shared);
+    original.summary = "The original".to_string();
+    store.create(&original).await.unwrap();
+    let dir = paths::memories_dir(&store.project_dir);
+    let original_path = files_matching_id(&dir, id).remove(0);
+    age_file(&original_path, 3600);
+
+    // The copy is newer, and its name does not hold the id.
+    let mut copy = original.clone();
+    copy.summary = "Another memory".to_string();
+    let copied = memory_file::write_memory_file(&copy).unwrap();
+    let copy_path = dir.join("my-copy.md");
+    std::fs::write(&copy_path, &copied).unwrap();
+
+    let counts = store.reindex_counted().await.unwrap();
+    assert!(original_path.exists());
+    assert_eq!(store.get(id).await.unwrap().summary, "The original");
+    let aside = dir.join("my-copy.md.duplicate");
+    assert_eq!(std::fs::read_to_string(&aside).unwrap(), copied);
+    assert_eq!(
+        counts.duplicates,
+        vec![DuplicateIdFile {
+            id: id.to_string(),
+            path: copy_path.clone(),
+            aside: aside.clone(),
+        }]
+    );
+    assert_eq!(store.files_set_aside().await.unwrap(), vec![aside.clone()]);
+
+    // The same name again: the first file moved aside is not overwritten.
+    std::fs::write(&copy_path, copied.replace("Another", "A third")).unwrap();
+    store.reindex().await.unwrap();
+    assert_eq!(std::fs::read_to_string(&aside).unwrap(), copied);
+    assert!(dir.join("my-copy.md.duplicate-2").exists());
+
+    // The same bytes are no second memory: that copy is removed.
+    std::fs::copy(&original_path, &copy_path).unwrap();
+    store.reindex().await.unwrap();
+    assert!(!copy_path.exists());
+    assert_eq!(store.files_set_aside().await.unwrap().len(), 2);
 }
 
 /// The first-embed stamp decides "unstamped" before its embed and stamps

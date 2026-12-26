@@ -1925,7 +1925,7 @@
           ]
         },
         "supersedes": {
-          "description": "IDs of memories this supersedes (full id or unique prefix; an id that matches no memory, or more than one, fails the call)",
+          "description": "IDs of memories this supersedes. Replaces the whole list: an id you leave out is no longer superseded (`link` with kind `supersedes` adds one). (Full id or unique prefix; an id that matches no memory, or more than one, fails the call)",
           "type": [
             "array",
             "null"

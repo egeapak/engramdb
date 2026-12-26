@@ -74,7 +74,7 @@ engramdb add --type decision --title "Use PostgreSQL for persistence" \
   "The app needs many concurrent writers and SQLite serializes all writes."
 
 # Find memories by keyword (filter mode requires a query signal)
-engramdb query --mode filter "database choice"
+engramdb query --mode filter "concurrent writes"
 
 # Rank memories relevant to a file (rank mode browses by context)
 engramdb query --mode rank --path src/db/connection.rs

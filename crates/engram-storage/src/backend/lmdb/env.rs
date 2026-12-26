@@ -1137,6 +1137,22 @@ pub(crate) struct FoundDamaged {
     identity: Option<String>,
 }
 
+impl FoundDamaged {
+    /// The derived index file under `db_dir`, for a caller who was told to
+    /// give it up. Nothing in it is read: a file whose pages hold random
+    /// bytes can end the process that reads it. `None` when there is none.
+    pub(crate) fn unread_index(db_dir: &Path) -> std::io::Result<Option<FoundDamaged>> {
+        let file = db_dir.join(super::spec::INDEX.dir).join("data.mdb");
+        if !file.try_exists()? {
+            return Ok(None);
+        }
+        // Canonical, like the path an open records.
+        let file = file.canonicalize()?;
+        let identity = file.parent().and_then(folder_identity);
+        Ok(Some(FoundDamaged { file, identity }))
+    }
+}
+
 impl DamagedEnv {
     /// What a repair needs; `None` for a kept environment.
     pub(crate) fn repairable(&self) -> Option<FoundDamaged> {

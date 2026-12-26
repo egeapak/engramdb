@@ -15,7 +15,7 @@
 
 use crate::app::GroupsCommand;
 use crate::output::OutputFormatter;
-use crate::prompter::Prompter;
+use crate::prompter::{confirm_or_yes, Prompter};
 use anyhow::Result;
 use engramdb::storage::paths::compute_group_id;
 use engramdb::storage::project_id::compute_project_id;
@@ -118,7 +118,7 @@ pub async fn run_groups(
                 // Default to declining (Enter aborts), matching the repo's other
                 // confirmations (`projects delete`/`prune`); `--yes` is the
                 // scripted path.
-                if !prompter.confirm("Continue?", false).unwrap_or(false) {
+                if !confirm_or_yes(prompter, "Continue?", "groups subscribe")? {
                     formatter.print_message("Aborted.");
                     return Ok(());
                 }
@@ -165,7 +165,7 @@ pub async fn run_groups(
                 ));
                 // Default to declining (Enter aborts), matching the repo's other
                 // confirmations (`projects delete`/`prune`).
-                if !prompter.confirm("Continue?", false).unwrap_or(false) {
+                if !confirm_or_yes(prompter, "Continue?", "groups unsubscribe")? {
                     formatter.print_message("Aborted.");
                     return Ok(());
                 }
@@ -709,5 +709,41 @@ mod tests {
             p.path(),
             interaction(&prompter, &cap),
         );
+    }
+
+    /// Without a terminal the prompt fails. That is not "the user said no":
+    /// a script must see that nothing was done.
+    #[tokio::test]
+    async fn a_prompt_that_cannot_be_shown_fails_and_names_yes() {
+        let dir = TempDir::new().unwrap();
+        let reg = InMemoryRegistry::new();
+        let pid = registered_project(&reg, dir.path()).await;
+        reg.create_group("grp").await.unwrap();
+        for subscribed in [false, true] {
+            let command = if subscribed {
+                reg.subscribe(&pid, &compute_group_id("grp")).await.unwrap();
+                GroupsCommand::Unsubscribe {
+                    name: "grp".into(),
+                    yes: false,
+                }
+            } else {
+                GroupsCommand::Subscribe {
+                    name: "grp".into(),
+                    yes: false,
+                }
+            };
+            let err = run_groups(
+                dir.path(),
+                &reg,
+                command,
+                &MockPrompter::new(vec![]),
+                &fmt(),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("re-run with --yes"), "{err}");
+            let loaded = reg.load().await.unwrap();
+            assert_eq!(!subscriptions_of(&loaded, &pid).is_empty(), subscribed);
+        }
     }
 }

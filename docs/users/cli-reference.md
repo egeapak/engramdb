@@ -349,6 +349,7 @@ Reports candidates only. The actual merge happens via the MCP `compress_apply` t
 
 ```bash
 engramdb reindex [--embeddings-only | --index-only] [--force] [--incremental] [--dry-run] [--global]
+engramdb reindex --discard-index [--index-only] [--global]
 engramdb reindex --archive-only
 ```
 
@@ -360,11 +361,13 @@ engramdb reindex --archive-only
 | `--dry-run` | Change nothing; report what a rebuild would fix. Names the memories whose file changed since it was indexed, whose vectors no longer match their text, and which are not indexed or not embedded at all. `--index-only` is ignored here: it narrows what a *rebuild* touches, not what the report may look at. |
 | `--force` | Re-embed every memory, including ones whose vectors are provably current. The repair-grade rebuild — see below. |
 | `--incremental` | Rebuild only the index rows whose file changed. Opt-in; 56–72% faster on an unchanged store — see below. |
+| `--discard-index` | Move the index file aside **without reading it** (it stays beside the new one as `data.mdb.damaged`), then rebuild the rows and embed every memory again. For an index so damaged that every command, a plain `reindex` too, ends with `Bus error`, `Aborted` or `Segmentation fault`. Refused while another process has the index open. Skips the automatic maintenance pass, which would read the file. |
 | `--archive-only` | Rebuild the **conversation** search rows from the stored transcript copies — the copies, not the live transcripts, even where Claude Code still has one. Touches no memory; see [`harvest search`](#harvest--mine-past-claude-code-sessions). Curated summaries are preserved — they are the one thing a rebuild cannot recreate. This is also the remediation when `[embeddings].dimensions` changed under an existing conversation index: the table's vector width is fixed at creation, so it is recreated at the new width (carrying the summaries across) before the rows are rebuilt. The same holds after a switch to another embedding model of the same width (`all-minilm-l12` → `all-minilm-l6`): the table records the model its vectors came from, `harvest search` refuses a table written by another model and names this command, a machine-wide search skips (and names) such a project, and this command recreates the table. Rejected alongside any other flag, `--global` included: conversation rows live in the **root project's** index, which has no global-store counterpart. |
 
 Flags that cannot be combined: `--embeddings-only` with `--index-only`;
 `--force` with `--dry-run`; `--incremental` with `--dry-run` or
-`--embeddings-only`; `--archive-only` with any other flag.
+`--embeddings-only`; `--discard-index` with `--dry-run`, `--embeddings-only`
+or `--incremental`; `--archive-only` with any other flag.
 
 ### Reused embeddings, and when to override
 
@@ -474,10 +477,10 @@ The cheap version of the same question runs automatically on every
 
 ```bash
 engramdb migrate [--dry-run] [--global]
-engramdb rollback [--target-version <N>] [--dry-run] [--global]
+engramdb rollback [--target-version <N>] [--dry-run] [-y|--yes] [--global]
 ```
 
-Move memory files between format versions. `--target-version` defaults to `1`. Both exit non-zero when the store is missing or when any per-file error occurred, so they can gate scripts (see [Exit codes](#exit-codes)).
+Move memory files between format versions. `--target-version` defaults to `1`. `rollback` rewrites every memory file, so it asks first; `--yes` skips the question, and without a terminal it is required. Both exit non-zero when the store is missing or when any per-file error occurred, so they can gate scripts (see [Exit codes](#exit-codes)).
 
 ## `serve` — start the MCP server
 
@@ -883,6 +886,11 @@ write to the group.
 | `create <name>` | Creates the group store and prints its group id. Safe to repeat. |
 | `subscribe <name>` | Subscribes the current project. Creates the group if needed. Shows how many memories the group holds and which projects share it, then asks to confirm. |
 | `unsubscribe <name>` | Unsubscribes the current project. Shows how many memories the project will stop seeing, then asks to confirm. The group's memories are kept. Not an error if the project was not subscribed. |
+
+`subscribe` and `unsubscribe` ask before they change anything. Without a
+terminal (a script, an agent) they need `--yes`; without it they change nothing
+and exit 1.
+
 | `list` | Lists every group and marks the ones this project subscribes to. |
 | `members <name>` | Lists the projects subscribed to the group and the group's memory count. |
 

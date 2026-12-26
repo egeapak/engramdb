@@ -315,7 +315,7 @@ fn sync_dir(dir: &Path) {
 fn compress_into(src: &Path, out: impl std::io::Write) -> Result<(Sha256, u64)> {
     use std::io::{Read, Write};
 
-    let mut input = std::fs::File::open(src)?;
+    let (mut input, _) = crate::bounded_read::open(src)?;
     let original_bytes = input.metadata().map(|m| m.len()).unwrap_or(0);
     let mut encoder = zstd::stream::Encoder::new(out, ZSTD_LEVEL)?;
 

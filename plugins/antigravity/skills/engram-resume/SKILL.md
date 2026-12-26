@@ -14,6 +14,9 @@ You are continuing work an earlier session handed off. Load its handoff.
      name.
    - If nothing is open, say so, and offer `handoff_list` to see closed and
      continued ones.
+   - If the result says `fallback: true`, the handoff is from another
+     branch. Tell the user, and continue it only if they confirm; then load
+     it again by name as `target`, so the load is recorded.
    - Pass `ancestry: 2` when the handoff's own Pending Items are not enough.
 2. **Read the drift report** (`drift`): what changed since the save — age,
    another branch, new commits, uncommitted changes, Important Files that

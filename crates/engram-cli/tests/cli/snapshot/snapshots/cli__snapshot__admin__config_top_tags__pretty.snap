@@ -22,7 +22,7 @@ Features
   title strategy:         keyword
 
 Embedding
-  provider:               onnx
+  provider:               all-minilm
   dimensions:             384
 
 Index currency

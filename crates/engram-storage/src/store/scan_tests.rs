@@ -2422,3 +2422,25 @@ async fn a_delete_never_takes_a_neighbour_of_an_absent_memory() {
     assert!(!f.deleted_in_log("note-12"));
     assert!(f.is_on_disk("note-12").await);
 }
+
+/// A copy made by hand, with the id still in it, is no edit of the memory:
+/// it is moved aside, and no other device hears of it.
+#[tokio::test]
+async fn a_hand_copy_is_set_aside_and_sends_no_op() {
+    let f = fixture().await;
+    let id = f.store.create(&memory("the original")).await.unwrap();
+    f.scan().await;
+    let ops = f.ops().len();
+    let mut copy = f.file(&id).await;
+    copy.summary = "another memory".into();
+    let dir = paths::memories_dir(&f.project());
+    std::fs::write(
+        dir.join("my-copy.md"),
+        memory_file::write_memory_file(&copy).unwrap(),
+    )
+    .unwrap();
+    f.scan().await;
+    assert_eq!(f.ops().len(), ops);
+    assert_eq!(f.file(&id).await.summary, "the original");
+    assert!(dir.join("my-copy.md.duplicate").exists());
+}

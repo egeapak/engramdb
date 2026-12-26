@@ -321,6 +321,25 @@ async fn classify(project_id: &str, keys: Vec<String>) -> Others {
     others
 }
 
+/// Whether a checkout that uses the data directory `data_dir` of project
+/// `project_id` is still there, by the checkouts its index state records. One
+/// that cannot be read counts as there.
+///
+/// For the sweeps that remove a data directory the registry does not name: a
+/// missing registry row is no proof that nobody uses the directory (the row
+/// names one checkout of the project, and an older binary dropped it for an
+/// unplugged drive).
+pub async fn has_live_checkout(project_id: &str, data_dir: &Path) -> bool {
+    let state = match crate::index_state::load(&data_dir.join(paths::INDEX_STATE_FILE)).await {
+        Ok(Some(state)) => state,
+        Ok(None) => return false,
+        // Unreadable: which checkouts it names is unknown.
+        Err(_) => return true,
+    };
+    let others = classify(project_id, state.checkouts.into_keys().collect()).await;
+    !others.live.is_empty() || !others.unreadable.is_empty()
+}
+
 /// What to do about a checkout that cannot be read.
 fn forget_hint(dir: &Path) -> String {
     format!(

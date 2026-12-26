@@ -619,13 +619,10 @@ pub fn index_dir_for(lancedb_dir: &Path) -> PathBuf {
 /// **Declared loss.** The telemetry tables (`db/telemetry`: `memory_events`,
 /// the `memory_usage` rollup, `hook_events`) are *not* protected, by decision:
 /// retaining them would keep the data directory of every abandoned project
-/// that ever recorded a hook. So an initialized project that drops out of the
-/// registry loses its usage counts and hook stats to the sweep, for good. The
-/// memories index itself is rebuilt from the `.md` files: the next writable
-/// open owes a rebuild to an index created beside a store that was indexed
-/// before (and `ops::maintenance::rebuild_empty_index` catches one that came
-/// back empty otherwise), and its vectors are named by
-/// doctor's "Memory vectors" check until `reindex --embeddings-only` runs.
+/// that ever recorded a hook. Deleting a project's checkouts therefore costs
+/// its usage counts and hook stats. The sweeps never take the directory of a
+/// project that is still there: they ask `store::has_live_checkout` first,
+/// because a missing registry row alone does not say that a project is gone.
 pub async fn holds_irreplaceable_data(dir: &Path) -> bool {
     holds_files_with_extension(&dir.join("personal").join("memories"), "md").await
         || holds_files_with_extension(&dir.join("transcripts"), transcript_archive::ARCHIVE_EXT)

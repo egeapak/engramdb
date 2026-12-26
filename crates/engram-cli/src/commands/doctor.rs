@@ -157,10 +157,11 @@ async fn run_environment_check(
     formatter: &OutputFormatter,
 ) -> Result<()> {
     let (store, open_error) = split_open(super::open_store(dir, global).await);
-    let check_dir = store
-        .as_ref()
-        .map(|s| s.project_dir.clone())
-        .unwrap_or_else(|| dir.to_path_buf());
+    let check_dir = match &store {
+        Some(s) => s.project_dir.clone(),
+        None if global => engramdb::storage::paths::global_store_dir()?,
+        None => dir.to_path_buf(),
+    };
     let daemon_check = engramdb::daemon::check_daemon().await;
     let supported_hooks = crate::supported_hook_subcommands();
     let mut result =
@@ -616,6 +617,10 @@ fn collect_fix_actions(result: &EnvironmentDoctorResult) -> Vec<FixAction> {
                 embeddings_only: false,
             }),
             "Embedding model identity" if !check.passed || warn => push(FixAction::Reindex {
+                embeddings_only: true,
+            }),
+            // A fresh clone: its files came with git, its vectors did not.
+            "Memory vectors" if warn && check.suggestion.is_some() => push(FixAction::Reindex {
                 embeddings_only: true,
             }),
             "Embedding model cache" if warn => push(FixAction::DownloadEmbedding),

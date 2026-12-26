@@ -1,0 +1,12 @@
+---
+source: crates/engram-cli/tests/cli/snapshot/admin.rs
+expression: "f.run(&[\"rollback\", \"--yes\"])"
+---
+$ engramdb --no-maintenance --dir [PROJECT] rollback --yes
+exit: 0
+--- stdout ---
+{
+  "success": true,
+  "message": "Rolled back 3 memories to v1 (legacy). 0 were already at target."
+}
+--- stderr ---

@@ -332,6 +332,16 @@ pub async fn reindex(
                 path.display()
             ));
         }
+        for d in &counts.duplicates {
+            warnings.push(format!(
+                "{} has the same id as another memory file ({}) and was moved to {} — if it is a \
+                 different memory, add its content again with `engramdb add`, then delete the \
+                 moved file",
+                d.path.display(),
+                d.id,
+                d.aside.display()
+            ));
+        }
         unparseable = counts.unparseable;
         if let Some(other) = &foreign_checkout {
             warnings.push(format!(

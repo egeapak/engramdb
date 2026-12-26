@@ -25,7 +25,7 @@ pub struct Handoffs {
 impl Handoffs {
     /// Read them. Side-effect free.
     pub async fn read(store: &MemoryStore) -> Result<Self> {
-        let rows = store.list_filterable().await?;
+        let rows = store.list_filterable_here().await?;
         let ids: Vec<&str> = rows
             .iter()
             .filter(|r| r.type_ == MemoryType::Handoff)

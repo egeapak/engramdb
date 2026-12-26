@@ -38,11 +38,24 @@ exit: 0
           "message": "0 chunk memory_ids, no orphans"
         },
         {
-          "name": "Registry",
+          "name": "Config file",
           "passed": true,
-          "message": "not registered",
-          "suggestion": "Run `engramdb init` to register this project",
-          "status": "warn"
+          "message": ".engramdb/config.toml valid"
+        },
+        {
+          "name": "Write lock",
+          "passed": true,
+          "message": "no active writer"
+        },
+        {
+          "name": "Project disk usage",
+          "passed": true,
+          "message": "[SIZE]",
+          "details": [
+            "shared: 0 B (0 memories)",
+            "personal: 0 B (0 memories)",
+            "index: [SIZE]"
+          ]
         }
       ]
     },
@@ -134,14 +147,13 @@ exit: 0
             {
               "name": "Embedding backend",
               "passed": true,
-              "message": "auto (model: onnx)"
+              "message": "auto (model: all-minilm)"
             },
             {
               "name": "Embedding model identity",
               "passed": true,
-              "message": "untracked (legacy store); current model onnx/all-MiniLM-L12-v2-u8",
-              "suggestion": "run `engramdb reindex --embeddings-only` to re-embed and stamp the store",
-              "status": "warn"
+              "message": "no vectors yet; current model onnx/all-MiniLM-L12-v2-u8",
+              "status": "info"
             },
             {
               "name": "Embedding model cache",
@@ -199,7 +211,7 @@ exit: 0
           "passed": true,
           "message": "[SIZE]",
           "details": [
-            "projects: [SIZE] (3 registered)",
+            "projects: [SIZE] (2 registered)",
             "models: no cached models"
           ]
         }

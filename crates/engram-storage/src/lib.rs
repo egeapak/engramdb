@@ -135,8 +135,8 @@ pub use registry::{
     InMemoryRegistry, Registry, RegistryBackend, RegistryEntry,
 };
 pub use store::{
-    CrossDirDuplicate, CrossDirWinner, Forgotten, HeldElsewhere, MemoryStore, ReindexCounts,
-    SchemaState, SuccessorView, UnparseableMemoryFile,
+    has_live_checkout, CrossDirDuplicate, CrossDirWinner, DuplicateIdFile, Forgotten,
+    HeldElsewhere, MemoryStore, ReindexCounts, SchemaState, SuccessorView, UnparseableMemoryFile,
 };
 pub use store_target::{OpenMode, StoreSpec, StoreTarget};
 pub use worktree::{consolidate_worktree_into_main, resolve_project_root};

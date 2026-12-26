@@ -689,7 +689,37 @@ impl MemoryStore {
         // visibility update); and a stale duplicate from a previously
         // crashed update may also still be present.
         let old_dir = self.get_memories_dir(&old_visibility)?;
-        let old_paths = find_listed(&mut listings, &old_dir, id).await?;
+        let mut old_paths = find_listed(&mut listings, &old_dir, id).await?;
+        // More than one file of this id in the directory: this update was
+        // made from the newest one ([`locate_memory_file`]) and replaces only
+        // that one. Another one with other content may be a memory of its
+        // own (a file copied by hand), so it is moved aside, not deleted.
+        if old_paths.len() > 1 {
+            let read = super::newest_by_mtime(&old_paths).await.clone();
+            let bytes = crate::bounded_read::read_memory_file_bytes(&read).await?;
+            let mut kept = Vec::new();
+            for old in old_paths {
+                if old == read
+                    || crate::bounded_read::read_memory_file_bytes(&old)
+                        .await
+                        .is_ok_and(|b| b == bytes)
+                {
+                    kept.push(old);
+                    continue;
+                }
+                let aside = super::set_duplicate_aside(&old).await?;
+                tracing::warn!(
+                    "{} has the same id as the memory being updated ({}); moved it to {}",
+                    old.display(),
+                    memory.id,
+                    aside.display()
+                );
+                if let Some(l) = listings.as_deref_mut() {
+                    l.removed(&old);
+                }
+            }
+            old_paths = kept;
+        }
 
         let memories_dir = self.get_memories_dir(&memory.visibility)?;
         async_fs::create_dir_all(&memories_dir).await?;

@@ -115,7 +115,7 @@ exit: 0
             {
               "name": "Embedding backend",
               "passed": true,
-              "message": "auto (model: onnx)"
+              "message": "auto (model: all-minilm)"
             },
             {
               "name": "Embedding model identity",

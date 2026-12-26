@@ -32,8 +32,22 @@ Most of the security, sync and storage fixes below are also in 0.11.0.
 - `engramdb projects forget-checkout <path>` forgets a clone that was deleted
   from a folder that looks like an unmounted drive.
 
+- `engramdb reindex --discard-index` rebuilds an index so damaged that every
+  command ends before it can report the damage. It moves the old file aside
+  without reading it.
+- `doctor` reports memory files moved aside ("Files moved aside"), memories
+  that supersede each other in a circle, and, also in a fresh clone, live
+  memories with no vectors.
+
 ### Changed
 
+- `groups subscribe`, `groups unsubscribe` and `rollback` exit 1 when they need
+  confirmation and there is no terminal; pass `--yes`. `rollback` did not ask
+  before.
+- An ordinary command registers a project whose store the registry does not
+  know, as the session start already did.
+- MCP: a `group:<name>` that nobody created is an error for every tool but
+  `create`. It made an empty store before.
 - Building from source no longer needs `protoc`.
 - The release binary is 42.5 MB (x86_64 Linux; 0.10.0's was 118.9 MB).
   Commands and hooks are 1.3 to 3 times faster than in 0.10.0 at 100 and
@@ -56,6 +70,29 @@ Most of the security, sync and storage fixes below are also in 0.11.0.
 
 ### Fixed
 
+- Two memory files with one id (a copy made by hand) no longer cost you the
+  older one. A reindex and a sync scan keep the file whose name carries the id,
+  delete a copy only when it is identical, and move any other copy aside as
+  `<name>.md.duplicate`. A warning and `doctor` name it.
+- Automatic maintenance and `projects prune` keep the index, vectors and
+  conversation data of a project that still exists but is not in the registry
+  (a clone used only from the command line, a renamed folder).
+- A memory can no longer supersede one that supersedes it, directly or through
+  others: both were hidden from every query. `doctor` names a circle made by an
+  older version.
+- With two clones of one repository, `list`, `review`, `stats`, `compress` and
+  `gc` no longer act on memories only the other clone has.
+- A very large `[thresholds]` or `[handoff]` number of days no longer ends the
+  process.
+- A transcript path that is not a regular file no longer blocks `harvest` and
+  the SessionEnd hook.
+- `doctor --global` no longer creates a project store for the global folder,
+  leaves out the checks that only a project has, and names `--global` in the
+  commands it suggests.
+- MCP error codes: `create`, `list` and a filter query with no signal say what
+  the caller did wrong. `resolve` refuses an `update` that changes nothing, and
+  `challenge` refuses empty evidence.
+- `handoff tidy` no longer calls a branch with no commit yet gone.
 - Sync: work in git (a commit, then a checkout, a reset, a stash, a rebase or
   a deleted branch) no longer deletes memories on your other devices. A
   missing file is sent as a delete only when git shows that you removed it.

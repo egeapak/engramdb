@@ -357,6 +357,13 @@ pub fn provider_info(provider: &str) -> Option<ProviderInfo> {
     })
 }
 
+/// The name to show for a configured provider: `"onnx"`, the default's old
+/// name, reads as an ONNX Runtime no release since 0.10 has. An unknown name
+/// stays as it is.
+pub fn provider_display_name(provider: &str) -> &str {
+    provider_info(provider).map_or(provider, |info| info.display_name)
+}
+
 /// Map a configured provider string to its local / Ollama model spec
 /// (whichever backends are compiled in). `None` ⇒ unknown provider string
 /// (embeddings disabled). The ONE place the provider→spec table lives.

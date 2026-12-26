@@ -44,7 +44,7 @@ EngramDB has one query command with two modes:
 
 ```bash
 # Filter mode: requires a positive signal (query / path / logical / tags)
-engramdb query --mode filter "postgres"
+engramdb query --mode filter "concurrent writes"
 
 # Rank mode: rank everything by relevance to a context
 engramdb query --mode rank --path src/db/connection.rs

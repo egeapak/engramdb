@@ -115,6 +115,11 @@ pub async fn challenge_memory(
     evidence: &str,
     source_file: Option<&str>,
 ) -> Result<ChallengeResult> {
+    // A challenge says why the memory may be wrong; without that a reviewer
+    // has nothing to judge.
+    if evidence.trim().is_empty() {
+        anyhow::bail!("a challenge needs evidence: say what contradicts the memory");
+    }
     let mut challenge = Challenge::new(evidence);
     if let Some(sf) = source_file {
         challenge = challenge.with_source_file(sf);

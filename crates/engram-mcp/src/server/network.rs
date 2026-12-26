@@ -930,7 +930,7 @@ impl EngramDbServer {
             || async move { engines },
         )
         .await
-        .map_err(internal)?;
+        .map_err(|e| query_error(&e))?;
 
         let global = StoreKey::Global.spec();
         let store_of = outcome

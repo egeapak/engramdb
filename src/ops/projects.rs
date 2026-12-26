@@ -69,7 +69,7 @@ pub async fn get_project_info(dir: &Path) -> Result<ProjectInfo> {
     let manifest_path = paths::project_dir(dir).join("manifest.toml");
     let manifest = manifest::load_manifest(&manifest_path).await?;
 
-    let summaries = store.list_summary().await?;
+    let summaries = store.list_summary_here().await?;
     let memory_count = summaries.len();
 
     let mut scope_set = std::collections::HashSet::new();
@@ -168,9 +168,12 @@ impl RegistrationCheck {
             } => Some(format!(
                 "[EngramDB] This project ({project_path}, id {project_id}) has an EngramDB store, \
                  but it was not in this computer's EngramDB project registry, so EngramDB \
-                 registered it now. Tell the user. This can happen when the project is on a \
-                 removable or network drive that was used on another computer, or that was not \
-                 mounted when EngramDB cleaned up the registry. Group subscriptions \
+                 registered it now. Tell the user. This is normal the first time a clone of a \
+                 repository that commits its memories is used on this computer; its memories \
+                 then have no vectors yet, and `engramdb reindex --embeddings-only` adds them for \
+                 semantic search. It can also happen when the project is on a removable or \
+                 network drive that was used on another computer, or that was not mounted when \
+                 EngramDB cleaned up the registry. Group subscriptions \
                  (`engramdb groups subscribe`) and project links (`engramdb projects link`) are \
                  kept in the registry, so if the user had set them up for this project, they \
                  must set them up again."
@@ -198,7 +201,8 @@ impl RegistrationCheck {
 /// ID (`project: "<id>"`, `projects info`, group fan-in) then fails as if the
 /// project was never initialized.
 ///
-/// Called on session start by the SessionStart hook and the MCP server.
+/// Called on session start by the SessionStart hook and the MCP server, and by
+/// every ordinary CLI command ([`ensure_registered_unless_rekeyed`]).
 /// `dir` must be the resolved project root (the main worktree for a linked
 /// worktree). A directory without a store is left alone: auto-registering is
 /// not auto-initializing.
@@ -252,6 +256,22 @@ pub async fn ensure_registered(
             })
         }
     }
+}
+
+/// [`ensure_registered`] for the CLI, which runs it before every ordinary
+/// command. A path registered under an ID it no longer hashes to is left
+/// alone: `doctor` reports it, `projects repair` moves the row with its group
+/// subscriptions, and a second row here would hide the first.
+pub async fn ensure_registered_unless_rekeyed(
+    dir: &Path,
+    registry: &dyn RegistryBackend,
+) -> Result<RegistrationCheck> {
+    let id = crate::storage::project_id::compute_project_id(dir);
+    let reg = registry.load().await?;
+    if !crate::storage::stale_registrations_for(&reg, dir, &id).is_empty() {
+        return Ok(RegistrationCheck::AlreadyRegistered);
+    }
+    ensure_registered(dir, registry).await
 }
 
 /// List all registered projects.
@@ -620,8 +640,7 @@ pub async fn count_orphan_dirs(registry: &dyn RegistryBackend) -> Result<usize> 
                 continue;
             }
             let dir_name = entry.file_name().to_string_lossy().to_string();
-            if !registered_ids.contains(&dir_name)
-                && !crate::storage::paths::holds_irreplaceable_data(&entry.path()).await
+            if !registered_ids.contains(&dir_name) && is_orphan_dir(&dir_name, &entry.path()).await
             {
                 count += 1;
             }
@@ -629,6 +648,15 @@ pub async fn count_orphan_dirs(registry: &dyn RegistryBackend) -> Result<usize> 
     }
 
     Ok(count)
+}
+
+/// Whether the data directory `path` of a project the registry does not name
+/// (`id`) is one [`prune_stale_projects`] removes: it holds nothing that has
+/// no other copy, and no checkout that uses it is still there. Shared with
+/// `doctor`'s orphan count.
+pub(crate) async fn is_orphan_dir(id: &str, path: &Path) -> bool {
+    !crate::storage::paths::holds_irreplaceable_data(path).await
+        && !crate::storage::has_live_checkout(id, path).await
 }
 
 /// Reclaim a project data directory without ever destroying an only copy.
@@ -664,7 +692,8 @@ pub enum PrunePhase {
 /// Remove stale registry entries and orphan data directories.
 ///
 /// Stale: in registry but project path no longer exists on disk.
-/// Orphan: data directory exists under `projects/` but not in registry.
+/// Orphan: data directory exists under `projects/` but not in registry, and no
+/// checkout its index state names is still there.
 ///
 /// Neither ever removes personal memories — see [`reclaim_data_dir`]. Retained
 /// directories come back in [`PruneResult::retained_irreplaceable`], and
@@ -711,7 +740,9 @@ pub async fn prune_stale_projects(
     let mut failed_to_reclaim: Vec<(String, String)> = Vec::new();
     for entry in stale.iter().filter(|e| !survivors.contains(&e.project_id)) {
         let dir = projects_dir.join(&entry.project_id);
-        if !dir.exists() {
+        // Another checkout of the same project is still there: the registry
+        // keeps one row per project, and it named the one that is gone.
+        if !dir.exists() || crate::storage::has_live_checkout(&entry.project_id, &dir).await {
             continue;
         }
         match reclaim_data_dir(&dir).await {
@@ -741,7 +772,11 @@ pub async fn prune_stale_projects(
                     continue;
                 }
                 let dir_name = entry.file_name().to_string_lossy().to_string();
-                if !registered_ids.contains(&dir_name) {
+                // A project that is still there but not registered is no
+                // orphan: its index, vectors and usage counts are in use.
+                if !registered_ids.contains(&dir_name)
+                    && !crate::storage::has_live_checkout(&dir_name, &entry.path()).await
+                {
                     orphan_ids.push(dir_name);
                     orphan_paths.push(entry.path());
                 }
@@ -2266,5 +2301,57 @@ mod tests {
             !registry_entry_alive(&removed),
             "a sub-project whose directory no longer exists is stale"
         );
+    }
+
+    /// A clone used only from the command line of an older binary has no row
+    /// in the registry; its index is in use all the same.
+    #[tokio::test]
+    async fn prune_keeps_the_index_of_an_unregistered_project_that_exists() {
+        let tmp = TempDir::new().unwrap();
+        let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        let data = paths::store_data_dir(&store.project_id).unwrap();
+        drop(store);
+        drop(MemoryStore::open(tmp.path()).await.unwrap());
+
+        // Nobody registered it.
+        let registry = InMemoryRegistry::new();
+        assert_eq!(count_orphan_dirs(&registry).await.unwrap(), 0);
+        let result = prune_stale_projects(&registry, |_| {}).await.unwrap();
+        assert_eq!(result.orphans_removed, 0);
+        assert!(data.exists());
+
+        // The next ordinary command registers it, once.
+        for _ in 0..2 {
+            ensure_registered_unless_rekeyed(tmp.path(), &registry)
+                .await
+                .unwrap();
+            assert_eq!(registry.load().await.unwrap().projects.len(), 1);
+        }
+
+        // Gone for good: its data goes too.
+        tmp.close().unwrap();
+        prune_stale_projects(&registry, |_| {}).await.unwrap();
+        assert!(!data.exists());
+    }
+
+    #[tokio::test]
+    async fn a_rekeyed_project_is_not_registered_a_second_time() {
+        let tmp = TempDir::new().unwrap();
+        MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        let registry = InMemoryRegistry::new();
+        registry
+            .update(tmp.path(), "00000000deadbeef")
+            .await
+            .unwrap();
+        ensure_registered_unless_rekeyed(tmp.path(), &registry)
+            .await
+            .unwrap();
+        let reg = registry.load().await.unwrap();
+        assert_eq!(reg.projects.len(), 1);
+        assert_eq!(reg.projects[0].project_id, "00000000deadbeef");
     }
 }

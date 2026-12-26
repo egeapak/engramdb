@@ -403,8 +403,11 @@ impl<'a> Repo<'a> {
         )
         .await
         {
-            Some(out) => out.trim().is_empty(),
-            None => false,
+            // A branch with no commit yet has no ref; HEAD names it.
+            Some(out) if out.trim().is_empty() => {
+                git::current_branch(self.dir).await.as_deref() != Some(branch)
+            }
+            _ => false,
         }
     }
 

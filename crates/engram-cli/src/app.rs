@@ -1548,8 +1548,9 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub status: Option<String>,
 
-    /// IDs of memories this one supersedes (comma-separated; full id or
-    /// unique prefix — an id that matches nothing fails the command)
+    /// IDs of memories this one supersedes, replacing the whole list
+    /// (`engramdb link` adds one). Comma-separated; full id or unique
+    /// prefix — an id that matches nothing fails the command
     #[arg(long)]
     pub supersedes: Option<String>,
 
@@ -1887,6 +1888,10 @@ pub struct RollbackArgs {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// Skip the confirmation prompt
+    #[arg(short, long)]
+    pub yes: bool,
+
     /// Roll back the global (cross-project) memory store instead of the current project
     #[arg(long)]
     pub global: bool,
@@ -1946,6 +1951,18 @@ pub struct ReindexArgs {
     /// rebuilds everything by definition.
     #[arg(long, conflicts_with_all = ["archive_only", "dry_run", "embeddings_only"])]
     pub incremental: bool,
+
+    /// Move the index file aside without reading it, then rebuild
+    ///
+    /// For an index file so damaged that every command, a plain reindex
+    /// too, ends with "Bus error" or "Aborted". The old file is kept beside
+    /// the new one as `data.mdb.damaged`. Memory files, conversations and
+    /// usage counts are not touched.
+    #[arg(
+        long,
+        conflicts_with_all = ["archive_only", "dry_run", "embeddings_only", "incremental"]
+    )]
+    pub discard_index: bool,
 
     /// Reindex the global (cross-project) memory store instead of the current project
     #[arg(long)]

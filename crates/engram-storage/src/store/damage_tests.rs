@@ -154,3 +154,37 @@ async fn the_import_record_does_not_outlive_a_deleted_db_folder() {
     drop(MemoryStore::open(tmp.path()).await.unwrap());
     assert!(!copy());
 }
+
+/// `reindex --discard-index`: the file goes aside although nothing said it is
+/// damaged, and nothing reads it first.
+#[tokio::test]
+async fn an_index_is_discarded_unread_and_built_again() {
+    let tmp = TempDir::new().unwrap();
+    let (id, db) = imported_store(&tmp).await;
+    let data = db.join("index/data.mdb");
+    let conversations = std::fs::read(db.join("conversations/data.mdb")).unwrap();
+    // Random bytes, as LMDB must never see them.
+    let mut noise = 0x9e37_79b9_u32;
+    let bytes: Vec<u8> = (0..std::fs::metadata(&data).unwrap().len())
+        .map(|_| {
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            noise.to_le_bytes()[0]
+        })
+        .collect();
+    std::fs::write(&data, &bytes).unwrap();
+
+    let aside = MemoryStore::discard_index(&id).await.unwrap().unwrap();
+    assert_eq!(std::fs::read(&aside).unwrap(), bytes);
+    let store = MemoryStore::open(tmp.path()).await.unwrap();
+    assert_eq!(store.list_ids().await.unwrap(), [ID]);
+    assert_eq!(store.index.import_stamp_at_open(), Some(STAMP));
+    assert_eq!(
+        std::fs::read(db.join("conversations/data.mdb")).unwrap(),
+        conversations
+    );
+    drop(store);
+    std::fs::remove_file(&data).unwrap();
+    assert_eq!(MemoryStore::discard_index(&id).await.unwrap(), None);
+}

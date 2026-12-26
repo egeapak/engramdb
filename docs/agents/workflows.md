@@ -112,7 +112,7 @@ A supersession walkthrough:
 
 // 2. Later, to see the full history including the closed-out version:
 { "tool": "query", "arguments": {
-    "mode": "filter", "query": "persistence database choice",
+    "mode": "filter", "query": "PostgreSQL persistence",
     "epistemic": ["decision"], "include_invalidated": true
 } }
 ```
@@ -174,7 +174,7 @@ Most operations take an optional `project` parameter. Pass:
 - `"global"` → the machine-wide global store,
 - `"group:<name>"` → a named group store shared by a set of projects.
 
-Group membership is set up by the user with `engramdb groups subscribe <name>`; there is no MCP tool for it. A project's subscribed groups are already included in its queries.
+Group membership is set up by the user with `engramdb groups subscribe <name>` (`--yes` when there is no terminal); there is no MCP tool for it. A project's subscribed groups are already included in its queries.
 
 ```jsonc
 // Write a memory to a group store
