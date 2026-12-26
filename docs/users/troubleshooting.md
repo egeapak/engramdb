@@ -116,6 +116,8 @@ If a worktree was init'd before this routing was added, you may have a stray `.e
 **`projects prune` lists projects I want to keep.**
 Those projects' on-disk paths no longer exist. Either restore the path, or accept the prune. Memories aren't lost: prune keeps any data directory still holding personal memories, transcript copies or conversation summaries, whole — those it lists as `retained_irreplaceable` — and reclaims only the ones that hold nothing but rebuildable data. Shared memories live in the project tree and are never touched.
 
+Automatic maintenance removes less than `projects prune`: it also keeps a data directory that records no project folder (engramdb 0.11 and older recorded none), and one that was used in the last 30 days. `projects prune` removes both kinds, and says how many record no folder. To keep the index of a project you still use, run any command in that project first. `doctor` counts only directories whose recorded folders are all gone.
+
 If `doctor` keeps reporting the same reclaimable orphan after a prune, check
 prune's `failed_to_reclaim` — a directory it could not unlink (owned by another
 user after a `sudo` run, a busy or read-only mount, an immutable file) stays on
@@ -156,7 +158,7 @@ Per-process model load. Use the daemon (the global `[daemon].enabled = true`, th
 ## Data and migrations
 
 **Migrating from a previous EngramDB version.**
-`engramdb migrate --dry-run` first to see what would change. Then `engramdb migrate`. To revert, `engramdb rollback --target-version <N> --dry-run` then `engramdb rollback`.
+`engramdb migrate --dry-run` first to see what would change. Then `engramdb migrate`. To revert, `engramdb rollback --target-version <N> --dry-run` then `engramdb rollback --target-version <N>` (it asks first; `--yes` skips the question).
 
 **Lost / corrupted manifest.**
 `.engramdb/manifest.toml` holds only the project's name, description, creation time and parent link (a merge conflict in it is safe to resolve by hand). Or delete it and re-init. Memory files themselves are the source of truth.
@@ -169,7 +171,8 @@ Per-process model load. Use the daemon (the global `[daemon].enabled = true`, th
 
 **"data.mdb is damaged".**
 A disk error or a partial copy broke an index file. The error names the file.
-- `db/index/data.mdb` holds only what the memory files and the model can give back. `engramdb reindex` (or `engramdb doctor --fix`) moves it to `data.mdb.damaged` beside it, builds a new index and embeds every memory again. If it says that another process still has the file open, run `engramdb daemon stop`, close the agent sessions, the dashboard and the server, then run it again. Delete `data.mdb.damaged` when you like. In a repository with several clones on this machine, run any command in each of the others once afterwards, so that their own memories are indexed again.
+- `db/index/data.mdb` holds only what the memory files and the model can give back. `engramdb reindex` (or `engramdb doctor --fix`) moves it to `data.mdb.damaged` (then `-2`, `-3`, … while an earlier one is there) beside it, builds a new index and embeds every memory again. If it says that another process still has the file open, run `engramdb daemon stop`, close the agent sessions, the dashboard and the server, then run it again. Delete `data.mdb.damaged` when you like. In a repository with several clones on this machine, run any command in each of the others once afterwards, so that their own memories are indexed again.
+- If every command, `reindex` too, ends with `Bus error`, `Aborted` or `Segmentation fault` (exit code 134, 135 or 139), then the damage ends the process before EngramDB can name it. Run `engramdb reindex --discard-index` (with `--global` for the global store). It moves the file aside without reading it and does the same rebuild.
 - `db/conversations/data.mdb` and `db/telemetry/data.mdb` hold curated summaries and usage counts that are stored nowhere else. No command moves or rebuilds them: restore the file from a backup, or move it away by hand to start an empty one.
 
 **Lost / corrupted index.**

@@ -246,7 +246,7 @@ pub(super) struct UpdateInput {
     pub(super) status: Option<String>,
 
     #[schemars(
-        description = "IDs of memories this supersedes (full id or unique prefix; an id that matches no memory, or more than one, fails the call)"
+        description = "IDs of memories this supersedes. Replaces the whole list: an id you leave out is no longer superseded (`link` with kind `supersedes` adds one). (Full id or unique prefix; an id that matches no memory, or more than one, fails the call)"
     )]
     pub(super) supersedes: Option<Vec<String>>,
 

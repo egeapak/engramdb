@@ -38,11 +38,47 @@ exit: 0
           "message": "0 chunk memory_ids, no orphans"
         },
         {
-          "name": "Registry",
+          "name": "Memory vectors",
           "passed": true,
-          "message": "not registered",
-          "suggestion": "Run `engramdb init` to register this project",
+          "message": "1 memory has no vectors and is invisible to semantic search",
+          "suggestion": "Run `engramdb reindex --embeddings-only`",
+          "details": [
+            "[UUID]"
+          ],
           "status": "warn"
+        },
+        {
+          "name": "Config file",
+          "passed": true,
+          "message": ".engramdb/config.toml valid"
+        },
+        {
+          "name": "MCP server configuration",
+          "passed": true,
+          "message": ".mcp.json not found",
+          "suggestion": "Add engramdb to .mcp.json, or install the Claude Code plugin",
+          "status": "warn"
+        },
+        {
+          "name": "Write lock",
+          "passed": true,
+          "message": "no active writer"
+        },
+        {
+          "name": "Project .gitignore",
+          "passed": true,
+          "message": "no .gitignore file",
+          "status": "info"
+        },
+        {
+          "name": "Project disk usage",
+          "passed": true,
+          "message": "[SIZE]",
+          "details": [
+            "shared: 0 B (0 memories)",
+            "personal: [SIZE] (1 memories)",
+            "index: [SIZE]"
+          ]
         }
       ]
     },
@@ -52,10 +88,10 @@ exit: 0
         {
           "name": "Registered projects",
           "passed": true,
-          "message": "0 registered",
+          "message": "1 registered",
           "details": [
-            "registered: 0",
-            "reachable: 0"
+            "registered: 1",
+            "reachable: 1"
           ]
         },
         {
@@ -131,14 +167,13 @@ exit: 0
             {
               "name": "Embedding backend",
               "passed": true,
-              "message": "auto (model: onnx)"
+              "message": "auto (model: all-minilm)"
             },
             {
               "name": "Embedding model identity",
               "passed": true,
-              "message": "untracked (legacy store); current model onnx/all-MiniLM-L12-v2-u8",
-              "suggestion": "run `engramdb reindex --embeddings-only` to re-embed and stamp the store",
-              "status": "warn"
+              "message": "no vectors yet; current model onnx/all-MiniLM-L12-v2-u8",
+              "status": "info"
             },
             {
               "name": "Embedding model cache",

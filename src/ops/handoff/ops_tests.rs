@@ -1100,3 +1100,24 @@ async fn a_load_leaves_out_stale_drafts() {
         .loaded
         .is_some());
 }
+
+/// A branch with no commit yet is in no ref, and it is where the work is.
+#[tokio::test]
+async fn tidy_does_not_call_an_unborn_branch_gone() {
+    let (d, store) = store().await;
+    git_in(d.path(), &["init", "-q", "-b", "main"]);
+    let mut saved = input("first work", None, Predecessors::None);
+    saved.git = Some(git::GitState {
+        branch: Some("main".into()),
+        ..Default::default()
+    });
+    save_one(&store, saved).await;
+    let report = tidy(&store, Some(d.path()), chrono::Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        report.candidates.is_empty(),
+        "{:?}",
+        report.candidates.len()
+    );
+}

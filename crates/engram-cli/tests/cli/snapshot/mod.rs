@@ -804,6 +804,12 @@ static FILTERS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
                 .unwrap(),
             "${1}[SIZE]",
         ),
+        // A memory file holds its times, whose fraction has three digits
+        // fewer on macOS. Zero bytes stays asserted.
+        (
+            Regex::new(r"((?:shared|personal): )[1-9]\d*(?:\.\d+)? (?:B|KB|MB|GB|TB)\b").unwrap(),
+            "${1}[SIZE]",
+        ),
         // The disk-usage check's JSON message is the store's total alone.
         (
             Regex::new(r#"("message": ")\d+(?:\.\d+)? (?:B|KB|MB|GB|TB)""#).unwrap(),

@@ -46,7 +46,7 @@ pub fn warn_unknown_hook(name: Option<&str>) {
             err,
             "engramdb {} does not support `hook {name}`. Your Claude Code hook \
              configuration is newer than this binary — reinstall with \
-             `cargo install --git https://github.com/egeapak/engramdb --force`. \
+             `cargo install --locked --git https://github.com/egeapak/engramdb engram-cli --force`. \
              Supported here: {supported}. (Continuing without context; this hook is a no-op.)",
             env!("CARGO_PKG_VERSION"),
         ),

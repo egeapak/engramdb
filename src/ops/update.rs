@@ -221,6 +221,14 @@ async fn update_memory_unrecorded(
                 .await?,
             );
         }
+        if let Some(supersedes) = &params.supersedes {
+            let added: Vec<String> = supersedes
+                .iter()
+                .filter(|s| !current.supersedes.contains(s))
+                .cloned()
+                .collect();
+            super::links::check_supersedes_cycle(store, &current.id, &added).await?;
+        }
         let visibility = params.visibility.unwrap_or(current.visibility);
         // A handoff shares its visibility with the handoffs it continues and
         // that continue it (both files name the other), so a chained one

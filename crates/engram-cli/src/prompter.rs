@@ -75,6 +75,23 @@ impl Prompter for InquirePrompter {
     }
 }
 
+/// Asks before a change that `--yes` applies without asking. `false` when the
+/// user declined (or pressed Esc or Ctrl-C). A prompt that could not be shown
+/// (no terminal) is an error, so that a script never reads "nothing was done"
+/// as success.
+pub fn confirm_or_yes(prompter: &dyn Prompter, message: &str, command: &str) -> Result<bool> {
+    use inquire::InquireError::{OperationCanceled, OperationInterrupted};
+    match prompter.confirm(message, false) {
+        Ok(answer) => Ok(answer),
+        Err(e) => match e.downcast_ref::<inquire::InquireError>() {
+            Some(OperationCanceled | OperationInterrupted) => Ok(false),
+            _ => Err(e.context(format!(
+                "{command} needs confirmation and could not ask for it; re-run with --yes"
+            ))),
+        },
+    }
+}
+
 /// Mock prompter for tests. Replays scripted responses from a queue.
 #[cfg(test)]
 use anyhow::bail;

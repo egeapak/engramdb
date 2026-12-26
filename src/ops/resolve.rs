@@ -99,6 +99,14 @@ async fn resolve_memory_unrecorded(
             })
         }
         ResolveAction::Update => {
+            // With neither text, this would be a `keep`: the challenges
+            // cleared and nothing corrected.
+            if params.updated_content.is_none() && params.updated_summary.is_none() {
+                anyhow::bail!(
+                    "resolve with action `update` needs the new content or the new summary; to \
+                     clear the challenges and change nothing, use `keep`"
+                );
+            }
             // The ordinary update, so its rules (summary, handoff text) and
             // its re-embed apply here too. One write: the text, the status
             // and the cleared challenges land together.
@@ -154,6 +162,12 @@ async fn resolve_memory_unrecorded(
                         std::slice::from_ref(&succ),
                         &[],
                         false,
+                    )
+                    .await?;
+                    super::links::check_supersedes_cycle(
+                        store,
+                        &succ,
+                        std::slice::from_ref(&holder.id),
                     )
                     .await?;
                     Some(succ)

@@ -98,7 +98,7 @@ The global data directory is `<global_data_dir>/projects/<global_id>/` (no `.eng
 A group is a named memory store that several projects on this machine share.
 A project that subscribes to a group sees the group's memories in its own
 queries, and may write to the group. Set one up with
-`engramdb groups subscribe <name>`; see the
+`engramdb groups subscribe <name>` (add `--yes` in a script); see the
 [`groups` reference](./cli-reference.md#groups--memory-shared-by-a-set-of-projects).
 
 ## Project identity drift

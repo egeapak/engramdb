@@ -67,6 +67,21 @@ async fn migrate_dir(
     let mut entries = async_fs::read_dir(src_dir).await?;
     while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
+        // Text that was moved aside under a taken id has no other copy.
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(crate::store::is_set_aside)
+        {
+            tracing::warn!(
+                "{} is kept because it has the id of another memory. Give it a new id and a \
+                 `.md` name to keep it as a memory, or delete it; until then this worktree's \
+                 own store stays",
+                path.display()
+            );
+            left_behind += 1;
+            continue;
+        }
         if path.extension().and_then(|s| s.to_str()) != Some("md") {
             continue;
         }
@@ -74,10 +89,41 @@ async fn migrate_dir(
             left_behind += 1;
             continue;
         };
-        let Ok(memory) = memory_file::parse_memory_file_from(&content, &path) else {
+        let Ok(memory) = crate::store::parse_located(&content, &path) else {
             left_behind += 1;
             continue;
         };
+        // Two files with one id: only one can be the memory in main. The
+        // older one is moved aside when it holds anything else.
+        if let Some(at) = pending.iter().position(|(_, m)| m.id == memory.id) {
+            let same = crate::store::says_the_same(&pending[at].1, &memory);
+            // The newer one is the memory; between two of one time, the file
+            // whose name carries the id.
+            let carries = |p: &Path| {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| memory_file::extract_id_from_stem(s) == memory.id)
+            };
+            let wins = (memory.updated_at, carries(&path))
+                > (pending[at].1.updated_at, carries(&pending[at].0));
+            let loser = if wins {
+                std::mem::replace(&mut pending[at], (path, memory)).0
+            } else {
+                path
+            };
+            if same {
+                async_fs::remove_file(&loser).await?;
+            } else {
+                let aside = crate::store::set_duplicate_aside(&loser).await?;
+                tracing::warn!(
+                    "{} has the id of another memory; moved it to {}",
+                    loser.display(),
+                    aside.display()
+                );
+                left_behind += 1;
+            }
+            continue;
+        }
         pending.push((path, memory));
     }
     if pending.is_empty() {
@@ -1149,6 +1195,41 @@ mod tests {
                 "the review record must still be on disk for the next attempt"
             );
         }
+    }
+
+    /// Text moved aside under a taken id has no other copy, in either
+    /// directory; and a second file of one id is moved aside, not dropped.
+    #[tokio::test]
+    async fn files_moved_aside_survive_a_consolidation() {
+        let tmp = TempDir::new().unwrap();
+        let (main, wt) = make_fake_worktree(tmp.path());
+        let registry = InMemoryRegistry::new();
+        MemoryStore::init(&main, &registry).await.unwrap();
+        let wt_store = MemoryStore::init(&wt, &registry).await.unwrap();
+        let mut m = Memory::new(MemoryType::Decision, "Newer", "c", Provenance::human());
+        wt_store.create(&m).await.unwrap();
+        let shared = paths::memories_dir(&wt);
+        m.summary = "Older".into();
+        m.updated_at -= chrono::Duration::hours(1);
+        fs::write(
+            shared.join("copy.md"),
+            memory_file::write_memory_file(&m).unwrap(),
+        )
+        .unwrap();
+        fs::write(shared.join("other.md.duplicate-2"), "kept").unwrap();
+        let wt_id = project_id::compute_project_id(&wt);
+        let personal = paths::personal_memories_dir(&wt_id).unwrap();
+        fs::create_dir_all(&personal).unwrap();
+        fs::write(personal.join("mine.md.duplicate"), "kept").unwrap();
+
+        for _ in 0..2 {
+            consolidate_untracked(&wt, &main).await.unwrap();
+            assert!(shared.join("copy.md.duplicate").exists());
+            assert!(shared.join("other.md.duplicate-2").exists());
+            assert!(personal.join("mine.md.duplicate").exists());
+        }
+        let main_store = MemoryStore::open(&main).await.unwrap();
+        assert_eq!(main_store.get(&m.id).await.unwrap().summary, "Newer");
     }
 
     #[tokio::test]

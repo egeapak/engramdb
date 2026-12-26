@@ -225,7 +225,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand update" -l details -d 
 complete -c engramdb -n "__fish_engramdb_using_subcommand update" -l details-file -d 'Read details from file' -r -F
 complete -c engramdb -n "__fish_engramdb_using_subcommand update" -l visibility -d 'New visibility' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand update" -l status -d 'New status' -r
-complete -c engramdb -n "__fish_engramdb_using_subcommand update" -l supersedes -d 'IDs of memories this one supersedes (comma-separated; full id or unique prefix — an id that matches nothing fails the command)' -r
+complete -c engramdb -n "__fish_engramdb_using_subcommand update" -l supersedes -d 'IDs of memories this one supersedes, replacing the whole list (`engramdb link` adds one). Comma-separated; full id or unique prefix — an id that matches nothing fails the command' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand update" -l audience -d 'Set the per-memory audience (project/group ids) for a group/global share (comma-separated). Only meaningful on a group/global memory' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand update" -l epistemic -d 'Epistemic class: fact, observation, or decision (defaults from type)' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand update" -l premise -d 'Premise this memory depends on (e.g. "while we pin ort rc.12")' -r
@@ -1529,6 +1529,7 @@ plain\t'Plain text output without colors'"
 complete -c engramdb -n "__fish_engramdb_using_subcommand rollback" -l dir -d 'Working directory (default: current directory)' -r -F
 complete -c engramdb -n "__fish_engramdb_using_subcommand rollback" -l embedding-backend -d 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)' -r
 complete -c engramdb -n "__fish_engramdb_using_subcommand rollback" -l dry-run -d 'Only report what would be rolled back, don\'t change files'
+complete -c engramdb -n "__fish_engramdb_using_subcommand rollback" -s y -l yes -d 'Skip the confirmation prompt'
 complete -c engramdb -n "__fish_engramdb_using_subcommand rollback" -l global -d 'Roll back the global (cross-project) memory store instead of the current project'
 complete -c engramdb -n "__fish_engramdb_using_subcommand rollback" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand rollback" -s q -l quiet -d 'Suppress non-essential output'
@@ -1549,6 +1550,7 @@ complete -c engramdb -n "__fish_engramdb_using_subcommand reindex" -l archive-on
 complete -c engramdb -n "__fish_engramdb_using_subcommand reindex" -l dry-run -d 'Report what a reindex would rebuild, without changing anything'
 complete -c engramdb -n "__fish_engramdb_using_subcommand reindex" -l force -d 'Re-embed every memory, even ones whose vectors are provably current'
 complete -c engramdb -n "__fish_engramdb_using_subcommand reindex" -l incremental -d 'Rebuild only the index rows whose file changed since it was indexed'
+complete -c engramdb -n "__fish_engramdb_using_subcommand reindex" -l discard-index -d 'Move the index file aside without reading it, then rebuild'
 complete -c engramdb -n "__fish_engramdb_using_subcommand reindex" -l global -d 'Reindex the global (cross-project) memory store instead of the current project'
 complete -c engramdb -n "__fish_engramdb_using_subcommand reindex" -l json -d 'Output as JSON'
 complete -c engramdb -n "__fish_engramdb_using_subcommand reindex" -s q -l quiet -d 'Suppress non-essential output'

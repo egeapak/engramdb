@@ -294,6 +294,13 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
             health.open_superseded.len() - 10
         ));
     }
+    for cycle in health.supersedes_cycles.iter().take(10) {
+        details.push(format!(
+            "supersede each other, so queries return none of them: {} supersedes {}",
+            cycle.join(" supersedes "),
+            cycle[0]
+        ));
+    }
     if health.unknown > 0 {
         details.push(format!(
             "unknown (target store not available here): {}",
@@ -310,7 +317,8 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
     let warn = !health.dangling.is_empty()
         || leaks > 0
         || health.table_drift > 0
-        || !health.open_superseded.is_empty();
+        || !health.open_superseded.is_empty()
+        || !health.supersedes_cycles.is_empty();
     let message = if warn {
         let mut parts = Vec::new();
         if health.table_drift > 0 {
@@ -328,6 +336,12 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
             parts.push(format!(
                 "{} superseded but still open",
                 health.open_superseded.len()
+            ));
+        }
+        if !health.supersedes_cycles.is_empty() {
+            parts.push(format!(
+                "{} group(s) of memories that supersede each other",
+                health.supersedes_cycles.len()
             ));
         }
         parts.join(", ")
@@ -351,6 +365,12 @@ async fn check_memory_edges(store: &MemoryStore) -> Option<EnvironmentCheck> {
                     " A memory that is still open although another one supersedes it is closed \
                      by `engramdb link <superseding> supersedes <open>`; if it is still true, \
                      `engramdb unlink <superseding> supersedes <open>` keeps it open."
+                }
+                + if health.supersedes_cycles.is_empty() {
+                    ""
+                } else {
+                    " Memories that supersede each other are all hidden: choose the one that is \
+                     true now, and run `engramdb unlink <other> supersedes <that one>`."
                 }
         }),
         details,
@@ -593,9 +613,27 @@ pub async fn doctor_environment(
     supported_hooks: &[String],
 ) -> EnvironmentDoctorResult {
     let mut sections = Vec::new();
+    // The global store and the groups are no project: they have no registry
+    // entry, no git, no `.mcp.json`, no harvest and an id that no path hashes
+    // to. A check that asks for those answers for a store that does not
+    // exist, and the harvest one opened (so created) it.
+    let is_global = store.map_or_else(
+        || crate::storage::paths::global_store_dir().is_ok_and(|g| g == dir),
+        MemoryStore::is_global,
+    );
+    let is_shared = is_global || store.is_some_and(MemoryStore::is_group);
+    let project_id = match store {
+        Some(s) if is_shared => s.project_id.clone(),
+        _ if is_global => crate::storage::paths::GLOBAL_PROJECT_ID.to_string(),
+        _ => crate::storage::project_id::compute_project_id(dir),
+    };
 
     // --- Load registry once for Project gating and the Projects section ---
-    let registry_info = load_registry_info(dir).await;
+    let mut registry_info = load_registry_info(dir).await;
+    if is_shared {
+        registry_info.conflicting_checkout = None;
+        registry_info.drifted_registration = None;
+    }
     let store_initialized = dir.join(".engramdb").exists();
 
     // When this project has no EngramDB setup, none of the project-level
@@ -629,7 +667,6 @@ pub async fn doctor_environment(
         .join(".engramdb");
 
     let store_check = {
-        let project_id = crate::storage::project_id::compute_project_id(dir);
         let mut project_checks = Vec::new();
 
         project_checks.push(EnvironmentCheck {
@@ -774,6 +811,9 @@ pub async fn doctor_environment(
             if let Some(check) = check_cross_dir_duplicates(s).await {
                 project_checks.push(check);
             }
+            if let Some(check) = check_files_set_aside(s).await {
+                project_checks.push(check);
+            }
         }
 
         // Three cases, not two. A re-keyed project is registered — just under
@@ -809,7 +849,11 @@ pub async fn doctor_environment(
                 status: Some(CheckStatus::Warn),
             });
         }
-        if registry_info.in_registry || registry_info.drifted_registration.is_some() {
+        if is_shared {
+            project_checks.push(check_config_file(dir).await);
+            project_checks.push(check_write_lock(&project_id).await);
+            project_checks.push(check_project_disk_usage(dir, &project_id).await);
+        } else if registry_info.in_registry || registry_info.drifted_registration.is_some() {
             project_checks.push(check_config_file(dir).await);
             project_checks.push(check_mcp_config_deep(dir));
             project_checks.push(check_write_lock(&project_id).await);
@@ -843,7 +887,11 @@ pub async fn doctor_environment(
         // Group subscriptions (multi-project memories): one check per subscribed
         // group — readability + embedding-fingerprint alignment. Omitted
         // entirely when the project subscribes to no groups.
-        let group_checks = check_subscribed_groups(dir).await;
+        let group_checks = if is_shared {
+            vec![]
+        } else {
+            check_subscribed_groups(dir).await
+        };
         let mut project_subsections = if group_checks.is_empty() {
             vec![]
         } else {
@@ -855,7 +903,12 @@ pub async fn doctor_environment(
         // Harvest: index backlog, ledger compaction, expired evidence, pinned
         // bytes. Omitted entirely for a project that has never harvested, so it
         // costs nothing to read and nothing to compute.
-        if let Some(health) = gather_harvest_health(dir).await {
+        let harvest = if is_shared {
+            None
+        } else {
+            gather_harvest_health(dir).await
+        };
+        if let Some(health) = harvest {
             project_subsections.push(DoctorSubSection {
                 name: "Harvest".to_string(),
                 checks: build_harvest_checks(&health),
@@ -898,7 +951,7 @@ pub async fn doctor_environment(
 
     let mut embeddings_checks = Vec::new();
     embeddings_checks.push(check_embedding_backend(dir).await);
-    embeddings_checks.push(check_embedding_model_identity(dir).await);
+    embeddings_checks.push(check_embedding_model_identity(dir, &project_id, store).await);
     let cache_dir = crate::storage::paths::model_cache_dir()
         .unwrap_or_else(|_| std::path::PathBuf::from(".cache/engramdb/models"));
     embeddings_checks.push(check_embedding_model_cached(dir, &cache_dir).await);
@@ -941,6 +994,10 @@ pub async fn doctor_environment(
         subsections: vec![],
     });
 
+    if is_global {
+        name_the_global_store(&mut sections);
+    }
+
     let all_passed = sections
         .iter()
         .flat_map(|s| {
@@ -954,6 +1011,32 @@ pub async fn doctor_environment(
         sections,
         all_passed,
         store_check,
+    }
+}
+
+/// Adds `--global` to the repairs the checks of the global store name:
+/// without it they act on the project in the current directory.
+fn name_the_global_store(sections: &mut [DoctorSection]) {
+    for check in sections.iter_mut().flat_map(|s| {
+        s.checks
+            .iter_mut()
+            .chain(s.subsections.iter_mut().flat_map(|ss| ss.checks.iter_mut()))
+    }) {
+        if let Some(text) = &mut check.suggestion {
+            for command in [
+                "engramdb reindex",
+                "engramdb doctor",
+                "engramdb link",
+                "engramdb unlink",
+                "engramdb review",
+                "engramdb delete",
+                "engramdb update",
+            ] {
+                *text = text
+                    .replace(command, &format!("{command} --global"))
+                    .replace("--global --global", "--global");
+            }
+        }
     }
 }
 
@@ -1113,7 +1196,14 @@ async fn load_registry_info(dir: &Path) -> RegistryInfo {
                         {
                             continue;
                         }
-                        if !crate::storage::paths::holds_irreplaceable_data(&path).await {
+                        let id = entry.file_name().to_string_lossy().into_owned();
+                        if crate::ops::projects::is_orphan_dir(
+                            &id,
+                            &path,
+                            crate::ops::projects::PruneBy::Doctor,
+                        )
+                        .await
+                        {
                             orphan_dirs += 1;
                         }
                     }
@@ -1820,7 +1910,7 @@ fn check_hook_config(dir: &Path, supported: &[String]) -> EnvironmentCheck {
         ),
         suggestion: Some(
             "Your Claude Code hook configuration is newer than this binary. Reinstall with \
-             `cargo install --git https://github.com/egeapak/engramdb --force`"
+             `cargo install --locked --git https://github.com/egeapak/engramdb engram-cli --force`"
                 .to_string(),
         ),
         details,
@@ -1831,15 +1921,18 @@ fn check_hook_config(dir: &Path, supported: &[String]) -> EnvironmentCheck {
 /// Check whether the store's stored embedding fingerprint matches the
 /// model the current config would use. A mismatch/untracked store means
 /// search is served from stale or mixed vectors until a reindex.
-async fn check_embedding_model_identity(dir: &Path) -> EnvironmentCheck {
+async fn check_embedding_model_identity(
+    dir: &Path,
+    project_id: &str,
+    store: Option<&MemoryStore>,
+) -> EnvironmentCheck {
     use crate::storage::{embedding_status, EmbeddingModelStatus};
 
     let name = "Embedding model identity".to_string();
     let config_path = dir.join(".engramdb").join("config.toml");
     let config = crate::storage::config::load_config_or_default(&config_path).await;
     // This machine's index state, never the committed manifest (ST-2).
-    let project_id = crate::storage::project_id::compute_project_id(dir);
-    let stored = match crate::storage::paths::index_state_path(&project_id) {
+    let stored = match crate::storage::paths::index_state_path(project_id) {
         Ok(path) => crate::storage::index_state::read(&path, dir)
             .await
             .and_then(|s| s.embedding),
@@ -1858,6 +1951,12 @@ async fn check_embedding_model_identity(dir: &Path) -> EnvironmentCheck {
     };
 
     let reindex = "run `engramdb reindex --embeddings-only` to re-embed and stamp the store";
+    // No vector at all (a fresh clone, an empty store) is not a store whose
+    // vectors nobody can name.
+    let no_vectors = match store {
+        Some(s) => matches!(s.has_any_chunks().await, Ok(false)),
+        None => false,
+    };
     // `Untracked` is advisory: the fingerprint is only stamped by `reindex`,
     // never by `add`, so every normally-used store is "untracked (legacy
     // store)" until its first reindex even though semantic search works fine.
@@ -1871,6 +1970,12 @@ async fn check_embedding_model_identity(dir: &Path) -> EnvironmentCheck {
         expected.composition.as_deref(),
     ) {
         EmbeddingModelStatus::Match => (true, format!("ok: {}", expected.model), None, None),
+        EmbeddingModelStatus::Untracked { current } if no_vectors => (
+            true,
+            format!("no vectors yet; current model {current}"),
+            None,
+            Some(CheckStatus::Info),
+        ),
         EmbeddingModelStatus::Untracked { current } => (
             true,
             format!("untracked (legacy store); current model {current}"),
@@ -2252,7 +2357,8 @@ async fn check_embedding_backend(dir: &Path) -> EnvironmentCheck {
         passed: true,
         message: format!(
             "{} (model: {})",
-            config.embeddings.backend, config.embeddings.provider
+            config.embeddings.backend,
+            super::provider_display_name(&config.embeddings.provider)
         ),
         suggestion: None,
         details: vec![],
@@ -2984,21 +3090,62 @@ async fn check_cross_dir_duplicates(store: &MemoryStore) -> Option<EnvironmentCh
     })
 }
 
+/// Memory files moved aside because another file had their id
+/// (`MemoryStore::files_set_aside`): only the user knows whether one is an
+/// old version or a memory of its own. `None` when there are none.
+async fn check_files_set_aside(store: &MemoryStore) -> Option<EnvironmentCheck> {
+    let files = store.files_set_aside().await.ok()?;
+    if files.is_empty() {
+        return None;
+    }
+    Some(EnvironmentCheck {
+        name: "Files moved aside".to_string(),
+        passed: true,
+        message: format!(
+            "{} memory file{} had the same id as another one",
+            files.len(),
+            if files.len() == 1 { "" } else { "s" }
+        ),
+        suggestion: Some(
+            "EngramDB does not read these files. If one holds a memory you want, add its content \
+             again with `engramdb add`. Then delete the file."
+                .to_string(),
+        ),
+        details: files.iter().map(|f| f.display().to_string()).collect(),
+        status: Some(CheckStatus::Warn),
+    })
+}
+
 /// Live memories with no vectors are invisible to semantic search.
 ///
-/// Reported only for a store that uses embeddings (a recorded fingerprint or
-/// any chunk row): a keyword-only store legitimately has none. A `Warn`, never
+/// Reported only for a store that uses embeddings (a recorded fingerprint, any
+/// chunk row, or a config that names a model, as in a fresh clone, whose
+/// files came with git and whose vectors did not): a store with embeddings
+/// turned off legitimately has none. A `Warn`, never
 /// a failure — a memory created a moment ago may still be embedding, and the
 /// MCP shutdown drain is a bound, not a guarantee. A non-forced
 /// `reindex --embeddings-only` embeds exactly these (no digest recorded ⇒
 /// rebuild); `doctor --fix` forces a re-embed, which repairs it too.
 async fn check_memory_vectors(store: &MemoryStore) -> Option<EnvironmentCheck> {
     let uses_embeddings = matches!(store.embedding_fingerprint().await, Ok(Some(_)))
-        || matches!(store.has_any_chunks().await, Ok(true));
+        || matches!(store.has_any_chunks().await, Ok(true))
+        || {
+            let config_path = store.project_dir.join(".engramdb").join("config.toml");
+            let config = crate::storage::config::load_config_or_default(&config_path).await;
+            super::expected_embedding_fingerprint(&config).is_some()
+        };
     if !uses_embeddings {
         return None;
     }
-    let rows = match store.list_for_filtering().await {
+    // Only what has a file here: a row that belongs to another clone of the
+    // project is not this checkout's to embed, so `--fix` could not clear it.
+    let rows = async {
+        let mut rows = store.list_for_filtering().await?;
+        let here = store.local_file_ids().await?;
+        rows.retain(|r| here.contains(&r.id));
+        Ok::<_, crate::storage::StorageError>(rows)
+    };
+    let rows = match rows.await {
         Ok(rows) => rows,
         Err(e) => {
             return Some(EnvironmentCheck {
@@ -3012,6 +3159,9 @@ async fn check_memory_vectors(store: &MemoryStore) -> Option<EnvironmentCheck> {
         }
     };
     let live: Vec<_> = rows.iter().filter(|r| r.invalidated_at.is_none()).collect();
+    if live.is_empty() {
+        return None;
+    }
     let missing: Vec<&str> = live
         .iter()
         .filter(|r| !r.has_embedding)
@@ -3030,7 +3180,8 @@ async fn check_memory_vectors(store: &MemoryStore) -> Option<EnvironmentCheck> {
     let mut details: Vec<String> = missing
         .iter()
         .take(5)
-        .map(|id| id.chars().take(8).collect())
+        // Whole: the ids of one minute share their first eight characters.
+        .map(|id| (*id).to_owned())
         .collect();
     if missing.len() > 5 {
         details.push(format!("… and {} more", missing.len() - 5));
@@ -6359,7 +6510,7 @@ mod tests {
             "{}",
             check.message
         );
-        assert_eq!(check.details, vec![bare.id[..8].to_string()]);
+        assert_eq!(check.details, vec![bare.id.clone()]);
         assert!(check
             .suggestion
             .as_deref()
@@ -6367,13 +6518,128 @@ mod tests {
             .contains("reindex --embeddings-only"));
     }
 
+    /// A row whose file only another clone has is not this one's to embed:
+    /// `doctor --fix` here could never clear the warning.
     #[tokio::test]
-    async fn doctor_is_silent_about_vectors_in_a_store_that_never_embedded() {
-        let temp_dir = TempDir::new().unwrap();
-        let registry = InMemoryRegistry::new();
-        let store = MemoryStore::init(temp_dir.path(), &registry).await.unwrap();
-        let mem = Memory::new(MemoryType::Decision, "Keyword", "only", Provenance::human());
-        store.create(&mem).await.unwrap();
+    async fn vectors_another_clone_lacks_are_not_reported_here() {
+        let tmp = TempDir::new().unwrap();
+        let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        let mine = Memory::new(MemoryType::Decision, "Mine", "c", Provenance::human());
+        let theirs = Memory::new(MemoryType::Decision, "Theirs", "c", Provenance::human());
+        store.create(&mine).await.unwrap();
+        store
+            .upsert_chunks(&mine.id, vec![vec![0.5f32; 384]])
+            .await
+            .unwrap();
+        store.create(&theirs).await.unwrap();
+        for file in std::fs::read_dir(tmp.path().join(".engramdb/memories")).unwrap() {
+            let path = file.unwrap().path();
+            if path.to_str().unwrap().contains(&theirs.id) {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        let check = check_memory_vectors(&store).await.unwrap();
+        assert_eq!(check.message, "all 1 live memories have vectors");
+    }
+
+    #[test]
+    fn every_repair_of_the_global_store_names_it() {
+        let check = |text: &str| EnvironmentCheck {
+            name: "x".into(),
+            passed: true,
+            message: String::new(),
+            suggestion: Some(text.into()),
+            details: vec![],
+            status: None,
+        };
+        let mut sections = [DoctorSection {
+            name: String::new(),
+            checks: vec![
+                check("`engramdb unlink <a> supersedes <b>`, then `engramdb link <a> x <b>`"),
+                check("`engramdb review` or `engramdb reindex --global`"),
+            ],
+            subsections: vec![],
+        }];
+        name_the_global_store(&mut sections);
+        let texts: Vec<_> = sections[0]
+            .checks
+            .iter()
+            .map(|c| c.suggestion.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "`engramdb unlink --global <a> supersedes <b>`, then `engramdb link --global <a> x <b>`",
+                "`engramdb review --global` or `engramdb reindex --global`",
+            ]
+        );
+    }
+
+    /// The global store is no project: no check creates one for its folder,
+    /// and every command it names acts on the global store.
+    #[tokio::test]
+    async fn the_global_store_gets_no_project_checks_and_no_project_store() {
+        let store = MemoryStore::init_global().await.unwrap();
+        let mut m = Memory::new(MemoryType::Decision, "s", "c", Provenance::human());
+        m.id = "018f2a1b-3c4d-7e5f-8a9b-0000000000c1".to_string();
+        store.create(&m).await.unwrap();
+        let dir = store.project_dir.clone();
+        let result = doctor_environment(&dir, Some(&store), test_daemon_check(), &[]).await;
+        let as_project = crate::storage::project_id::compute_project_id(&dir);
+        assert!(!crate::storage::paths::store_data_dir(&as_project)
+            .unwrap()
+            .exists());
+        let project = &result.sections[0];
+        assert!(project.subsections.is_empty());
+        for name in ["Registry", "Project identity", "Checkout identity"] {
+            assert!(project.checks.iter().all(|c| c.name != name), "{name}");
+        }
+        let vectors = project
+            .checks
+            .iter()
+            .find(|c| c.name == "Memory vectors")
+            .unwrap();
+        assert_eq!(
+            vectors.suggestion.as_deref(),
+            Some("Run `engramdb reindex --global --embeddings-only`")
+        );
+        assert_eq!(vectors.details, [m.id]);
+    }
+
+    /// A clone's memories came with git, their vectors did not.
+    #[tokio::test]
+    async fn a_store_that_never_had_vectors_is_told_so() {
+        let tmp = TempDir::new().unwrap();
+        let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        store
+            .create(&Memory::new(
+                MemoryType::Decision,
+                "s",
+                "c",
+                Provenance::human(),
+            ))
+            .await
+            .unwrap();
+        let check = check_memory_vectors(&store).await.unwrap();
+        assert!(check.message.starts_with("1 memory has no vectors"));
+        let identity =
+            check_embedding_model_identity(tmp.path(), &store.project_id, Some(&store)).await;
+        assert!(
+            identity.message.starts_with("no vectors yet"),
+            "{}",
+            identity.message
+        );
+
+        // Turned off is not missing.
+        std::fs::write(
+            tmp.path().join(".engramdb/config.toml"),
+            "[embeddings]\nprovider = \"none\"\n",
+        )
+        .unwrap();
         assert!(check_memory_vectors(&store).await.is_none());
     }
 

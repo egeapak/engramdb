@@ -1383,7 +1383,8 @@ impl RetrievalEngine {
                 // quality-bucket counts silently miss a whole category of
                 // user errors.
                 self.record_query_outcome(false, "no_query_signals");
-                return Err(crate::storage::StorageError::Validation(
+                // `Refused`: the caller's error, never the store's.
+                return Err(crate::storage::StorageError::Refused(
                     "mode=filter requires at least one of: query, logical, path, tags".to_string(),
                 ));
             }

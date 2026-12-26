@@ -127,6 +127,17 @@ pub async fn plan_gc(
     let (unparseable, stale_entries): (Vec<String>, Vec<String>) = not_loaded
         .into_iter()
         .partition(|id| on_disk.contains(id.as_str()));
+    // Nor is a row whose file another checkout of this project has: a reindex
+    // here keeps it, so naming it would send the user round in circles.
+    let stale_entries: Vec<String> = if stale_entries.is_empty() {
+        stale_entries
+    } else {
+        let held = store.held_elsewhere().await?;
+        stale_entries
+            .into_iter()
+            .filter(|id| !held.covers(id))
+            .collect()
+    };
 
     // §2.4 retention: memories whose validity window closed longer ago than
     // `[epistemic] invalidated_retention_days` are purged regardless of

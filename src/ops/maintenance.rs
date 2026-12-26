@@ -27,7 +27,7 @@
 //!   `config.interval_secs`.
 
 use crate::ops::doctor::{doctor, DoctorResult};
-use crate::ops::projects::{prune_stale_projects, PruneResult};
+use crate::ops::projects::{prune_unattended, PruneResult};
 use crate::storage::{paths, MemoryStore, RegistryBackend};
 use crate::types::MaintenanceConfig;
 use std::path::{Path, PathBuf};
@@ -415,11 +415,12 @@ pub async fn auto_maintain_with_engine(
     //
     // This runs on the command path of every ordinary invocation, before the
     // store is even opened, so it is the widest reach the sweep has: an
-    // unregistered project is one `engramdb query` away from being swept. What
-    // makes that safe is `reclaim_data_dir`, which retains any directory still
-    // holding personal memories, transcript copies or a conversations table —
-    // not anything this caller passes.
-    match prune_stale_projects(registry, |_| {}).await {
+    // unregistered project is one `engramdb query` away from being swept. Two
+    // things make that safe: `reclaim_data_dir` retains any directory still
+    // holding personal memories, transcript copies or a conversations table,
+    // and the unattended form keeps every directory that a checkout uses, may
+    // use, or used in the last 30 days.
+    match prune_unattended(registry).await {
         Ok(result) => {
             if result.stale_removed > 0
                 || result.orphans_removed > 0

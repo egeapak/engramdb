@@ -1121,13 +1121,20 @@ pub(crate) fn set_damaged_aside(found: &FoundDamaged) -> Result<Option<PathBuf>>
             return Err(err.into());
         }
     }
-    let aside = key.join(DAMAGED_FILE);
+    // Never over an earlier one: that may be the file with the readable rows.
+    let mut aside = key.join(DAMAGED_FILE);
+    let mut n = 2;
+    while aside.try_exists()? {
+        aside = key.join(format!("{DAMAGED_FILE}-{n}"));
+        n += 1;
+    }
     rename_retrying(&found.file, &aside)?;
     let _ = std::fs::remove_file(key.join(COMPACT_WANTED));
     Ok(Some(aside))
 }
 
-/// The name a damaged file is kept under.
+/// The name a damaged file is kept under, with `-2`, `-3`, … when an earlier
+/// one is still there.
 const DAMAGED_FILE: &str = "data.mdb.damaged";
 
 /// The damaged derived file an error named.
@@ -1135,6 +1142,22 @@ const DAMAGED_FILE: &str = "data.mdb.damaged";
 pub(crate) struct FoundDamaged {
     pub(crate) file: PathBuf,
     identity: Option<String>,
+}
+
+impl FoundDamaged {
+    /// The derived index file under `db_dir`, for a caller who was told to
+    /// give it up. Nothing in it is read: a file whose pages hold random
+    /// bytes can end the process that reads it. `None` when there is none.
+    pub(crate) fn unread_index(db_dir: &Path) -> std::io::Result<Option<FoundDamaged>> {
+        let file = db_dir.join(super::spec::INDEX.dir).join("data.mdb");
+        if !file.try_exists()? {
+            return Ok(None);
+        }
+        // Canonical, like the path an open records.
+        let file = file.canonicalize()?;
+        let identity = file.parent().and_then(folder_identity);
+        Ok(Some(FoundDamaged { file, identity }))
+    }
 }
 
 impl DamagedEnv {

@@ -122,7 +122,7 @@ pub async fn run_config(
     outln!(
         formatter,
         "  provider:               {}",
-        view.embedding.provider
+        engramdb::ops::provider_display_name(&view.embedding.provider)
     );
     outln!(
         formatter,

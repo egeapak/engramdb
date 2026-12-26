@@ -54,7 +54,7 @@ pub async fn list_memories(
     store: &MemoryStore,
     params: &ListParams,
 ) -> Result<Vec<IndexFilterable>> {
-    let mut entries = store.list_filterable().await?;
+    let mut entries = store.list_filterable_here().await?;
 
     // Default exclusion of invalidated memories (§2.4), mirroring retrieval:
     // a closed validity window hides the memory unless explicitly included.

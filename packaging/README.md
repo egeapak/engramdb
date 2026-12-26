@@ -41,6 +41,10 @@ before; no package ships them.
        cargo nextest run -p engram-cli --run-ignored only \
        -E 'test(a_store_upgraded_through_0_11_keeps_vectors_summaries_and_usage)'
      ```
+   - **Push the v0.12.0 tag only after v0.11.0 is published**: its release
+     page exists and `docker manifest inspect ghcr.io/egeapak/engramdb:0.11`
+     finds the image. The 0.12 release notes, its warnings and
+     `docker/compose.yaml` send a user who comes from 0.10 to both.
 2. Scoop: copy `scoop/*.json` into the bucket, update `version` and the `hash`
    of every architecture (`scoop hash <url>`).
 3. Homebrew: update the formula in the tap repo. See

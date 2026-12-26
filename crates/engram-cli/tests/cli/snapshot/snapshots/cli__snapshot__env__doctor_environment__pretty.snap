@@ -50,9 +50,8 @@ Global settings & models
       socket: [RUNTIME]/d.sock
       config: [CONFIG]/config.toml (enabled=false, idle_timeout_secs=900)
   Embeddings
-    ✓ Embedding backend: auto (model: onnx)
-    ⚠ Embedding model identity: untracked (legacy store); current model onnx/all-MiniLM-L12-v2-u8
-  ℹ run `engramdb reindex --embeddings-only` to re-embed and stamp the store
+    ✓ Embedding backend: auto (model: all-minilm)
+    ○ Embedding model identity: no vectors yet; current model onnx/all-MiniLM-L12-v2-u8
     ⚠ Embedding model cache: not cached
   ℹ Run `engramdb init` to download the embedding model
     ✓ Ollama connectivity: unreachable (not configured as backend)

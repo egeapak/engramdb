@@ -6,4 +6,4 @@ $ engramdb --no-maintenance --dir [PROJECT] hook some-future-event
 exit: 0
 --- stdout ---
 --- stderr ---
-engramdb [VERSION] does not support `hook some-future-event`. Your Claude Code hook configuration is newer than this binary — reinstall with `cargo install --git https://github.com/egeapak/engramdb --force`. Supported here: pre-tool-use, session-start, user-prompt-submit, post-tool-use, session-end, pre-compact, stop. (Continuing without context; this hook is a no-op.)
+engramdb [VERSION] does not support `hook some-future-event`. Your Claude Code hook configuration is newer than this binary — reinstall with `cargo install --locked --git https://github.com/egeapak/engramdb engram-cli --force`. Supported here: pre-tool-use, session-start, user-prompt-submit, post-tool-use, session-end, pre-compact, stop. (Continuing without context; this hook is a no-op.)

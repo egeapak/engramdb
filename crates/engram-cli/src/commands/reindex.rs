@@ -31,6 +31,8 @@ pub struct ReindexParams {
     pub force: bool,
     /// Rebuild only the rows whose file changed since it was indexed.
     pub incremental: bool,
+    /// Move the index file aside unread, then build a new one.
+    pub discard_index: bool,
     pub embedding_backend: Option<engramdb::types::EmbeddingBackend>,
 }
 
@@ -48,6 +50,7 @@ impl ReindexParams {
             dry_run: false,
             force: false,
             incremental: false,
+            discard_index: false,
             embedding_backend,
         }
     }
@@ -66,16 +69,28 @@ pub async fn run_reindex(
     cell: &Arc<DaemonCell>,
     policy: DaemonPolicy,
 ) -> Result<()> {
-    let result = reindex_once(dir, registry, params.clone(), formatter, cell, policy).await;
-    let Err(err) = result else { return Ok(()) };
-    if params.dry_run || params.archive_only {
-        return Err(err);
-    }
     let project_id = if params.global {
         engramdb::storage::paths::GLOBAL_PROJECT_ID.to_string()
     } else {
         engramdb::storage::project_id::compute_project_id(dir)
     };
+    if params.discard_index {
+        // Before anything opens the store: reading this file may be what
+        // ends the process.
+        match MemoryStore::discard_index(&project_id).await? {
+            Some(aside) => formatter.print_warning(&format!(
+                "The old index file is now {} (delete it when you like); building a new index \
+                 from the memory files.",
+                aside.display()
+            )),
+            None => formatter.print_message("This store has no index file to discard."),
+        }
+    }
+    let result = reindex_once(dir, registry, params.clone(), formatter, cell, policy).await;
+    let Err(err) = result else { return Ok(()) };
+    if params.dry_run || params.archive_only {
+        return Err(err);
+    }
     // Every handle of the failed run is dropped by now.
     match MemoryStore::rebuild_damaged_index(&project_id, err.as_ref()).await? {
         Some(aside) => formatter.print_warning(&format!(
@@ -106,6 +121,7 @@ async fn reindex_once(
         dry_run,
         force,
         incremental,
+        discard_index: _,
         embedding_backend,
     } = params;
 

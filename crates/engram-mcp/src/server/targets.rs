@@ -4,6 +4,9 @@
 
 use super::*;
 
+/// Most group names an "unknown group" answer lists.
+const MAX_LISTED_GROUPS: usize = 20;
+
 /// Refuse a memory-**store** target on a tool that reads the filesystem.
 ///
 /// Harvest works off Claude Code transcripts, which are filed by working
@@ -149,11 +152,15 @@ impl EngramDbServer {
     ) -> Result<MemoryStore, String> {
         let project = self.targeted(project);
         let project = project.as_deref();
-        // `global` and a `group:<name>` target open (creating if necessary)
-        // the shared store; only a project store must already exist.
+        // `global` opens (creating if necessary) the shared store; a group
+        // store must exist or be known, so that a misspelled name is an
+        // error and not a new empty store ([`Self::create_group_store`]).
         let shared = match StoreSpec::parse(project) {
             StoreSpec::Global => Some(StoreTarget::Global),
-            StoreSpec::Group { id, .. } => Some(StoreTarget::Group(id)),
+            StoreSpec::Group { id, name } => {
+                self.check_group_known(&id, &name).await?;
+                Some(StoreTarget::Group(id))
+            }
             _ => None,
         };
         if let Some(target) = shared {
@@ -192,6 +199,55 @@ impl EngramDbServer {
         }
         MemoryStore::open(&dir)
             .await
+            .map_err(|e| error_response(ErrorCode::StoreNotInitialized, &e.to_string()))
+    }
+
+    /// Refuse a group that has no store and that nobody subscribed to.
+    async fn check_group_known(&self, id: &str, name: &str) -> Result<(), String> {
+        let dir = engramdb::storage::paths::group_store_dir(id)
+            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        if dir.join(".engramdb").exists() {
+            return Ok(());
+        }
+        let registry = self
+            .registry
+            .load()
+            .await
+            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        if registry.groups.iter().any(|g| g.group_id == id) {
+            return Ok(());
+        }
+        let mut names: Vec<&str> = registry.groups.iter().map(|g| g.name.as_str()).collect();
+        names.sort_unstable();
+        let more = names.len().saturating_sub(MAX_LISTED_GROUPS);
+        names.truncate(MAX_LISTED_GROUPS);
+        let known = match (names.is_empty(), more) {
+            (true, _) => "This machine has no groups yet.".to_string(),
+            (false, 0) => format!("Known groups: {}.", names.join(", ")),
+            (false, _) => format!("Known groups: {} and {more} more.", names.join(", ")),
+        };
+        Err(error_response(
+            ErrorCode::ProjectNotFound,
+            &format!(
+                "Unknown group '{name}'. {known} A group is made by its first memory (`create` \
+                 with project \"group:<name>\") or by `engramdb groups subscribe <name>`."
+            ),
+        ))
+    }
+
+    /// Make the store of a `group:<name>` target that has none yet, for
+    /// `create`. Nothing for any other target.
+    pub(super) async fn create_group_store(&self, project: Option<&str>) -> Result<(), String> {
+        let project = self.targeted(project);
+        let StoreSpec::Group { id, name } = StoreSpec::parse(project.as_deref()) else {
+            return Ok(());
+        };
+        if self.check_group_known(&id, &name).await.is_ok() {
+            return Ok(());
+        }
+        MemoryStore::open_target(&StoreTarget::Group(id), OpenMode::ReadWrite)
+            .await
+            .map(|_| ())
             .map_err(|e| error_response(ErrorCode::StoreNotInitialized, &e.to_string()))
     }
 

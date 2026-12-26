@@ -2422,3 +2422,73 @@ async fn a_delete_never_takes_a_neighbour_of_an_absent_memory() {
     assert!(!f.deleted_in_log("note-12"));
     assert!(f.is_on_disk("note-12").await);
 }
+
+/// A copy made by hand, with the id still in it, is no edit of the memory:
+/// it is moved aside, and no other device hears of it.
+#[tokio::test]
+async fn a_hand_copy_is_set_aside_and_sends_no_op() {
+    let f = fixture().await;
+    let id = f.store.create(&memory("the original")).await.unwrap();
+    f.scan().await;
+    let ops = f.ops().len();
+    let mut copy = f.file(&id).await;
+    copy.summary = "another memory".into();
+    let dir = paths::memories_dir(&f.project());
+    std::fs::write(
+        dir.join("my-copy.md"),
+        memory_file::write_memory_file(&copy).unwrap(),
+    )
+    .unwrap();
+    f.scan().await;
+    assert_eq!(f.ops().len(), ops);
+    assert_eq!(f.file(&id).await.summary, "the original");
+    assert!(dir.join("my-copy.md.duplicate").exists());
+}
+
+/// A shared file copied by hand into the personal directory still says
+/// "shared" in its hidden block. Its text goes out as personal, and a change
+/// from another device does not write over the shared file.
+#[tokio::test]
+async fn a_personal_copy_is_sent_as_personal_and_keeps_the_shared_text() {
+    let f = fixture().await;
+    let id = f.store.create(&memory("shared text")).await.unwrap();
+    let mut copy = f.file(&id).await;
+    copy.summary = "personal text".into();
+    let personal = paths::personal_memories_dir(&f.store.project_id).unwrap();
+    std::fs::create_dir_all(&personal).unwrap();
+    std::fs::write(
+        personal.join(memory_file::memory_filename(&copy)),
+        memory_file::write_memory_file(&copy).unwrap(),
+    )
+    .unwrap();
+
+    f.scan().await;
+    let sent = f.folded(&id);
+    assert_eq!(sent.summary, "personal text");
+    assert_eq!(sent.visibility, Visibility::Personal);
+
+    let far = TempDir::new().unwrap();
+    let (other, sync) = fixture_at(&far.path().join("project"), &far.path().join("oplog")).await;
+    other.apply_remote(&f.ops()).await.unwrap();
+    other
+        .update_with(&id, |m| {
+            m.criticality = 0.9;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let ops = sync.log().read_family(Family::Memory).unwrap().ops;
+    f.store.apply_remote(&ops).await.unwrap();
+
+    let got = f.store.get(&id).await.unwrap();
+    assert_eq!(
+        (got.summary.as_str(), got.criticality),
+        ("personal text", 0.9)
+    );
+    assert_eq!(got.visibility, Visibility::Personal);
+    let aside = f.store.files_set_aside().await.unwrap();
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert!(std::fs::read_to_string(&aside[0])
+        .unwrap()
+        .contains("shared text"));
+}

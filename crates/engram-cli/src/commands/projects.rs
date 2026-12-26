@@ -282,175 +282,206 @@ pub async fn run_projects(
             });
         }
         ProjectsCommand::Prune { force } => {
-            let json_mode = formatter.is_json();
-
-            // JSON is machine-consumed: never prompt. Checked before anything
-            // is inspected so the contract is a property of the flags alone —
-            // a script must not succeed or fail depending on whether this
-            // machine happened to have something to prune.
-            if !force && json_mode {
-                anyhow::bail!("prune requires confirmation; re-run with --force in JSON mode");
-            }
-
-            // Preview what would be pruned
-            let entries = projects::list_projects(registry).await?;
-            let stale: Vec<_> = entries.iter().filter(|e| !e.exists).collect();
-            let orphan_count = projects::count_orphan_dirs(registry).await?;
-            let reg_snapshot = registry.load().await?;
-            let hierarchy_issues = projects::scan_hierarchy_issues(&reg_snapshot);
-            drop(reg_snapshot);
-
-            if stale.is_empty() && orphan_count == 0 && hierarchy_issues.total() == 0 {
-                if json_mode {
-                    // Same object shape as a real prune so scripts parse one
-                    // form — every key the success path emits, at its zero
-                    // value.
-                    outln!(
-                        formatter,
-                        "{}",
-                        serde_json::json!({
-                            "stale_removed": 0,
-                            "stale_ids": [],
-                            "orphans_removed": 0,
-                            "orphan_ids": [],
-                            "hierarchy_cleared": [],
-                            "retained_irreplaceable": [],
-                            "failed_to_reclaim": [],
-                        })
-                    );
-                } else {
-                    formatter.print_success("Nothing to prune.");
-                }
-                return Ok(());
-            }
-
-            // Preview uses print_message so --no-color and plain mode are
-            // honored (the owo-colors styling this replaced ignored both), and
-            // is suppressed entirely in JSON mode where stdout must carry
-            // exactly one JSON object.
-            if !json_mode {
-                if stale.is_empty() {
-                    formatter.print_message("  No stale registry entries found.");
-                } else {
-                    formatter.print_message(&format!(
-                        "  Found {} stale registry entry(ies).",
-                        stale.len()
-                    ));
-                }
-                if orphan_count == 0 {
-                    formatter.print_message("  No orphan data directories found.");
-                } else {
-                    formatter.print_message(&format!(
-                        "  Found {} orphan data directory(ies) not in registry.",
-                        orphan_count
-                    ));
-                }
-                if hierarchy_issues.total() == 0 {
-                    formatter.print_message("  No broken parent links found.");
-                } else {
-                    let mut parts = Vec::new();
-                    if !hierarchy_issues.dangling.is_empty() {
-                        parts.push(format!("{} dangling", hierarchy_issues.dangling.len()));
-                    }
-                    if !hierarchy_issues.stale_parent.is_empty() {
-                        parts.push(format!(
-                            "{} stale-parent",
-                            hierarchy_issues.stale_parent.len()
-                        ));
-                    }
-                    if !hierarchy_issues.cycle_members.is_empty() {
-                        parts.push(format!("{} in cycle", hierarchy_issues.cycle_members.len()));
-                    }
-                    formatter.print_message(&format!(
-                        "  Found {} sub-project(s) with broken parent link ({}).",
-                        hierarchy_issues.total(),
-                        parts.join(", ")
-                    ));
-                }
-            }
-
-            if !force {
-                // JSON mode already bailed at the top of this branch.
-                // See the note on `delete` above: a failed prompt is not a
-                // decline, and a decline is not a successful prune.
-                let confirm = prompter.confirm("Remove all?", false)?;
-                if !confirm {
-                    formatter.print_message("Aborted.");
-                    return Ok(());
-                }
-            }
-
-            // Progress bars are human-only chatter; hidden in JSON mode.
-            // Construction lives in `crate::progress` so the draw target is a
-            // parameter — that seam is the only way a test can see a rendered
-            // bar (the default target is hidden under a pipe).
-            let target = || progress::prune_draw_target(json_mode);
-            let stale_pb = progress::make_bar(stale.len() as u64, "stale", target());
-            let orphan_pb = progress::make_bar(orphan_count as u64, "orphan", target());
-            let hierarchy_pb =
-                progress::make_bar(hierarchy_issues.total() as u64, "links", target());
-
-            let result = projects::prune_stale_projects(registry, |phase| match phase {
-                projects::PrunePhase::Stale => stale_pb.inc(1),
-                projects::PrunePhase::Orphan => orphan_pb.inc(1),
-                projects::PrunePhase::Hierarchy => hierarchy_pb.inc(1),
-            })
+            run_prune(
+                registry,
+                force,
+                projects::PruneBy::User,
+                formatter,
+                prompter,
+            )
             .await?;
-            stale_pb.finish_and_clear();
-            orphan_pb.finish_and_clear();
-            hierarchy_pb.finish_and_clear();
-
-            if json_mode {
-                outln!(
-                    formatter,
-                    "{}",
-                    serde_json::json!({
-                        "stale_removed": result.stale_removed,
-                        "stale_ids": result.stale_ids,
-                        "orphans_removed": result.orphans_removed,
-                        "orphan_ids": result.orphan_ids,
-                        "hierarchy_cleared": result.hierarchy_cleared,
-                        "retained_irreplaceable": result.retained_irreplaceable,
-                        "failed_to_reclaim": failed_json(&result.failed_to_reclaim),
-                    })
-                );
-                return Ok(());
-            }
-
-            if result.stale_removed > 0 {
-                formatter.print_success(&format!(
-                    "Removed {} stale project(s) from registry.",
-                    result.stale_removed
-                ));
-            }
-            if result.orphans_removed > 0 {
-                formatter.print_success(&format!(
-                    "Removed {} orphan data directory(ies).",
-                    result.orphans_removed
-                ));
-            }
-            if !result.hierarchy_cleared.is_empty() {
-                formatter.print_success(&format!(
-                    "Cleared broken parent link on {} sub-project(s).",
-                    result.hierarchy_cleared.len()
-                ));
-            }
-            if !result.retained_irreplaceable.is_empty() {
-                // Silence here would read as "everything was reclaimed", and
-                // these directories hold the only copy of something — the user
-                // needs to know they are still on disk.
-                formatter.print_message(&format!(
-                    "Kept {} data director(ies) holding personal memories, archived \
-                     transcripts or conversation summaries: {}. Prune never deletes \
-                     these; use `engramdb projects delete <id> --purge` if you mean to.",
-                    result.retained_irreplaceable.len(),
-                    result.retained_irreplaceable.join(", ")
-                ));
-            }
-            report_failed_reclaims(formatter, &result.failed_to_reclaim);
         }
     }
 
+    Ok(())
+}
+
+/// `projects prune`, and the same repair for `doctor --fix`, which removes
+/// less (`by`).
+pub async fn run_prune(
+    registry: &dyn RegistryBackend,
+    force: bool,
+    by: projects::PruneBy,
+    formatter: &OutputFormatter,
+    prompter: &dyn Prompter,
+) -> Result<()> {
+    let json_mode = formatter.is_json();
+
+    // JSON is machine-consumed: never prompt. Checked before anything
+    // is inspected so the contract is a property of the flags alone —
+    // a script must not succeed or fail depending on whether this
+    // machine happened to have something to prune.
+    if !force && json_mode {
+        anyhow::bail!("prune requires confirmation; re-run with --force in JSON mode");
+    }
+
+    // Preview what would be pruned
+    let entries = projects::list_projects(registry).await?;
+    let stale: Vec<_> = entries.iter().filter(|e| !e.exists).collect();
+    let orphan_count = projects::count_orphan_dirs(registry, by).await?;
+    // engramdb 0.11 and older recorded no project folder.
+    let unnamed = orphan_count
+        - projects::count_orphan_dirs(registry, projects::PruneBy::Doctor)
+            .await?
+            .min(orphan_count);
+    let reg_snapshot = registry.load().await?;
+    let hierarchy_issues = projects::scan_hierarchy_issues(&reg_snapshot);
+    drop(reg_snapshot);
+
+    if stale.is_empty() && orphan_count == 0 && hierarchy_issues.total() == 0 {
+        if json_mode {
+            // Same object shape as a real prune so scripts parse one
+            // form — every key the success path emits, at its zero
+            // value.
+            outln!(
+                formatter,
+                "{}",
+                serde_json::json!({
+                    "stale_removed": 0,
+                    "stale_ids": [],
+                    "orphans_removed": 0,
+                    "orphan_ids": [],
+                    "hierarchy_cleared": [],
+                    "retained_irreplaceable": [],
+                    "failed_to_reclaim": [],
+                })
+            );
+        } else {
+            formatter.print_success("Nothing to prune.");
+        }
+        return Ok(());
+    }
+
+    // Preview uses print_message so --no-color and plain mode are
+    // honored (the owo-colors styling this replaced ignored both), and
+    // is suppressed entirely in JSON mode where stdout must carry
+    // exactly one JSON object.
+    if !json_mode {
+        if stale.is_empty() {
+            formatter.print_message("  No stale registry entries found.");
+        } else {
+            formatter.print_message(&format!(
+                "  Found {} stale registry entry(ies).",
+                stale.len()
+            ));
+        }
+        if orphan_count == 0 {
+            formatter.print_message("  No orphan data directories found.");
+        } else {
+            formatter.print_message(&format!(
+                "  Found {} orphan data directory(ies) not in registry.",
+                orphan_count
+            ));
+            if unnamed > 0 {
+                formatter.print_message(&format!(
+                    "  {unnamed} of them record no project folder and may belong to a \
+                             project you still use. To keep its index, run a command in that \
+                             project first."
+                ));
+            }
+        }
+        if hierarchy_issues.total() == 0 {
+            formatter.print_message("  No broken parent links found.");
+        } else {
+            let mut parts = Vec::new();
+            if !hierarchy_issues.dangling.is_empty() {
+                parts.push(format!("{} dangling", hierarchy_issues.dangling.len()));
+            }
+            if !hierarchy_issues.stale_parent.is_empty() {
+                parts.push(format!(
+                    "{} stale-parent",
+                    hierarchy_issues.stale_parent.len()
+                ));
+            }
+            if !hierarchy_issues.cycle_members.is_empty() {
+                parts.push(format!("{} in cycle", hierarchy_issues.cycle_members.len()));
+            }
+            formatter.print_message(&format!(
+                "  Found {} sub-project(s) with broken parent link ({}).",
+                hierarchy_issues.total(),
+                parts.join(", ")
+            ));
+        }
+    }
+
+    if !force {
+        // JSON mode already bailed at the top of this branch.
+        // See the note on `delete` above: a failed prompt is not a
+        // decline, and a decline is not a successful prune.
+        let confirm = prompter.confirm("Remove all?", false)?;
+        if !confirm {
+            formatter.print_message("Aborted.");
+            return Ok(());
+        }
+    }
+
+    // Progress bars are human-only chatter; hidden in JSON mode.
+    // Construction lives in `crate::progress` so the draw target is a
+    // parameter — that seam is the only way a test can see a rendered
+    // bar (the default target is hidden under a pipe).
+    let target = || progress::prune_draw_target(json_mode);
+    let stale_pb = progress::make_bar(stale.len() as u64, "stale", target());
+    let orphan_pb = progress::make_bar(orphan_count as u64, "orphan", target());
+    let hierarchy_pb = progress::make_bar(hierarchy_issues.total() as u64, "links", target());
+
+    let result = projects::prune(registry, by, |phase| match phase {
+        projects::PrunePhase::Stale => stale_pb.inc(1),
+        projects::PrunePhase::Orphan => orphan_pb.inc(1),
+        projects::PrunePhase::Hierarchy => hierarchy_pb.inc(1),
+    })
+    .await?;
+    stale_pb.finish_and_clear();
+    orphan_pb.finish_and_clear();
+    hierarchy_pb.finish_and_clear();
+
+    if json_mode {
+        outln!(
+            formatter,
+            "{}",
+            serde_json::json!({
+                "stale_removed": result.stale_removed,
+                "stale_ids": result.stale_ids,
+                "orphans_removed": result.orphans_removed,
+                "orphan_ids": result.orphan_ids,
+                "hierarchy_cleared": result.hierarchy_cleared,
+                "retained_irreplaceable": result.retained_irreplaceable,
+                "failed_to_reclaim": failed_json(&result.failed_to_reclaim),
+            })
+        );
+        return Ok(());
+    }
+
+    if result.stale_removed > 0 {
+        formatter.print_success(&format!(
+            "Removed {} stale project(s) from registry.",
+            result.stale_removed
+        ));
+    }
+    if result.orphans_removed > 0 {
+        formatter.print_success(&format!(
+            "Removed {} orphan data directory(ies).",
+            result.orphans_removed
+        ));
+    }
+    if !result.hierarchy_cleared.is_empty() {
+        formatter.print_success(&format!(
+            "Cleared broken parent link on {} sub-project(s).",
+            result.hierarchy_cleared.len()
+        ));
+    }
+    if !result.retained_irreplaceable.is_empty() {
+        // Silence here would read as "everything was reclaimed", and
+        // these directories hold the only copy of something — the user
+        // needs to know they are still on disk.
+        formatter.print_message(&format!(
+            "Kept {} data director(ies) holding personal memories, archived \
+                     transcripts or conversation summaries: {}. Prune never deletes \
+                     these; use `engramdb projects delete <id> --purge` if you mean to.",
+            result.retained_irreplaceable.len(),
+            result.retained_irreplaceable.join(", ")
+        ));
+    }
+    report_failed_reclaims(formatter, &result.failed_to_reclaim);
     Ok(())
 }
 
@@ -995,6 +1026,40 @@ mod tests {
             "projects_prune_confirmed",
             &canonical_dir(&p),
             interaction(&prompter, &cap),
+        );
+    }
+
+    /// A data directory of 0.11 names no project folder, so the project may
+    /// still be there: the preview says so, and `doctor --fix` keeps it.
+    #[tokio::test]
+    async fn prune_says_which_directories_name_no_project() {
+        let p = TempProject::new();
+        let data = engramdb::storage::paths::store_data_dir("00000000deadbeef").unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let (formatter, cap) = capturing_plain();
+        run_prune(
+            &p.registry,
+            true,
+            projects::PruneBy::Doctor,
+            &formatter,
+            &MockPrompter::new(vec![]),
+        )
+        .await
+        .unwrap();
+        assert!(data.exists());
+        assert!(interaction(&MockPrompter::new(vec![]), &cap).contains("Nothing to prune"));
+
+        let (formatter, cap) = capturing_plain();
+        let prompter = MockPrompter::new(vec!["yes"]);
+        let by = projects::PruneBy::User;
+        run_prune(&p.registry, false, by, &formatter, &prompter)
+            .await
+            .unwrap();
+        assert!(!data.exists());
+        let said = interaction(&prompter, &cap);
+        assert!(
+            said.contains("1 of them record no project folder"),
+            "{said}"
         );
     }
 

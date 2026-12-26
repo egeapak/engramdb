@@ -335,11 +335,14 @@ pub fn lost_data_message(state: &LegacyLance, reembed: Option<&str>) -> Option<S
     }) {
         lost.push("its usage counts and hook and tool statistics");
     }
-    let what = if lost.is_empty() {
-        "nothing this binary uses".to_owned()
-    } else {
-        lost.join("; ")
-    };
+    if lost.is_empty() {
+        return Some(format!(
+            "{} holds data engramdb 0.11 did not copy. Everything this engramdb needs from it is \
+             rebuilt, so nothing is left to do. The folder is kept",
+            path.display()
+        ));
+    }
+    let what = lost.join("; ");
     Some(format!(
         "{} holds data engramdb 0.11 did not copy (tables: {}); this engramdb no longer reads \
          LanceDB, so the store lost {what}. Its memories are rebuilt from their files. To keep \

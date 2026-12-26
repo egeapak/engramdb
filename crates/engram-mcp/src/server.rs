@@ -136,6 +136,21 @@ fn refuse_blank_session(id: &str) -> Result<(), String> {
         .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))
 }
 
+/// The answer to a failed `query`: a query that asks for nothing is the
+/// caller's to fix (`StorageError::Refused`), anything else is not.
+fn query_error(e: &anyhow::Error) -> String {
+    let refused = matches!(
+        e.downcast_ref::<engramdb::storage::StorageError>(),
+        Some(engramdb::storage::StorageError::Refused(_))
+    );
+    let code = if refused {
+        ErrorCode::ValidationError
+    } else {
+        ErrorCode::InternalError
+    };
+    error_response(code, &e.to_string())
+}
+
 /// True for an id that is ambiguous or blank, which is the caller's to fix. A
 /// typed check: any other storage error (a failed index read, an op log that
 /// cannot be written) must never read as the caller's fault.
@@ -1069,7 +1084,7 @@ impl EngramDbServer {
         if targets_shared_store {
             let result = ops::query_memories(engine, query)
                 .await
-                .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+                .map_err(|e| query_error(&e))?;
             return Ok((result, Default::default()));
         }
         let project_id = self.pid_for_input(project);
@@ -1113,7 +1128,7 @@ impl EngramDbServer {
             || async move { engines },
         )
         .await
-        .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+        .map_err(|e| query_error(&e))?;
         if !outcome.unreadable.is_empty() {
             tracing::warn!(
                 stores = ?outcome.unreadable,
@@ -1231,16 +1246,6 @@ impl EngramDbServer {
         let _scope = self.scope("create", input.project.as_deref());
         self.check_cross_project_write(input.project.as_deref())
             .await?;
-        // The engine already owns an open store — reuse it rather than
-        // paying a second `MemoryStore::open` (config load + index
-        // open) per request on the agent hot path.
-        let engine = self.build_engine_for(input.project.as_deref()).await?;
-        let store = engine.store();
-        // The configured strategy is the deployment default; an explicit
-        // per-call `title_strategy` still overrides it. This is what makes
-        // `[title] strategy = "t5"` actually take effect for agent creates
-        // (and thus exercise the cached/pooled T5 generator).
-        let config = self.load_config_for(input.project.as_deref()).await?;
         let type_ = ops::parse_memory_type(&input.type_)
             .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))?;
 
@@ -1289,6 +1294,29 @@ impl EngramDbServer {
         // Parsed before the write; the source id is filled in afterwards.
         let links = parse_link_specs("", input.links.unwrap_or_default())?;
 
+        let title_strategy = input
+            .title_strategy
+            .map(|s| TitleStrategy::parse(&s))
+            .transpose()
+            .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))?;
+
+        // The configured strategy is the deployment default; an explicit
+        // per-call `title_strategy` still overrides it. This is what makes
+        // `[title] strategy = "t5"` actually take effect for agent creates
+        // (and thus exercise the cached/pooled T5 generator).
+        let config = self.load_config_for(input.project.as_deref()).await?;
+        ops::validate_summary(&input.summary, config.content.summary_max_chars)
+            .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))?;
+
+        // This is the one tool that may make a group's store, and only once
+        // the input is known to be good.
+        self.create_group_store(input.project.as_deref()).await?;
+        // The engine already owns an open store — reuse it rather than
+        // paying a second `MemoryStore::open` (config load + index
+        // open) per request on the agent hot path.
+        let engine = self.build_engine_for(input.project.as_deref()).await?;
+        let store = engine.store();
+
         let result = ops::create_memory(
             store,
             ops::CreateParams {
@@ -1316,12 +1344,7 @@ impl EngramDbServer {
                 decay_ttl: input.decay_ttl,
                 decay_floor: input.decay_floor,
                 title: input.title,
-                title_strategy: input
-                    .title_strategy
-                    .map(|s| TitleStrategy::parse(&s))
-                    .transpose()
-                    .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))?
-                    .unwrap_or(config.title.strategy),
+                title_strategy: title_strategy.unwrap_or(config.title.strategy),
                 // Run embedding + contradiction detection in the background so the
                 // agent isn't blocked on embedding-model inference.
                 embed_async: true,
@@ -1330,7 +1353,7 @@ impl EngramDbServer {
             ops::Surface::Mcp,
         )
         .await
-        .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))?;
+        .map_err(|e| error_response(id_error_code(&e), &e.to_string()))?;
 
         if let Some(net) = &self.network {
             net.remember_store(&result.id, store).await;
@@ -2862,7 +2885,7 @@ impl EngramDbServer {
 
         let entries = ops::list_memories(&store, &params)
             .await
-            .map_err(|e| error_response(ErrorCode::InternalError, &e.to_string()))?;
+            .map_err(|e| error_response(id_error_code(&e), &e.to_string()))?;
 
         let output: Vec<serde_json::Value> = entries
             .iter()
@@ -4030,7 +4053,7 @@ impl ServerHandler for EngramDbServer {
                         .await
                         .map_err(|e| rmcp::ErrorData::internal_error(e, None))?;
                     let entries = store
-                        .list_filterable()
+                        .list_filterable_here()
                         .await
                         .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
@@ -4057,7 +4080,8 @@ impl ServerHandler for EngramDbServer {
                         .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
                     Ok(with_hints(ReadResourceResult::new(vec![
-                        ResourceContents::text(json, "memory://index"),
+                        ResourceContents::text(json, "memory://index")
+                            .with_mime_type("application/json"),
                     ])))
                 } else if uri == "memory://handoff" {
                     let store = self
@@ -4085,7 +4109,8 @@ impl ServerHandler for EngramDbServer {
                     let json = serde_json::to_string(&list)
                         .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
                     Ok(with_hints(ReadResourceResult::new(vec![
-                        ResourceContents::text(json, "memory://handoff"),
+                        ResourceContents::text(json, "memory://handoff")
+                            .with_mime_type("application/json"),
                     ])))
                 } else if let Some(path) = uri.strip_prefix("memory://context/") {
                     // A client that expands the template escapes the path's
@@ -4141,7 +4166,7 @@ impl ServerHandler for EngramDbServer {
                         .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
                     Ok(with_hints(ReadResourceResult::new(vec![
-                        ResourceContents::text(json, &uri),
+                        ResourceContents::text(json, &uri).with_mime_type("application/json"),
                     ])))
                 } else {
                     Err(rmcp::ErrorData::invalid_params(

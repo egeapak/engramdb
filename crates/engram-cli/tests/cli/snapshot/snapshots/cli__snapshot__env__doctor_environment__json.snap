@@ -157,14 +157,13 @@ exit: 0
             {
               "name": "Embedding backend",
               "passed": true,
-              "message": "auto (model: onnx)"
+              "message": "auto (model: all-minilm)"
             },
             {
               "name": "Embedding model identity",
               "passed": true,
-              "message": "untracked (legacy store); current model onnx/all-MiniLM-L12-v2-u8",
-              "suggestion": "run `engramdb reindex --embeddings-only` to re-embed and stamp the store",
-              "status": "warn"
+              "message": "no vectors yet; current model onnx/all-MiniLM-L12-v2-u8",
+              "status": "info"
             },
             {
               "name": "Embedding model cache",

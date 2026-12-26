@@ -585,3 +585,28 @@ async fn a_linked_store_of_another_checkout_is_not_read() {
     store.reindex().await.unwrap();
     assert_eq!(store.list_ids().await.unwrap(), [A_ID, B_ID]);
 }
+
+#[tokio::test]
+async fn a_listing_names_only_the_memories_of_its_own_clone() {
+    let tmp = TempDir::new().unwrap();
+    let (a, b, data) = two_clones(&tmp).await;
+    for (dir, id) in [(&a, A_ID), (&b, B_ID)] {
+        let store = MemoryStore::open(dir).await.unwrap();
+        assert_eq!(store.list_ids().await.unwrap(), [A_ID, B_ID]);
+        let rows = store.list_filterable_here().await.unwrap();
+        assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [id]);
+        let rows = store.list_summary_here().await.unwrap();
+        assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [id]);
+    }
+
+    let id = data.file_name().unwrap().to_str().unwrap().to_owned();
+    assert_eq!(data_dir_use(&id, &data).await, DataDirUse::InUse);
+    std::fs::remove_dir_all(&a).unwrap();
+    assert_eq!(
+        data_dir_use(&id, &data).await,
+        DataDirUse::InUse,
+        "b is still there"
+    );
+    std::fs::remove_dir_all(&b).unwrap();
+    assert_eq!(data_dir_use(&id, &data).await, DataDirUse::Gone);
+}

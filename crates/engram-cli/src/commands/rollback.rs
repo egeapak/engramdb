@@ -1,6 +1,7 @@
 //! Rollback memory files to a previous format version.
 
 use crate::output::{errln, OutputFormatter};
+use crate::prompter::{confirm_or_yes, Prompter};
 use anyhow::Result;
 use engramdb::storage::memory_file::{
     detect_format_version, parser_for_version, writer_for_version, CURRENT_FORMAT_VERSION,
@@ -26,6 +27,31 @@ pub(crate) fn resolve_rollback_target(target_version: u32) -> Result<Option<u32>
             "Unsupported rollback target version {v}; valid versions are 1..={CURRENT_FORMAT_VERSION}"
         ),
     }
+}
+
+/// Asks before a rollback that rewrites files. `false` when the user
+/// declined. A store that is not there is left to [`run_rollback`]'s error.
+pub fn confirm_rollback(
+    dir: &Path,
+    yes: bool,
+    prompter: &dyn Prompter,
+    formatter: &OutputFormatter,
+) -> Result<bool> {
+    if yes || !dir.join(".engramdb").exists() {
+        return Ok(true);
+    }
+    if formatter.is_json() {
+        anyhow::bail!("rollback requires confirmation; re-run with --yes in JSON mode");
+    }
+    formatter.print_warning(
+        "This rewrites every memory file of the store, personal ones too, in an older format. \
+         `--dry-run` shows what would change; `engramdb migrate` converts them back.",
+    );
+    let go = confirm_or_yes(prompter, "Continue?", "rollback")?;
+    if !go {
+        formatter.print_message("Aborted.");
+    }
+    Ok(go)
 }
 
 /// Run the rollback command.

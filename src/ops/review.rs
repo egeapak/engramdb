@@ -13,7 +13,7 @@
 use crate::storage::MemoryStore;
 use crate::types::{Memory, MemoryType, Status};
 use anyhow::Result;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 
 /// Parameters for reviewing memories.
 pub struct ReviewParams {
@@ -37,8 +37,7 @@ fn recency_cutoff(now: DateTime<Utc>, days: Option<u64>) -> Option<DateTime<Utc>
     if days == 0 {
         return None;
     }
-    let signed = i64::try_from(days).ok()?;
-    Duration::try_days(signed).map(|window| now - window)
+    super::parsing::days_before(now, days)
 }
 
 /// Whether an index entry with the given `status`/`updated_at` is a review
@@ -64,7 +63,7 @@ pub async fn count_recency_stale(store: &MemoryStore, recency_days: Option<u64>)
     let Some(cutoff) = recency_cutoff(now, recency_days) else {
         return Ok(0);
     };
-    let entries = store.list_filterable().await?;
+    let entries = store.list_filterable_here().await?;
     Ok(entries
         .iter()
         .filter(|e| e.invalidated_at.is_none_or(|t| t > now))
@@ -83,7 +82,7 @@ pub async fn count_recency_stale(store: &MemoryStore, recency_days: Option<u64>)
 pub async fn review_memories(store: &MemoryStore, params: &ReviewParams) -> Result<Vec<Memory>> {
     let now = Utc::now();
     let cutoff = recency_cutoff(now, params.stale_after_days);
-    let entries = store.list_filterable().await?;
+    let entries = store.list_filterable_here().await?;
 
     // Filter candidates at the index level, then batch-load.
     //
@@ -143,6 +142,7 @@ mod tests {
     use super::*;
     use crate::storage::{InMemoryRegistry, MemoryStore};
     use crate::types::Provenance;
+    use chrono::Duration;
     use tempfile::TempDir;
 
     async fn init_store(dir: &std::path::Path) -> MemoryStore {
@@ -479,5 +479,17 @@ mod tests {
 
         // Count helper matches the recency arm: only the live stale one.
         assert_eq!(count_recency_stale(&store, Some(90)).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_huge_number_of_days_matches_nothing_and_does_not_panic() {
+        let tmp = TempDir::new().unwrap();
+        let store = init_store(tmp.path()).await;
+        store.create(&make_aged("old", 0.5, 400)).await.unwrap();
+        for days in [i64::MAX as u64, u64::MAX, 100_000_000] {
+            let mut params = default_params();
+            params.stale_after_days = Some(days);
+            assert!(review_memories(&store, &params).await.unwrap().is_empty());
+        }
     }
 }

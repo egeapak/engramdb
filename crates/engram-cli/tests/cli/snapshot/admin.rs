@@ -204,6 +204,14 @@ fn rollback_dry_run() {
     insta::assert_snapshot!("rollback_dry_run", f.run(&["rollback", "--dry-run"]));
 }
 
+/// It rewrites every file, so without a terminal it needs `--yes`.
+#[test]
+fn rollback_asks_first() {
+    let f = seeded();
+    insta::assert_snapshot!("rollback_asks_first", f.run(&["rollback"]));
+    insta::assert_snapshot!("rollback_yes", f.run(&["rollback", "--yes"]));
+}
+
 /// Only version 1 is a supported rollback target; anything else is rejected
 /// before the store is touched.
 #[test]

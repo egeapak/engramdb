@@ -50,7 +50,7 @@ mod staleness;
 pub mod sync;
 mod write;
 pub use absent::{DeleteTarget, SyncedMemory};
-pub use checkouts::{Forgotten, HeldElsewhere};
+pub use checkouts::{data_dir_use, DataDirUse, Forgotten, HeldElsewhere};
 pub use open::refuse_linked_store;
 use reindex::Pass;
 pub use write::SuccessorView;
@@ -89,7 +89,7 @@ fn parse_batch(read: Vec<(String, PathBuf, String)>) -> Vec<(String, Memory)> {
     use rayon::prelude::*;
 
     fn parse_one(id: String, path: &Path, content: &str) -> Option<(String, Memory)> {
-        match memory_file::parse_memory_file_from(content, path) {
+        match parse_located(content, path) {
             Ok(memory) => Some((id, memory)),
             Err(e) => {
                 tracing::warn!(
@@ -263,6 +263,11 @@ impl MemoryStore {
     /// cross-directory duplicate's other copy on disk, and the next reindex
     /// brought the deleted memory back. `NotFound` only when neither
     /// directory had one; a real I/O error propagates as-is.
+    ///
+    /// **Declared loss.** Two files with one id and different text (a file
+    /// copied by hand) both go: a delete names the id, and text it left
+    /// behind would be text the user asked to remove. An update or a reindex
+    /// before it moves the other file aside instead.
     pub(super) async fn delete_files_in_both_dirs(&self, id: &str) -> Result<()> {
         self.delete_files_listed(id, None).await
     }
@@ -373,10 +378,13 @@ impl MemoryStore {
     /// that a single corrupted file does not abort the entire reindex, and
     /// its memory is neither dropped from the index nor read as deleted.
     ///
-    /// When two files share one memory ID (a stale duplicate left by an
-    /// update that crashed between writing the renamed file and removing the
-    /// old one), the newest file wins and the stale one is deleted — reindex
-    /// runs under the project write lock and is the documented repair path.
+    /// When two files share one memory ID, one is the memory
+    /// ([`wins_id`]) and the other is moved aside ([`set_duplicate_aside`]),
+    /// never deleted unless it is the same bytes: an update that crashed
+    /// between writing the renamed file and removing the old one leaves two
+    /// versions of one memory, but a memory file copied by hand with its
+    /// `id` line leaves two different memories, and nothing in the files
+    /// tells the two apart.
     ///
     /// `recorded` maps memory id → the content digest its current row was built
     /// from. Non-empty only in incremental mode; a file whose hash matches its
@@ -476,6 +484,7 @@ impl MemoryStore {
                 match memory_file::parse_memory_file_at(&content, mtime.into()) {
                     Ok(memory) => {
                         let digest = FileDigest::of(content.as_bytes());
+                        let memory = visibility_of_its_dir(memory, &path);
                         Ok((path, mtime, memory, digest))
                     }
                     Err(e) => {
@@ -527,40 +536,63 @@ impl MemoryStore {
         }
 
         // Phase 4 — resolve duplicate IDs. Sequential by nature (it is a
-        // fold over a shared map) and cheap: no I/O, no parsing.
+        // fold over a shared map) and cheap: no parsing.
         // The digest travels with its own file through this fold: when two
         // files claim one id, the row must record the identity of the file that
-        // WON (the one left on disk), not the one about to be deleted.
+        // WON (the one that stays the memory), not of the one moved aside.
+        let mut losers: Vec<(String, PathBuf, FileDigest)> = Vec::new();
         for (path, mtime, memory, digest) in parsed {
-            let stale = match by_id.entry(memory.id.clone()) {
+            match by_id.entry(memory.id.clone()) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert((path, mtime, memory, digest));
-                    None
                 }
                 std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let id = slot.key().clone();
                     let (ref slot_path, slot_mtime, _, _) = *slot.get();
-                    if prefers_newer((mtime, &path), (slot_mtime, slot_path)) {
-                        let (old_path, _, _, _) = slot.insert((path, mtime, memory, digest));
-                        Some(old_path)
+                    let lost = if wins_id(&id, (mtime, &path), (slot_mtime, slot_path)) {
+                        slot.insert((path, mtime, memory, digest))
                     } else {
-                        Some(path)
-                    }
-                }
-            };
-            if let Some(stale_path) = stale {
-                tracing::warn!(
-                    "Removing stale duplicate file {} (same memory ID, older mtime)",
-                    stale_path.display()
-                );
-                if let Err(e) = async_fs::remove_file(&stale_path).await {
-                    tracing::warn!(
-                        "Failed to remove stale duplicate {}: {}",
-                        stale_path.display(),
-                        e
-                    );
+                        (path, mtime, memory, digest)
+                    };
+                    losers.push((id, lost.0, lost.3));
                 }
             }
         }
+        let mut duplicates: Vec<DuplicateIdFile> = Vec::new();
+        for (id, path, digest) in losers {
+            // Another version of the file that won, byte for byte: nothing
+            // is lost with it.
+            let same = by_id
+                .get(&id)
+                .is_some_and(|(_, _, _, won)| won.sha256 == digest.sha256);
+            if same {
+                match async_fs::remove_file(&path).await {
+                    Ok(()) => tracing::warn!(
+                        "removed {}: a copy of the file of memory {id} with the same content",
+                        path.display()
+                    ),
+                    Err(e) => tracing::warn!("could not remove {}: {e}", path.display()),
+                }
+                continue;
+            }
+            match set_duplicate_aside(&path).await {
+                Ok(aside) => {
+                    tracing::warn!(
+                        "{} has the same id as another memory file ({id}); moved it to {} — if \
+                         it is a different memory, add it again with `engramdb add`",
+                        path.display(),
+                        aside.display()
+                    );
+                    duplicates.push(DuplicateIdFile { id, path, aside });
+                }
+                Err(e) => tracing::warn!(
+                    "{} has the same id as another memory file ({id}) and could not be moved \
+                     aside ({e}); it is not indexed",
+                    path.display()
+                ),
+            }
+        }
+        duplicates.sort_by(|a, b| a.path.cmp(&b.path));
 
         // Heal a file whose name hides its id. Every lookup by id goes
         // through the filename (`extract_id_from_stem`), so a file whose stem
@@ -621,6 +653,7 @@ impl MemoryStore {
             unparseable,
             unidentified,
             renamed,
+            duplicates,
         })
     }
 
@@ -1189,6 +1222,95 @@ fn prefers_newer(a: (std::time::SystemTime, &Path), b: (std::time::SystemTime, &
     }
 }
 
+/// Whether file `a` of memory `id` is the memory rather than file `b`.
+///
+/// A file whose name carries the id beats one whose name does not: only the
+/// first is what every lookup by id reads, and a crashed rename-update always
+/// leaves two of the first kind, so the other one is a copy made by hand.
+/// Between two of a kind, [`prefers_newer`].
+fn wins_id(id: &str, a: (std::time::SystemTime, &Path), b: (std::time::SystemTime, &Path)) -> bool {
+    match (stem_id(a.1) == Some(id), stem_id(b.1) == Some(id)) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => prefers_newer(a, b),
+    }
+}
+
+/// What the name of a file moved aside ends with, before a number when the
+/// name is taken ([`set_duplicate_aside`]).
+const DUPLICATE_SUFFIX: &str = ".md.duplicate";
+
+/// Whether two memories are the same but for their visibility and the time of
+/// their last change. A crashed visibility change leaves such a pair.
+pub(crate) fn says_the_same(a: &Memory, b: &Memory) -> bool {
+    let mut b = b.clone();
+    b.visibility = a.visibility;
+    b.updated_at = a.updated_at;
+    match (
+        memory_file::write_memory_file(a),
+        memory_file::write_memory_file(&b),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Parses the memory file at `path` ([`visibility_of_its_dir`]).
+pub(crate) fn parse_located(content: &str, path: &Path) -> Result<Memory> {
+    let memory = memory_file::parse_memory_file_from(content, path)?;
+    Ok(visibility_of_its_dir(memory, path))
+}
+
+/// `memory`, read from `path` in one of a store's two memory directories, with
+/// the visibility of that directory. The directory says who sees the memory,
+/// as it does for its index row: a file copied from one directory to the
+/// other still names the first in its hidden block, and an update that
+/// believed it would write over the first one's file, a sync scan send the
+/// personal text as shared.
+fn visibility_of_its_dir(mut memory: Memory, path: &Path) -> Memory {
+    // `.engramdb/memories/` and `personal/memories/`.
+    let dir = path.parent().and_then(Path::parent);
+    match dir.and_then(Path::file_name).and_then(|n| n.to_str()) {
+        Some(".engramdb") => memory.visibility = Visibility::Shared,
+        Some("personal") => memory.visibility = Visibility::Personal,
+        _ => {}
+    }
+    memory
+}
+
+/// Whether `name` is the name of a file [`set_duplicate_aside`] made.
+pub(crate) fn is_set_aside(name: &str) -> bool {
+    name.contains(DUPLICATE_SUFFIX)
+}
+
+/// Moves a memory file whose id another file has to `<name>.md.duplicate`
+/// (`-2`, `-3`, … when that name is taken) and returns the new path. It is no
+/// memory file under that name: no pass reads, indexes, syncs or deletes it.
+pub(crate) async fn set_duplicate_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let stem = path.file_stem().unwrap_or_default().to_owned();
+    for n in 1..1000 {
+        let mut name = stem.clone();
+        name.push(DUPLICATE_SUFFIX);
+        if n > 1 {
+            name.push(format!("-{n}"));
+        }
+        let aside = path.with_file_name(name);
+        // The write lock is held, so no other EngramDB process takes the
+        // name between the check and the rename.
+        match async_fs::symlink_metadata(&aside).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(_) => continue,
+        }
+        async_fs::rename(path, &aside).await?;
+        return Ok(aside);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "too many files moved aside under this name",
+    ))
+}
+
 /// Pick the most recently modified path. `paths` must be non-empty.
 async fn newest_by_mtime(paths: &[PathBuf]) -> &PathBuf {
     let mut best = &paths[0];
@@ -1393,6 +1515,19 @@ struct ScannedDir {
     unidentified: bool,
     /// Files renamed because their name hid their id: `(id, new path)`.
     renamed: Vec<(String, PathBuf)>,
+    /// Files moved aside because another file has the same id.
+    duplicates: Vec<DuplicateIdFile>,
+}
+
+/// A memory file moved aside because another file in the same directory has
+/// the same id ([`set_duplicate_aside`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DuplicateIdFile {
+    pub id: String,
+    /// Where the file was.
+    pub path: PathBuf,
+    /// Where it is now. Its name does not end in `.md`, so nothing reads it.
+    pub aside: PathBuf,
 }
 
 /// A memory file `reindex` could not read or parse.
@@ -1435,6 +1570,8 @@ pub struct ReindexCounts {
     /// Files renamed because their name did not carry the id of the memory
     /// inside (so it could not be found by id): `(id, new path)`.
     pub renamed: Vec<(String, PathBuf)>,
+    /// Files moved aside because another file has the same id.
+    pub duplicates: Vec<DuplicateIdFile>,
 }
 
 /// Split memory files into the ones a pass reads and the ones it leaves out

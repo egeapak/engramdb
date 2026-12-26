@@ -699,6 +699,10 @@ async fn plan_link(store: &MemoryStore, params: LinkParams) -> Result<Plan> {
                  another)"
             );
         }
+        // Re-linking an edge that is there changes only its attributes.
+        if !src.supersedes.contains(&target.id) {
+            check_supersedes_cycle(store, &src.id, std::slice::from_ref(&target.id)).await?;
+        }
         // Both files name the other: src's `supersedes`, target's
         // `superseded_by`. Either direction can leak.
         check_privacy(
@@ -786,6 +790,87 @@ async fn plan_link(store: &MemoryStore, params: LinkParams) -> Result<Plan> {
         given,
         stored_note,
     })
+}
+
+/// What supersedes what in this store, as superseder → superseded, from both
+/// fields that say it (`supersedes` and `superseded_by`).
+fn supersession_graph(rows: &[EdgeRow]) -> HashMap<&str, Vec<&str>> {
+    let mut graph: HashMap<&str, Vec<&str>> = HashMap::new();
+    for r in rows {
+        if r.kind == LinkKind::Supersedes && r.dst_store.is_none() {
+            let targets = graph.entry(&r.src_id).or_default();
+            if !targets.contains(&r.dst_id.as_str()) {
+                targets.push(&r.dst_id);
+            }
+        }
+    }
+    for targets in graph.values_mut() {
+        targets.sort_unstable();
+    }
+    graph
+}
+
+/// The shortest way from `from` to `to` in `graph`, both ends included.
+fn supersession_path<'a>(
+    graph: &HashMap<&'a str, Vec<&'a str>>,
+    from: &'a str,
+    to: &str,
+) -> Option<Vec<&'a str>> {
+    let mut came_from: HashMap<&str, &'a str> = HashMap::new();
+    let mut queue = std::collections::VecDeque::from([from]);
+    while let Some(at) = queue.pop_front() {
+        for &next in graph.get(at).into_iter().flatten() {
+            if next != from && !came_from.contains_key(next) {
+                came_from.insert(next, at);
+                queue.push_back(next);
+            }
+            if next == to {
+                let mut path = vec![next];
+                let mut step = at;
+                while step != from {
+                    path.push(step);
+                    step = came_from[step];
+                }
+                path.push(from);
+                path.reverse();
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Refuse to make `superseder` supersede one of `targets` that supersedes it,
+/// directly or through other memories: each would close the other's validity
+/// window, and no query would return either of them again.
+///
+/// Read outside the write lock, so two opposite calls at the same moment (or
+/// on two devices between two syncs) can still make such a cycle; `doctor`
+/// reports it ([`EdgeHealth::supersedes_cycles`]).
+pub(crate) async fn check_supersedes_cycle(
+    store: &MemoryStore,
+    superseder: &str,
+    targets: &[String],
+) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let rows = store.list_edge_rows().await?;
+    let graph = supersession_graph(&rows);
+    for target in targets {
+        let Some(path) = supersession_path(&graph, target, superseder) else {
+            continue;
+        };
+        refuse!(
+            "refusing: {superseder} cannot supersede {target}, because {} — queries would then \
+             return none of them. If {superseder} is the one that is true now, remove the old \
+             supersession first: `engramdb unlink {} supersedes {superseder}` (or, when \
+             no edge is there to remove, `engramdb update {superseder} --clear-invalidated`)",
+            path.join(" supersedes "),
+            path[path.len() - 2],
+        );
+    }
+    Ok(())
 }
 
 /// Run every check [`link`] would, and write nothing. Front ends call this
@@ -2637,6 +2722,10 @@ pub struct EdgeHealth {
     /// did that between two syncs (one deleted another superseder, which
     /// reopens the target), or a reviewer reopened the target.
     pub open_superseded: Vec<(String, String)>,
+    /// Memories that supersede each other in a circle, each as the ids along
+    /// it: all are closed, so no query returns any of them. Made by an older
+    /// binary, a hand edit, or two devices between two syncs.
+    pub supersedes_cycles: Vec<Vec<String>>,
 }
 
 /// Check every edge of `store`. Side-effect free.
@@ -2681,6 +2770,24 @@ pub async fn edge_health(store: &MemoryStore) -> Result<EdgeHealth> {
         }
     }
     health.open_superseded.sort();
+    let graph = supersession_graph(&raw);
+    let mut starts: Vec<&str> = graph.keys().copied().collect();
+    starts.sort_unstable();
+    for start in starts {
+        if health
+            .supersedes_cycles
+            .iter()
+            .any(|c| c.iter().any(|id| id == start))
+        {
+            continue;
+        }
+        if let Some(mut path) = supersession_path(&graph, start, start) {
+            path.pop();
+            health
+                .supersedes_cycles
+                .push(path.into_iter().map(str::to_string).collect());
+        }
+    }
     let committed_store = !store.is_global() && !store.is_group();
     let challenged: Vec<&Memory> = memories
         .iter()
@@ -4496,5 +4603,86 @@ mod tests {
         let health = edge_health(&store).await.unwrap();
         assert_eq!(health.personal_leaks.len(), 1, "{health:?}");
         assert_eq!(health.personal_leaks[0].dst, personal);
+    }
+
+    #[tokio::test]
+    async fn a_circle_of_supersession_is_refused_and_an_old_one_is_reported() {
+        let (_tmp, store) = store().await;
+        let a = mem(&store, "a", Visibility::Shared).await;
+        let b = mem(&store, "b", Visibility::Shared).await;
+        let c = mem(&store, "c", Visibility::Shared).await;
+        for (src, dst) in [(&b, &a), (&c, &b)] {
+            link(&store, params(src, LinkKind::Supersedes, dst), Surface::Cli)
+                .await
+                .unwrap();
+        }
+        // Again is no circle.
+        link(&store, params(&b, LinkKind::Supersedes, &a), Surface::Cli)
+            .await
+            .unwrap();
+
+        for target in [&b, &c] {
+            let err = link(
+                &store,
+                params(&a, LinkKind::Supersedes, target),
+                Surface::Cli,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("cannot supersede"), "{err}");
+            let err = crate::ops::update_memory(
+                &store,
+                &a,
+                crate::ops::UpdateParams {
+                    supersedes: Some(vec![target.clone()]),
+                    ..Default::default()
+                },
+                None,
+                Surface::Cli,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("cannot supersede"), "{err}");
+        }
+        let err = crate::ops::resolve_memory(
+            &store,
+            crate::ops::ResolveParams {
+                id: c.clone(),
+                action: crate::ops::ResolveAction::Invalidate,
+                updated_content: None,
+                updated_summary: None,
+                superseded_by: Some(a.clone()),
+                embed_async: false,
+            },
+            None,
+            Surface::Cli,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("cannot supersede"), "{err}");
+        assert!(store.get(&c).await.unwrap().invalidated_at.is_none());
+        assert!(edge_health(&store)
+            .await
+            .unwrap()
+            .supersedes_cycles
+            .is_empty());
+
+        // What an older binary could write.
+        let old = c.clone();
+        store
+            .update_with(&a, move |m| {
+                m.supersedes.push(old);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let cycles = edge_health(&store).await.unwrap().supersedes_cycles;
+        assert_eq!(cycles.len(), 1);
+        let mut ids = cycles[0].clone();
+        ids.sort();
+        let mut all = vec![a, b, c];
+        all.sort();
+        assert_eq!(ids, all);
     }
 }

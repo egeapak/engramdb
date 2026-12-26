@@ -75,7 +75,10 @@ pub async fn digest(
     if live.is_empty() {
         return Ok(None);
     }
-    let cutoff = (cfg.max_age_days > 0).then(|| now - Duration::days(cfg.max_age_days as i64));
+    // An age limit that is out of range means "nothing is that old".
+    let cutoff = (cfg.max_age_days > 0)
+        .then(|| crate::ops::parsing::days_before(now, cfg.max_age_days.into()))
+        .flatten();
     let carried: &[String] = match scope {
         DigestScope::Carried(ids, _) => ids,
         DigestScope::Branch(_) => &[],

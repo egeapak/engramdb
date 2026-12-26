@@ -545,7 +545,7 @@ fn tool_result_preview(block: &serde_json::Value, max: usize) -> Option<String> 
 /// are written by another program and may be truncated mid-write while a
 /// session is live; one bad line must not cost the whole session.
 pub fn parse_session(transcript_path: &Path, opts: ParseOptions) -> Result<ParsedSession> {
-    let file = std::fs::File::open(transcript_path)?;
+    let (file, _) = crate::bounded_read::open(transcript_path)?;
     let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut reader = std::io::BufReader::new(file);
 
@@ -901,12 +901,12 @@ pub const LAST_ASSISTANT_TAIL_BYTES: u64 = 1_048_576;
 /// returned; the caller treats the result as optional search context.
 pub fn last_assistant_text(transcript_path: &Path, tail_bytes: u64) -> Option<String> {
     use std::io::{Seek, SeekFrom};
-    let mut file = std::fs::File::open(transcript_path).ok()?;
-    let len = file.metadata().ok()?.len();
+    let (mut file, len) = crate::bounded_read::open(transcript_path).ok()?;
     let start = len.saturating_sub(tail_bytes);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::with_capacity((len - start) as usize);
-    file.read_to_end(&mut buf).ok()?;
+    // At most the tail, also when the file grows under the read.
+    file.take(len - start).read_to_end(&mut buf).ok()?;
 
     // When `start > 0`, the first line starts mid-record and must be skipped.
     let slice = if start > 0 {

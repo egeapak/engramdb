@@ -3,7 +3,7 @@ source: crates/engram-cli/tests/cli/snapshot/env.rs
 expression: "f.run(&[\"doctor\", \"--fix\", \"--yes\"])"
 ---
 $ engramdb --no-maintenance --dir [PROJECT] doctor --fix --yes
-exit: 1
+exit: 0
 --- stdout ---
 {
   "sections": [
@@ -36,11 +36,6 @@ exit: 1
           "name": "Chunk index integrity",
           "passed": true,
           "message": "0 chunk memory_ids, no orphans"
-        },
-        {
-          "name": "Memory vectors",
-          "passed": true,
-          "message": "all 0 live memories have vectors"
         },
         {
           "name": "Config file",
@@ -162,13 +157,13 @@ exit: 1
             {
               "name": "Embedding backend",
               "passed": true,
-              "message": "auto (model: onnx)"
+              "message": "auto (model: all-minilm)"
             },
             {
               "name": "Embedding model identity",
-              "passed": false,
-              "message": "MISMATCH: stored ollama/all-minilm, current onnx/all-MiniLM-L12-v2-u8 — search uses stale/mixed vectors",
-              "suggestion": "run `engramdb reindex --embeddings-only` to re-embed and stamp the store"
+              "passed": true,
+              "message": "no vectors yet; current model onnx/all-MiniLM-L12-v2-u8",
+              "status": "info"
             },
             {
               "name": "Embedding model cache",
@@ -224,7 +219,7 @@ exit: 1
       ]
     }
   ],
-  "all_passed": false,
+  "all_passed": true,
   "store_check": {
     "indexed": 0,
     "on_disk": 0,
@@ -237,4 +232,3 @@ exit: 1
   }
 }
 --- stderr ---
-Error: environment check still failing after applying fixes

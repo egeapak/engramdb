@@ -99,6 +99,29 @@ impl MemoryStore {
         Ok(duplicates)
     }
 
+    /// The files a scan moved aside because another file had their id
+    /// ([`super::set_duplicate_aside`]), sorted. Read-only; for `doctor`.
+    pub async fn files_set_aside(&self) -> Result<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        for dir in [
+            paths::memories_dir(&self.project_dir),
+            paths::personal_memories_dir(&self.project_id)?,
+        ] {
+            let mut entries = match async_fs::read_dir(&dir).await {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            while let Some(entry) = entries.next_entry().await? {
+                if super::is_set_aside(&entry.file_name().to_string_lossy()) {
+                    out.push(entry.path());
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
     /// Get multiple memories by their full IDs in a single batch.
     ///
     /// Performs one directory scan of shared and personal memory dirs,
@@ -239,7 +262,7 @@ impl MemoryStore {
     /// not an opaque I/O failure.
     async fn read_found_file(path: &Path, id: &str) -> Result<Memory> {
         match crate::bounded_read::read_memory_file(path).await {
-            Ok(content) => memory_file::parse_memory_file_from(&content, path),
+            Ok(content) => super::parse_located(&content, path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Err(StorageError::NotFound(id.to_string()))
             }
@@ -278,6 +301,31 @@ impl MemoryStore {
             .list_filterable()
             .await
             .map_err(StorageError::index("list_filterable"))
+    }
+
+    /// [`Self::list_filterable`] without the rows whose file only another
+    /// checkout of this project has: they are in the shared index, but no
+    /// command here can read or change them. For whatever shows or picks
+    /// memories; costs a listing of the directories only when the index may
+    /// be shared.
+    pub async fn list_filterable_here(&self) -> Result<Vec<IndexFilterable>> {
+        let mut rows = self.list_filterable().await?;
+        if self.index_may_be_shared() {
+            let here = self.local_file_ids().await?;
+            rows.retain(|r| here.contains(&r.id));
+        }
+        Ok(rows)
+    }
+
+    /// [`Self::list_summary`] without the rows whose file only another
+    /// checkout of this project has (see [`Self::list_filterable_here`]).
+    pub async fn list_summary_here(&self) -> Result<Vec<IndexSummary>> {
+        let mut rows = self.list_summary().await?;
+        if self.index_may_be_shared() {
+            let here = self.local_file_ids().await?;
+            rows.retain(|r| here.contains(&r.id));
+        }
+        Ok(rows)
     }
 
     /// List minimal columns for index-level filtering (6 of 14).

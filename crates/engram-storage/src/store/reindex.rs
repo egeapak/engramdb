@@ -249,6 +249,36 @@ impl MemoryStore {
         if theirs != std::fs::canonicalize(&db_dir).ok().as_deref() {
             return Ok(None);
         }
+        Self::replace_index(&store_dir, db_dir, found).await
+    }
+
+    /// [`Self::rebuild_damaged_index`] for an index that no process can open
+    /// (`engramdb reindex --discard-index`): LMDB has no page checksums, so a
+    /// file whose pages hold random bytes can end the process (`SIGBUS`, an
+    /// abort) before any error names the damage. Nothing in the file is
+    /// read. `None` when the store has no index file.
+    pub async fn discard_index(project_id: &str) -> Result<Option<PathBuf>> {
+        let store_dir = paths::store_data_dir(project_id)?;
+        let db_dir = crate::backend::index_dir(&store_dir.join("lancedb"));
+        // Before the lock, which makes the data directory: a store without
+        // one has no index, and looking for it must leave nothing behind.
+        if !db_dir.try_exists()? {
+            return Ok(None);
+        }
+        let _lock = write_lock::acquire_write_lock(project_id).await?;
+        let Some(found) = crate::backend::lmdb::env::FoundDamaged::unread_index(&db_dir)? else {
+            return Ok(None);
+        };
+        Self::replace_index(&store_dir, db_dir, found).await
+    }
+
+    /// Moves the index file `found` aside and makes an empty index that owes
+    /// a rebuild. The caller holds the write lock.
+    async fn replace_index(
+        store_dir: &Path,
+        db_dir: PathBuf,
+        found: crate::backend::lmdb::env::FoundDamaged,
+    ) -> Result<Option<PathBuf>> {
         let stamp = crate::index_state::load(&store_dir.join(paths::INDEX_STATE_FILE))
             .await
             .ok()
@@ -397,6 +427,11 @@ impl MemoryStore {
             .chain(personal.renamed.drain(..))
             .collect();
         renamed.sort();
+        let duplicates: Vec<DuplicateIdFile> = shared
+            .duplicates
+            .drain(..)
+            .chain(personal.duplicates.drain(..))
+            .collect();
         let mut shadowed: Vec<(String, PathBuf)> = Vec::new();
         {
             let personal_updated: HashMap<&str, chrono::DateTime<chrono::Utc>> = personal
@@ -589,6 +624,7 @@ impl MemoryStore {
             unparseable,
             shadowed,
             renamed,
+            duplicates,
         })
     }
 }

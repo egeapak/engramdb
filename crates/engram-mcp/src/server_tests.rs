@@ -1095,7 +1095,7 @@ async fn query_filter_requires_a_signal() {
         }))
         .await;
     let val = parse_err(&result);
-    assert_eq!(val["error"]["code"], "INTERNAL_ERROR");
+    assert_eq!(val["error"]["code"], "VALIDATION_ERROR");
     assert!(val["error"]["message"]
         .as_str()
         .unwrap()
@@ -9200,4 +9200,101 @@ async fn the_other_signal_right_after_the_first_is_not_a_second_one() {
     }
     signal_self("-INT");
     assert_eq!(signals.recv_second(130).await, 130);
+}
+
+/// A mistyped group name is an error, not an empty store left behind; `create`
+/// is what starts a group.
+#[tokio::test]
+async fn only_create_starts_a_group() {
+    let (_dir, server) = setup().await;
+    // Not subscribed: a write needs the user's own permission.
+    write_global_security("allow_cross_project_writes = true").await;
+    let data = |name: &str| {
+        engramdb::storage::paths::group_store_dir(&engramdb::storage::paths::compute_group_id(name))
+            .unwrap()
+    };
+    let list = |project: &str| ListInput {
+        epistemic: None,
+        include_invalidated: None,
+        types: None,
+        tags: None,
+        status: None,
+        scope: None,
+        sort_field: None,
+        reverse: None,
+        limit: None,
+        project: Some(project.to_string()),
+    };
+    let val = parse_err(&server.memory_list(Parameters(list("group:typo"))).await);
+    assert_eq!(val["error"]["code"], "PROJECT_NOT_FOUND", "{val}");
+    let mut query = query_input("rank");
+    query.project = Some("group:typo".into());
+    let val = parse_err(&server.memory_query(Parameters(query)).await);
+    assert_eq!(val["error"]["code"], "PROJECT_NOT_FOUND", "{val}");
+    assert!(!data("typo").exists());
+
+    // Nor does a `create` that is refused for its input.
+    let mut bad_type = create_input("no-such-type", "s", "c");
+    bad_type.project = Some("group:typo".into());
+    let mut no_summary = create_input("decision", " ", "c");
+    no_summary.project = Some("group:typo".into());
+    let mut bad_strategy = create_input("decision", "s", "c");
+    bad_strategy.project = Some("group:typo".into());
+    bad_strategy.title_strategy = Some("no-such-strategy".into());
+    for input in [bad_type, no_summary, bad_strategy] {
+        let val = parse_err(&server.memory_create(Parameters(input)).await);
+        assert_eq!(val["error"]["code"], "VALIDATION_ERROR", "{val}");
+        assert!(!data("typo").exists());
+    }
+
+    let mut good = create_input("decision", "Shared rule", "c");
+    good.project = Some("group:typo".into());
+    server.memory_create(Parameters(good)).await.unwrap();
+    assert!(data("typo").exists());
+    let listed = server
+        .memory_list(Parameters(list("group:typo")))
+        .await
+        .unwrap();
+    assert!(listed.contains("Shared rule"), "{listed}");
+}
+
+/// The caller's own mistakes are not internal errors.
+#[tokio::test]
+async fn a_callers_mistake_is_not_an_internal_error() {
+    let (_dir, server) = setup().await;
+    let id = create_and_get_id(&server, "decision", "Setup", "Content").await;
+    let mut create = create_input("decision", "New", "Content");
+    create.supersedes = Some(vec!["nothing-here".into()]);
+    let val = parse_err(&server.memory_create(Parameters(create)).await);
+    assert_eq!(val["error"]["code"], "VALIDATION_ERROR", "{val}");
+
+    let val = parse_err(&server.memory_query(Parameters(query_input("filter"))).await);
+    assert_eq!(val["error"]["code"], "VALIDATION_ERROR", "{val}");
+
+    let val = parse_err(
+        &server
+            .memory_resolve(Parameters(ResolveInput {
+                superseded_by: None,
+                id: id.clone(),
+                action: "update".to_string(),
+                updated_content: None,
+                updated_summary: None,
+                project: None,
+            }))
+            .await,
+    );
+    assert_ne!(val["error"]["code"], "INTERNAL_ERROR", "{val}");
+
+    let val = parse_err(
+        &server
+            .memory_challenge(Parameters(ChallengeInput {
+                id,
+                evidence: "  ".to_string(),
+                source_file: None,
+                project: None,
+                against: None,
+            }))
+            .await,
+    );
+    assert_ne!(val["error"]["code"], "INTERNAL_ERROR", "{val}");
 }

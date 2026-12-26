@@ -8,7 +8,7 @@ Every integration below wires the same MCP server and memory workflow directives
 
 | Harness | Location | MCP Server | Lifecycle Hooks | Commands / Skills / Workflows |
 |---|---|---|---|---|
-| **Claude Code** | [`.claude-plugin/`](../.claude-plugin/) + [`commands/`](../commands/) | Yes (`engramdb serve`) | Yes (7 events via `engramdb hook`) | `/engram:reflect`, `/engram:harvest`, `/engram:handoff`, `/engram:resume`, `/engram:train` |
+| **Claude Code** | [`.claude-plugin/`](../.claude-plugin/) + [`commands/`](../commands/) | Yes (`engramdb serve`) | Yes (8 events via `engramdb hook`) | `/engram:reflect`, `/engram:harvest`, `/engram:handoff`, `/engram:resume`, `/engram:train` |
 | **Antigravity (CLI `agy` & IDE)** | [`antigravity/`](./antigravity/) | Yes (`mcp_config.json`) | Yes (`hooks.json`, 6 events) | Rules + Skills (`/engram-reflect`, `/engram-harvest`, `/engram-handoff`, `/engram-resume`, `/engram-train`) |
 | **Cursor** | [`cursor/`](./cursor/) | Yes (`mcp.json`) | — (MCP + rules) | Always-on rule (`rules/engramdb.mdc`) |
 | **OpenAI Codex CLI** | [`codex/`](./codex/) | Yes (`config.toml`) | — (MCP + `AGENTS.md`) | Agent Skills (`engram-reflect`, `engram-harvest`, `engram-handoff`, `engram-resume`, `engram-train`) |

@@ -540,6 +540,21 @@ pub async fn run(cli: Cli) -> Result<()> {
     let checkout_dir = dir.clone();
     let dir = resolve_command_dir(dir, &registry, is_exempt, is_hook).await?;
 
+    // A store the registry does not name is still a project: register it
+    // before the maintenance pass looks for projects that are gone. Hooks and
+    // `serve` do the same at session start, with a notice for the agent.
+    // `projects` manages the registry itself (`discover --dry-run` writes
+    // nothing).
+    if !is_exempt && !is_hook && !matches!(cli.command, Command::Projects { .. }) {
+        match engramdb::ops::projects::ensure_registered_unless_rekeyed(&dir, &registry).await {
+            Ok(engramdb::ops::projects::RegistrationCheck::Registered { project_path, .. }) => {
+                tracing::info!("registered the project at {project_path}")
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("could not check this project's registration: {e:#}"),
+        }
+    }
+
     // Load the project config once (best-effort: defaults if absent/unreadable)
     // — used for the maintenance policy below. The daemon policy reads the
     // global config instead: the daemon is shared by every project.
@@ -566,11 +581,20 @@ pub async fn run(cli: Cli) -> Result<()> {
         engramdb::sync::agent::spawn_hint_flusher(std::time::Duration::from_secs(2));
     }
 
+    // `--discard-index` is for an index whose read can end the process, and
+    // the maintenance pass reads it.
+    let discards_index = matches!(
+        &cli.command,
+        Command::Reindex(app::ReindexArgs {
+            discard_index: true,
+            ..
+        })
+    );
     run_auto_maintenance(
         &dir,
         &registry,
         &config.maintenance,
-        cli.no_maintenance,
+        cli.no_maintenance || discards_index,
         is_exempt,
         is_hook,
         on_main_worktree,
@@ -1052,6 +1076,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Rollback(app::RollbackArgs {
             target_version,
             dry_run,
+            yes,
             global,
         }) => {
             // Version 1 is represented as None internally (legacy format without
@@ -1062,6 +1087,11 @@ pub async fn run(cli: Cli) -> Result<()> {
             } else {
                 dir.clone()
             };
+            if !dry_run
+                && !commands::rollback::confirm_rollback(&target_dir, yes, &prompter, &formatter)?
+            {
+                return Ok(());
+            }
             commands::run_rollback(&target_dir, global, target, dry_run, &formatter).await
         }
         Command::Reindex(app::ReindexArgs {
@@ -1071,6 +1101,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             dry_run,
             force,
             incremental,
+            discard_index,
             global,
         }) => {
             commands::reindex::run_reindex(
@@ -1084,6 +1115,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                     dry_run,
                     force,
                     incremental,
+                    discard_index,
                     embedding_backend: backend,
                 },
                 &formatter,
