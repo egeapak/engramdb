@@ -1246,18 +1246,6 @@ impl EngramDbServer {
         let _scope = self.scope("create", input.project.as_deref());
         self.check_cross_project_write(input.project.as_deref())
             .await?;
-        // The engine already owns an open store — reuse it rather than
-        // paying a second `MemoryStore::open` (config load + index
-        // open) per request on the agent hot path.
-        // This is the one tool that may make a group's store.
-        self.create_group_store(input.project.as_deref()).await?;
-        let engine = self.build_engine_for(input.project.as_deref()).await?;
-        let store = engine.store();
-        // The configured strategy is the deployment default; an explicit
-        // per-call `title_strategy` still overrides it. This is what makes
-        // `[title] strategy = "t5"` actually take effect for agent creates
-        // (and thus exercise the cached/pooled T5 generator).
-        let config = self.load_config_for(input.project.as_deref()).await?;
         let type_ = ops::parse_memory_type(&input.type_)
             .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))?;
 
@@ -1306,6 +1294,29 @@ impl EngramDbServer {
         // Parsed before the write; the source id is filled in afterwards.
         let links = parse_link_specs("", input.links.unwrap_or_default())?;
 
+        let title_strategy = input
+            .title_strategy
+            .map(|s| TitleStrategy::parse(&s))
+            .transpose()
+            .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))?;
+
+        // The configured strategy is the deployment default; an explicit
+        // per-call `title_strategy` still overrides it. This is what makes
+        // `[title] strategy = "t5"` actually take effect for agent creates
+        // (and thus exercise the cached/pooled T5 generator).
+        let config = self.load_config_for(input.project.as_deref()).await?;
+        ops::validate_summary(&input.summary, config.content.summary_max_chars)
+            .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))?;
+
+        // This is the one tool that may make a group's store, and only once
+        // the input is known to be good.
+        self.create_group_store(input.project.as_deref()).await?;
+        // The engine already owns an open store — reuse it rather than
+        // paying a second `MemoryStore::open` (config load + index
+        // open) per request on the agent hot path.
+        let engine = self.build_engine_for(input.project.as_deref()).await?;
+        let store = engine.store();
+
         let result = ops::create_memory(
             store,
             ops::CreateParams {
@@ -1333,12 +1344,7 @@ impl EngramDbServer {
                 decay_ttl: input.decay_ttl,
                 decay_floor: input.decay_floor,
                 title: input.title,
-                title_strategy: input
-                    .title_strategy
-                    .map(|s| TitleStrategy::parse(&s))
-                    .transpose()
-                    .map_err(|e| error_response(ErrorCode::ValidationError, &e.to_string()))?
-                    .unwrap_or(config.title.strategy),
+                title_strategy: title_strategy.unwrap_or(config.title.strategy),
                 // Run embedding + contradiction detection in the background so the
                 // agent isn't blocked on embedding-model inference.
                 embed_async: true,

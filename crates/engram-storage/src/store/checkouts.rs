@@ -321,23 +321,39 @@ async fn classify(project_id: &str, keys: Vec<String>) -> Others {
     others
 }
 
+/// Whether a checkout still uses a project's data directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataDirUse {
+    /// A recorded checkout is there, or cannot be read.
+    InUse,
+    /// Every recorded checkout is gone.
+    Gone,
+    /// No checkout is recorded: engramdb 0.11 and older recorded none.
+    Unknown,
+}
+
 /// Whether a checkout that uses the data directory `data_dir` of project
-/// `project_id` is still there, by the checkouts its index state records. One
-/// that cannot be read counts as there.
+/// `project_id` is still there, by the checkouts its index state records.
 ///
 /// For the sweeps that remove a data directory the registry does not name: a
 /// missing registry row is no proof that nobody uses the directory (the row
 /// names one checkout of the project, and an older binary dropped it for an
 /// unplugged drive).
-pub async fn has_live_checkout(project_id: &str, data_dir: &Path) -> bool {
+pub async fn data_dir_use(project_id: &str, data_dir: &Path) -> DataDirUse {
     let state = match crate::index_state::load(&data_dir.join(paths::INDEX_STATE_FILE)).await {
         Ok(Some(state)) => state,
-        Ok(None) => return false,
-        // Unreadable: which checkouts it names is unknown.
-        Err(_) => return true,
+        Ok(None) => return DataDirUse::Unknown,
+        Err(_) => return DataDirUse::InUse,
     };
+    if state.checkouts.is_empty() {
+        return DataDirUse::Unknown;
+    }
     let others = classify(project_id, state.checkouts.into_keys().collect()).await;
-    !others.live.is_empty() || !others.unreadable.is_empty()
+    if others.live.is_empty() && others.unreadable.is_empty() {
+        DataDirUse::Gone
+    } else {
+        DataDirUse::InUse
+    }
 }
 
 /// What to do about a checkout that cannot be read.

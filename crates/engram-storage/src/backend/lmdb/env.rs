@@ -1121,13 +1121,20 @@ pub(crate) fn set_damaged_aside(found: &FoundDamaged) -> Result<Option<PathBuf>>
             return Err(err.into());
         }
     }
-    let aside = key.join(DAMAGED_FILE);
+    // Never over an earlier one: that may be the file with the readable rows.
+    let mut aside = key.join(DAMAGED_FILE);
+    let mut n = 2;
+    while aside.try_exists()? {
+        aside = key.join(format!("{DAMAGED_FILE}-{n}"));
+        n += 1;
+    }
     rename_retrying(&found.file, &aside)?;
     let _ = std::fs::remove_file(key.join(COMPACT_WANTED));
     Ok(Some(aside))
 }
 
-/// The name a damaged file is kept under.
+/// The name a damaged file is kept under, with `-2`, `-3`, … when an earlier
+/// one is still there.
 const DAMAGED_FILE: &str = "data.mdb.damaged";
 
 /// The damaged derived file an error named.

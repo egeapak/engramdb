@@ -600,9 +600,13 @@ async fn a_listing_names_only_the_memories_of_its_own_clone() {
     }
 
     let id = data.file_name().unwrap().to_str().unwrap().to_owned();
-    assert!(has_live_checkout(&id, &data).await);
+    assert_eq!(data_dir_use(&id, &data).await, DataDirUse::InUse);
     std::fs::remove_dir_all(&a).unwrap();
-    assert!(has_live_checkout(&id, &data).await, "b is still there");
+    assert_eq!(
+        data_dir_use(&id, &data).await,
+        DataDirUse::InUse,
+        "b is still there"
+    );
     std::fs::remove_dir_all(&b).unwrap();
-    assert!(!has_live_checkout(&id, &data).await);
+    assert_eq!(data_dir_use(&id, &data).await, DataDirUse::Gone);
 }

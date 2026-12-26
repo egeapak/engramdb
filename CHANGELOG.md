@@ -31,7 +31,6 @@ Most of the security, sync and storage fixes below are also in 0.11.0.
   subscribed groups (#272).
 - `engramdb projects forget-checkout <path>` forgets a clone that was deleted
   from a folder that looks like an unmounted drive.
-
 - `engramdb reindex --discard-index` rebuilds an index so damaged that every
   command ends before it can report the damage. It moves the old file aside
   without reading it.
@@ -42,8 +41,8 @@ Most of the security, sync and storage fixes below are also in 0.11.0.
 ### Changed
 
 - `groups subscribe`, `groups unsubscribe` and `rollback` exit 1 when they need
-  confirmation and there is no terminal; pass `--yes`. `rollback` did not ask
-  before.
+  confirmation and there is no terminal, or the output is JSON; pass `--yes`.
+  `rollback` did not ask before.
 - An ordinary command registers a project whose store the registry does not
   know, as the session start already did.
 - MCP: a `group:<name>` that nobody created is an error for every tool but
@@ -73,10 +72,14 @@ Most of the security, sync and storage fixes below are also in 0.11.0.
 - Two memory files with one id (a copy made by hand) no longer cost you the
   older one. A reindex and a sync scan keep the file whose name carries the id,
   delete a copy only when it is identical, and move any other copy aside as
-  `<name>.md.duplicate`. A warning and `doctor` name it.
-- Automatic maintenance and `projects prune` keep the index, vectors and
-  conversation data of a project that still exists but is not in the registry
-  (a clone used only from the command line, a renamed folder).
+  `<name>.md.duplicate`. A warning and `doctor` name it. An update does the
+  same with a file of that id in the other visibility directory. A delete
+  still removes every file with the id.
+- Automatic maintenance keeps the index, vectors and usage counts of a project
+  that is not in the registry (a clone used only from the command line) while
+  one of its checkouts exists or none is recorded, and for 30 days after the
+  last use when they are all gone (a renamed folder). `projects prune` keeps
+  them while a recorded checkout exists. engramdb 0.11 and older recorded none.
 - A memory can no longer supersede one that supersedes it, directly or through
   others: both were hidden from every query. `doctor` names a circle made by an
   older version.

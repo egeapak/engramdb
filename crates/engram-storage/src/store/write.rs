@@ -725,6 +725,9 @@ impl MemoryStore {
         async_fs::create_dir_all(&memories_dir).await?;
         let filename = memory_file::memory_filename(memory);
         let file_path = memories_dir.join(&filename);
+        let others = self
+            .copies_in_the_other_dir(memory, &old_dir, &old_paths, &mut listings)
+            .await?;
         let content = memory_file::write_memory_file(memory)?;
         let digest = crate::digest::FileDigest::of(content.as_bytes());
 
@@ -754,12 +757,46 @@ impl MemoryStore {
                 }
             }
         }
-        // An explicit write to this id also heals a cross-directory
-        // duplicate: a copy of the same id in the OTHER visibility directory
-        // (a `git checkout` restoring a tracked shared file after the memory
-        // went personal, a crashed visibility flip) would otherwise keep
-        // competing with the file just written. `create` sweeps both
-        // directories the same way.
+        for other in others {
+            if other == file_path {
+                continue;
+            }
+            if let Some(l) = listings.as_deref_mut() {
+                l.removed(&other);
+            }
+            match async_fs::remove_file(&other).await {
+                Ok(()) => tracing::warn!(
+                    "removed {}: a second copy of memory {} in the other visibility \
+                     directory, replaced by this update",
+                    other.display(),
+                    memory.id
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        Ok(digest)
+    }
+
+    /// The files of `memory`'s id in the visibility directory other than
+    /// `old_dir`, for the update to remove once its file is written.
+    ///
+    /// An explicit write to an id also heals a cross-directory duplicate: a
+    /// copy in the OTHER visibility directory (a `git checkout` restoring a
+    /// tracked shared file after the memory went personal, a crashed
+    /// visibility flip) would otherwise keep competing with the file just
+    /// written. `create` sweeps both directories the same way. A copy whose
+    /// text is not the text this update was made from (`read_from`) may be a
+    /// memory of its own, so it is moved aside here and not returned.
+    async fn copies_in_the_other_dir(
+        &self,
+        memory: &Memory,
+        old_dir: &Path,
+        read_from: &[PathBuf],
+        listings: &mut Option<&mut super::Listings>,
+    ) -> Result<Vec<PathBuf>> {
+        let mut copies = Vec::new();
         for dir in [
             self.get_memories_dir(&Visibility::Shared)?,
             self.get_memories_dir(&Visibility::Personal)?,
@@ -771,33 +808,40 @@ impl MemoryStore {
             // file of exactly this id is a copy of it. A legacy short id
             // (`abc`) must not sweep away another memory (`abcd`) that
             // merely starts with it, and two such memories are no reason to
-            // fail an update whose file is already written.
-            let others = match find_listed(&mut listings, &dir, &memory.id).await {
+            // fail an update.
+            let others = match find_listed(listings, &dir, &memory.id).await {
                 Ok(found) => found,
                 Err(StorageError::AmbiguousId { .. }) => Vec::new(),
                 Err(e) => return Err(e),
             };
             for other in others {
-                if other == file_path || stem_id(&other) != Some(memory.id.as_str()) {
+                if stem_id(&other) != Some(memory.id.as_str()) {
                     continue;
                 }
+                // Nothing here to compare with: this update moves the memory
+                // of a file that is already gone.
+                let same = match read_from.first() {
+                    Some(read) => same_text(read, &other).await,
+                    None => true,
+                };
+                if same {
+                    copies.push(other);
+                    continue;
+                }
+                let aside = super::set_duplicate_aside(&other).await?;
+                tracing::warn!(
+                    "{} has the same id as the memory being updated ({}) and other text; \
+                     moved it to {}",
+                    other.display(),
+                    memory.id,
+                    aside.display()
+                );
                 if let Some(l) = listings.as_deref_mut() {
                     l.removed(&other);
                 }
-                match async_fs::remove_file(&other).await {
-                    Ok(()) => tracing::warn!(
-                        "removed {}: a second copy of memory {} in the other visibility \
-                         directory, replaced by this update",
-                        other.display(),
-                        memory.id
-                    ),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
             }
         }
-
-        Ok(digest)
+        Ok(copies)
     }
 
     /// The index half of [`Self::write_updated_locked`].
@@ -1094,6 +1138,19 @@ impl MemoryStore {
                 tracing::warn!("handoff {pred}: successor marker not removed: {e}");
             }
         }
+    }
+}
+
+/// [`super::says_the_same`] for two files. One that cannot be read or parsed
+/// says something else.
+async fn same_text(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let read = |path: PathBuf| async move {
+        let text = crate::bounded_read::read_memory_file(&path).await.ok()?;
+        memory_file::parse_memory_file_from(&text, &path).ok()
+    };
+    match (read(a.to_path_buf()).await, read(b.to_path_buf()).await) {
+        (Some(a), Some(b)) => super::says_the_same(&a, &b),
+        _ => false,
     }
 }
 

@@ -185,6 +185,15 @@ async fn an_index_is_discarded_unread_and_built_again() {
         conversations
     );
     drop(store);
+    // A second time: the first file stays.
+    let again = MemoryStore::discard_index(&id).await.unwrap().unwrap();
+    assert_ne!(again, aside);
+    assert_eq!(std::fs::read(&aside).unwrap(), bytes);
     std::fs::remove_file(&data).unwrap();
     assert_eq!(MemoryStore::discard_index(&id).await.unwrap(), None);
+
+    // A project that has no store gets no data directory.
+    let none = "00000000deadbeef";
+    assert_eq!(MemoryStore::discard_index(none).await.unwrap(), None);
+    assert!(!paths::store_data_dir(none).unwrap().exists());
 }

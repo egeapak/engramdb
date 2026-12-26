@@ -268,6 +268,16 @@ pub async fn ensure_registered_unless_rekeyed(
 ) -> Result<RegistrationCheck> {
     let id = crate::storage::project_id::compute_project_id(dir);
     let reg = registry.load().await?;
+    // The usual case: registered, and the row's checkout is there. The
+    // search for a re-keyed row below looks at every registered path, which
+    // is too much for every command.
+    if reg
+        .projects
+        .iter()
+        .any(|e| e.project_id == id && Path::new(&e.project_path).try_exists().unwrap_or(true))
+    {
+        return Ok(RegistrationCheck::AlreadyRegistered);
+    }
     if !crate::storage::stale_registrations_for(&reg, dir, &id).is_empty() {
         return Ok(RegistrationCheck::AlreadyRegistered);
     }
@@ -656,7 +666,53 @@ pub async fn count_orphan_dirs(registry: &dyn RegistryBackend) -> Result<usize> 
 /// `doctor`'s orphan count.
 pub(crate) async fn is_orphan_dir(id: &str, path: &Path) -> bool {
     !crate::storage::paths::holds_irreplaceable_data(path).await
-        && !crate::storage::has_live_checkout(id, path).await
+        && !is_in_use(id, path, PruneBy::User).await
+}
+
+/// Who asked for a prune.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PruneBy {
+    /// `projects prune` or `doctor --fix`: a person saw the count and agreed.
+    User,
+    /// A maintenance pass, which nobody watches.
+    Maintenance,
+}
+
+/// How long an unattended prune keeps the data directory of a project whose
+/// recorded checkouts are all gone: a renamed folder looks deleted until the
+/// next command in it.
+const UNATTENDED_GRACE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Whether a prune must keep the data directory `path` of project `id`
+/// because a checkout uses it, or may use it.
+async fn is_in_use(id: &str, path: &Path, by: PruneBy) -> bool {
+    use crate::storage::DataDirUse;
+    match crate::storage::data_dir_use(id, path).await {
+        DataDirUse::InUse => true,
+        // engramdb 0.11 and older recorded no checkout, so this may be the
+        // index of a project that is still there.
+        DataDirUse::Unknown => by == PruneBy::Maintenance,
+        DataDirUse::Gone => by == PruneBy::Maintenance && used_within(path, UNATTENDED_GRACE),
+    }
+}
+
+/// Whether anything opened or wrote the data directory `path` within `age`.
+/// A time that cannot be read, or is in the future, counts as recent.
+fn used_within(path: &Path, age: std::time::Duration) -> bool {
+    // LMDB's reader table changes on every read.
+    let index = paths::index_dir_for(&path.join("lancedb"));
+    [
+        path.to_path_buf(),
+        path.join("write.lock"),
+        path.join(paths::INDEX_STATE_FILE),
+        index.join("index").join("data.mdb"),
+        index.join("index").join("lock.mdb"),
+    ]
+    .iter()
+    .any(|p| match std::fs::metadata(p).and_then(|m| m.modified()) {
+        Ok(at) => at.elapsed().map_or(true, |idle| idle < age),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    })
 }
 
 /// Reclaim a project data directory without ever destroying an only copy.
@@ -710,6 +766,22 @@ pub async fn prune_stale_projects(
     registry: &dyn RegistryBackend,
     on_progress: impl Fn(PrunePhase) + Send + Sync,
 ) -> Result<PruneResult> {
+    prune(registry, PruneBy::User, on_progress).await
+}
+
+/// [`prune_stale_projects`] for a maintenance pass, which nobody confirms. It
+/// also keeps a data directory that records no checkout, and one that was
+/// used within [`UNATTENDED_GRACE`]; `doctor` counts those, and `projects
+/// prune` removes them.
+pub async fn prune_unattended(registry: &dyn RegistryBackend) -> Result<PruneResult> {
+    prune(registry, PruneBy::Maintenance, |_| {}).await
+}
+
+async fn prune(
+    registry: &dyn RegistryBackend,
+    by: PruneBy,
+    on_progress: impl Fn(PrunePhase) + Send + Sync,
+) -> Result<PruneResult> {
     // --- Stale registry entries ---
     //
     // The whole load → partition → save cycle runs under the backend's
@@ -742,7 +814,7 @@ pub async fn prune_stale_projects(
         let dir = projects_dir.join(&entry.project_id);
         // Another checkout of the same project is still there: the registry
         // keeps one row per project, and it named the one that is gone.
-        if !dir.exists() || crate::storage::has_live_checkout(&entry.project_id, &dir).await {
+        if !dir.exists() || is_in_use(&entry.project_id, &dir, by).await {
             continue;
         }
         match reclaim_data_dir(&dir).await {
@@ -775,7 +847,7 @@ pub async fn prune_stale_projects(
                 // A project that is still there but not registered is no
                 // orphan: its index, vectors and usage counts are in use.
                 if !registered_ids.contains(&dir_name)
-                    && !crate::storage::has_live_checkout(&dir_name, &entry.path()).await
+                    && !is_in_use(&dir_name, &entry.path(), by).await
                 {
                     orphan_ids.push(dir_name);
                     orphan_paths.push(entry.path());
@@ -2333,6 +2405,64 @@ mod tests {
         // Gone for good: its data goes too.
         tmp.close().unwrap();
         prune_stale_projects(&registry, |_| {}).await.unwrap();
+        assert!(!data.exists());
+    }
+
+    /// Nobody confirms a maintenance pass, so it keeps what may be in use.
+    #[tokio::test]
+    async fn an_unattended_prune_keeps_what_may_be_in_use() {
+        let tmp = TempDir::new().unwrap();
+        let project = tmp.path().join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        let store = MemoryStore::init(&project, &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        let id = store.project_id.clone();
+        let data = paths::store_data_dir(&id).unwrap();
+        drop(store);
+        let registry = InMemoryRegistry::new();
+
+        // No checkout recorded, as 0.11 left it: only a person may remove it.
+        let state_path = data.join(paths::INDEX_STATE_FILE);
+        let recorded = std::fs::read(&state_path).unwrap();
+        let mut state = crate::storage::index_state::load(&state_path)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!state.checkouts.is_empty());
+        state.checkouts.clear();
+        crate::storage::index_state::save(&state_path, &state)
+            .await
+            .unwrap();
+        let old = std::time::SystemTime::now() - 2 * UNATTENDED_GRACE;
+        let age = || {
+            let index = paths::index_dir_for(&data.join("lancedb")).join("index");
+            for path in [
+                state_path.clone(),
+                data.join("write.lock"),
+                index.join("data.mdb"),
+                index.join("lock.mdb"),
+                data.clone(),
+            ] {
+                if let Ok(file) = std::fs::File::open(&path) {
+                    file.set_modified(old).unwrap();
+                }
+            }
+        };
+        age();
+        prune_unattended(&registry).await.unwrap();
+        assert!(data.exists(), "no recorded checkout");
+        assert_eq!(count_orphan_dirs(&registry).await.unwrap(), 1);
+
+        // A renamed folder: every recorded checkout is gone, but not long ago.
+        std::fs::write(&state_path, &recorded).unwrap();
+        std::fs::rename(&project, tmp.path().join("renamed")).unwrap();
+        prune_unattended(&registry).await.unwrap();
+        assert!(data.exists(), "used a moment ago");
+
+        age();
+        let result = prune_unattended(&registry).await.unwrap();
+        assert_eq!(result.orphan_ids, [id]);
         assert!(!data.exists());
     }
 

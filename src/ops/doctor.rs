@@ -1023,7 +1023,15 @@ fn name_the_global_store(sections: &mut [DoctorSection]) {
             .chain(s.subsections.iter_mut().flat_map(|ss| ss.checks.iter_mut()))
     }) {
         if let Some(text) = &mut check.suggestion {
-            for command in ["engramdb reindex", "engramdb doctor"] {
+            for command in [
+                "engramdb reindex",
+                "engramdb doctor",
+                "engramdb link",
+                "engramdb unlink",
+                "engramdb review",
+                "engramdb delete",
+                "engramdb update",
+            ] {
                 *text = text
                     .replace(command, &format!("{command} --global"))
                     .replace("--global --global", "--global");
@@ -3123,7 +3131,15 @@ async fn check_memory_vectors(store: &MemoryStore) -> Option<EnvironmentCheck> {
     if !uses_embeddings {
         return None;
     }
-    let rows = match store.list_for_filtering().await {
+    // Only what has a file here: a row that belongs to another clone of the
+    // project is not this checkout's to embed, so `--fix` could not clear it.
+    let rows = async {
+        let mut rows = store.list_for_filtering().await?;
+        let here = store.local_file_ids().await?;
+        rows.retain(|r| here.contains(&r.id));
+        Ok::<_, crate::storage::StorageError>(rows)
+    };
+    let rows = match rows.await {
         Ok(rows) => rows,
         Err(e) => {
             return Some(EnvironmentCheck {
@@ -6494,6 +6510,65 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("reindex --embeddings-only"));
+    }
+
+    /// A row whose file only another clone has is not this one's to embed:
+    /// `doctor --fix` here could never clear the warning.
+    #[tokio::test]
+    async fn vectors_another_clone_lacks_are_not_reported_here() {
+        let tmp = TempDir::new().unwrap();
+        let store = MemoryStore::init(tmp.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        let mine = Memory::new(MemoryType::Decision, "Mine", "c", Provenance::human());
+        let theirs = Memory::new(MemoryType::Decision, "Theirs", "c", Provenance::human());
+        store.create(&mine).await.unwrap();
+        store
+            .upsert_chunks(&mine.id, vec![vec![0.5f32; 384]])
+            .await
+            .unwrap();
+        store.create(&theirs).await.unwrap();
+        for file in std::fs::read_dir(tmp.path().join(".engramdb/memories")).unwrap() {
+            let path = file.unwrap().path();
+            if path.to_str().unwrap().contains(&theirs.id) {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        let check = check_memory_vectors(&store).await.unwrap();
+        assert_eq!(check.message, "all 1 live memories have vectors");
+    }
+
+    #[test]
+    fn every_repair_of_the_global_store_names_it() {
+        let check = |text: &str| EnvironmentCheck {
+            name: "x".into(),
+            passed: true,
+            message: String::new(),
+            suggestion: Some(text.into()),
+            details: vec![],
+            status: None,
+        };
+        let mut sections = [DoctorSection {
+            name: String::new(),
+            checks: vec![
+                check("`engramdb unlink <a> supersedes <b>`, then `engramdb link <a> x <b>`"),
+                check("`engramdb review` or `engramdb reindex --global`"),
+            ],
+            subsections: vec![],
+        }];
+        name_the_global_store(&mut sections);
+        let texts: Vec<_> = sections[0]
+            .checks
+            .iter()
+            .map(|c| c.suggestion.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "`engramdb unlink --global <a> supersedes <b>`, then `engramdb link --global <a> x <b>`",
+                "`engramdb review --global` or `engramdb reindex --global`",
+            ]
+        );
     }
 
     /// The global store is no project: no check creates one for its folder,

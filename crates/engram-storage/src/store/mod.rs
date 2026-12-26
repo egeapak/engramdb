@@ -50,7 +50,7 @@ mod staleness;
 pub mod sync;
 mod write;
 pub use absent::{DeleteTarget, SyncedMemory};
-pub use checkouts::{has_live_checkout, Forgotten, HeldElsewhere};
+pub use checkouts::{data_dir_use, DataDirUse, Forgotten, HeldElsewhere};
 pub use open::refuse_linked_store;
 use reindex::Pass;
 pub use write::SuccessorView;
@@ -263,6 +263,11 @@ impl MemoryStore {
     /// cross-directory duplicate's other copy on disk, and the next reindex
     /// brought the deleted memory back. `NotFound` only when neither
     /// directory had one; a real I/O error propagates as-is.
+    ///
+    /// **Declared loss.** Two files with one id and different text (a file
+    /// copied by hand) both go: a delete names the id, and text it left
+    /// behind would be text the user asked to remove. An update or a reindex
+    /// before it moves the other file aside instead.
     pub(super) async fn delete_files_in_both_dirs(&self, id: &str) -> Result<()> {
         self.delete_files_listed(id, None).await
     }
@@ -1234,10 +1239,22 @@ fn wins_id(id: &str, a: (std::time::SystemTime, &Path), b: (std::time::SystemTim
 /// name is taken ([`set_duplicate_aside`]).
 const DUPLICATE_SUFFIX: &str = ".md.duplicate";
 
+/// Whether two memories say the same: equal text, whatever their hidden
+/// fields and times. A crashed visibility change leaves such a pair.
+pub(crate) fn says_the_same(a: &Memory, b: &Memory) -> bool {
+    (a.type_, &a.title, &a.summary, &a.content, &a.details)
+        == (b.type_, &b.title, &b.summary, &b.content, &b.details)
+}
+
+/// Whether `name` is the name of a file [`set_duplicate_aside`] made.
+pub(crate) fn is_set_aside(name: &str) -> bool {
+    name.contains(DUPLICATE_SUFFIX)
+}
+
 /// Moves a memory file whose id another file has to `<name>.md.duplicate`
 /// (`-2`, `-3`, … when that name is taken) and returns the new path. It is no
 /// memory file under that name: no pass reads, indexes, syncs or deletes it.
-async fn set_duplicate_aside(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) async fn set_duplicate_aside(path: &Path) -> std::io::Result<PathBuf> {
     let stem = path.file_stem().unwrap_or_default().to_owned();
     for n in 1..1000 {
         let mut name = stem.clone();

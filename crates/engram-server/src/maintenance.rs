@@ -155,8 +155,7 @@ pub async fn tick(
                 schedule.registry = Some(Instant::now());
                 report.registry = true;
                 if let Err(e) =
-                    engramdb::ops::projects::prune_stale_projects(state.registry().as_ref(), |_| {})
-                        .await
+                    engramdb::ops::projects::prune_unattended(state.registry().as_ref()).await
                 {
                     tracing::warn!("engramdb server maintenance: project cleanup failed: {e}");
                 }

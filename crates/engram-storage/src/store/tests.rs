@@ -4817,6 +4817,28 @@ async fn an_update_removes_the_other_directorys_copy() {
     assert!(personal_path.exists());
     assert_eq!(store.get(&id).await.unwrap().summary, "Edited");
     assert!(store.cross_dir_duplicates().await.unwrap().is_empty());
+    // It said something else, so its text is kept.
+    let aside = store.files_set_aside().await.unwrap();
+    assert_eq!(
+        aside,
+        [shared_path.with_file_name(format!("{id}.md.duplicate"))]
+    );
+    assert!(std::fs::read_to_string(&aside[0])
+        .unwrap()
+        .contains("Shared original"));
+
+    // A copy with the same text (a crashed visibility change) is removed.
+    std::fs::remove_file(&aside[0]).unwrap();
+    std::fs::copy(&personal_path, &shared_path).unwrap();
+    store
+        .update_with(&id, |m| {
+            m.summary = "Edited again".to_string();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(!shared_path.exists());
+    assert!(store.files_set_aside().await.unwrap().is_empty());
 }
 
 /// Deleting stopped at the first directory that had a copy, so the other

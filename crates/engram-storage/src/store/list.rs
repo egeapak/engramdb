@@ -113,11 +113,7 @@ impl MemoryStore {
                 Err(e) => return Err(e.into()),
             };
             while let Some(entry) = entries.next_entry().await? {
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .contains(super::DUPLICATE_SUFFIX)
-                {
+                if super::is_set_aside(&entry.file_name().to_string_lossy()) {
                     out.push(entry.path());
                 }
             }

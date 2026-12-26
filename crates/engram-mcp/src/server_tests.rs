@@ -9207,6 +9207,8 @@ async fn the_other_signal_right_after_the_first_is_not_a_second_one() {
 #[tokio::test]
 async fn only_create_starts_a_group() {
     let (_dir, server) = setup().await;
+    // Not subscribed: a write needs the user's own permission.
+    write_global_security("allow_cross_project_writes = true").await;
     let data = |name: &str| {
         engramdb::storage::paths::group_store_dir(&engramdb::storage::paths::compute_group_id(name))
             .unwrap()
@@ -9230,6 +9232,30 @@ async fn only_create_starts_a_group() {
     let val = parse_err(&server.memory_query(Parameters(query)).await);
     assert_eq!(val["error"]["code"], "PROJECT_NOT_FOUND", "{val}");
     assert!(!data("typo").exists());
+
+    // Nor does a `create` that is refused for its input.
+    let mut bad_type = create_input("no-such-type", "s", "c");
+    bad_type.project = Some("group:typo".into());
+    let mut no_summary = create_input("decision", " ", "c");
+    no_summary.project = Some("group:typo".into());
+    let mut bad_strategy = create_input("decision", "s", "c");
+    bad_strategy.project = Some("group:typo".into());
+    bad_strategy.title_strategy = Some("no-such-strategy".into());
+    for input in [bad_type, no_summary, bad_strategy] {
+        let val = parse_err(&server.memory_create(Parameters(input)).await);
+        assert_eq!(val["error"]["code"], "VALIDATION_ERROR", "{val}");
+        assert!(!data("typo").exists());
+    }
+
+    let mut good = create_input("decision", "Shared rule", "c");
+    good.project = Some("group:typo".into());
+    server.memory_create(Parameters(good)).await.unwrap();
+    assert!(data("typo").exists());
+    let listed = server
+        .memory_list(Parameters(list("group:typo")))
+        .await
+        .unwrap();
+    assert!(listed.contains("Shared rule"), "{listed}");
 }
 
 /// The caller's own mistakes are not internal errors.

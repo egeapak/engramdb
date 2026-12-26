@@ -118,15 +118,21 @@ then reports the folder as not copied and never deletes it.
   when its text was different. Now the file whose name carries the id stays,
   only an identical copy is deleted, and any other copy is renamed to
   `<name>.md.duplicate` beside it. To keep both, give the copy a new id and a
-  `.md` name.
+  `.md` name. A delete still removes every file with the id.
 - **A project that is not registered keeps its index.** Automatic maintenance
-  and `projects prune` treated the data of such a project as left over. They
-  now keep it while a checkout exists, and an ordinary command registers it.
+  and `projects prune` treated the data of such a project as left over. Now
+  automatic maintenance keeps it while a checkout exists or may exist, and for
+  30 days after the last use when every checkout is gone, such as after you
+  rename the folder. `projects prune` asks first. It keeps the data while a
+  checkout that 0.12 recorded exists; 0.11 and older recorded none, so run one
+  command in each project you still use before the first `projects prune`. That
+  command also registers the project.
 - **No circles of supersession.** Two memories that superseded each other were
   both hidden. The call that would close a circle is refused, and `doctor`
   names a circle an older version made.
 - **Scripts:** `groups subscribe`, `groups unsubscribe` and `rollback` need
-  `--yes` when there is no terminal, and exit 1 without it. The `groups`
+  `--yes` when there is no terminal or the output is JSON, and exit 1 without
+  it. The `groups`
   commands printed "Aborted." and exited 0; `rollback` did not ask.
 - **MCP groups:** a tool other than `create` that names a group nobody created
   gets `PROJECT_NOT_FOUND` with the known groups. It made an empty store.

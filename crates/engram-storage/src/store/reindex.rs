@@ -260,6 +260,11 @@ impl MemoryStore {
     pub async fn discard_index(project_id: &str) -> Result<Option<PathBuf>> {
         let store_dir = paths::store_data_dir(project_id)?;
         let db_dir = crate::backend::index_dir(&store_dir.join("lancedb"));
+        // Before the lock, which makes the data directory: a store without
+        // one has no index, and looking for it must leave nothing behind.
+        if !db_dir.try_exists()? {
+            return Ok(None);
+        }
         let _lock = write_lock::acquire_write_lock(project_id).await?;
         let Some(found) = crate::backend::lmdb::env::FoundDamaged::unread_index(&db_dir)? else {
             return Ok(None);

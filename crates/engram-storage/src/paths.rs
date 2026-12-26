@@ -588,7 +588,9 @@ pub fn index_dir_for(lancedb_dir: &Path) -> PathBuf {
 /// Two payloads qualify, and the test is the same for both — *is this the only
 /// copy?*
 ///
-/// - `personal/memories/*.md`, which have no counterpart in any project tree.
+/// - `personal/memories/*.md`, which have no counterpart in any project tree,
+///   and the `*.md.duplicate` files moved aside there: other text under the
+///   same id, and the only copy of it.
 /// - `transcripts/*.jsonl.zst`. Claude Code prunes its own transcripts, which
 ///   is the entire reason [`crate::transcript_archive`] takes a copy at
 ///   `SessionEnd`; by the time a sweep runs, the archive is routinely the last
@@ -620,11 +622,16 @@ pub fn index_dir_for(lancedb_dir: &Path) -> PathBuf {
 /// the `memory_usage` rollup, `hook_events`) are *not* protected, by decision:
 /// retaining them would keep the data directory of every abandoned project
 /// that ever recorded a hook. Deleting a project's checkouts therefore costs
-/// its usage counts and hook stats. The sweeps never take the directory of a
-/// project that is still there: they ask `store::has_live_checkout` first,
-/// because a missing registry row alone does not say that a project is gone.
+/// its usage counts and hook stats. A missing registry row alone does not say
+/// that a project is gone, so the sweeps ask `store::data_dir_use` first: no
+/// sweep takes the directory of a recorded checkout that is still there, and
+/// the unattended one also keeps a directory that records no checkout, or
+/// that was used within the last 30 days
+/// (`ops::projects::prune_unattended`).
 pub async fn holds_irreplaceable_data(dir: &Path) -> bool {
-    holds_files_with_extension(&dir.join("personal").join("memories"), "md").await
+    let personal = dir.join("personal").join("memories");
+    holds_files_with_extension(&personal, "md").await
+        || holds_files(&personal, crate::store::is_set_aside).await
         || holds_files_with_extension(&dir.join("transcripts"), transcript_archive::ARCHIVE_EXT)
             .await
         || CONVERSATION_INDEXES
@@ -645,18 +652,23 @@ const CONVERSATION_INDEXES: [&str; 2] = ["lancedb/conversations.lance", "db/conv
 /// A read error other than "not found" counts as `true`: EACCES or a dead
 /// mount must not read as "nothing of value here".
 pub(crate) async fn holds_files_with_extension(dir: &Path, ext: &str) -> bool {
+    // `ARCHIVE_EXT` is `jsonl.zst`, a compound suffix that `Path::extension`
+    // reports as just `zst`, so match on the file name rather than the parsed
+    // extension.
+    holds_files(dir, |name| {
+        name.strip_suffix(ext)
+            .is_some_and(|stem| stem.ends_with('.') && stem.len() > 1)
+    })
+    .await
+}
+
+/// Whether a directory holds at least one file whose name `matches`; a read
+/// error counts as in [`holds_files_with_extension`].
+async fn holds_files(dir: &Path, matches: impl Fn(&str) -> bool) -> bool {
     match tokio::fs::read_dir(dir).await {
         Ok(mut entries) => {
             while let Ok(Some(entry)) = entries.next_entry().await {
-                // `ARCHIVE_EXT` is `jsonl.zst`, a compound suffix that
-                // `Path::extension` reports as just `zst`, so match on the
-                // file name rather than the parsed extension.
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                if name
-                    .strip_suffix(ext)
-                    .is_some_and(|stem| stem.ends_with('.') && stem.len() > 1)
-                {
+                if entry.file_name().to_str().is_some_and(&matches) {
                     return true;
                 }
             }
