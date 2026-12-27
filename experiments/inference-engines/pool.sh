@@ -20,7 +20,7 @@ bin_of() { echo "target-$1/release/inference-engines"; }
 for fam in baseline ort burn-flex burn-ndarray candle; do
   feat=$([ "$fam" = baseline ] && echo "" || echo "--features $fam")
   # shellcheck disable=SC2086
-  cargo build -q --release --locked --target-dir "target-$fam" $feat
+  cargo build -q --release --target-dir "target-$fam" $feat
 done
 
 export ORT_DYLIB_PATH="${ORT_DYLIB_PATH:-$PWD/models/onnxruntime-linux-x64-1.24.2/lib/libonnxruntime.so}"

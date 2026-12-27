@@ -16,3 +16,7 @@
 # The full set from the memory-tool-use climb is on eval/memory-tool-use-artifacts.
 .claude/hillclimb/**/raw/
 .claude/hillclimb/**/traces/
+
+# The finished experiments have no committed lockfile: their engines pin old
+# crates (`zip` 0.6 and 7) that Dependabot reports and no update can fix.
+/experiments/**/Cargo.lock
