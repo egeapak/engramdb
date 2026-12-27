@@ -18,5 +18,5 @@
 .claude/hillclimb/**/traces/
 
 # The finished experiments have no committed lockfile: their engines pin old
-# crates (`zip` 0.6 and 7) that Dependabot reports and no update can fix.
+# crates (`zip` 0.6 to 8) that Dependabot reports and no update can fix.
 /experiments/**/Cargo.lock

@@ -1,5 +1,7 @@
 [workspace]
 members = ["crates/*", "xtask", "tools/engram-train"]
+# Only a `[patch.crates-io]` source, see below.
+exclude = ["tools/burn-tch-stub"]
 # Treat the workspace as a whole: bare root commands (`cargo build`, `test`,
 # `clippy`, `run`) act on every member, matching the `--workspace`-everywhere
 # convention and letting `cargo build --bin engramdb` resolve the binary (which
