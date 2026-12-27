@@ -1,0 +1,15 @@
+[package]
+name = "burn-tch"
+# Must stay equal to the locked `burn` version, or Cargo stops using the patch.
+version = "0.22.1"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Empty stand-in for burn-tch, see src/lib.rs"
+
+# The features `burn-dispatch` names (`burn-tch?/…`).
+[features]
+default = ["std"]
+doc = []
+std = []
+tracing = []

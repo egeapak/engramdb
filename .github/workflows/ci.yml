@@ -459,6 +459,17 @@ jobs:
           fi
           echo "OK: no lance, arrow or datafusion package in the graph"
 
+      - name: Cargo.lock names no zip or LibTorch crate
+        # `[patch.crates-io] burn-tch` keeps them out. A Burn update past the
+        # stub's version turns the patch off with only a warning. Reads the
+        # lockfile: `cargo tree` does not show the inactive dependency.
+        run: |
+          if grep -nE '^name = "(zip|tch|torch-sys)"|^\[\[patch\.unused' Cargo.lock; then
+            echo "::error::set the version in tools/burn-tch-stub/Cargo.toml to the locked burn version, or remove the stub if burn no longer needs burn-tch"
+            exit 1
+          fi
+          echo "OK: no zip, tch or torch-sys in Cargo.lock"
+
       - name: Only engram-storage depends on the storage engine (heed, LMDB)
         # Reads the declared dependencies of every workspace member from
         # `cargo metadata`, so a crate that is not in the graph cannot make

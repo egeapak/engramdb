@@ -45,9 +45,7 @@ serde_json.workspace = true
 toml.workspace = true
 
 chrono.workspace = true
-uuid.workspace = true
 shell-words = "1"
-dirs.workspace = true
 
 tokio.workspace = true
 # `serve --listen` binds IPv6 listeners IPv6-only (`IPV6_V6ONLY`), which
@@ -73,6 +71,7 @@ engramdb = { path = "../..", default-features = false, features = ["test-support
 # in-crate command unit tests don't touch the real global dir under nextest.
 engram-test-support = { path = "../engram-test-support" }
 ctor.workspace = true
+dirs.workspace = true
 assert_cmd = "2"
 predicates = "3"
 regex = "1"

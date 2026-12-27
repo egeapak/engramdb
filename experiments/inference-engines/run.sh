@@ -30,7 +30,7 @@ if [ -z "${SKIP_BUILD:-}" ]; then
     echo "== building $fam (clean, release)" >&2
     start=$(date +%s.%N)
     # shellcheck disable=SC2086
-    cargo build --release --locked --target-dir "target-$fam" $feat
+    cargo build --release --target-dir "target-$fam" $feat
     end=$(date +%s.%N)
     printf '%s\t%.1f\t%s\n' "$fam" "$(echo "$end - $start" | bc)" \
       "$(stat -c %s "$(bin_of "$fam")")" >> results/build.tsv

@@ -1,5 +1,7 @@
 [workspace]
 members = ["crates/*", "xtask", "tools/engram-train"]
+# Only a `[patch.crates-io]` source, see below.
+exclude = ["tools/burn-tch-stub"]
 # Treat the workspace as a whole: bare root commands (`cargo build`, `test`,
 # `clippy`, `run`) act on every member, matching the `--workspace`-everywhere
 # convention and letting `cargo build --bin engramdb` resolve the binary (which
@@ -41,6 +43,12 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util
 toml = "1"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
+
+# Burn's optional LibTorch backend, which no build uses: without this it puts
+# `tch`, `torch-sys` and a vulnerable `zip` 0.6 in Cargo.lock (never compiled).
+# Burn 0.23 drops `burn-tch`; remove this then. See `tools/burn-tch-stub`.
+[patch.crates-io]
+burn-tch = { path = "tools/burn-tch-stub" }
 
 # Single source of truth for the workspace version. Every crate sets
 # `version.workspace = true`, so a release bump is a one-line change here.
