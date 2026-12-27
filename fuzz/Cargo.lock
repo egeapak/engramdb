@@ -663,7 +663,6 @@ version = "0.12.0"
 dependencies = [
  "anyhow",
  "engram-kernels",
- "rayon",
  "serde",
  "serde_json",
  "tokenizers",

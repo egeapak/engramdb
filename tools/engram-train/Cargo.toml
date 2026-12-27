@@ -17,6 +17,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 burn = { version = "0.22.1", default-features = false, features = ["std", "autodiff", "flex", "optim"] }
+# Not named in the code: this line keeps its default features (`std`, `simd`,
+# `rayon`) on, which `burn`'s `flex` feature alone turns off.
 burn-flex = "0.22.1"
 clap = { version = "4", features = ["derive"] }
 dirs.workspace = true
@@ -40,3 +42,6 @@ libc.workspace = true
 # `replace_file.rs`. tempfile itself uses an older windows-sys major.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem"] }
+
+[package.metadata.cargo-shear]
+ignored = ["burn-flex"]

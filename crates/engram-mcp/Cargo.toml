@@ -25,7 +25,6 @@ rmcp = { version = "3.8", features = ["macros", "server", "transport-io", "trans
 # `http1` is needed for `axum::serve` (streamable-HTTP transport); rmcp 0.15
 # enabled it transitively, rmcp 1.x no longer does, so request it explicitly.
 axum.workspace = true
-schemars = "1"
 
 serde.workspace = true
 serde_json.workspace = true
