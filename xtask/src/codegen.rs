@@ -136,6 +136,7 @@ pub fn generate_rust_module(struct_name: &str, hdr: EngwHeader, attn_dim: usize)
     let act_expr = match cfg.activation {
         Activation::Gelu => "Activation::Gelu",
         Activation::Relu => "Activation::Relu",
+        Activation::GeGlu => "Activation::GeGlu",
     };
     if hdr.model_kind == ModelKind::T5Seq2Seq {
         bail!("codegen generates Encoder wrappers and does not support ModelKind::T5Seq2Seq (use engram_infer::T5Model directly)");

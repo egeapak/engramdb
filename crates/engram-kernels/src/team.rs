@@ -81,13 +81,15 @@ impl Team {
     }
 
     /// The default size: `ENGRAMDB_INFER_THREADS` or `ENGRAMDB_BURN_THREADS`,
-    /// else the number of CPUs.
+    /// else the number of performance CPUs (on Apple Silicon, where mixing
+    /// efficiency cores into a spin-barrier team stalls every barrier behind
+    /// the slowest E-core) or all available CPUs.
     pub fn default_threads() -> usize {
         std::env::var("ENGRAMDB_INFER_THREADS")
             .or_else(|_| std::env::var("ENGRAMDB_BURN_THREADS"))
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+            .unwrap_or_else(default_cpu_count)
     }
 
     pub fn threads(&self) -> usize {
@@ -213,8 +215,51 @@ impl SpinBarrier {
 /// Roughly 50 to 500 µs of spinning, depending on the CPU's pause latency.
 /// Measured on 4 cores: 500 made a query 3× slower (members slept in
 /// ordinary steps); 5,000 kept steady-state speed and a first call of
-/// 2 to 3.5 ms, where yielding instead had taken up to 45 ms.
+/// 2 to 3.5 ms, where yielding instead had taken up to 45 ms. Higher spin
+/// counts starve a preempted sibling under load on macOS.
 const SPINS_BEFORE_SLEEP: u32 = 5_000;
+
+fn default_cpu_count() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(pcores) = macos_perf_cores() {
+            return pcores;
+        }
+    }
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_perf_cores() -> Option<usize> {
+    use std::ffi::c_void;
+    extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+    let mut count: u32 = 0;
+    let mut len = std::mem::size_of::<u32>();
+    // SAFETY: `hw.perflevel0.physicalcpu` is a NUL-terminated static C string,
+    // and `count` / `len` point to valid writable stack storage.
+    let rc = unsafe {
+        sysctlbyname(
+            c"hw.perflevel0.physicalcpu".as_ptr(),
+            (&mut count as *mut u32).cast::<c_void>(),
+            &mut len,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if rc == 0 && count > 0 {
+        Some(count as usize)
+    } else {
+        None
+    }
+}
 
 /// A buffer the team members write in disjoint parts.
 ///

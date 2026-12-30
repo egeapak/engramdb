@@ -201,6 +201,61 @@ mod tests {
         );
     }
 
+    /// The `.engw` engine gives the scores of `engram-burn` for the default
+    /// model, bit for bit, and the same score for a pair alone and in a batch.
+    #[cfg(feature = "engw")]
+    #[tokio::test]
+    async fn engw_scores_equal_the_local_reranker() {
+        use crate::custom::EngwReranker;
+        let spec = DEFAULT_RERANK_SPEC;
+        let Some(local) = engram_test_support::model_or_skip(
+            "default reranker",
+            LocalReranker::with_spec(&spec, None),
+        ) else {
+            return;
+        };
+        let files = crate::hub::fetch(
+            "default reranker",
+            spec.repo,
+            &[spec.model_file, "config.json", "tokenizer.json"],
+        )
+        .unwrap();
+        let engw = engram_infer::convert_bert_classifier_onnx_to_engw(
+            &std::fs::read(&files[0]).unwrap(),
+            &std::fs::read_to_string(&files[1]).unwrap(),
+            engram_infer::ConvertOptions::default(),
+        )
+        .unwrap();
+        let engw =
+            EngwReranker::from_engw_bytes(&engw, &std::fs::read(&files[2]).unwrap()).unwrap();
+
+        let data: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/data/embed_eval.json")).unwrap();
+        let text = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or("").to_string();
+        let mut docs: Vec<String> = data["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take(4)
+            .map(|m| format!("{}. {}", text(m, "summary"), text(m, "content")))
+            .collect();
+        // Longer than a pair may be, and empty. Few and short otherwise: the
+        // Coverage job runs this many times slower.
+        docs.push(docs.join(" ").repeat(3));
+        docs.push(String::new());
+        let query = text(&data["queries"][0], "text");
+        assert!(!query.is_empty());
+        let expected = local.rerank(&query, &docs).await.unwrap();
+        let got = engw.rerank(&query, &docs).await.unwrap();
+        assert_eq!(got.len(), docs.len());
+        for (e, g) in expected.iter().zip(&got) {
+            assert_eq!(e.index, g.index);
+            assert_eq!(e.score, g.score, "document {}", e.index);
+        }
+        let alone = engw.rerank(&query, &docs[1..2]).await.unwrap();
+        assert_eq!(alone[0].score, got[1].score, "alone and in a batch");
+    }
+
     /// Scores come back one per document, in document order, and rank a
     /// relevant document above an unrelated one.
     #[tokio::test]

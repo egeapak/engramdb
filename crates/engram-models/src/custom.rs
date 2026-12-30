@@ -983,7 +983,7 @@ pub async fn load_custom_embedding_provider_in(dir: &Path) -> Option<EngwEmbeddi
 pub struct EngwReranker {
     ce: Arc<CrossEncoder>,
     tokenizer: Arc<Tokenizer>,
-    model_kind: ModelKind,
+    workspace: Arc<std::sync::Mutex<Workspace>>,
 }
 
 impl EngwReranker {
@@ -1019,6 +1019,7 @@ impl EngwReranker {
         } else {
             CrossEncoder::from_engw(engw_bytes).context("load reranker .engw")?
         };
+        check_positions(hdr.model_kind, &ce)?;
         if ce.head.num_labels != 1 {
             bail!(
                 "EngwReranker requires 1-logit CrossEncoder, got num_labels={}",
@@ -1042,7 +1043,7 @@ impl EngwReranker {
         Ok(Self {
             ce: Arc::new(ce),
             tokenizer: Arc::new(tok),
-            model_kind: hdr.model_kind,
+            workspace: Arc::new(std::sync::Mutex::new(Workspace::default())),
         })
     }
 
@@ -1074,15 +1075,8 @@ impl EngwReranker {
             &resolved.tokenizer_bytes,
         ) {
             Ok(r) => {
-                let mut ws = Workspace::default();
                 let ok = encode_pair_checked(&r.ce, &r.tokenizer, "smoke", "check")
-                    .map(|(ids, types)| {
-                        let alibi = matches!(r.model_kind, ModelKind::JinaBert).then(|| {
-                            engram_infer::alibi_bias(r.ce.encoder.config.num_heads, ids.len())
-                        });
-                        r.ce.rerank_logit(&ids, Some(&types), alibi.as_deref(), &mut ws)
-                            .is_finite()
-                    })
+                    .map(|pair| score_pairs(&r.ce, &[pair])[0][0].is_finite())
                     .unwrap_or(false);
                 if ok {
                     Some(Arc::new(r))
@@ -1119,20 +1113,23 @@ impl Reranker for EngwReranker {
         }
         let ce = Arc::clone(&self.ce);
         let tok = Arc::clone(&self.tokenizer);
-        let kind = self.model_kind;
+        let ws = Arc::clone(&self.workspace);
         let q = query.to_string();
         let docs = documents.to_vec();
         tokio::task::spawn_blocking(move || {
-            let mut ws = Workspace::default();
-            let mut scores = Vec::with_capacity(docs.len());
-            for (index, doc) in docs.iter().enumerate() {
-                let (ids, types) = encode_pair_checked(&ce, &tok, &q, doc)?;
-                let alibi = matches!(kind, ModelKind::JinaBert)
-                    .then(|| engram_infer::alibi_bias(ce.encoder.config.num_heads, ids.len()));
-                let score = ce.rerank_logit(&ids, Some(&types), alibi.as_deref(), &mut ws);
-                scores.push(RerankScore { index, score });
-            }
-            Ok(scores)
+            let pairs = docs
+                .iter()
+                .map(|doc| encode_pair_checked(&ce, &tok, &q, doc))
+                .collect::<Result<Vec<_>>>()?;
+            let mut ws = ws.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(score_pairs_with(&ce, &pairs, &mut ws)
+                .into_iter()
+                .enumerate()
+                .map(|(index, logits)| RerankScore {
+                    index,
+                    score: logits[0],
+                })
+                .collect())
         })
         .await
         .context("EngwReranker task panicked")?
@@ -1143,7 +1140,7 @@ impl Reranker for EngwReranker {
 pub struct EngwNliProvider {
     ce: Arc<CrossEncoder>,
     tokenizer: Arc<Tokenizer>,
-    model_kind: ModelKind,
+    workspace: Arc<std::sync::Mutex<Workspace>>,
 }
 
 impl EngwNliProvider {
@@ -1167,9 +1164,12 @@ impl EngwNliProvider {
         let hdr = EngwReader::parse(engw_bytes)
             .context("parse NLI .engw header")?
             .header();
-        if !matches!(hdr.model_kind, ModelKind::Bert | ModelKind::JinaBert) {
+        if !matches!(
+            hdr.model_kind,
+            ModelKind::Bert | ModelKind::JinaBert | ModelKind::DebertaV3
+        ) {
             bail!(
-                "EngwNliProvider supports Bert/JinaBert cross-encoders, got {:?}",
+                "EngwNliProvider supports Bert/JinaBert/DeBERTa cross-encoders, got {:?}",
                 hdr.model_kind
             );
         }
@@ -1179,6 +1179,7 @@ impl EngwNliProvider {
         } else {
             CrossEncoder::from_engw(engw_bytes).context("load NLI .engw")?
         };
+        check_positions(hdr.model_kind, &ce)?;
         if ce.head.num_labels != 3 {
             bail!(
                 "EngwNliProvider requires 3-class CrossEncoder, got num_labels={}",
@@ -1189,7 +1190,9 @@ impl EngwNliProvider {
             .encoder
             .position_embeddings
             .as_ref()
-            .map_or(DEFAULT_MAX_TOKENS, |p| p.rows().min(DEFAULT_MAX_TOKENS));
+            .map(|p| p.rows())
+            .or(ce.encoder.relative.as_ref().map(|r| r.max_len()))
+            .map_or(DEFAULT_MAX_TOKENS, |n| n.min(DEFAULT_MAX_TOKENS));
         let mut tok = Tokenizer::from_bytes(tokenizer_bytes)
             .map_err(|e| anyhow!("parse NLI tokenizer: {e}"))?;
         tok.with_padding(None);
@@ -1202,7 +1205,7 @@ impl EngwNliProvider {
         Ok(Self {
             ce: Arc::new(ce),
             tokenizer: Arc::new(tok),
-            model_kind: hdr.model_kind,
+            workspace: Arc::new(std::sync::Mutex::new(Workspace::default())),
         })
     }
 
@@ -1235,15 +1238,11 @@ impl EngwNliProvider {
             &resolved.tokenizer_bytes,
         ) {
             Ok(p) => {
-                let mut ws = Workspace::default();
                 let ok = encode_pair_checked(&p.ce, &p.tokenizer, "smoke", "check")
-                    .map(|(ids, types)| {
-                        let alibi = matches!(p.model_kind, ModelKind::JinaBert).then(|| {
-                            engram_infer::alibi_bias(p.ce.encoder.config.num_heads, ids.len())
-                        });
-                        let probs =
-                            p.ce.nli_probs(&ids, Some(&types), alibi.as_deref(), &mut ws);
-                        probs.iter().all(|x| x.is_finite())
+                    .map(|pair| {
+                        score_pairs(&p.ce, &[pair])[0]
+                            .iter()
+                            .all(|logit| logit.is_finite())
                     })
                     .unwrap_or(false);
                 if ok {
@@ -1286,27 +1285,62 @@ impl NliProvider for EngwNliProvider {
         }
         let ce = Arc::clone(&self.ce);
         let tok = Arc::clone(&self.tokenizer);
-        let kind = self.model_kind;
+        let ws = Arc::clone(&self.workspace);
         let owned: Vec<(String, String)> = pairs
             .iter()
             .map(|(p, h)| ((*p).to_string(), (*h).to_string()))
             .collect();
         tokio::task::spawn_blocking(move || {
-            let mut ws = Workspace::default();
-            let mut results = Vec::with_capacity(owned.len());
-            for (premise, hypothesis) in &owned {
-                let (ids, types) = encode_pair_checked(&ce, &tok, premise, hypothesis)?;
-                let alibi = matches!(kind, ModelKind::JinaBert)
-                    .then(|| engram_infer::alibi_bias(ce.encoder.config.num_heads, ids.len()));
-                // CrossEncoder::nli_probs returns [contradiction, entailment, neutral].
-                let probs = ce.nli_probs(&ids, Some(&types), alibi.as_deref(), &mut ws);
-                results.push(NliResult::from_probs(probs[1], probs[2], probs[0]));
-            }
-            Ok(results)
+            let encoded = owned
+                .iter()
+                .map(|(premise, hypothesis)| encode_pair_checked(&ce, &tok, premise, hypothesis))
+                .collect::<Result<Vec<_>>>()?;
+            let mut ws = ws.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(score_pairs_with(&ce, &encoded, &mut ws)
+                .iter()
+                .map(|logits| {
+                    // The labels are [contradiction, entailment, neutral].
+                    let p = engram_infer::softmax3([logits[0], logits[1], logits[2]]);
+                    NliResult::from_probs(p[1], p[2], p[0])
+                })
+                .collect())
         })
         .await
         .context("EngwNliProvider task panicked")?
     }
+}
+
+/// A file must carry the positions of its architecture: without them the
+/// encoder would score with no notion of order.
+fn check_positions(kind: ModelKind, ce: &CrossEncoder) -> Result<()> {
+    let missing = match kind {
+        ModelKind::JinaBert => ce.encoder.alibi_slopes.is_none(),
+        ModelKind::DebertaV3 => ce.encoder.relative.is_none(),
+        _ => false,
+    };
+    if missing {
+        bail!("{kind:?} .engw without its position data; convert the model again");
+    }
+    Ok(())
+}
+
+/// The logits of each tokenized pair. The JinaBERT graph has no segment input
+/// and uses segment 0 for every token.
+fn score_pairs(ce: &CrossEncoder, pairs: &[(Vec<usize>, Vec<usize>)]) -> Vec<Vec<f32>> {
+    score_pairs_with(ce, pairs, &mut Workspace::default())
+}
+
+fn score_pairs_with(
+    ce: &CrossEncoder,
+    pairs: &[(Vec<usize>, Vec<usize>)],
+    ws: &mut Workspace,
+) -> Vec<Vec<f32>> {
+    let segments = ce.encoder.alibi_slopes.is_none();
+    let pairs: Vec<(&[usize], Option<&[usize]>)> = pairs
+        .iter()
+        .map(|(ids, types)| (ids.as_slice(), segments.then_some(types.as_slice())))
+        .collect();
+    ce.score_batch(&pairs, ws)
 }
 
 fn encode_pair_checked(
@@ -1398,6 +1432,8 @@ mod tests {
             ),
             position_embeddings: Some(EmbeddingTable::new_f32(8, vec![0.01; 16 * 8])),
             token_type_embeddings: Some(EmbeddingTable::new_f32(8, vec![0.0; 2 * 8])),
+            alibi_slopes: None,
+            relative: None,
             emb_norm: Some(NormWeights {
                 gamma: vec![1.0; 8],
                 beta: vec![0.0; 8],

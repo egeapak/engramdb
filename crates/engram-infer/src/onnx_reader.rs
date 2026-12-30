@@ -140,6 +140,8 @@ pub struct OnnxNode {
     pub outputs: Vec<String>,
     pub attrs_i: HashMap<String, i64>,
     pub attrs_f: HashMap<String, f32>,
+    /// The `value` tensor of a `Constant` node.
+    pub constant: Option<OnnxTensor>,
 }
 
 /// Decoded ONNX graph initializers and nodes.
@@ -168,6 +170,15 @@ impl OnnxGraph {
     pub fn get(&self, name: &str) -> Result<&OnnxTensor, OnnxError> {
         self.initializers
             .get(name)
+            .ok_or_else(|| OnnxError::MissingInitializer(name.to_string()))
+    }
+
+    /// The tensor of the `Constant` node whose output is `name`.
+    pub fn constant(&self, name: &str) -> Result<&OnnxTensor, OnnxError> {
+        self.nodes
+            .iter()
+            .find(|n| n.outputs.first().is_some_and(|o| o == name))
+            .and_then(|n| n.constant.as_ref())
             .ok_or_else(|| OnnxError::MissingInitializer(name.to_string()))
     }
 }
@@ -227,6 +238,7 @@ fn parse_attr(bytes: &[u8], node: &mut OnnxNode) -> Result<(), OnnxError> {
     let mut name = String::new();
     let mut f_val: Option<f32> = None;
     let mut i_val: Option<i64> = None;
+    let mut tensor: Option<&[u8]> = None;
     while let Some((field, wire)) = r.next_key()? {
         match (field, wire) {
             (1, 2) => {
@@ -239,8 +251,12 @@ fn parse_attr(bytes: &[u8], node: &mut OnnxNode) -> Result<(), OnnxError> {
                 f_val = Some(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
             }
             (3, 0) => i_val = Some(r.read_varint()? as i64),
+            (5, 2) => tensor = Some(r.read_len_delimited()?),
             (_, w) => r.skip(w)?,
         }
+    }
+    if let (Some(t), "value") = (tensor, name.as_str()) {
+        node.constant = parse_tensor(t)?;
     }
     if !name.is_empty() {
         if let Some(iv) = i_val {

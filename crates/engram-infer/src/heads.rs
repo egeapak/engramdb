@@ -8,11 +8,31 @@ use crate::format::{EngwHeader, EngwReader, EngwWriter, FormatError, ModelKind};
 use crate::kernels::{softmax_in_place, Epilogue};
 use crate::transformer::{Encoder, Linear, LinearScratch, Workspace};
 
+/// The probabilities of three NLI logits.
+pub fn softmax3(mut logits: [f32; 3]) -> [f32; 3] {
+    let max = logits[0].max(logits[1]).max(logits[2]);
+    logits = logits.map(|v| (v - max).exp());
+    // Divide: `1 / sum` rounds differently, and a probability is compared
+    // against a threshold.
+    let sum = logits[0] + logits[1] + logits[2];
+    logits.map(|e| e / sum)
+}
+
+/// Activation between the pooler and the classifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolerActivation {
+    /// BERT.
+    Tanh,
+    /// DeBERTa.
+    Gelu,
+}
+
 /// Classification / scoring head applied to the `[CLS]` (row 0) hidden state.
 #[derive(Debug, Clone)]
 pub struct ClassifierHead {
-    /// Optional dense + `tanh` pre-classifier (used by BERT/DeBERTa poolers).
+    /// Optional dense + [`Self::pooler_activation`] before the classifier.
     pub pooler: Option<Linear>,
+    pub pooler_activation: PoolerActivation,
     /// Final projection `[pooler_out_or_hidden -> num_labels]`.
     pub classifier: Linear,
     pub num_labels: usize,
@@ -38,6 +58,7 @@ impl ClassifierHead {
         }
         Self {
             pooler,
+            pooler_activation: PoolerActivation::Tanh,
             classifier,
             num_labels,
         }
@@ -48,6 +69,7 @@ impl ClassifierHead {
             pooler: self.pooler.as_ref().map(Linear::quantize_u8),
             classifier: self.classifier.quantize_u8(),
             num_labels: self.num_labels,
+            pooler_activation: self.pooler_activation,
         }
     }
 
@@ -56,6 +78,7 @@ impl ClassifierHead {
             pooler: self.pooler.as_ref().map(Linear::to_f32),
             classifier: self.classifier.to_f32(),
             num_labels: self.num_labels,
+            pooler_activation: self.pooler_activation,
         }
     }
 
@@ -76,9 +99,16 @@ impl ClassifierHead {
         let feat = if let Some(pooler) = &self.pooler {
             assert_eq!(pooler.in_features(), hidden_size);
             pooled.resize(pooler.out_features(), 0.0);
-            pooler.forward(cls, 1, Epilogue::None, scratch, &mut pooled);
-            for v in &mut pooled {
-                *v = v.tanh();
+            match self.pooler_activation {
+                PoolerActivation::Tanh => {
+                    pooler.forward(cls, 1, Epilogue::None, scratch, &mut pooled);
+                    for v in &mut pooled {
+                        *v = v.tanh();
+                    }
+                }
+                PoolerActivation::Gelu => {
+                    pooler.forward(cls, 1, Epilogue::Gelu, scratch, &mut pooled);
+                }
             }
             pooled.as_slice()
         } else {
@@ -115,6 +145,11 @@ impl ClassifierHead {
         [logits[0], logits[1], logits[2]]
     }
 }
+
+/// Most tokens [`CrossEncoder::score_batch`] packs into one pass, to bound the
+/// working memory. Runs of 512 tokens were slower on four threads
+/// (`docs/contributors/benchmarks.md`).
+pub const PAIR_TOKENS_PER_RUN: usize = 2048;
 
 /// Combined Transformer [`Encoder`] + [`ClassifierHead`] for cross-encoder
 /// reranking (`num_labels == 1`) and NLI contradiction detection (`num_labels == 3`).
@@ -187,7 +222,10 @@ impl CrossEncoder {
         }
         let num_labels = cls_info.dims[0];
         let classifier = Linear::read_engw(&r, "head.cls", cls_in, num_labels)?;
-        let head = ClassifierHead::new(pooler, classifier, num_labels);
+        let mut head = ClassifierHead::new(pooler, classifier, num_labels);
+        if r.header().model_kind == ModelKind::DebertaV3 {
+            head.pooler_activation = PoolerActivation::Gelu;
+        }
         Ok(Self { encoder, head })
     }
 
@@ -204,6 +242,44 @@ impl CrossEncoder {
             .forward_with_types(token_ids, token_types, attn_bias, ws);
         self.head
             .score_cls(&rows, self.encoder.config.hidden_size, &mut ws.linear)
+    }
+
+    /// Raw logits of several tokenized pairs (with their segment ids), in
+    /// packed passes of at most [`PAIR_TOKENS_PER_RUN`] tokens. A pair gets the
+    /// logits [`Self::score_pair`] gives it alone.
+    pub fn score_batch(
+        &self,
+        pairs: &[(&[usize], Option<&[usize]>)],
+        ws: &mut Workspace,
+    ) -> Vec<Vec<f32>> {
+        let h = self.encoder.config.hidden_size;
+        let mut out = Vec::with_capacity(pairs.len());
+        let mut rest = pairs;
+        while !rest.is_empty() {
+            let mut tokens = 0;
+            let fit = rest
+                .iter()
+                .take_while(|(ids, _)| {
+                    tokens += ids.len();
+                    tokens <= PAIR_TOKENS_PER_RUN
+                })
+                .count();
+            let (run, tail) = rest.split_at(fit.max(1));
+            rest = tail;
+            let Some(rows) = self.encoder.forward_packed(run, ws) else {
+                out.extend(
+                    run.iter()
+                        .map(|&(ids, types)| self.score_pair(ids, types, None, ws)),
+                );
+                continue;
+            };
+            let mut at = 0;
+            for (ids, _) in run {
+                out.push(self.head.score_cls(&rows[at * h..], h, &mut ws.linear));
+                at += ids.len();
+            }
+        }
+        out
     }
 
     /// Single-logit reranker score for a `(query, document)` token pair.
@@ -325,6 +401,9 @@ pub fn causal_attention_bias(heads: usize, seq_len: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transformer::{
+        Activation, EmbeddingTable, EncoderConfig, EncoderLayer, NormKind, NormWeights,
+    };
 
     #[test]
     fn reranker_and_nli_classifier_heads_work_f32_and_u8() {
@@ -396,9 +475,6 @@ mod tests {
 
     #[test]
     fn cross_encoder_engw_round_trip() {
-        use crate::transformer::{
-            Activation, EmbeddingTable, EncoderConfig, EncoderLayer, NormKind, NormWeights,
-        };
         let h = 16;
         let inter = 32;
         let synth = |len: usize, seed: usize| -> Vec<f32> {
@@ -424,6 +500,8 @@ mod tests {
             word_embeddings: EmbeddingTable::new_f32(h, synth(16 * h, 1)),
             position_embeddings: Some(EmbeddingTable::new_f32(h, synth(16 * h, 2))),
             token_type_embeddings: Some(EmbeddingTable::new_f32(h, synth(2 * h, 3))),
+            alibi_slopes: None,
+            relative: None,
             emb_norm: Some(mk_norm()),
             layers: vec![EncoderLayer {
                 query: mk_lin(h, h, 10),
@@ -447,5 +525,104 @@ mod tests {
             s1, s2,
             "CrossEncoder .engw round-trip must be bit-identical"
         );
+    }
+
+    /// A small JinaBERT-shaped cross-encoder: ALiBi, a gated feed-forward and
+    /// weights quantized per output.
+    fn jina_like() -> CrossEncoder {
+        let (h, inter) = (16, 24);
+        let floats = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i * 31 + seed * 17) % 83) as f32 - 41.0) * 0.02)
+                .collect()
+        };
+        let lin = |k: usize, n: usize, seed: usize, bias: bool| {
+            let w: Vec<u8> = (0..k * n)
+                .map(|i| ((i * 37 + seed * 11) % 256) as u8)
+                .collect();
+            let scales: Vec<f32> = (0..n).map(|o| 0.002 + o as f32 * 1e-4).collect();
+            let zero_points: Vec<u8> = (0..n).map(|o| (120 + o % 9) as u8).collect();
+            let bias = bias.then(|| floats(n, seed));
+            Linear::new_u8_per_output(k, n, &w, &scales, &zero_points, bias)
+        };
+        let norm = || NormWeights {
+            gamma: vec![1.0; h],
+            beta: vec![0.0; h],
+        };
+        let layer = |s: usize| EncoderLayer {
+            query: lin(h, h, s, true),
+            key: lin(h, h, s + 1, true),
+            value: lin(h, h, s + 2, true),
+            attn_out: lin(h, h, s + 3, true),
+            attn_norm: norm(),
+            ffn_up: lin(h, 2 * inter, s + 4, false),
+            ffn_down: lin(inter, h, s + 5, true),
+            ffn_norm: norm(),
+        };
+        CrossEncoder {
+            encoder: Encoder {
+                config: EncoderConfig {
+                    hidden_size: h,
+                    num_heads: 2,
+                    intermediate_size: inter,
+                    norm: NormKind::LayerNorm { eps: 1e-12 },
+                    activation: Activation::GeGlu,
+                },
+                word_embeddings: EmbeddingTable::new_f32(h, floats(32 * h, 1)).quantize_u8(),
+                position_embeddings: None,
+                token_type_embeddings: Some(EmbeddingTable::new_f32(h, floats(2 * h, 3))),
+                alibi_slopes: Some(vec![-0.5, -0.125]),
+                relative: None,
+                emb_norm: Some(norm()),
+                layers: vec![layer(10), layer(20)],
+            },
+            head: ClassifierHead::new(Some(lin(h, h, 30, true)), lin(h, 1, 40, true), 1),
+        }
+    }
+
+    #[test]
+    fn a_jinabert_encoder_survives_engw_and_batches() {
+        let ce = jina_like();
+        let reloaded = CrossEncoder::from_engw(&ce.to_engw(ModelKind::JinaBert)).unwrap();
+        assert_eq!(reloaded.encoder.alibi_slopes, ce.encoder.alibi_slopes);
+        assert_eq!(reloaded.encoder.config, ce.encoder.config);
+
+        let mut ws = Workspace::default();
+        // The last pair is longer than one run may be.
+        let long: Vec<usize> = (0..PAIR_TOKENS_PER_RUN + 5).map(|i| i % 32).collect();
+        let pairs: [&[usize]; 4] = [&[1, 3, 5, 2], &[7], &[9, 8, 7, 6, 5, 4, 3], &long];
+        let batch: Vec<_> = pairs.iter().map(|&ids| (ids, None)).collect();
+        let scores = reloaded.score_batch(&batch, &mut ws);
+        assert_eq!(scores.len(), pairs.len());
+        for (ids, score) in pairs.iter().zip(&scores) {
+            let alone = ce.score_pair(ids, None, None, &mut ws);
+            assert_eq!(&alone, score, "{} tokens", ids.len());
+        }
+        assert_ne!(
+            ce.score_pair(&[1, 3, 5, 2], None, None, &mut ws),
+            ce.score_pair(&[1, 5, 3, 2], None, None, &mut ws),
+            "the order of the tokens must matter"
+        );
+        // The fp32 copy runs the other code path; only the activations'
+        // rounding differs.
+        let fp32 = ce.to_f32().score_pair(&[1, 3, 5, 2], None, None, &mut ws)[0];
+        let uint8 = ce.score_pair(&[1, 3, 5, 2], None, None, &mut ws)[0];
+        assert!((fp32 - uint8).abs() < 0.05, "{fp32} {uint8}");
+    }
+
+    #[test]
+    fn per_output_quantization_survives_selection() {
+        let l = &jina_like().encoder.layers[0].query;
+        let (w, b) = l.to_f32_weights();
+        let k = l.in_features();
+        let (rows, rb) = l.select_rows(&[3, 0]).to_f32_weights();
+        assert_eq!(rows, [&w[3 * k..4 * k], &w[..k]].concat());
+        assert_eq!(
+            rb.unwrap(),
+            [b.as_ref().unwrap()[3], b.as_ref().unwrap()[0]]
+        );
+        let (cols, _) = l.select_cols(&[5, 1]).to_f32_weights();
+        let expected: Vec<f32> = w.chunks_exact(k).flat_map(|r| [r[5], r[1]]).collect();
+        assert_eq!(cols, expected);
     }
 }

@@ -730,6 +730,8 @@ fn encode_hidden_batch(
         let act = match base.activation {
             Activation::Gelu => gelu(up),
             Activation::Relu => relu(up),
+            // The `run_train*` functions accept `ModelKind::Bert` only.
+            Activation::GeGlu => unreachable!("training a gated feed-forward is not supported"),
         };
         let dn = linear_3d(act, &layer.ffn_down, &lora.ffn_down, scale);
         x = apply_norm_3d(dn + x2, &layer.ffn_norm, base.norm);
@@ -1830,6 +1832,8 @@ mod tests {
             word_embeddings: EmbeddingTable::new_f32(h, synth_vec(32 * h, 1)),
             position_embeddings: Some(EmbeddingTable::new_f32(h, synth_vec(16 * h, 2))),
             token_type_embeddings: Some(EmbeddingTable::new_f32(h, synth_vec(2 * h, 3))),
+            alibi_slopes: None,
+            relative: None,
             emb_norm: Some(mk_norm()),
             layers: (0..2)
                 .map(|l| {
@@ -2013,6 +2017,7 @@ mod tests {
             .unwrap();
         let head = engram_infer::ClassifierHead {
             pooler: None,
+            pooler_activation: engram_infer::PoolerActivation::Tanh,
             classifier: Linear::new_f32(h, 3, w_ht, Some(b_vec)),
             num_labels: 3,
         };

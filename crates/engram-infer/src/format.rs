@@ -223,6 +223,7 @@ impl EngwWriter {
         let act_tag = match self.header.config.activation {
             Activation::Gelu => 0u8,
             Activation::Relu => 1u8,
+            Activation::GeGlu => 2u8,
         };
 
         let header_size = 36usize;
@@ -370,6 +371,7 @@ impl<'a> EngwReader<'a> {
         let activation = match act_tag {
             0 => Activation::Gelu,
             1 => Activation::Relu,
+            2 => Activation::GeGlu,
             _ => {
                 return Err(FormatError::InvalidHeader(format!(
                     "unknown activation {act_tag}"

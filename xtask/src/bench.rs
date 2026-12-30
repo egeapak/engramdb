@@ -58,6 +58,8 @@ fn build_encoder(cfg: EncoderConfig, num_layers: usize, with_pos: bool) -> Encod
         word_embeddings: EmbeddingTable::new_f32(h, det_vec(256 * h, 1)),
         position_embeddings: with_pos.then(|| EmbeddingTable::new_f32(h, det_vec(256 * h, 2))),
         token_type_embeddings: None,
+        alibi_slopes: None,
+        relative: None,
         emb_norm: with_pos.then(|| make_norm(3)),
         layers,
     }

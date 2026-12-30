@@ -589,6 +589,11 @@ impl Encoder {
             ));
         }
         adapter.validate()?;
+        if self.relative.is_some() {
+            return Err(FormatError::InvalidHeader(
+                "LoRA adapters do not support relative positions (DeBERTa)".into(),
+            ));
+        }
         if adapter.num_layers != self.layers.len() {
             return Err(FormatError::InvalidHeader(format!(
                 "LoRA num_layers ({}) != encoder layers ({})",
@@ -917,6 +922,8 @@ mod tests {
                 (0..16 * h).map(|i| (i as f32 * 0.05).cos() * 0.1).collect(),
             )),
             token_type_embeddings: Some(EmbeddingTable::new_f32(h, vec![0.0; 2 * h])),
+            alibi_slopes: None,
+            relative: None,
             emb_norm: Some(norm()),
             layers: vec![layer],
         }

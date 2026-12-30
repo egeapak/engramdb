@@ -286,6 +286,68 @@ mod tests {
         );
     }
 
+    /// The `.engw` engine gives the probabilities of `engram-burn` for the
+    /// default model, bit for bit, and the same for a pair alone and in a batch.
+    #[cfg(feature = "engw")]
+    #[tokio::test]
+    async fn engw_probabilities_equal_the_local_provider() {
+        use crate::custom::EngwNliProvider;
+        let Some(local) = try_provider() else { return };
+        let spec = DEFAULT_NLI_MODEL;
+        let files = crate::hub::fetch(
+            "default NLI model",
+            spec.repo,
+            &[spec.model_file, "config.json", spec.tokenizer_file],
+        )
+        .unwrap();
+        let engw = engram_infer::convert_bert_classifier_onnx_to_engw(
+            &std::fs::read(&files[0]).unwrap(),
+            &std::fs::read_to_string(&files[1]).unwrap(),
+            engram_infer::ConvertOptions::default(),
+        )
+        .unwrap();
+        let engw =
+            EngwNliProvider::from_engw_bytes(&engw, &std::fs::read(&files[2]).unwrap()).unwrap();
+
+        let data: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../examples/data/embed_eval.json"))
+                .unwrap();
+        let texts: Vec<&str> = data["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take(4)
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        // Long enough for the logarithmic position buckets (over 128 tokens
+        // apart), but not longer: attention is quadratic, and the Coverage job
+        // runs this many times slower.
+        let long: Vec<&str> = texts.iter().flat_map(|t| t.split(' ')).take(130).collect();
+        let long = long.join(" ");
+        let tokens = local.model.tokenize(&[(long.as_str(), "Redis.")]).unwrap()[0].len();
+        assert!((160..260).contains(&tokens), "{tokens} tokens");
+        let pairs = [
+            (
+                "The service uses Postgres.",
+                "The service does not use Postgres.",
+            ),
+            ("The cache lives in Redis.", "Redis holds the cache."),
+            (long.as_str(), "Redis."),
+            ("", ""),
+        ];
+        let expected = local.classify_batch(&pairs).await.unwrap();
+        let got = engw.classify_batch(&pairs).await.unwrap();
+        assert_eq!(got.len(), pairs.len());
+        let probs = |r: &NliResult| (r.entailment, r.neutral, r.contradiction);
+        for (i, (e, g)) in expected.iter().zip(&got).enumerate() {
+            assert_eq!(probs(e), probs(g), "pair {i}");
+        }
+        let alone = engw.classify(pairs[1].0, pairs[1].1).await.unwrap();
+        assert_eq!(probs(&alone), probs(&got[1]), "alone and in a batch");
+        assert!(got[0].contradiction > 0.9, "{:?}", got[0]);
+        assert!(got[1].entailment > 0.9, "{:?}", got[1]);
+    }
+
     #[tokio::test]
     async fn test_classify_batch() {
         let provider = match try_provider() {

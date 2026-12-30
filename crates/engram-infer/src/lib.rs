@@ -13,6 +13,7 @@ pub mod heads;
 pub mod kernels;
 pub mod lora;
 pub mod onnx_reader;
+pub mod relative;
 pub mod t5;
 pub mod transformer;
 
@@ -22,11 +23,12 @@ pub use convert::{
 };
 pub use format::{DType, EngwHeader, EngwReader, EngwWriter, FormatError, ModelKind, TensorInfo};
 pub use heads::{
-    causal_attention_bias, t5_relative_position_bias, t5_relative_position_bucket, ClassifierHead,
-    CrossEncoder,
+    causal_attention_bias, softmax3, t5_relative_position_bias, t5_relative_position_bucket,
+    ClassifierHead, CrossEncoder, PoolerActivation, PAIR_TOKENS_PER_RUN,
 };
 pub use kernels::{Epilogue, QuantParams};
 pub use lora::{apply_lora_to_linear, HeadKind, HeadOverride, LoraAdapter, LoraEntry, LoraProj};
+pub use relative::{RelativePositions, RelativeWeights};
 pub use t5::{
     convert_t5_onnx_to_engw, import_t5_onnx, T5Config, T5ConvertOptions, T5DecoderLayer,
     T5EncoderLayer, T5Model,
