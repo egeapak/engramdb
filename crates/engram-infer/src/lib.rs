@@ -22,8 +22,8 @@ pub use convert::{
 };
 pub use format::{DType, EngwHeader, EngwReader, EngwWriter, FormatError, ModelKind, TensorInfo};
 pub use heads::{
-    causal_attention_bias, t5_relative_position_bias, t5_relative_position_bucket, ClassifierHead,
-    CrossEncoder,
+    causal_attention_bias, softmax3, t5_relative_position_bias, t5_relative_position_bucket,
+    ClassifierHead, CrossEncoder, PAIR_TOKENS_PER_RUN,
 };
 pub use kernels::{Epilogue, QuantParams};
 pub use lora::{apply_lora_to_linear, HeadKind, HeadOverride, LoraAdapter, LoraEntry, LoraProj};

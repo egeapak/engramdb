@@ -17,7 +17,9 @@
 use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use engram_kernels::encoder_pass::{run_u8_encoder_pass, PassBuffers, PassNorm, U8LayerRef};
+use engram_kernels::encoder_pass::{
+    run_u8_encoder_pass, PassAttention, PassBuffers, PassFfn, PassNorm, U8LayerRef,
+};
 use engram_kernels::kernels::attention::{
     general_scratch_len, head, head_general_safe, scratch_len, AttnShape, Head,
 };
@@ -388,10 +390,10 @@ fn bench_encoder_pass(c: &mut Criterion) {
                     HEADS,
                     INTER,
                     PassNorm::LayerNorm { eps: 1e-12 },
-                    Epilogue::Gelu,
+                    PassFfn::Fused(Epilogue::Gelu),
                     Some((&gamma, &beta)),
                     black_box(lens),
-                    None,
+                    PassAttention::Plain,
                     &mut x,
                     &mut bufs,
                 );

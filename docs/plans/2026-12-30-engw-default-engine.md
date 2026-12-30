@@ -1,7 +1,16 @@
 # One inference engine: `.engw` models by default
 
-> **Status: PROPOSED.** Target: 0.13. Phase 1 stands alone and can ship in a
-> 0.12 patch, because `engramdb train` needs it.
+> **Status: IN PROGRESS** on `feat/engw-engine`. Target: 0.13. Phase 1 stands
+> alone and can ship in a 0.12 patch, because `engramdb train` needs it.
+>
+> | Phase | State |
+> |---|---|
+> | 1 Model releases | open |
+> | 2 Embeddings | open; the results are equal already |
+> | 3 Reranker | engine done, bit-identical; the switch waits for phase 1 |
+> | 4 Titles | open |
+> | 5 NLI | open |
+> | 6 Remove `engram-burn` | open |
 
 ## Goal
 
@@ -23,7 +32,7 @@
   all require `--base <model.engw>`. Only `cargo xtask engw` makes one, so a
   user who installs `engram-train` cannot train without a checkout.
 
-## Can `engram-infer` replace `engram-burn` today?
+## Could `engram-infer` replace `engram-burn` in v0.12.1?
 
 Measured on 2026-12-30 with v0.12.1, on the default model files and the texts of
 `examples/data/embed_eval.json` (60 memories, 48 queries).
@@ -59,41 +68,52 @@ on one thread, `engram-infer` 15–23% faster on four.
 
 **D1. Port the missing models to `engram-infer`; do not teach `engram-burn` to
 read `.engw`.** Trained models already need `engram-infer`, so the other way
-would keep two engines. `engram-infer` is also `#![forbid(unsafe_code)]`.
+would keep two engines.
 
-**D2. The published integers stay.** A converter copies the uint8 / int8 weights,
-scales and zero points of the ONNX file. It never quantizes again. That is what
-makes MiniLM equal, and T5 must do the same.
+**D2. `unsafe` stays in `engram-kernels`.** That crate exists for this: it holds
+every SIMD kernel and the thread team behind safe functions. New model shapes
+extend `encoder_pass::run_u8_encoder_pass` there, and `engram-infer` stays
+`#![forbid(unsafe_code)]`. (Ege, 2026-12-30: loosen the rule or use a kernel
+crate with safe wrappers.)
 
-**D3. The model ids stay** (`onnx/all-MiniLM-L12-v2-u8`). `EngwModelSpec` uses
+**D3. The published integers stay.** A converter copies the uint8 / int8 weights,
+scales and zero points of the ONNX file and does not quantize again. T5 is the
+exception (D6).
+
+**D4. The model ids stay** (`onnx/all-MiniLM-L12-v2-u8`). `EngwModelSpec` uses
 the same id already, and the measurement above supports it. Changing the id
 would make every store ask for a reindex for nothing.
 
-**D4. Each model switches alone, behind its gate.** A model that misses its gate
+**D5. The models have their own releases** (Ege, 2026-12-30), so that a model can
+change without an EngramDB release, and the other way round:
+
+- GitHub releases with tags `models-v<n>` carry the `.engw` files, their
+  `tokenizer.json`, checksums and the licenses. `release.yml` runs on `v*` and
+  ignores them. They are never marked "Latest".
+- A small crate with its own version holds the catalog (name, release, file,
+  size, SHA-256, source, license) and the download into the shared model cache.
+  It is a crate of descriptions, not of weights: crates.io takes at most 10 MB
+  per crate. The name `engram-models` belongs to the crate of the loaders, so
+  this one is `engram-model-files`; the loaders depend on it.
+- A CI job makes the files from the pinned ONNX files, so anyone can convert
+  them and compare the bytes.
+
+**D6. Titles need the same meaning, not the same words** (Ege, 2026-12-30). That
+allows the u8 T5, which took 43 ms per title against 157 ms.
+
+**D7. Each model switches alone, behind its gate.** A model that misses its gate
 stays on `engram-burn`, and the crate stays until the last one has moved.
 
-**D5. Every published file is pinned** by its SHA-256 in `integrity::DIGESTS`,
-like the ONNX files now, and is made by a CI job from the pinned ONNX file.
-Anyone can then convert the ONNX file and compare the bytes.
-
-## Open questions (for Ege)
-
-1. **Where do the files live?** Recommended: a Hugging Face model repository.
-   `hub::fetch` can download from it with no new code, and it keeps working in
-   the shared model cache. The alternative, GitHub release assets, needs a second
-   download path and copies well over 100 MB into every release.
-2. **Does T5 have to give the same titles?** Recommended: yes for the switch,
-   as `eval_titles_are_pinned` demands today. A faster u8 variant with other
-   titles can follow as its own, declared change.
-
-All upstream models (`all-MiniLM-L12-v2`, `jina-reranker-v1-turbo-en`,
-`nli-deberta-v3-xsmall`, `t5-small`) are listed as Apache-2.0 on Hugging Face.
-The repository must carry that license and name the source of each file.
+All upstream models (`all-MiniLM-L12-v2`, `ms-marco-MiniLM-L6-v2`,
+`jina-reranker-v1-turbo-en`, `nli-deberta-v3-xsmall`, `t5-small`) are listed as
+Apache-2.0 on Hugging Face. Each release names the source of each file and
+carries the license.
 
 ## Phases
 
-### Phase 1 — base models that `engramdb train` can use
+### Phase 1 — model releases, and base models for `engramdb train`
 
+- The crate, the CI job and the first release `models-v1` of D5.
 - Publish `minilm-l12.engw` (32.0 MiB) and `minilm-l6.engw` (21.7 MiB) with
   their `tokenizer.json`.
 - Publish a MiniLM reranker base, `ms-marco-MiniLM-L-6-v2` (21.8 MiB). Training
@@ -125,20 +145,30 @@ pins unchanged, no benchmark slower than noise, and
 
 ### Phase 3 — the reranker
 
-- Converter: ALiBi instead of position embeddings, `GELU(a) · b` feed-forward,
-  weights quantized per column. `alibi_bias` and the GEGLU kernel exist.
-- `embed_batch`-style packing for pairs, with quantization ranges per pair.
+- Kernel pass: ALiBi slopes and the gated feed-forward (`PassAttention::Alibi`,
+  `PassFfn::GeGlu`).
+- `.engw`: weights quantized per output (`<layer>.scales`,
+  `<layer>.zero_points`), the slopes (`attn.alibi`) and the activation `GeGlu`.
+  Version 1 stays: an older reader refuses such a file by its activation.
+- `CrossEncoder::score_batch` packs pairs, with quantization ranges per pair.
 
-**Gate:** the scores of `rerank_parity` within 1e-5, the same order for every
-query, and a batch gives the scores of single pairs.
+**Gate:** the scores of `engram-burn`, and a batch gives the scores of single
+pairs. **Result on an M1 Pro:** all 960 scores (48 queries × 20 documents) are
+bit-identical, and 20 documents take 311 ms against 327 ms. The test is
+`rerank::tests::engw_scores_equal_the_local_reranker`.
+
+Left: switch the default loader when the file is published, and training on this
+model (`engram-train` refuses it: Burn needs ALiBi and the gated feed-forward).
 
 ### Phase 4 — titles
 
-- Keep the published integers in the T5 converter (D2).
-- Match the order of operations of `engram-burn`'s decoder.
+- Convert T5 to u8 and use it.
+- Measure the meaning, not the words: embed each old and new title and compare
+  them with each other and with the memory they stand for.
 
-**Gate:** `title::t5::tests::eval_titles_are_pinned` passes unchanged, and all 60
-eval titles are equal.
+**Gate:** over the 60 eval memories, the new titles are on average as close to
+their memory as the old ones, and a person has read every pair that differs.
+`eval_titles_are_pinned` gets new pins, as a declared change.
 
 ### Phase 5 — NLI
 
@@ -146,8 +176,7 @@ The largest part: disentangled attention with two relative-position terms.
 `engram-kernels` has the kernels (`head_general`, `rel_bias`); the converter, the
 layer and the packing are missing. NLI is off by default, so it comes last.
 
-**Gate:** the probabilities of `nli_parity` within 1e-5 and the same label for
-every pair.
+**Gate:** as for the reranker: the logits of `engram-burn`, alone and in a batch.
 
 ### Phase 6 — remove `engram-burn`
 

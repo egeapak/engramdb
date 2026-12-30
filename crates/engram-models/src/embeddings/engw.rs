@@ -604,6 +604,7 @@ mod tests {
             word_embeddings: EmbeddingTable::new_f32(h, synth(8 * h, 1)).quantize_u8(),
             position_embeddings: Some(EmbeddingTable::new_f32(h, synth(16 * h, 2)).quantize_u8()),
             token_type_embeddings: Some(EmbeddingTable::new_f32(h, synth(2 * h, 3)).quantize_u8()),
+            alibi_slopes: None,
             emb_norm: Some(mk_norm()),
             layers: vec![EncoderLayer {
                 query: mk_lin(h, h, 10),

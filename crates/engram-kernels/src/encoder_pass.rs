@@ -31,6 +31,36 @@ pub enum PassNorm {
     RmsNorm { eps: f32 },
 }
 
+/// What is added to the attention scores of [`run_u8_encoder_pass`].
+#[derive(Debug, Clone, Copy)]
+pub enum PassAttention<'a> {
+    /// Nothing (BERT).
+    Plain,
+    /// A `[heads, seq, seq]` matrix; only for a pass of one sequence.
+    Bias(&'a [f32]),
+    /// ALiBi: `slope · |i − j|`, one slope per head (JinaBERT).
+    Alibi(&'a [f32]),
+}
+
+/// The feed-forward activation of [`run_u8_encoder_pass`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassFfn {
+    /// `ffn_up` has `intermediate_size` outputs, with this epilogue.
+    Fused(Epilogue),
+    /// `ffn_up` has `2 · intermediate_size` outputs: `GELU(first half) ·
+    /// second half` (JinaBERT).
+    GeGlu,
+}
+
+impl PassFfn {
+    fn up_width(self, intermediate_size: usize) -> usize {
+        match self {
+            Self::Fused(_) => intermediate_size,
+            Self::GeGlu => 2 * intermediate_size,
+        }
+    }
+}
+
 /// Borrowed uint8 weights and norms for one Post-LN Transformer encoder layer.
 pub struct U8LayerRef<'a> {
     pub query_w: &'a PackedWeights,
@@ -116,6 +146,8 @@ struct Bufs {
     tmp: Shared<f32>,
     x2: Shared<f32>,
     inter: Shared<f32>,
+    /// Both halves of the gated feed-forward (empty without one).
+    gated: Shared<f32>,
     qb: QBufs,
     scratch: Shared<f32>,
     scratch_len: usize,
@@ -239,10 +271,10 @@ pub fn run_u8_encoder_pass(
     heads: usize,
     intermediate_size: usize,
     norm: PassNorm,
-    ffn_epilogue: Epilogue,
+    ffn: PassFfn,
     emb_norm: Option<(&[f32], &[f32])>,
     seq_lens: &[usize],
-    attn_bias: Option<&[f32]>,
+    attention: PassAttention<'_>,
     x: &mut [f32],
     bufs: &mut PassBuffers,
 ) {
@@ -278,7 +310,10 @@ pub fn run_u8_encoder_pass(
     }
     assert!(heads > 0, "num_heads must be >= 1");
     assert!(intermediate_size > 0, "intermediate_size must be >= 1");
-    if let Some(bias) = attn_bias {
+    if let PassAttention::Alibi(slopes) = attention {
+        assert_eq!(slopes.len(), heads, "one ALiBi slope per head");
+    }
+    if let PassAttention::Bias(bias) = attention {
         assert_eq!(
             seq_lens.len(),
             1,
@@ -295,6 +330,7 @@ pub fn run_u8_encoder_pass(
         );
     }
 
+    let up_width = ffn.up_width(intermediate_size);
     for (li, l) in layers.iter().enumerate() {
         let attn_dim = l.query_w.n;
         assert!(
@@ -315,10 +351,7 @@ pub fn run_u8_encoder_pass(
             "layer {li}: attn_out_w.n mismatch"
         );
         assert_eq!(l.ffn_up_w.k, hidden_size, "layer {li}: ffn_up_w.k mismatch");
-        assert_eq!(
-            l.ffn_up_w.n, intermediate_size,
-            "layer {li}: ffn_up_w.n mismatch"
-        );
+        assert_eq!(l.ffn_up_w.n, up_width, "layer {li}: ffn_up_w.n mismatch");
         assert_eq!(
             l.ffn_down_w.k, intermediate_size,
             "layer {li}: ffn_down_w.k mismatch"
@@ -332,7 +365,7 @@ pub fn run_u8_encoder_pass(
             ("key_b", l.key_b, attn_dim),
             ("value_b", l.value_b, attn_dim),
             ("attn_out_b", l.attn_out_b, hidden_size),
-            ("ffn_up_b", l.ffn_up_b, intermediate_size),
+            ("ffn_up_b", l.ffn_up_b, up_width),
             ("ffn_down_b", l.ffn_down_b, hidden_size),
         ] {
             if let Some(bv) = b {
@@ -377,8 +410,14 @@ pub fn run_u8_encoder_pass(
     let mi = m * intermediate_size;
     let max_kp = pad_k(hidden_size.max(max_attn_dim).max(intermediate_size));
 
-    // Q, K, V and ctx at offsets 0, ma, 2ma, 3ma; `inter` and `tmp` at 0.
-    let work_len = (4 * ma).max(mi).max(mh);
+    let mg = match ffn {
+        PassFfn::Fused(_) => 0,
+        PassFfn::GeGlu => m * up_width,
+    };
+
+    // Q, K, V and ctx at offsets 0, ma, 2ma, 3ma; `inter` and `tmp` at 0,
+    // `gated` behind `inter`, which is computed from it.
+    let work_len = (4 * ma).max(mi + mg).max(mh);
     bufs.work.resize(work_len, 0.0);
     bufs.x2.resize(mh, 0.0);
     bufs.qa.resize(m * max_kp, 0);
@@ -392,24 +431,25 @@ pub fn run_u8_encoder_pass(
     );
     bufs.row_range.resize(m, (0.0, 0.0));
 
-    let scratch_len = if attn_bias.is_some() {
-        attn::general_scratch_len(max_head_dim, max_seq)
-    } else {
-        attn::scratch_len(AttnShape {
+    let scratch_len = match attention {
+        PassAttention::Bias(_) | PassAttention::Alibi(_) => {
+            attn::general_scratch_len(max_head_dim, max_seq)
+        }
+        PassAttention::Plain => attn::scratch_len(AttnShape {
             batch: 1,
             seq: max_seq,
             heads,
             head_dim: max_head_dim,
-        })
+        }),
     };
     bufs.attn_scratch.resize(scratch_len * threads, 0.0);
 
     let w = bufs.work.as_mut_ptr();
     // SAFETY: every view lies inside `work` (`work_len` covers `4 * ma`,
-    // `mi` and `mh`), which outlives the pass. Views that alias are never
+    // `mi + mg` and `mh`), which outlives the pass. Views that alias are never
     // live at once: a step writes one view only after the barrier that ends
     // the last read of the views it overlaps (see `PassBuffers::work`).
-    let (q, k, v, ctx, inter, tmp) = unsafe {
+    let (q, k, v, ctx, inter, tmp, gated) = unsafe {
         (
             Shared::from_raw(w, ma),
             Shared::from_raw(w.add(ma), ma),
@@ -417,6 +457,7 @@ pub fn run_u8_encoder_pass(
             Shared::from_raw(w.add(3 * ma), ma),
             Shared::from_raw(w, mi),
             Shared::from_raw(w, mh),
+            Shared::from_raw(w.add(mi), mg),
         )
     };
     let shared = Bufs {
@@ -428,6 +469,7 @@ pub fn run_u8_encoder_pass(
         tmp,
         x2: Shared::new(&mut bufs.x2[..mh]),
         inter,
+        gated,
         qb: QBufs {
             qa: Shared::new(&mut bufs.qa[..m * max_kp]),
             row_sums: Shared::new(&mut bufs.row_sums[..m]),
@@ -510,8 +552,14 @@ pub fn run_u8_encoder_pass(
                     let (s0, len) = (pack.start[seq_idx], pack.len(seq_idx));
                     let rows = s0 * attn_dim..(s0 + len) * attn_dim;
                     let (qs, ks, vs) = (&q_all[rows.clone()], &k_all[rows.clone()], &v_all[rows]);
-                    if let Some(bias_all) = attn_bias {
-                        let head_bias = &bias_all[hd * len * len..(hd + 1) * len * len];
+                    let (bias, alibi) = match attention {
+                        PassAttention::Plain => (None, None),
+                        PassAttention::Bias(all) => {
+                            (Some(&all[hd * len * len..(hd + 1) * len * len]), None)
+                        }
+                        PassAttention::Alibi(slopes) => (None, Some(slopes[hd])),
+                    };
+                    if bias.is_some() || alibi.is_some() {
                         let head = Head {
                             q: qs,
                             q_stride: attn_dim,
@@ -523,8 +571,8 @@ pub fn run_u8_encoder_pass(
                             nq: len,
                             nk: len,
                             div: sqrt_d,
-                            bias: Some(head_bias),
-                            alibi: None,
+                            bias,
+                            alibi,
                             causal: None,
                             out_stride: attn_dim,
                         };
@@ -587,8 +635,12 @@ pub fn run_u8_encoder_pass(
                     t.sync();
                 }
 
-                // 4. FFN up (with fused GELU/ReLU epilogue) + FFN down + residual + norm.
+                // 4. FFN up + activation + FFN down + residual + norm.
                 quantize_step(t, &shared.qb, &pack, &shared.x2, hidden_size);
+                let (up_out, epi) = match ffn {
+                    PassFfn::Fused(epi) => (shared.inter.ptr(), epi),
+                    PassFfn::GeGlu => (shared.gated.ptr(), Epilogue::Plain),
+                };
                 gemm_step(
                     t,
                     &shared.qb,
@@ -597,10 +649,20 @@ pub fn run_u8_encoder_pass(
                     &[Job {
                         w: l.ffn_up_w,
                         bias: l.ffn_up_b,
-                        out: shared.inter.ptr(),
-                        epi: ffn_epilogue,
+                        out: up_out,
+                        epi,
                     }],
                 );
+                if ffn == PassFfn::GeGlu {
+                    math::geglu(
+                        &shared.gated.get()[r0 * up_width..r1 * up_width],
+                        intermediate_size,
+                        shared
+                            .inter
+                            .part(r0 * intermediate_size, r1 * intermediate_size),
+                    );
+                    t.sync();
+                }
                 quantize_step(t, &shared.qb, &pack, &shared.inter, intermediate_size);
                 gemm_step(
                     t,
@@ -719,10 +781,10 @@ mod tests {
             heads,
             inter,
             PassNorm::RmsNorm { eps: 1e-6 },
-            Epilogue::Relu,
+            PassFfn::Fused(Epilogue::Relu),
             Some((&gamma, &[])),
             &seq_lens,
-            None,
+            PassAttention::Plain,
             &mut x1,
             &mut b1,
         );
@@ -752,14 +814,91 @@ mod tests {
             heads,
             inter,
             PassNorm::RmsNorm { eps: 1e-6 },
-            Epilogue::Relu,
+            PassFfn::Fused(Epilogue::Relu),
             Some((&gamma, &[])),
             &seq_lens,
-            None,
+            PassAttention::Plain,
             &mut x2,
             &mut b2,
         );
         assert_eq!(x1, x2, "1T and 2T outputs must be bit-identical");
         assert!(x1.iter().all(|v| v.is_finite()));
+    }
+
+    /// ALiBi and the gated feed-forward: the same rows alone, in a batch and
+    /// on any number of threads, and the ALiBi slopes give what the matrix
+    /// they stand for gives.
+    #[test]
+    fn alibi_and_geglu_do_not_depend_on_batch_or_threads() {
+        let (h, heads, inter) = (48, 4, 40);
+        let (q, k, v) = (mk_weight(h, h, 1), mk_weight(h, h, 2), mk_weight(h, h, 3));
+        let (ao, up, dn) = (
+            mk_weight(h, h, 4),
+            mk_weight(h, 2 * inter, 5),
+            mk_weight(inter, h, 6),
+        );
+        let (gamma, beta) = (vec![1.0f32; h], vec![0.1f32; h]);
+        let slopes = [-0.5f32, -0.25, -0.125, -0.0625];
+        let run = |threads: usize, lens: &[usize], x0: &[f32], attention: PassAttention<'_>| {
+            let layer = || U8LayerRef {
+                query_w: &q,
+                query_b: None,
+                key_w: &k,
+                key_b: None,
+                value_w: &v,
+                value_b: None,
+                attn_out_w: &ao,
+                attn_out_b: None,
+                attn_norm_gamma: &gamma,
+                attn_norm_beta: &beta,
+                ffn_up_w: &up,
+                ffn_up_b: None,
+                ffn_down_w: &dn,
+                ffn_down_b: None,
+                ffn_norm_gamma: &gamma,
+                ffn_norm_beta: &beta,
+            };
+            let mut x = x0.to_vec();
+            run_u8_encoder_pass(
+                &Team::new(threads),
+                &[layer(), layer()],
+                h,
+                heads,
+                inter,
+                PassNorm::LayerNorm { eps: 1e-12 },
+                PassFfn::GeGlu,
+                Some((&gamma, &beta)),
+                lens,
+                attention,
+                &mut x,
+                &mut PassBuffers::default(),
+            );
+            x
+        };
+        let lens = [5usize, 33, 1];
+        let total: usize = lens.iter().sum();
+        let x0: Vec<f32> = (0..total * h)
+            .map(|i| ((i * 7 % 41) as f32 - 20.0) / 9.0)
+            .collect();
+        let alibi = PassAttention::Alibi(&slopes);
+        let batch = run(1, &lens, &x0, alibi);
+        assert!(batch.iter().all(|v| v.is_finite()));
+        assert_eq!(batch, run(3, &lens, &x0, alibi), "threads");
+
+        let mut at = 0;
+        for len in lens {
+            let rows = at * h..(at + len) * h;
+            let alone = run(2, &[len], &x0[rows.clone()], alibi);
+            assert_eq!(batch[rows.clone()], alone, "alone, {len} rows");
+            let matrix: Vec<f32> = slopes
+                .iter()
+                .flat_map(|s| (0..len * len).map(move |c| s * (c / len).abs_diff(c % len) as f32))
+                .collect();
+            let biased = run(2, &[len], &x0[rows.clone()], PassAttention::Bias(&matrix));
+            assert_eq!(alone, biased, "matrix, {len} rows");
+            let plain = run(2, &[len], &x0[rows], PassAttention::Plain);
+            assert_eq!(alone == plain, len == 1, "the slopes must matter");
+            at += len;
+        }
     }
 }

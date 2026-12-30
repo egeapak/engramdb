@@ -917,6 +917,7 @@ mod tests {
                 (0..16 * h).map(|i| (i as f32 * 0.05).cos() * 0.1).collect(),
             )),
             token_type_embeddings: Some(EmbeddingTable::new_f32(h, vec![0.0; 2 * h])),
+            alibi_slopes: None,
             emb_norm: Some(norm()),
             layers: vec![layer],
         }

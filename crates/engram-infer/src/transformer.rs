@@ -9,10 +9,12 @@
 use crate::format::{DType, EngwHeader, EngwReader, EngwWriter, FormatError, ModelKind};
 use crate::kernels::{
     add_in_place, add_layer_norm, add_rms_norm, attention_scratch_len_parallel,
-    dynamic_quant_params, layer_norm_in_place, linear_f32, mean_pool_l2, multi_head_attention,
-    quantize_u8, rms_norm_in_place, Epilogue, QuantParams,
+    dynamic_quant_params, geglu, layer_norm_in_place, linear_f32, mean_pool_l2,
+    multi_head_attention, quantize_u8, rms_norm_in_place, Epilogue, QuantParams,
 };
-use engram_kernels::encoder_pass::{run_u8_encoder_pass, PassBuffers, PassNorm, U8LayerRef};
+use engram_kernels::encoder_pass::{
+    run_u8_encoder_pass, PassAttention, PassBuffers, PassFfn, PassNorm, U8LayerRef,
+};
 use engram_kernels::kernels::math::{
     min_max as kernel_min_max, quantize_rows_fast as kernel_quantize_rows_fast,
 };
@@ -51,13 +53,33 @@ pub enum NormKind {
 pub enum Activation {
     Gelu,
     Relu,
+    /// `ffn_up` has twice `intermediate_size` outputs: `GELU(first half) ·
+    /// second half` (JinaBERT).
+    GeGlu,
 }
 
 impl Activation {
+    /// What the `ffn_up` multiply applies to its own output.
     fn as_epilogue(self) -> Epilogue {
         match self {
             Self::Gelu => Epilogue::Gelu,
             Self::Relu => Epilogue::Relu,
+            Self::GeGlu => Epilogue::None,
+        }
+    }
+
+    fn as_pass_ffn(self) -> PassFfn {
+        match self {
+            Self::Gelu | Self::Relu => PassFfn::Fused(to_kepi(self.as_epilogue())),
+            Self::GeGlu => PassFfn::GeGlu,
+        }
+    }
+
+    /// Outputs of `ffn_up` for a feed-forward of width `intermediate_size`.
+    pub fn up_width(self, intermediate_size: usize) -> usize {
+        match self {
+            Self::Gelu | Self::Relu => intermediate_size,
+            Self::GeGlu => 2 * intermediate_size,
         }
     }
 }
@@ -279,6 +301,7 @@ pub enum Linear {
     U8 {
         in_features: usize,
         out_features: usize,
+        /// Unused when `packed.per_col` is set.
         qp: QuantParams,
         bias: Option<Vec<f32>>,
         packed: PackedWeights,
@@ -286,6 +309,95 @@ pub enum Linear {
 }
 
 impl Linear {
+    /// A uint8 layer with a scale and a zero point per output, as the ONNX
+    /// export of the jina reranker has. One shared pair gives the same layer
+    /// as [`Self::new_u8`].
+    pub fn new_u8_per_output(
+        in_features: usize,
+        out_features: usize,
+        weight_nt: &[u8],
+        scales: &[f32],
+        zero_points: &[u8],
+        bias: Option<Vec<f32>>,
+    ) -> Self {
+        assert!(
+            in_features <= crate::kernels::MAX_U8_DOT_K,
+            "u8 linear in_features {in_features} exceeds MAX_U8_DOT_K ({})",
+            crate::kernels::MAX_U8_DOT_K
+        );
+        assert_eq!(weight_nt.len(), out_features * in_features);
+        if let Some(b) = &bias {
+            assert_eq!(b.len(), out_features);
+        }
+        let mut weight_kn = vec![0u8; weight_nt.len()];
+        for (o, row) in weight_nt.chunks_exact(in_features).enumerate() {
+            for (i, &w) in row.iter().enumerate() {
+                weight_kn[i * out_features + o] = w;
+            }
+        }
+        let packed = PackedWeights::pack_per_column(
+            &weight_kn,
+            in_features,
+            out_features,
+            scales,
+            zero_points,
+            Isa::detect(),
+        );
+        Self::U8 {
+            in_features,
+            out_features,
+            qp: QuantParams {
+                scale: packed.q.scale,
+                zero_point: packed.q.zero_point,
+            },
+            bias,
+            packed,
+        }
+    }
+
+    /// The scale and zero point of output `o` of a uint8 layer.
+    fn output_qp(packed: &PackedWeights, qp: QuantParams, o: usize) -> (f32, i32) {
+        match &packed.per_col {
+            Some(c) => (c.scales[o], c.zero_points[o]),
+            None => (qp.scale, i32::from(qp.zero_point)),
+        }
+    }
+
+    /// The uint8 layer of `weight_nt`, whose output `i` is output `source[i]`
+    /// of `packed` and keeps its quantization.
+    fn u8_like(
+        packed: &PackedWeights,
+        qp: QuantParams,
+        source: &[usize],
+        in_features: usize,
+        weight_nt: Vec<u8>,
+        bias: Option<Vec<f32>>,
+    ) -> Self {
+        let n = source.len();
+        if packed.per_col.is_some() {
+            let (scales, zero_points): (Vec<f32>, Vec<u8>) = source
+                .iter()
+                .map(|&o| {
+                    let (s, z) = Self::output_qp(packed, qp, o);
+                    (s, z as u8)
+                })
+                .unzip();
+            return Self::new_u8_per_output(
+                in_features,
+                n,
+                &weight_nt,
+                &scales,
+                &zero_points,
+                bias,
+            );
+        }
+        let col_sums = weight_nt
+            .chunks_exact(in_features)
+            .map(|row| row.iter().map(|&w| i32::from(w)).sum())
+            .collect();
+        Self::new_u8(in_features, n, weight_nt, qp, col_sums, bias)
+    }
+
     pub fn new_f32(
         in_features: usize,
         out_features: usize,
@@ -382,13 +494,11 @@ impl Linear {
             Self::U8 {
                 packed, qp, bias, ..
             } => {
-                let zp = i32::from(qp.zero_point);
-                let scale = qp.scale;
-                let weight_nt = packed.unpack_nt();
-                let w = weight_nt
-                    .iter()
-                    .map(|&q| ((i32::from(q) - zp) as f32) * scale)
-                    .collect();
+                let mut w = Vec::with_capacity(packed.n * packed.k);
+                for (o, row) in packed.unpack_nt().chunks_exact(packed.k.max(1)).enumerate() {
+                    let (scale, zp) = Self::output_qp(packed, *qp, o);
+                    w.extend(row.iter().map(|&q| ((i32::from(q) - zp) as f32) * scale));
+                }
                 (w, bias.clone())
             }
         }
@@ -426,16 +536,14 @@ impl Linear {
             } => {
                 let weight_nt = packed.unpack_nt();
                 let mut w = Vec::with_capacity(new_n * k);
-                let mut cs = Vec::with_capacity(new_n);
                 for &r in row_indices {
                     assert!(r < n, "row index {r} out of range 0..{n}");
                     w.extend_from_slice(&weight_nt[r * k..(r + 1) * k]);
-                    cs.push(packed.col_sums[r]);
                 }
                 let b = bias
                     .as_ref()
                     .map(|bv| row_indices.iter().map(|&r| bv[r]).collect());
-                Self::new_u8(k, new_n, w, *qp, cs, b)
+                Self::u8_like(packed, *qp, row_indices, k, w, b)
             }
         }
     }
@@ -468,18 +576,11 @@ impl Linear {
             } => {
                 let weight_nt = packed.unpack_nt();
                 let mut w = Vec::with_capacity(n * new_k);
-                let mut cs = Vec::with_capacity(n);
-                for r in 0..n {
-                    let row = &weight_nt[r * k..(r + 1) * k];
-                    let mut sum = 0i32;
-                    for &c in col_indices {
-                        let q = row[c];
-                        w.push(q);
-                        sum += i32::from(q);
-                    }
-                    cs.push(sum);
+                for row in weight_nt.chunks_exact(k) {
+                    w.extend(col_indices.iter().map(|&c| row[c]));
                 }
-                Self::new_u8(new_k, n, w, *qp, cs, bias.clone())
+                let outputs: Vec<usize> = (0..n).collect();
+                Self::u8_like(packed, *qp, &outputs, new_k, w, bias.clone())
             }
         }
     }
@@ -619,8 +720,18 @@ impl Linear {
                     format!("{prefix}.weight"),
                     vec![*out_features, *in_features],
                     &weight_nt,
-                    Some(*qp),
+                    packed.per_col.is_none().then_some(*qp),
                 );
+                if let Some(c) = &packed.per_col {
+                    let zero_points: Vec<u8> = c.zero_points.iter().map(|&z| z as u8).collect();
+                    w.add_f32(format!("{prefix}.scales"), vec![*out_features], &c.scales);
+                    w.add_u8(
+                        format!("{prefix}.zero_points"),
+                        vec![*out_features],
+                        &zero_points,
+                        None,
+                    );
+                }
                 w.add_i32(
                     format!("{prefix}.col_sums"),
                     vec![*out_features],
@@ -683,6 +794,36 @@ impl Linear {
                     });
                 }
                 let (bytes, qp) = r.get_u8(&wname)?;
+                let scales_name = format!("{prefix}.scales");
+                if qp.is_none() && r.info(&scales_name).is_some() {
+                    let scales = r.get_f32(&scales_name)?;
+                    let zp_name = format!("{prefix}.zero_points");
+                    let (zero_points, _) = r.get_u8(&zp_name)?;
+                    if scales.len() != expected_out || zero_points.len() != expected_out {
+                        return Err(FormatError::InvalidTensor {
+                            name: scales_name,
+                            reason: format!(
+                                "expected {expected_out} scales and zero points, got {} and {}",
+                                scales.len(),
+                                zero_points.len()
+                            ),
+                        });
+                    }
+                    if let Some(bad) = scales.iter().find(|s| !s.is_normal() || **s < 0.0) {
+                        return Err(FormatError::InvalidTensor {
+                            name: scales_name,
+                            reason: format!("invalid scale {bad}"),
+                        });
+                    }
+                    return Ok(Self::new_u8_per_output(
+                        expected_in,
+                        expected_out,
+                        bytes,
+                        &scales,
+                        zero_points,
+                        bias,
+                    ));
+                }
                 let qp = qp.ok_or_else(|| FormatError::InvalidTensor {
                     name: wname,
                     reason: "u8 linear weight missing QuantParams".into(),
@@ -862,6 +1003,9 @@ pub struct Encoder {
     pub position_embeddings: Option<EmbeddingTable>,
     /// Optional `[type_vocab_size, hidden_size]` segment embeddings (BERT).
     pub token_type_embeddings: Option<EmbeddingTable>,
+    /// ALiBi: `slope · |i − j|` is added to the attention scores of each head,
+    /// instead of position embeddings (JinaBERT; the slopes are negative).
+    pub alibi_slopes: Option<Vec<f32>>,
     /// Optional embedding normalization (BERT).
     pub emb_norm: Option<NormWeights>,
     pub layers: Vec<EncoderLayer>,
@@ -909,6 +1053,10 @@ impl Encoder {
         if keep_heads == cur_heads {
             return;
         }
+        assert!(
+            self.alibi_slopes.is_none(),
+            "trim_heads: each layer keeps other heads, but all share the ALiBi slopes"
+        );
         for layer in &mut self.layers {
             let attn_dim = layer.query.out_features();
             assert!(
@@ -969,6 +1117,10 @@ impl Encoder {
         if keep_inter == cur_inter {
             return;
         }
+        assert!(
+            self.config.activation != Activation::GeGlu,
+            "trim_intermediate does not support the gated feed-forward"
+        );
         let h = self.config.hidden_size;
         for layer in &mut self.layers {
             let (up_w, _) = layer.ffn_up.to_f32_weights();
@@ -1028,6 +1180,7 @@ impl Encoder {
                 .token_type_embeddings
                 .as_ref()
                 .map(EmbeddingTable::quantize_u8),
+            alibi_slopes: self.alibi_slopes.clone(),
             emb_norm: self.emb_norm.clone(),
             layers: self.layers.iter().map(EncoderLayer::quantize_u8).collect(),
         }
@@ -1046,6 +1199,7 @@ impl Encoder {
                 .token_type_embeddings
                 .as_ref()
                 .map(EmbeddingTable::to_f32),
+            alibi_slopes: self.alibi_slopes.clone(),
             emb_norm: self.emb_norm.clone(),
             layers: self.layers.iter().map(EncoderLayer::to_f32).collect(),
         }
@@ -1076,6 +1230,9 @@ impl Encoder {
         }
         if let Some(tt) = &self.token_type_embeddings {
             tt.write_engw(w, "emb.type");
+        }
+        if let Some(slopes) = &self.alibi_slopes {
+            w.add_f32("attn.alibi", vec![slopes.len()], slopes);
         }
         if let Some(norm) = &self.emb_norm {
             write_norm(w, "emb.norm", norm);
@@ -1116,6 +1273,18 @@ impl Encoder {
         } else {
             None
         };
+        let alibi_slopes = if r.info("attn.alibi").is_some() {
+            let slopes = r.get_f32("attn.alibi")?;
+            if slopes.len() != cfg.num_heads || slopes.iter().any(|s| !s.is_finite()) {
+                return Err(FormatError::InvalidTensor {
+                    name: "attn.alibi".into(),
+                    reason: format!("expected {} finite slopes: {slopes:?}", cfg.num_heads),
+                });
+            }
+            Some(slopes)
+        } else {
+            None
+        };
         let emb_norm = if r.info("emb.norm.g").is_some() {
             Some(read_norm(r, "emb.norm", h, cfg.norm)?)
         } else {
@@ -1151,7 +1320,12 @@ impl Encoder {
                 value: Linear::read_engw(r, &format!("{p}.v"), h, attn_dim)?,
                 attn_out: Linear::read_engw(r, &format!("{p}.ao"), attn_dim, h)?,
                 attn_norm: read_norm(r, &format!("{p}.an"), h, cfg.norm)?,
-                ffn_up: Linear::read_engw(r, &format!("{p}.fu"), h, inter)?,
+                ffn_up: Linear::read_engw(
+                    r,
+                    &format!("{p}.fu"),
+                    h,
+                    cfg.activation.up_width(inter),
+                )?,
                 ffn_down: Linear::read_engw(r, &format!("{p}.fd"), inter, h)?,
                 ffn_norm: read_norm(r, &format!("{p}.fn"), h, cfg.norm)?,
             });
@@ -1162,6 +1336,7 @@ impl Encoder {
             word_embeddings,
             position_embeddings,
             token_type_embeddings,
+            alibi_slopes,
             emb_norm,
             layers,
         })
@@ -1224,22 +1399,16 @@ impl Encoder {
             // 0-layer encoder: return normalized embeddings directly without
             // allocating layer scratch (also prevents OOM from crafted headers).
             let mut x = vec![0.0f32; seq * h];
-            for (pos, &tok) in token_ids.iter().enumerate() {
-                let dst = &mut x[pos * h..(pos + 1) * h];
-                self.word_embeddings.write_row(tok, dst);
-                if let Some(tt_emb) = &self.token_type_embeddings {
-                    let tid = token_types.map_or(0, |t| t[pos]);
-                    tt_emb.add_row(tid, dst);
-                }
-                if let Some(pos_emb) = &self.position_embeddings {
-                    pos_emb.add_row(pos, dst);
-                }
-            }
+            self.write_embeddings(token_ids, token_types, &mut x);
             if let Some(norm) = &self.emb_norm {
                 apply_norm(&mut x, h, norm, self.config.norm);
             }
             return x;
         }
+        assert!(
+            attn_bias.is_none() || self.alibi_slopes.is_none(),
+            "this encoder has its own ALiBi slopes: pass no attn_bias"
+        );
         if let Some(bias) = attn_bias {
             assert_eq!(
                 bias.len(),
@@ -1254,40 +1423,13 @@ impl Encoder {
         // wake-ups.
         if let Some(u8_layers) = self.borrow_u8_layers() {
             let mut x = vec![0.0f32; seq * h];
-            for (pos, &tok) in token_ids.iter().enumerate() {
-                let dst = &mut x[pos * h..(pos + 1) * h];
-                self.word_embeddings.write_row(tok, dst);
-                if let Some(tt_emb) = &self.token_type_embeddings {
-                    let tid = token_types.map_or(0, |t| t[pos]);
-                    tt_emb.add_row(tid, dst);
-                }
-                if let Some(pos_emb) = &self.position_embeddings {
-                    pos_emb.add_row(pos, dst);
-                }
-            }
-            let pass_norm = match self.config.norm {
-                NormKind::LayerNorm { eps } => PassNorm::LayerNorm { eps },
-                NormKind::RmsNorm { eps } => PassNorm::RmsNorm { eps },
+            self.write_embeddings(token_ids, token_types, &mut x);
+            let attention = match (attn_bias, &self.alibi_slopes) {
+                (Some(bias), _) => PassAttention::Bias(bias),
+                (None, Some(slopes)) => PassAttention::Alibi(slopes),
+                (None, None) => PassAttention::Plain,
             };
-            let emb_norm = self
-                .emb_norm
-                .as_ref()
-                .map(|n| (n.gamma.as_slice(), n.beta.as_slice()));
-            let team = ws.team.as_ref().unwrap_or_else(|| Team::global());
-            run_u8_encoder_pass(
-                team,
-                &u8_layers,
-                h,
-                heads,
-                self.config.intermediate_size,
-                pass_norm,
-                to_kepi(self.config.activation.as_epilogue()),
-                emb_norm,
-                &[seq],
-                attn_bias,
-                &mut x,
-                &mut ws.pass_bufs,
-            );
+            self.run_u8_pass(&u8_layers, &[seq], attention, &mut x, ws);
             return x;
         }
 
@@ -1303,18 +1445,7 @@ impl Encoder {
         ws.ensure(seq, h, max_attn_dim, heads, max_head_dim, inter);
         let mut x = vec![0.0f32; seq * h];
 
-        // Match BERT ONNX order: word + token_type, then position, then LayerNorm.
-        for (pos, &tok) in token_ids.iter().enumerate() {
-            let dst = &mut x[pos * h..(pos + 1) * h];
-            self.word_embeddings.write_row(tok, dst);
-            if let Some(tt_emb) = &self.token_type_embeddings {
-                let tid = token_types.map_or(0, |t| t[pos]);
-                tt_emb.add_row(tid, dst);
-            }
-            if let Some(pos_emb) = &self.position_embeddings {
-                pos_emb.add_row(pos, dst);
-            }
-        }
+        self.write_embeddings(token_ids, token_types, &mut x);
         if let Some(norm) = &self.emb_norm {
             apply_norm(&mut x, h, norm, self.config.norm);
         }
@@ -1322,6 +1453,15 @@ impl Encoder {
         let mh = seq * h;
         let mi = seq * inter;
         let ffn_epi = self.config.activation.as_epilogue();
+        let mut gated = match self.config.activation {
+            Activation::GeGlu => vec![0.0f32; 2 * mi],
+            Activation::Gelu | Activation::Relu => Vec::new(),
+        };
+        let alibi_matrix = self
+            .alibi_slopes
+            .as_ref()
+            .map(|slopes| alibi_bias_of(slopes, seq));
+        let attn_bias = attn_bias.or(alibi_matrix.as_deref());
 
         for layer in &self.layers {
             let attn_dim = layer.query.out_features();
@@ -1397,13 +1537,22 @@ impl Encoder {
                 &mut ws.x2[..mh],
             );
 
-            layer.ffn_up.forward(
-                &ws.x2[..mh],
-                seq,
-                ffn_epi,
-                &mut ws.linear,
-                &mut ws.inter[..mi],
-            );
+            let up_out = match self.config.activation {
+                Activation::GeGlu => &mut gated[..],
+                Activation::Gelu | Activation::Relu => &mut ws.inter[..mi],
+            };
+            layer
+                .ffn_up
+                .forward(&ws.x2[..mh], seq, ffn_epi, &mut ws.linear, up_out);
+            if self.config.activation == Activation::GeGlu {
+                for (row, out) in gated
+                    .chunks_exact(2 * inter)
+                    .zip(ws.inter[..mi].chunks_exact_mut(inter))
+                {
+                    let (gate, up) = row.split_at(inter);
+                    geglu(gate, up, out);
+                }
+            }
 
             layer.ffn_down.forward(
                 &ws.inter[..mi],
@@ -1423,6 +1572,99 @@ impl Encoder {
         }
 
         x
+    }
+
+    /// Writes word + segment + position embeddings of `token_ids` into `x`, in
+    /// the order the BERT ONNX graph adds them.
+    fn write_embeddings(&self, token_ids: &[usize], token_types: Option<&[usize]>, x: &mut [f32]) {
+        let rows = x.chunks_exact_mut(self.config.hidden_size);
+        for ((pos, &tok), dst) in token_ids.iter().enumerate().zip(rows) {
+            self.word_embeddings.write_row(tok, dst);
+            if let Some(tt_emb) = &self.token_type_embeddings {
+                tt_emb.add_row(token_types.map_or(0, |t| t[pos]), dst);
+            }
+            if let Some(pos_emb) = &self.position_embeddings {
+                pos_emb.add_row(pos, dst);
+            }
+        }
+    }
+
+    /// One pass of all layers on the thread team over the embeddings `x` of
+    /// the sequences `seq_lens`, packed without padding.
+    fn run_u8_pass(
+        &self,
+        layers: &[U8LayerRef<'_>],
+        seq_lens: &[usize],
+        attention: PassAttention<'_>,
+        x: &mut [f32],
+        ws: &mut Workspace,
+    ) {
+        let norm = match self.config.norm {
+            NormKind::LayerNorm { eps } => PassNorm::LayerNorm { eps },
+            NormKind::RmsNorm { eps } => PassNorm::RmsNorm { eps },
+        };
+        let emb_norm = self
+            .emb_norm
+            .as_ref()
+            .map(|n| (n.gamma.as_slice(), n.beta.as_slice()));
+        run_u8_encoder_pass(
+            ws.team.as_ref().unwrap_or_else(|| Team::global()),
+            layers,
+            self.config.hidden_size,
+            self.config.num_heads,
+            self.config.intermediate_size,
+            norm,
+            self.config.activation.as_pass_ffn(),
+            emb_norm,
+            seq_lens,
+            attention,
+            x,
+            &mut ws.pass_bufs,
+        );
+    }
+
+    /// Runs several sequences (with their segment ids) in one pass and returns
+    /// their rows one after the other, `[Σ len, hidden_size]`. Each sequence
+    /// gets the rows [`Self::forward_with_types`] gives it alone. `None` for an
+    /// encoder that is not all uint8, which has no packed pass.
+    pub(crate) fn forward_packed(
+        &self,
+        seqs: &[(&[usize], Option<&[usize]>)],
+        ws: &mut Workspace,
+    ) -> Option<Vec<f32>> {
+        let layers = self.borrow_u8_layers().filter(|l| !l.is_empty())?;
+        let h = self.config.hidden_size;
+        let vocab = self.word_embeddings.rows();
+        let max_pos = self.position_embeddings.as_ref().map(EmbeddingTable::rows);
+        let lens: Vec<usize> = seqs.iter().map(|(ids, _)| ids.len()).collect();
+        let mut x = vec![0.0f32; lens.iter().sum::<usize>() * h];
+        let mut rest = x.as_mut_slice();
+        for &(ids, types) in seqs {
+            if let Some(mp) = max_pos {
+                assert!(
+                    ids.len() <= mp,
+                    "seq len {} exceeds position_embeddings rows {mp}",
+                    ids.len()
+                );
+            }
+            if let Some(tok) = ids.iter().find(|&&tok| tok >= vocab) {
+                panic!("token id {tok} out of range 0..{vocab}");
+            }
+            if let Some(types) = types {
+                assert_eq!(types.len(), ids.len(), "token_types length mismatch");
+            }
+            let (rows, tail) = rest.split_at_mut(ids.len() * h);
+            self.write_embeddings(ids, types, rows);
+            rest = tail;
+        }
+        if !x.is_empty() {
+            let attention = match &self.alibi_slopes {
+                Some(slopes) => PassAttention::Alibi(slopes),
+                None => PassAttention::Plain,
+            };
+            self.run_u8_pass(&layers, &lens, attention, &mut x, ws);
+        }
+        Some(x)
     }
 
     fn borrow_u8_layers(&self) -> Option<Vec<U8LayerRef<'_>>> {
@@ -1545,75 +1787,14 @@ impl Encoder {
         if seqs.len() == 1 {
             return vec![self.embed(seqs[0], None, ws)];
         }
+        let packed: Vec<_> = seqs.iter().map(|&ids| (ids, None)).collect();
+        let Some(x) = self.forward_packed(&packed, ws) else {
+            return seqs.iter().map(|s| self.embed(s, None, ws)).collect();
+        };
         let h = self.config.hidden_size;
-        let heads = self.config.num_heads;
-        let vocab = self.word_embeddings.rows();
-        let max_pos = self.position_embeddings.as_ref().map(|p| p.rows());
-
-        let Some(u8_layers) = self.borrow_u8_layers() else {
-            return seqs.iter().map(|s| self.embed(s, None, ws)).collect();
-        };
-        if u8_layers.is_empty() {
-            return seqs.iter().map(|s| self.embed(s, None, ws)).collect();
-        }
-
-        let seq_lens: Vec<usize> = seqs.iter().map(|s| s.len()).collect();
-        let total_tokens: usize = seq_lens.iter().sum();
-        if total_tokens == 0 {
-            return vec![vec![0.0f32; h]; seqs.len()];
-        }
-
-        let mut x = vec![0.0f32; total_tokens * h];
-        let mut offset = 0usize;
-        for &tokens in seqs {
-            if let Some(mp) = max_pos {
-                assert!(
-                    tokens.len() <= mp,
-                    "seq len {} exceeds position_embeddings rows {mp}",
-                    tokens.len()
-                );
-            }
-            for (pos, &tok) in tokens.iter().enumerate() {
-                assert!(tok < vocab, "token id {tok} out of range 0..{vocab}");
-                let dst = &mut x[(offset + pos) * h..(offset + pos + 1) * h];
-                self.word_embeddings.write_row(tok, dst);
-                if let Some(tt_emb) = &self.token_type_embeddings {
-                    tt_emb.add_row(0, dst);
-                }
-                if let Some(pos_emb) = &self.position_embeddings {
-                    pos_emb.add_row(pos, dst);
-                }
-            }
-            offset += tokens.len();
-        }
-
-        let pass_norm = match self.config.norm {
-            NormKind::LayerNorm { eps } => PassNorm::LayerNorm { eps },
-            NormKind::RmsNorm { eps } => PassNorm::RmsNorm { eps },
-        };
-        let emb_norm = self
-            .emb_norm
-            .as_ref()
-            .map(|n| (n.gamma.as_slice(), n.beta.as_slice()));
-        let team = ws.team.as_ref().unwrap_or_else(|| Team::global());
-        run_u8_encoder_pass(
-            team,
-            &u8_layers,
-            h,
-            heads,
-            self.config.intermediate_size,
-            pass_norm,
-            to_kepi(self.config.activation.as_epilogue()),
-            emb_norm,
-            &seq_lens,
-            None,
-            &mut x,
-            &mut ws.pass_bufs,
-        );
-
         let mut out = Vec::with_capacity(seqs.len());
         let mut row_off = 0usize;
-        for &len in &seq_lens {
+        for len in seqs.iter().map(|s| s.len()) {
             let mut emb = vec![0.0f32; h];
             if len > 0 {
                 mean_pool_l2(&x[row_off * h..(row_off + len) * h], len, h, &mut emb);
@@ -1722,14 +1903,19 @@ pub fn alibi_slopes(heads: usize) -> Vec<f32> {
 /// Computes symmetric ALiBi attention bias `[heads, seq, seq]` as used by
 /// JinaBERT cross-encoders (`-slope_h * |i - j|`).
 pub fn alibi_bias(heads: usize, seq_len: usize) -> Vec<f32> {
-    let slopes = alibi_slopes(heads);
-    let mut out = vec![0.0f32; heads * seq_len * seq_len];
+    let slopes: Vec<f32> = alibi_slopes(heads).iter().map(|s| -s).collect();
+    alibi_bias_of(&slopes, seq_len)
+}
+
+/// The `[heads, seq, seq]` matrix that `slope · |i − j|` stands for.
+fn alibi_bias_of(slopes: &[f32], seq_len: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; slopes.len() * seq_len * seq_len];
     for (h, &slope) in slopes.iter().enumerate() {
         let base = h * seq_len * seq_len;
         for i in 0..seq_len {
             for j in 0..seq_len {
                 let dist = i.abs_diff(j) as f32;
-                out[base + i * seq_len + j] = -slope * dist;
+                out[base + i * seq_len + j] = slope * dist;
             }
         }
     }
@@ -1814,6 +2000,7 @@ mod tests {
             word_embeddings: EmbeddingTable::new_f32(h, det_vec(vocab * h, 1)),
             position_embeddings: Some(EmbeddingTable::new_f32(h, det_vec(max_pos * h, 2))),
             token_type_embeddings: Some(EmbeddingTable::new_f32(h, det_vec(2 * h, 4))),
+            alibi_slopes: None,
             emb_norm: Some(make_norm(3)),
             layers,
         }

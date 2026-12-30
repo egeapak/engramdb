@@ -66,6 +66,7 @@ fn synthetic_minilm_l12_u8() -> Encoder {
         word_embeddings: EmbeddingTable::new_f32(h, det(512 * h, 1)).quantize_u8(),
         position_embeddings: Some(EmbeddingTable::new_f32(h, det(512 * h, 2))),
         token_type_embeddings: Some(EmbeddingTable::new_f32(h, det(2 * h, 3))),
+        alibi_slopes: None,
         emb_norm: Some(make_norm(4)),
         layers,
     }
