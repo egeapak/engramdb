@@ -60,7 +60,7 @@ Positional argument: content. Alternatively `-c, --content <text>`, or `-i, --in
 | `--supersedes <id,id>` | IDs this memory supersedes (closes their validity windows). |
 | `--epistemic <fact\|observation\|decision>` | Epistemic class. Defaults from the type (context/convention/relationship/hazard → fact, debug → observation, decision/intent/preference → decision). |
 | `--premise <text>` | Premise this memory depends on (e.g. "while we pin ort rc.12"). |
-| `--invalidated-by <glob>` | File, directory or glob, relative to the project, whose change invalidates this memory. Repeatable. The edit hook warns on a change; `doctor` reports files changed since the last verification, except in dotted directories, `target` and `node_modules`. |
+| `--invalidated-by <glob>` | File, directory or glob, relative to the project, whose change invalidates this memory. Repeatable. The edit hook warns on a change; `doctor` reports files changed since the last verification; in dotted directories, `target` and `node_modules` it checks only a file given by its exact path. |
 | `--origin-task <name>` | Task/feature this memory was created for. |
 | `--generality <project\|task>` | Default `project`. `task`-scoped memories are hidden from hook injection unless the session declared the matching task (see `task`). |
 | `--valid-from <RFC3339>` | Backdate when the claim became true. |

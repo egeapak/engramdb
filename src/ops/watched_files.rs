@@ -23,10 +23,10 @@ const MAX_SYMLINKS: usize = 2;
 
 /// Every file that `patterns` can match, as a `/`-separated path relative to
 /// `project_dir`, with its mtime. A superset: the caller still asks
-/// [`physical::watches`] which pattern matches which file.
+/// [`is_watched`] which pattern matches which file.
 ///
-/// Dotted directories, `target` and `node_modules` are left out, also when a
-/// pattern names them.
+/// Dotted directories, `target` and `node_modules` are not read. A file in one
+/// is found only by a pattern that is its exact path.
 pub(crate) fn watched_file_mtimes<'a>(
     project_dir: &Path,
     patterns: impl IntoIterator<Item = &'a str>,
@@ -44,11 +44,30 @@ pub(crate) fn watched_file_mtimes<'a>(
         real_root,
     };
     for start in &starts {
-        if !is_below_another(start, &starts) {
+        // A walk from above does not reach a file in a skipped directory.
+        if in_skipped_dir(start) || !is_below_another(start, &starts) {
             project.read(start, &mut files);
         }
     }
     files
+}
+
+/// Whether a change of the file `path` is a change of something `patterns`
+/// name: [`physical::watches`], but in a skipped directory only the exact path
+/// counts. Without that, a memory that watches `/` would be reported for
+/// `.claude/CLAUDE.md` because another memory names that file.
+pub(crate) fn is_watched(patterns: &[String], path: &str) -> bool {
+    if in_skipped_dir(path) {
+        patterns.iter().any(|pattern| pattern == path)
+    } else {
+        physical::watches(patterns, path)
+    }
+}
+
+fn in_skipped_dir(path: &str) -> bool {
+    path.rsplit('/')
+        .skip(1)
+        .any(|name| is_skipped_dir(OsStr::new(name)))
 }
 
 /// The file or directory that holds every file `pattern` can match, relative
@@ -111,7 +130,8 @@ enum Entry {
 }
 
 impl Project<'_> {
-    /// Adds the file `start`, or every file below the directory `start`.
+    /// Adds the file `start`, or every file below the directory `start` when it
+    /// is not in a skipped one.
     fn read(&self, start: &str, files: &mut BTreeMap<String, DateTime<Utc>>) {
         let mut path = self.dir.to_path_buf();
         let mut links = 0;
@@ -121,7 +141,7 @@ impl Project<'_> {
             let Ok(meta) = path.symlink_metadata() else {
                 return;
             };
-            match self.enter(&path, OsStr::new(name), meta.file_type(), links) {
+            match self.enter(&path, meta.file_type(), links) {
                 Entry::Dir(below) => links = below,
                 Entry::File if names.peek().is_none() => {
                     self.add(&path, &meta, files);
@@ -130,7 +150,12 @@ impl Project<'_> {
                 Entry::File | Entry::Refused => return,
             }
         }
-        self.walk(path, links, files);
+        if !start
+            .split('/')
+            .any(|name| is_skipped_dir(OsStr::new(name)))
+        {
+            self.walk(path, links, files);
+        }
     }
 
     fn walk(&self, dir: PathBuf, links: usize, files: &mut BTreeMap<String, DateTime<Utc>>) {
@@ -144,7 +169,8 @@ impl Project<'_> {
                     continue;
                 };
                 let path = entry.path();
-                match self.enter(&path, &entry.file_name(), file_type, links) {
+                match self.enter(&path, file_type, links) {
+                    Entry::Dir(_) if is_skipped_dir(&entry.file_name()) => {}
                     Entry::Dir(below) => pending.push((path, below)),
                     Entry::File => {
                         if let Ok(meta) = entry.metadata() {
@@ -161,12 +187,10 @@ impl Project<'_> {
     /// only when [`Self::link_stays_inside`] allows it, at most
     /// [`MAX_SYMLINKS`] deep on one path. A linked file counts as itself, with
     /// the link's own mtime.
-    fn enter(&self, path: &Path, name: &OsStr, file_type: FileType, links: usize) -> Entry {
+    fn enter(&self, path: &Path, file_type: FileType, links: usize) -> Entry {
         let is_link = file_type.is_symlink();
         if !(file_type.is_dir() || (is_link && path.is_dir())) {
             Entry::File
-        } else if is_skipped_dir(name) {
-            Entry::Refused
         } else if !is_link {
             Entry::Dir(links)
         } else if links < MAX_SYMLINKS && self.link_stays_inside(path) {
@@ -298,15 +322,30 @@ mod tests {
     }
 
     #[test]
-    fn skipped_directories_stay_skipped_when_named() {
+    fn a_file_in_a_skipped_directory_is_found_only_by_its_path() {
         let tmp = TempDir::new().unwrap();
         write(
             tmp.path(),
             &[".github/ci.yml", "target/x", "node_modules/p/i.js", ".env"],
         );
+        let files = [".github/ci.yml", "node_modules/p/i.js", "target/x"];
+        assert_eq!(read(tmp.path(), &files), files);
+        // Also when another pattern covers the place.
+        assert_eq!(
+            read(tmp.path(), &["/", ".github", ".github/ci.yml"]),
+            [".env", ".github/ci.yml"]
+        );
+        for wide in ["/", ".github", ".github/**", "**/*.yml"] {
+            let wide = [wide.to_string()];
+            assert!(!is_watched(&wide, ".github/ci.yml"), "{wide:?}");
+        }
+        assert!(is_watched(&[".github/ci.yml".into()], ".github/ci.yml"));
+        assert!(is_watched(&["/".into()], ".env"));
+
         let patterns = [
-            ".github/ci.yml",
+            ".github",
             ".github/**",
+            ".github/*.yml",
             "target",
             "node_modules/**",
             ".env",
@@ -399,7 +438,9 @@ mod tests {
         );
         #[cfg(unix)]
         write_linked_tree(root);
-        let everything = watched_file_mtimes(root, ["/"]);
+        let hidden = ["x/target/b.rs", "x/.h/b.rs"];
+        let everything = watched_file_mtimes(root, ["/"].into_iter().chain(hidden));
+        assert!(hidden.iter().all(|path| everything.contains_key(*path)));
         assert!(everything.len() > 10, "{everything:?}");
 
         // Deterministic xorshift, so a failure reproduces.
@@ -411,6 +452,10 @@ mod tests {
             (state % below as u64) as usize
         };
         let parts = [
+            ".h",
+            "target",
+            "x/.h/",
+            "x/target/b.rs",
             "a",
             "b",
             "b.rs",
@@ -446,9 +491,9 @@ mod tests {
                 .map(|_| (0..next(7)).map(|_| parts[next(parts.len())]).collect())
                 .collect();
             let mut found = watched_file_mtimes(root, patterns.iter().map(String::as_str));
-            found.retain(|path, _| physical::watches(&patterns, path));
+            found.retain(|path, _| is_watched(&patterns, path));
             let mut expected = everything.clone();
-            expected.retain(|path, _| physical::watches(&patterns, path));
+            expected.retain(|path, _| is_watched(&patterns, path));
             assert_eq!(found, expected, "{patterns:?}");
             matched += usize::from(!expected.is_empty());
         }

@@ -7074,7 +7074,7 @@ pub async fn doctor_epistemic(
                 let newest_match = file_mtimes
                     .iter()
                     .filter(|(path, _)| {
-                        crate::scope::physical::watches(&validity.invalidated_by, path)
+                        super::watched_files::is_watched(&validity.invalidated_by, path)
                     })
                     .map(|(_, mtime)| *mtime)
                     .max();
@@ -7312,7 +7312,12 @@ mod epistemic_doctor_tests {
     #[tokio::test]
     async fn invalidated_path_check_ignores_files_beside_a_watched_one() {
         let (tmp, store) = setup().await;
-        for file in ["docs/OTHER.md", "app/[id]/page.tsx", "app/[id]/other.tsx"] {
+        for file in [
+            "docs/OTHER.md",
+            "app/[id]/page.tsx",
+            "app/[id]/other.tsx",
+            ".claude/CLAUDE.md",
+        ] {
             let path = tmp.path().join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "v2").unwrap();
@@ -7321,6 +7326,8 @@ mod epistemic_doctor_tests {
             ("beside", "docs/RELEASE.md"),
             ("named", "app/[id]/page.tsx"),
             ("folder", "docs"),
+            ("hidden", ".claude/CLAUDE.md"),
+            ("hidden-folder", ".claude"),
         ] {
             let mut m = memory(id, MemoryType::Hazard);
             m.valid_while = Some(Validity {
@@ -7335,7 +7342,7 @@ mod epistemic_doctor_tests {
             .unwrap();
         let mut flagged: Vec<&str> = result.findings.iter().map(|f| f.id.as_str()).collect();
         flagged.sort_unstable();
-        assert_eq!(flagged, ["folder", "named"]);
+        assert_eq!(flagged, ["folder", "hidden", "named"]);
     }
 
     #[tokio::test]

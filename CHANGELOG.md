@@ -13,6 +13,9 @@ pull requests.
   project before, which a pattern such as `**/*.rs` still needs.
 - A memory that watches one file is no longer reported by `doctor`, or by the
   warning after an edit, when another file in the same directory changes.
+- `doctor` checks a watched file in a dotted directory, `target` or
+  `node_modules` when the memory gives its exact path, such as
+  `.claude/CLAUDE.md`. It ignored it before.
 
 ### Fixed
 
