@@ -378,3 +378,17 @@ zero `unsafe` in `engram-infer`, 100% bit-identical):
 - **Reverted (Rule Zero):**
   - `SpinBarrier` cache-line padding: in noise on 2 HT vCPUs (shared L1d); revisit on ≥4 physical cores.
   - `_mm_prefetch(w + 256)` in `x86::avx2` QGEMM K-loop: **+0.4% warm regression** once sub-panels became contiguous.
+  - Direct `usize as f32` in `attention::fuse_score_epilogue` ALiBi loop: AVX2 has `vcvtdq2ps` (`i32 -> f32`) but no `u64 -> f32`, so converting `usize` directly scalarized the entire 16-wide division + ALiBi + max loop on x86-64 AVX2 (`head_general_alibi_d32_n200`: +19.0%, end-to-end reranker: +2.8–3.6% slower). Casting distances through `i32` before `f32` restores AVX2 vectorization while staying bit-identical.
+
+### Intel Mac (Core i5-8600, 6 cores, AVX2) — `42b40ba2` vs `9677a24b` + ALiBi `i32` fix
+
+Paired runs (`QUICK=1`, bit-identical hashes verified on AVX2 & scalar on Intel and scalar/NEON/`dotprod` on M1 Pro; median of `fix/old` across pairs):
+
+| Model / Engine | 1T (3 pairs) | 4T (3 pairs) | 6T (2 pairs, best old → fix) |
+|---|---:|---:|---:|
+| `embed-burn` | 1039.6 → 1036.5 ms (**0.994×**, 3/3) | 297.2 → 295.7 ms (**0.988×**, 2/3) | 224.8 → 228.1 ms (1.012×) |
+| `embed-engw` | 1040.2 → 1044.2 ms (**0.997×**, 2/3) | 295.5 → 295.5 ms (**1.004×**, 1/3) | 264.8 → 244.3 ms (0.786×) |
+| `rerank-burn` | 1667.7 → 1598.7 ms (**0.957×**, 3/3) | 479.9 → 462.1 ms (**0.961×**, 3/3) | 370.4 → 345.6 ms (**0.943×**, 2/2) |
+| `rerank-engw` | 1650.0 → 1559.2 ms (**0.951×**, 3/3) | 464.9 → 435.2 ms (**0.936×**, 3/3) | 352.2 → 330.5 ms (1/2) |
+| `nli-burn` | 465.0 → 429.9 ms (**0.918×**, 3/3) | 131.1 → 125.1 ms (**0.954×**, 3/3) | 101.1 → 96.5 ms (**0.968×**, 2/2) |
+| `nli-engw` | 469.1 → 425.3 ms (**0.907×**, 3/3) | 128.6 → 121.2 ms (**0.938×**, 3/3) | 97.4 → 92.6 ms (1/2) |
