@@ -7035,7 +7035,7 @@ pub async fn doctor_epistemic(
 ) -> Result<EpistemicDoctorResult> {
     use super::verify::{DOCTOR_ORIGIN_DERIVED_FROM, DOCTOR_ORIGIN_INVALIDATED_PATH};
     use crate::types::{Epistemic, Status};
-    use chrono::{DateTime, Utc};
+    use chrono::Utc;
 
     let now = Utc::now();
     let ids = store.list_ids().await?;
