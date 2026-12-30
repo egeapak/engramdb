@@ -180,7 +180,7 @@ It also infers a situation from the prompt: debugging (a failure is being invest
 
 ### `PostToolUse (Write|Edit|MultiEdit)`
 
-After a file mutation, checks the edited path against every memory's watch paths (set via `--invalidated-by` / `invalidated_by`). On a match it warns:
+After a file mutation, checks the edited path against every memory's watch paths (set via `--invalidated-by` / `invalidated_by`). A watch path matches the file it names, every file below the directory it names, or the files its glob matches; another file in the same directory does not count. On a match it warns:
 
 ```
 [EngramDB]

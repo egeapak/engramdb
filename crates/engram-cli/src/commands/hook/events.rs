@@ -1181,7 +1181,7 @@ pub(super) async fn process_post_tool_use_in(
             // projection's pushdown is a narrowing; this filter is the gate.
             entry.invalidated_at.is_none_or(|t| t > now)
                 && !entry.watch_paths.is_empty()
-                && engramdb::scope::physical::matches(&entry.watch_paths, &relative_path)
+                && engramdb::scope::physical::watches(&entry.watch_paths, &relative_path)
         })
         .map(|entry| entry.id.as_str())
         .collect();

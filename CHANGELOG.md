@@ -6,6 +6,14 @@ pull requests.
 
 ## [Unreleased]
 
+### Changed
+
+- `doctor` looks for changed watch paths only where they can match: a file by
+  its name, a directory or a glob in its own folder. It read every file of the
+  project before, which a pattern such as `**/*.rs` still needs.
+- A memory that watches one file is no longer reported by `doctor`, or by the
+  warning after an edit, when another file in the same directory changes.
+
 ### Fixed
 
 - `doctor` no longer follows a link out of the project when it looks for

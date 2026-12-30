@@ -7054,19 +7054,13 @@ pub async fn doctor_epistemic(
         .map(|(id, m)| (id.as_str(), (m.status, m.is_invalidated_at(now))))
         .collect();
 
-    // §10.1 needs file mtimes. Walk the project tree ONCE, collecting
-    // repo-relative paths + mtimes; each memory's globs are then matched in
-    // memory. Skips dotted dirs (.git, .engramdb) and build output.
-    let needs_walk = live.iter().any(|m| {
-        m.valid_while
-            .as_ref()
-            .is_some_and(|v| !v.invalidated_by.is_empty())
-    });
-    let file_mtimes: Vec<(String, DateTime<Utc>)> = if needs_walk {
-        collect_file_mtimes(&store.project_dir)
-    } else {
-        Vec::new()
-    };
+    // §10.1 needs the mtimes of the files the watch paths can match.
+    let file_mtimes = super::watched_files::watched_file_mtimes(
+        &store.project_dir,
+        live.iter()
+            .filter_map(|m| m.valid_while.as_ref())
+            .flat_map(|v| v.invalidated_by.iter().map(String::as_str)),
+    );
 
     let review_days = config.epistemic.observation_review_days;
     let mut findings = Vec::new();
@@ -7080,7 +7074,7 @@ pub async fn doctor_epistemic(
                 let newest_match = file_mtimes
                     .iter()
                     .filter(|(path, _)| {
-                        crate::scope::physical::matches(&validity.invalidated_by, path)
+                        crate::scope::physical::watches(&validity.invalidated_by, path)
                     })
                     .map(|(_, mtime)| *mtime)
                     .max();
@@ -7236,75 +7230,6 @@ async fn flip_to_needs_review(
     }
 }
 
-/// How many symlinks [`collect_file_mtimes`] follows on one path.
-const MAX_WALK_SYMLINKS: usize = 2;
-
-/// Every file under `project_dir` as a `/`-separated relative path with its
-/// mtime, without dotted directories, `target` and `node_modules`.
-///
-/// A linked directory is read only when [`link_stays_inside`] allows it, and
-/// at most [`MAX_WALK_SYMLINKS`] deep on one path.
-fn collect_file_mtimes(project_dir: &Path) -> Vec<(String, chrono::DateTime<chrono::Utc>)> {
-    let mut out = Vec::new();
-    let Ok(real_root) = project_dir.canonicalize() else {
-        return out;
-    };
-    let mut stack = vec![(project_dir.to_path_buf(), 0)];
-    while let Some((dir, links)) = stack.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            let is_link = file_type.is_symlink();
-            if file_type.is_dir() || (is_link && path.is_dir()) {
-                if is_skipped_dir(&entry.file_name()) {
-                    continue;
-                }
-                if !is_link {
-                    stack.push((path, links));
-                } else if links < MAX_WALK_SYMLINKS && link_stays_inside(&path, &real_root) {
-                    stack.push((path, links + 1));
-                }
-            } else if let Ok(meta) = entry.metadata() {
-                if let Ok(modified) = meta.modified() {
-                    if let Ok(rel) = path.strip_prefix(project_dir) {
-                        out.push((
-                            rel.to_string_lossy().replace('\\', "/"),
-                            chrono::DateTime::<chrono::Utc>::from(modified),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-fn is_skipped_dir(name: &std::ffi::OsStr) -> bool {
-    let name = name.to_string_lossy();
-    name.starts_with('.') || name == "target" || name == "node_modules"
-}
-
-/// Whether the directory `link` points at is inside `real_root`, is not a
-/// parent of the link (a circle), and is not in a skipped directory.
-fn link_stays_inside(link: &Path, real_root: &Path) -> bool {
-    let (Ok(target), Some(Ok(parent))) = (
-        link.canonicalize(),
-        link.parent().map(std::path::Path::canonicalize),
-    ) else {
-        return false;
-    };
-    let Ok(inside) = target.strip_prefix(real_root) else {
-        return false;
-    };
-    !parent.starts_with(&target) && !inside.iter().any(is_skipped_dir)
-}
-
 #[cfg(test)]
 mod epistemic_doctor_tests {
     use super::*;
@@ -7325,65 +7250,6 @@ mod epistemic_doctor_tests {
         let mut m = Memory::new(type_, id, "content", Provenance::human());
         m.id = id.to_string();
         m
-    }
-
-    #[cfg(unix)]
-    fn walked(root: &Path) -> Vec<String> {
-        let mut paths: Vec<String> = collect_file_mtimes(root)
-            .into_iter()
-            .map(|(path, _)| path)
-            .collect();
-        paths.sort();
-        paths
-    }
-
-    /// A disk-image staging folder links to `/Applications`; doctor read all
-    /// of it.
-    #[cfg(unix)]
-    #[test]
-    fn the_mtime_walk_never_leaves_the_project() {
-        use std::os::unix::fs::symlink;
-        let tmp = TempDir::new().unwrap();
-        let (root, outside) = (tmp.path().join("project"), tmp.path().join("outside"));
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::create_dir_all(outside.join("deep")).unwrap();
-        std::fs::write(root.join("src/a.rs"), "").unwrap();
-        std::fs::write(outside.join("deep/x.rs"), "").unwrap();
-        symlink(&outside, root.join("absolute")).unwrap();
-        symlink("../outside", root.join("relative")).unwrap();
-        symlink(root.join("absolute/deep"), root.join("through")).unwrap();
-        assert_eq!(walked(&root), ["src/a.rs"]);
-
-        // The project itself may be reached through a link.
-        let linked = tmp.path().join("linked");
-        symlink(&root, &linked).unwrap();
-        assert_eq!(walked(&linked), ["src/a.rs"]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn the_mtime_walk_follows_at_most_two_links_and_no_circle() {
-        use std::os::unix::fs::symlink;
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        for dir in ["one", "two", "three", "four", "node_modules/pkg"] {
-            std::fs::create_dir_all(root.join(dir)).unwrap();
-        }
-        std::fs::write(root.join("four/f.rs"), "").unwrap();
-        std::fs::write(root.join("node_modules/pkg/index.js"), "").unwrap();
-        symlink("../four", root.join("three/to_four")).unwrap();
-        symlink("../three", root.join("two/to_three")).unwrap();
-        symlink("../two", root.join("one/to_two")).unwrap();
-        symlink("..", root.join("four/up")).unwrap();
-        symlink("node_modules/pkg", root.join("pkg")).unwrap();
-        assert_eq!(
-            walked(root),
-            [
-                "four/f.rs",
-                "three/to_four/f.rs",
-                "two/to_three/to_four/f.rs",
-            ]
-        );
     }
 
     /// Enrichment gaps count legacy-shaped memories (class present, metadata
@@ -7439,6 +7305,37 @@ mod epistemic_doctor_tests {
             .unwrap();
         assert_eq!(result.gaps.decisions_without_premise, 1);
         assert_eq!(result.gaps.observations_without_watch, 1);
+    }
+
+    /// Only what a memory names counts: not the file beside it, and a route
+    /// folder in brackets is a name, not only a glob.
+    #[tokio::test]
+    async fn invalidated_path_check_ignores_files_beside_a_watched_one() {
+        let (tmp, store) = setup().await;
+        for file in ["docs/OTHER.md", "app/[id]/page.tsx", "app/[id]/other.tsx"] {
+            let path = tmp.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "v2").unwrap();
+        }
+        for (id, watched) in [
+            ("beside", "docs/RELEASE.md"),
+            ("named", "app/[id]/page.tsx"),
+            ("folder", "docs"),
+        ] {
+            let mut m = memory(id, MemoryType::Hazard);
+            m.valid_while = Some(Validity {
+                invalidated_by: vec![watched.into()],
+                ..Default::default()
+            });
+            m.created_at = Utc::now() - Duration::days(60);
+            store.create(&m).await.unwrap();
+        }
+        let result = doctor_epistemic(&store, &EngramConfig::default(), false)
+            .await
+            .unwrap();
+        let mut flagged: Vec<&str> = result.findings.iter().map(|f| f.id.as_str()).collect();
+        flagged.sort_unstable();
+        assert_eq!(flagged, ["folder", "named"]);
     }
 
     #[tokio::test]

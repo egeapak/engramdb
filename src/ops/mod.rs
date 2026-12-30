@@ -39,6 +39,7 @@ pub mod task;
 pub mod update;
 pub mod usage;
 pub mod verify;
+mod watched_files;
 
 pub use challenge::{
     challenge_for_contradictions, challenge_memory, route_contradiction, ChallengeResult,

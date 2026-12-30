@@ -1770,6 +1770,41 @@ mod tests {
         );
     }
 
+    /// An edit warns about the memories that watch the edited file, not about
+    /// those that watch another file in its directory.
+    #[tokio::test]
+    async fn post_tool_use_does_not_warn_for_a_file_beside_a_watched_one() {
+        let temp_dir = TempDir::new().unwrap();
+        let store = MemoryStore::init(temp_dir.path(), &InMemoryRegistry::new())
+            .await
+            .unwrap();
+        let mut m = Memory::new(
+            MemoryType::Decision,
+            "Release steps",
+            "content",
+            Provenance::human(),
+        );
+        m.valid_while = Some(engramdb::types::Validity {
+            invalidated_by: vec!["docs/RELEASE.md".into()],
+            ..Default::default()
+        });
+        store.create(&m).await.unwrap();
+
+        std::fs::create_dir(temp_dir.path().join("docs")).unwrap();
+        for (file, warns) in [("docs/OTHER.md", false), ("docs/RELEASE.md", true)] {
+            std::fs::write(temp_dir.path().join(file), "").unwrap();
+            let input = serde_json::json!({
+                "tool_name": "Edit",
+                "tool_input": { "file_path": temp_dir.path().join(file).to_str().unwrap() }
+            })
+            .to_string();
+            let out = process_post_tool_use(&input, temp_dir.path())
+                .await
+                .unwrap();
+            assert_eq!(out.is_some(), warns, "{file}: {out:?}");
+        }
+    }
+
     /// The summary is committed text: one warning stays one line of bounded
     /// length, and a store full of `**` watchers cannot flood the context.
     #[tokio::test]
