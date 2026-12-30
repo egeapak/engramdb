@@ -4,25 +4,29 @@ This file lists the notable changes of each release. Each release also has a
 page with the upgrade steps and the full detail. Numbers in parentheses are
 pull requests.
 
-## [Unreleased]
+## [0.12.1] - 2026-12-30
+
+The full detail:
+[docs/release-notes-0.12.1.md](./docs/release-notes-0.12.1.md).
 
 ### Changed
 
 - `doctor` looks for changed watch paths only where they can match: a file by
   its name, a directory or a glob in its own folder. It read every file of the
-  project before, which a pattern such as `**/*.rs` still needs.
+  project before, which a pattern such as `**/*.rs` still needs (#286).
 - A memory that watches one file is no longer reported by `doctor`, or by the
-  warning after an edit, when another file in the same directory changes.
+  warning after an edit, when another file in the same directory changes
+  (#286).
 - `doctor` checks a watched file in a dotted directory, `target` or
   `node_modules` when the memory gives its exact path, such as
-  `.claude/CLAUDE.md`. It ignored it before.
+  `.claude/CLAUDE.md`. It ignored it before (#286).
 
 ### Fixed
 
 - `doctor` no longer follows a link out of the project when it looks for
   changed watch paths. A link to `/Applications` made it read that folder too,
   for minutes. Inside the project it follows at most two links on one path,
-  and no circle.
+  and no circle (#285).
 
 ## [0.12.0] - 2026-12-22
 
@@ -498,6 +502,7 @@ See the GitHub releases:
 [0.7.0](https://github.com/egeapak/engramdb/releases/tag/v0.7.0), and
 [all releases](https://github.com/egeapak/engramdb/releases).
 
+[0.12.1]: https://github.com/egeapak/engramdb/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/egeapak/engramdb/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/egeapak/engramdb/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/egeapak/engramdb/compare/v0.9.0...v0.10.0
