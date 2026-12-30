@@ -4,6 +4,15 @@ This file lists the notable changes of each release. Each release also has a
 page with the upgrade steps and the full detail. Numbers in parentheses are
 pull requests.
 
+## [Unreleased]
+
+### Changed
+
+- On Apple Silicon a model that runs alone uses the performance cores only. The
+  efficiency cores held up every step: with 6 threads instead of 8 an M1 Pro
+  embeds a text in about half the time. `ENGRAMDB_BURN_THREADS` still sets the
+  number. The shared daemon's pooled embedding sessions are not affected.
+
 ## [0.12.1] - 2026-12-30
 
 The full detail:

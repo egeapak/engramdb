@@ -983,6 +983,7 @@ pub async fn load_custom_embedding_provider_in(dir: &Path) -> Option<EngwEmbeddi
 pub struct EngwReranker {
     ce: Arc<CrossEncoder>,
     tokenizer: Arc<Tokenizer>,
+    workspace: Arc<std::sync::Mutex<Workspace>>,
 }
 
 impl EngwReranker {
@@ -1042,6 +1043,7 @@ impl EngwReranker {
         Ok(Self {
             ce: Arc::new(ce),
             tokenizer: Arc::new(tok),
+            workspace: Arc::new(std::sync::Mutex::new(Workspace::default())),
         })
     }
 
@@ -1111,6 +1113,7 @@ impl Reranker for EngwReranker {
         }
         let ce = Arc::clone(&self.ce);
         let tok = Arc::clone(&self.tokenizer);
+        let ws = Arc::clone(&self.workspace);
         let q = query.to_string();
         let docs = documents.to_vec();
         tokio::task::spawn_blocking(move || {
@@ -1118,7 +1121,8 @@ impl Reranker for EngwReranker {
                 .iter()
                 .map(|doc| encode_pair_checked(&ce, &tok, &q, doc))
                 .collect::<Result<Vec<_>>>()?;
-            Ok(score_pairs(&ce, &pairs)
+            let mut ws = ws.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(score_pairs_with(&ce, &pairs, &mut ws)
                 .into_iter()
                 .enumerate()
                 .map(|(index, logits)| RerankScore {
@@ -1136,6 +1140,7 @@ impl Reranker for EngwReranker {
 pub struct EngwNliProvider {
     ce: Arc<CrossEncoder>,
     tokenizer: Arc<Tokenizer>,
+    workspace: Arc<std::sync::Mutex<Workspace>>,
 }
 
 impl EngwNliProvider {
@@ -1200,6 +1205,7 @@ impl EngwNliProvider {
         Ok(Self {
             ce: Arc::new(ce),
             tokenizer: Arc::new(tok),
+            workspace: Arc::new(std::sync::Mutex::new(Workspace::default())),
         })
     }
 
@@ -1279,6 +1285,7 @@ impl NliProvider for EngwNliProvider {
         }
         let ce = Arc::clone(&self.ce);
         let tok = Arc::clone(&self.tokenizer);
+        let ws = Arc::clone(&self.workspace);
         let owned: Vec<(String, String)> = pairs
             .iter()
             .map(|(p, h)| ((*p).to_string(), (*h).to_string()))
@@ -1288,7 +1295,8 @@ impl NliProvider for EngwNliProvider {
                 .iter()
                 .map(|(premise, hypothesis)| encode_pair_checked(&ce, &tok, premise, hypothesis))
                 .collect::<Result<Vec<_>>>()?;
-            Ok(score_pairs(&ce, &encoded)
+            let mut ws = ws.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(score_pairs_with(&ce, &encoded, &mut ws)
                 .iter()
                 .map(|logits| {
                     // The labels are [contradiction, entailment, neutral].
@@ -1319,12 +1327,20 @@ fn check_positions(kind: ModelKind, ce: &CrossEncoder) -> Result<()> {
 /// The logits of each tokenized pair. The JinaBERT graph has no segment input
 /// and uses segment 0 for every token.
 fn score_pairs(ce: &CrossEncoder, pairs: &[(Vec<usize>, Vec<usize>)]) -> Vec<Vec<f32>> {
+    score_pairs_with(ce, pairs, &mut Workspace::default())
+}
+
+fn score_pairs_with(
+    ce: &CrossEncoder,
+    pairs: &[(Vec<usize>, Vec<usize>)],
+    ws: &mut Workspace,
+) -> Vec<Vec<f32>> {
     let segments = ce.encoder.alibi_slopes.is_none();
     let pairs: Vec<(&[usize], Option<&[usize]>)> = pairs
         .iter()
         .map(|(ids, types)| (ids.as_slice(), segments.then_some(types.as_slice())))
         .collect();
-    ce.score_batch(&pairs, &mut Workspace::default())
+    ce.score_batch(&pairs, ws)
 }
 
 fn encode_pair_checked(

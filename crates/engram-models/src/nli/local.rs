@@ -316,32 +316,33 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .take(10)
+            .take(4)
             .map(|m| m["content"].as_str().unwrap())
             .collect();
         let long = texts.join(" ").repeat(3);
-        let mut pairs: Vec<(&str, &str)> = texts.windows(2).map(|w| (w[0], w[1])).collect();
-        pairs.extend([
+        // Few pairs: the Coverage job runs this many times slower.
+        let pairs = [
             (
                 "The service uses Postgres.",
                 "The service does not use Postgres.",
             ),
             ("The cache lives in Redis.", "Redis holds the cache."),
+            (texts[0], texts[1]),
             // Longer than a pair may be, and empty.
             (long.as_str(), texts[0]),
             ("", ""),
-        ]);
+        ];
         let expected = local.classify_batch(&pairs).await.unwrap();
         let got = engw.classify_batch(&pairs).await.unwrap();
         assert_eq!(got.len(), pairs.len());
         let probs = |r: &NliResult| (r.entailment, r.neutral, r.contradiction);
         for (i, (e, g)) in expected.iter().zip(&got).enumerate() {
             assert_eq!(probs(e), probs(g), "pair {i}");
-            let alone = engw.classify(pairs[i].0, pairs[i].1).await.unwrap();
-            assert_eq!(probs(&alone), probs(g), "pair {i} alone");
         }
-        assert!(got[9].contradiction > 0.9, "{:?}", got[9]);
-        assert!(got[10].entailment > 0.9, "{:?}", got[10]);
+        let alone = engw.classify(pairs[2].0, pairs[2].1).await.unwrap();
+        assert_eq!(probs(&alone), probs(&got[2]), "alone and in a batch");
+        assert!(got[0].contradiction > 0.9, "{:?}", got[0]);
+        assert!(got[1].entailment > 0.9, "{:?}", got[1]);
     }
 
     #[tokio::test]

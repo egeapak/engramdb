@@ -13,7 +13,9 @@
 
 use crate::kernels::attention::{self as attn, AttnShape, Head, RelBias};
 use crate::kernels::math;
-use crate::kernels::qgemm::{pad_k, qgemm_tile, Epilogue, PackedWeights, QuantizedRows, TileGuard};
+use crate::kernels::qgemm::{
+    pad_k, qgemm_geglu_tile, qgemm_tile, Epilogue, PackedWeights, QuantizedRows, TileGuard, PANEL,
+};
 use crate::kernels::quant::{params_from_range, QParams};
 use crate::team::{Member, Shared, Team};
 
@@ -208,12 +210,10 @@ struct Bufs {
     k: Shared<f32>,
     v: Shared<f32>,
     ctx: Shared<f32>,
-    /// The keys divided by the attention scale (relative attention only).
-    ks: Shared<f32>,
     tmp: Shared<f32>,
     x2: Shared<f32>,
     inter: Shared<f32>,
-    /// Both halves of the gated feed-forward (empty without one).
+    /// Both halves of the gated feed-forward (empty without one or when fused).
     gated: Shared<f32>,
     qb: QBufs,
     scratch: Shared<f32>,
@@ -262,27 +262,55 @@ fn attention_items(t: &Member<'_>, pack: &Packing, heads: usize) -> Vec<(usize, 
 unsafe fn quantize_step(t: &Member<'_>, b: &QBufs, pack: &Packing, src: &Shared<f32>, k: usize) {
     let m = pack.rows();
     let (r0, r1) = t.share(m);
-    let src = &src.get()[..m * k];
-    let small = m * k <= SMALL_TENSOR;
-    if !small {
-        for (r, range) in (r0..r1).zip(b.row_range.part(r0, r1)) {
-            *range = math::min_max(&src[r * k..(r + 1) * k]);
-        }
-        t.sync();
+    let values = &src.get()[..m * k];
+    if m * k <= SMALL_TENSOR {
+        quantize_rows_step(t, b, pack, src, k, |rows| {
+            math::min_max(&values[rows.start * k..rows.end * k])
+        });
+        return;
     }
+    for (r, range) in (r0..r1).zip(b.row_range.part(r0, r1)) {
+        *range = math::min_max(&values[r * k..(r + 1) * k]);
+    }
+    t.sync();
+    quantize_step_from_ranges(t, b, pack, src, k);
+}
+
+/// Quantizes `src` using `b.row_range` that the preceding step already filled
+/// before its barrier, skipping both the `min_max` scan and its barrier.
+unsafe fn quantize_step_from_ranges(
+    t: &Member<'_>,
+    b: &QBufs,
+    pack: &Packing,
+    src: &Shared<f32>,
+    k: usize,
+) {
+    quantize_rows_step(t, b, pack, src, k, |rows| {
+        b.row_range.get()[rows]
+            .iter()
+            .fold((0f32, 0f32), |(lo, hi), &(l, h)| (lo.min(l), hi.max(h)))
+    });
+}
+
+/// Quantizes this member's rows of `src`, each with the range that `range_of`
+/// gives for all rows of its sequence.
+unsafe fn quantize_rows_step(
+    t: &Member<'_>,
+    b: &QBufs,
+    pack: &Packing,
+    src: &Shared<f32>,
+    k: usize,
+    range_of: impl Fn(std::ops::Range<usize>) -> (f32, f32),
+) {
+    let m = pack.rows();
+    let (r0, r1) = t.share(m);
+    let src = &src.get()[..m * k];
     let kp = pad_k(k);
     let mut r = r0;
     while r < r1 {
         let seq = pack.seq_of[r];
         let end = r1.min(pack.start[seq + 1]);
-        let rows = pack.start[seq]..pack.start[seq + 1];
-        let (lo, hi) = if small {
-            math::min_max(&src[rows.start * k..rows.end * k])
-        } else {
-            b.row_range.get()[rows]
-                .iter()
-                .fold((0f32, 0f32), |(lo, hi), &(l, h)| (lo.min(l), hi.max(h)))
-        };
+        let (lo, hi) = range_of(pack.start[seq]..pack.start[seq + 1]);
         let qp = params_from_range(lo, hi);
         math::quantize_rows_fast(
             &src[r * k..end * k],
@@ -295,6 +323,36 @@ unsafe fn quantize_step(t: &Member<'_>, b: &QBufs, pack: &Packing, src: &Shared<
         );
         b.row_q.part(r, end).fill(qp);
         r = end;
+    }
+    t.sync();
+}
+
+/// One gated feed-forward multiply, activation included, split into (output
+/// panel, row block) items.
+unsafe fn geglu_gemm_step(
+    t: &Member<'_>,
+    b: &QBufs,
+    m: usize,
+    k: usize,
+    w: &PackedWeights,
+    bias: Option<&[f32]>,
+    out: *mut f32,
+) {
+    let kp = pad_k(k);
+    let a = QuantizedRows {
+        data: &b.qa.get()[..m * kp],
+        row_sums: &b.row_sums.get()[..m],
+        m,
+        row_q: &b.row_q.get()[..m],
+    };
+    let blocks = m.div_ceil(ROW_BLOCK);
+    let half_panels = (w.n / 2) / PANEL;
+    let total = half_panels * blocks;
+    let (i0, i1) = t.share(total);
+    for i in i0..i1 {
+        let (p, rb) = (i / blocks, i % blocks);
+        let (m0, m1) = (rb * ROW_BLOCK, ((rb + 1) * ROW_BLOCK).min(m));
+        qgemm_geglu_tile(&a, w, bias, out, p, m0, m1);
     }
     t.sync();
 }
@@ -480,22 +538,20 @@ pub fn run_u8_encoder_pass(
     let mi = m * intermediate_size;
     let max_kp = pad_k(hidden_size.max(max_attn_dim).max(intermediate_size));
 
+    let fused_geglu = ffn == PassFfn::GeGlu && intermediate_size.is_multiple_of(PANEL);
     let mg = match ffn {
         PassFfn::Fused(_) => 0,
+        PassFfn::GeGlu if fused_geglu => 0,
         PassFfn::GeGlu => m * up_width,
     };
 
-    let mks = match attention {
-        PassAttention::Relative(rel) => {
-            rel.check(layers, max_seq);
-            ma
-        }
-        _ => 0,
-    };
+    if let PassAttention::Relative(rel) = attention {
+        rel.check(layers, max_seq);
+    }
 
-    // Q, K, V, ctx and `ks` at offsets 0, ma, 2ma, 3ma, 4ma; `inter` and
-    // `tmp` at 0, `gated` behind `inter`, which is computed from it.
-    let work_len = (4 * ma + mks).max(mi + mg).max(mh);
+    // Q, K, V, ctx at offsets 0, ma, 2ma, 3ma; `inter` and `tmp` at 0,
+    // `gated` behind `inter` (empty when GeGLU is fused into the GEMM).
+    let work_len = (4 * ma).max(mi + mg).max(mh);
     bufs.work.resize(work_len, 0.0);
     bufs.x2.resize(mh, 0.0);
     bufs.qa.resize(m * max_kp, 0);
@@ -531,17 +587,16 @@ pub fn run_u8_encoder_pass(
     bufs.attn_scratch.resize(scratch_len * threads, 0.0);
 
     let w = bufs.work.as_mut_ptr();
-    // SAFETY: every view lies inside `work` (`work_len` covers `4 * ma + mks`,
+    // SAFETY: every view lies inside `work` (`work_len` covers `4 * ma`,
     // `mi + mg` and `mh`), which outlives the pass. Views that alias are never
     // live at once: a step writes one view only after the barrier that ends
     // the last read of the views it overlaps (see `PassBuffers::work`).
-    let (q, k, v, ctx, ks, inter, tmp, gated) = unsafe {
+    let (q, k, v, ctx, inter, tmp, gated) = unsafe {
         (
             Shared::from_raw(w, ma),
             Shared::from_raw(w.add(ma), ma),
             Shared::from_raw(w.add(2 * ma), ma),
             Shared::from_raw(w.add(3 * ma), ma),
-            Shared::from_raw(w.add(4 * ma), mks),
             Shared::from_raw(w, mi),
             Shared::from_raw(w, mh),
             Shared::from_raw(w.add(mi), mg),
@@ -553,7 +608,6 @@ pub fn run_u8_encoder_pass(
         k,
         v,
         ctx,
-        ks,
         tmp,
         x2: Shared::new(&mut bufs.x2[..mh]),
         inter,
@@ -578,31 +632,47 @@ pub fn run_u8_encoder_pass(
         // SAFETY: Every team member writes disjoint row/panel/head slices in
         // each step and synchronizes at `t.sync()` before any subsequent read.
         unsafe {
+            let mut have_x_ranges = false;
             if let Some((eg, eb)) = emb_norm {
                 match norm {
                     PassNorm::LayerNorm { eps } => {
-                        math::layer_norm(
+                        math::layer_norm_ranges(
                             shared.x.part(r0 * hidden_size, r1 * hidden_size),
                             eg,
                             eb,
                             eps,
+                            shared.qb.row_range.part(r0, r1),
                         );
+                        have_x_ranges = true;
                     }
                     PassNorm::RmsNorm { eps } => {
                         let dst = shared.x.part(r0 * hidden_size, r1 * hidden_size);
-                        for row in dst.chunks_exact_mut(hidden_size) {
+                        for (row, range) in dst
+                            .chunks_exact_mut(hidden_size)
+                            .zip(shared.qb.row_range.part(r0, r1))
+                        {
                             let sq: f32 = row.iter().map(|&v| v * v).sum();
                             let inv = 1.0 / (sq / hidden_size as f32 + eps).sqrt();
+                            let (mut lo, mut hi) = (0f32, 0f32);
                             for (v, &g) in row.iter_mut().zip(eg) {
-                                *v = *v * inv * g;
+                                let val = *v * inv * g;
+                                *v = val;
+                                lo = lo.min(val);
+                                hi = hi.max(val);
                             }
+                            *range = (lo, hi);
                         }
+                        have_x_ranges = true;
                     }
                 }
                 t.sync();
             }
 
-            quantize_step(t, &shared.qb, &pack, &shared.x, hidden_size);
+            if have_x_ranges {
+                quantize_step_from_ranges(t, &shared.qb, &pack, &shared.x, hidden_size);
+            } else {
+                quantize_step(t, &shared.qb, &pack, &shared.x, hidden_size);
+            }
 
             for (li, l) in layers.iter().enumerate() {
                 let attn_dim = l.query_w.n;
@@ -632,17 +702,6 @@ pub fn run_u8_encoder_pass(
                 gemm_step(t, &shared.qb, m, hidden_size, &qkv_jobs);
 
                 let rel_scale = (head_dim as f32 * 3.0).sqrt();
-                if let PassAttention::Relative(_) = attention {
-                    // The graph divides the keys by the scale before the
-                    // content scores, and uses them undivided for the
-                    // position scores.
-                    let k = &shared.k.get()[r0 * attn_dim..r1 * attn_dim];
-                    let ks = shared.ks.part(r0 * attn_dim, r1 * attn_dim);
-                    for (o, &x) in ks.iter_mut().zip(k) {
-                        *o = x / rel_scale;
-                    }
-                    t.sync();
-                }
 
                 // 2. Self-attention over cost-balanced (sequence, head) items.
                 let scratch = shared
@@ -650,9 +709,9 @@ pub fn run_u8_encoder_pass(
                     .part(t.id * shared.scratch_len, (t.id + 1) * shared.scratch_len);
                 let (rel_bias, scratch) = scratch.split_at_mut(shared.bias_len);
                 let (q_all, k_all, v_all) = (shared.q.get(), shared.k.get(), shared.v.get());
-                let div = match attention {
-                    PassAttention::Relative(_) => 1.0,
-                    _ => (head_dim as f32).sqrt(),
+                let (div, k_div) = match attention {
+                    PassAttention::Relative(_) => (1.0, rel_scale),
+                    _ => ((head_dim as f32).sqrt(), 1.0),
                 };
                 for &(seq_idx, hd) in &attn_items {
                     let (s0, len) = (pack.start[seq_idx], pack.len(seq_idx));
@@ -689,17 +748,11 @@ pub fn run_u8_encoder_pass(
                             (Some(&*bias), None)
                         }
                     };
-                    let content_k = match attention {
-                        PassAttention::Relative(_) => {
-                            &shared.ks.get()[s0 * attn_dim..(s0 + len) * attn_dim]
-                        }
-                        _ => ks,
-                    };
                     if bias.is_some() || alibi.is_some() {
                         let head = Head {
                             q: qs,
                             q_stride: attn_dim,
-                            k: content_k,
+                            k: ks,
                             v: vs,
                             kv_stride: attn_dim,
                             off: hd * head_dim,
@@ -712,7 +765,12 @@ pub fn run_u8_encoder_pass(
                             causal: None,
                             out_stride: attn_dim,
                         };
-                        attn::head_general(&head, scratch, shared.ctx.ptr().add(s0 * attn_dim));
+                        attn::head_general_kdiv(
+                            &head,
+                            k_div,
+                            scratch,
+                            shared.ctx.ptr().add(s0 * attn_dim),
+                        );
                     } else {
                         let shape = AttnShape {
                             batch: 1,
@@ -753,51 +811,72 @@ pub fn run_u8_encoder_pass(
                     let tmp_s = &shared.tmp.get()[r0 * hidden_size..r1 * hidden_size];
                     let x_s = &shared.x.get()[r0 * hidden_size..r1 * hidden_size];
                     let x2_s = shared.x2.part(r0 * hidden_size, r1 * hidden_size);
+                    let ranges = shared.qb.row_range.part(r0, r1);
                     match norm {
                         PassNorm::LayerNorm { eps } => {
-                            math::add_layer_norm(
+                            math::add_layer_norm_ranges(
                                 tmp_s,
                                 x_s,
                                 l.attn_norm_gamma,
                                 l.attn_norm_beta,
                                 eps,
                                 x2_s,
+                                ranges,
                             );
                         }
                         PassNorm::RmsNorm { eps } => {
-                            add_rms_norm_rows(tmp_s, x_s, l.attn_norm_gamma, eps, x2_s);
+                            math::add_rms_norm_ranges(
+                                tmp_s,
+                                x_s,
+                                l.attn_norm_gamma,
+                                eps,
+                                x2_s,
+                                ranges,
+                            );
                         }
                     }
                     t.sync();
                 }
 
                 // 4. FFN up + activation + FFN down + residual + norm.
-                quantize_step(t, &shared.qb, &pack, &shared.x2, hidden_size);
-                let (up_out, epi) = match ffn {
-                    PassFfn::Fused(epi) => (shared.inter.ptr(), epi),
-                    PassFfn::GeGlu => (shared.gated.ptr(), Epilogue::Plain),
-                };
-                gemm_step(
-                    t,
-                    &shared.qb,
-                    m,
-                    hidden_size,
-                    &[Job {
-                        w: l.ffn_up_w,
-                        bias: l.ffn_up_b,
-                        out: up_out,
-                        epi,
-                    }],
-                );
-                if ffn == PassFfn::GeGlu {
-                    math::geglu(
-                        &shared.gated.get()[r0 * up_width..r1 * up_width],
-                        intermediate_size,
-                        shared
-                            .inter
-                            .part(r0 * intermediate_size, r1 * intermediate_size),
+                quantize_step_from_ranges(t, &shared.qb, &pack, &shared.x2, hidden_size);
+                if fused_geglu {
+                    geglu_gemm_step(
+                        t,
+                        &shared.qb,
+                        m,
+                        hidden_size,
+                        l.ffn_up_w,
+                        l.ffn_up_b,
+                        shared.inter.ptr(),
                     );
-                    t.sync();
+                } else {
+                    let (up_out, epi) = match ffn {
+                        PassFfn::Fused(epi) => (shared.inter.ptr(), epi),
+                        PassFfn::GeGlu => (shared.gated.ptr(), Epilogue::Plain),
+                    };
+                    gemm_step(
+                        t,
+                        &shared.qb,
+                        m,
+                        hidden_size,
+                        &[Job {
+                            w: l.ffn_up_w,
+                            bias: l.ffn_up_b,
+                            out: up_out,
+                            epi,
+                        }],
+                    );
+                    if ffn == PassFfn::GeGlu {
+                        math::geglu(
+                            &shared.gated.get()[r0 * up_width..r1 * up_width],
+                            intermediate_size,
+                            shared
+                                .inter
+                                .part(r0 * intermediate_size, r1 * intermediate_size),
+                        );
+                        t.sync();
+                    }
                 }
                 quantize_step(t, &shared.qb, &pack, &shared.inter, intermediate_size);
                 gemm_step(
@@ -816,26 +895,51 @@ pub fn run_u8_encoder_pass(
                     let tmp_s = &shared.tmp.get()[r0 * hidden_size..r1 * hidden_size];
                     let x2_s = &shared.x2.get()[r0 * hidden_size..r1 * hidden_size];
                     let x_dst = shared.x.part(r0 * hidden_size, r1 * hidden_size);
-                    match norm {
-                        PassNorm::LayerNorm { eps } => {
-                            math::add_layer_norm(
-                                tmp_s,
-                                x2_s,
-                                l.ffn_norm_gamma,
-                                l.ffn_norm_beta,
-                                eps,
-                                x_dst,
-                            );
+                    if li != last {
+                        let ranges = shared.qb.row_range.part(r0, r1);
+                        match norm {
+                            PassNorm::LayerNorm { eps } => {
+                                math::add_layer_norm_ranges(
+                                    tmp_s,
+                                    x2_s,
+                                    l.ffn_norm_gamma,
+                                    l.ffn_norm_beta,
+                                    eps,
+                                    x_dst,
+                                    ranges,
+                                );
+                            }
+                            PassNorm::RmsNorm { eps } => {
+                                math::add_rms_norm_ranges(
+                                    tmp_s,
+                                    x2_s,
+                                    l.ffn_norm_gamma,
+                                    eps,
+                                    x_dst,
+                                    ranges,
+                                );
+                            }
                         }
-                        PassNorm::RmsNorm { eps } => {
-                            add_rms_norm_rows(tmp_s, x2_s, l.ffn_norm_gamma, eps, x_dst);
+                        t.sync();
+                        quantize_step_from_ranges(t, &shared.qb, &pack, &shared.x, hidden_size);
+                    } else {
+                        match norm {
+                            PassNorm::LayerNorm { eps } => {
+                                math::add_layer_norm(
+                                    tmp_s,
+                                    x2_s,
+                                    l.ffn_norm_gamma,
+                                    l.ffn_norm_beta,
+                                    eps,
+                                    x_dst,
+                                );
+                            }
+                            PassNorm::RmsNorm { eps } => {
+                                add_rms_norm_rows(tmp_s, x2_s, l.ffn_norm_gamma, eps, x_dst);
+                            }
                         }
+                        t.sync();
                     }
-                    t.sync();
-                }
-
-                if li != last {
-                    quantize_step(t, &shared.qb, &pack, &shared.x, hidden_size);
                 }
             }
         }
@@ -966,7 +1070,14 @@ mod tests {
     /// they stand for gives.
     #[test]
     fn alibi_and_geglu_do_not_depend_on_batch_or_threads() {
-        let (h, heads, inter) = (48, 4, 40);
+        // 40: gated in a step of its own. 64: fused into the multiply.
+        for inter in [40, 64] {
+            alibi_and_geglu(inter);
+        }
+    }
+
+    fn alibi_and_geglu(inter: usize) {
+        let (h, heads) = (48, 4);
         let (q, k, v) = (mk_weight(h, h, 1), mk_weight(h, h, 2), mk_weight(h, h, 3));
         let (ao, up, dn) = (
             mk_weight(h, h, 4),

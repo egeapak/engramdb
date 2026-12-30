@@ -335,13 +335,17 @@ multiversion! {
     pub fn dequant_row_cols(acc: &[i32], flip_term: i32, row_sum: i32, k_za: i32, za: i32, col_sums: &[i32], zw: &[i32], sa: f32, sw: &[f32], bias: &[f32], gelu: bool, relu: bool, dst: &mut [f32]) {
         let n = dst.len();
         let (acc, cs, zw, sw) = (&acc[..n], &col_sums[..n], &zw[..n], &sw[..n]);
-        for c in 0..n {
-            let v = acc[c] + flip_term - zw[c] * row_sum + k_za * zw[c] - za * cs[c];
-            dst[c] = v as f32 * (sa * sw[c]);
-        }
-        if !bias.is_empty() {
-            for (d, &b) in dst.iter_mut().zip(&bias[..n]) {
-                *d += b;
+        let kza_minus_rs = k_za - row_sum;
+        if bias.is_empty() {
+            for c in 0..n {
+                let v = acc[c] + flip_term + zw[c] * kza_minus_rs - za * cs[c];
+                dst[c] = v as f32 * (sa * sw[c]);
+            }
+        } else {
+            let b = &bias[..n];
+            for c in 0..n {
+                let v = acc[c] + flip_term + zw[c] * kza_minus_rs - za * cs[c];
+                dst[c] = v as f32 * (sa * sw[c]) + b[c];
             }
         }
         if gelu {
@@ -507,8 +511,136 @@ multiversion! {
     }
 }
 
+multiversion! {
+    /// `out[i] = LayerNorm(a[i] + b[i])` over rows of `gamma.len()` values,
+    /// also recording each output row's `(min(0, min), max(0, max))` in
+    /// `row_ranges` so the following quantization step skips its `min_max`
+    /// scan and barrier.
+    pub fn add_layer_norm_ranges(a: &[f32], b: &[f32], gamma: &[f32], beta: &[f32], eps: f32, out: &mut [f32], row_ranges: &mut [(f32, f32)]) {
+        let h = gamma.len();
+        for (((ra, rb), ro), range) in a
+            .chunks_exact(h)
+            .zip(b.chunks_exact(h))
+            .zip(out.chunks_exact_mut(h))
+            .zip(row_ranges.iter_mut())
+        {
+            let mut acc = [0f32; 16];
+            let mut ca = ra.chunks_exact(16);
+            let mut cb = rb.chunks_exact(16);
+            let mut co = ro.chunks_exact_mut(16);
+            for ((xa, xb), xo) in (&mut ca).zip(&mut cb).zip(&mut co) {
+                for i in 0..16 {
+                    let s = xa[i] + xb[i];
+                    xo[i] = s;
+                    acc[i] += s;
+                }
+            }
+            let mut rem_sum = 0f32;
+            for ((o, &x), &y) in co
+                .into_remainder()
+                .iter_mut()
+                .zip(ca.remainder())
+                .zip(cb.remainder())
+            {
+                let s = x + y;
+                *o = s;
+                rem_sum += s;
+            }
+            let row_sum = acc.iter().sum::<f32>() + rem_sum;
+            *range = norm_row_with_sum_range(ro, row_sum, gamma, beta, eps);
+        }
+    }
+}
+
+multiversion! {
+    /// LayerNorm of each row of `x`, in place, recording each row's
+    /// `(min(0, min), max(0, max))` in `row_ranges`.
+    pub fn layer_norm_ranges(x: &mut [f32], gamma: &[f32], beta: &[f32], eps: f32, row_ranges: &mut [(f32, f32)]) {
+        let h = gamma.len();
+        for (row, range) in x.chunks_exact_mut(h).zip(row_ranges.iter_mut()) {
+            let s = sum(row);
+            *range = norm_row_with_sum_range(row, s, gamma, beta, eps);
+        }
+    }
+}
+
+multiversion! {
+    /// `out[r] = RmsNorm(a[r] + b[r])` over rows of `gamma.len()` values,
+    /// recording each output row's `(min(0, min), max(0, max))` in `row_ranges`.
+    pub fn add_rms_norm_ranges(a: &[f32], b: &[f32], gamma: &[f32], eps: f32, out: &mut [f32], row_ranges: &mut [(f32, f32)]) {
+        let h = gamma.len();
+        let inv_h = 1.0 / h as f32;
+        for (((ra, rb), ro), range) in a
+            .chunks_exact(h)
+            .zip(b.chunks_exact(h))
+            .zip(out.chunks_exact_mut(h))
+            .zip(row_ranges.iter_mut())
+        {
+            let mut acc = [0f32; 16];
+            let mut ca = ra.chunks_exact(16);
+            let mut cb = rb.chunks_exact(16);
+            let mut co = ro.chunks_exact_mut(16);
+            for ((xa, xb), xo) in (&mut ca).zip(&mut cb).zip(&mut co) {
+                for i in 0..16 {
+                    let s = xa[i] + xb[i];
+                    xo[i] = s;
+                    acc[i] = fma::<FMA>(s, s, acc[i]);
+                }
+            }
+            let mut sq = acc.iter().sum::<f32>();
+            for ((o, &x), &y) in co
+                .into_remainder()
+                .iter_mut()
+                .zip(ca.remainder())
+                .zip(cb.remainder())
+            {
+                let s = x + y;
+                *o = s;
+                sq = fma::<FMA>(s, s, sq);
+            }
+            let inv = 1.0 / (sq * inv_h + eps).sqrt();
+            let mut lo = [0f32; 16];
+            let mut hi = [0f32; 16];
+            let mut co = ro.chunks_exact_mut(16);
+            let mut cg = gamma.chunks_exact(16);
+            for (xo, xg) in (&mut co).zip(&mut cg) {
+                for i in 0..16 {
+                    let v = xo[i] * inv * xg[i];
+                    xo[i] = v;
+                    lo[i] = if v < lo[i] { v } else { lo[i] };
+                    hi[i] = if v > hi[i] { v } else { hi[i] };
+                }
+            }
+            let mut l = 0f32;
+            let mut hi_s = 0f32;
+            for i in 0..16 {
+                l = l.min(lo[i]);
+                hi_s = hi_s.max(hi[i]);
+            }
+            for (o, &g) in co.into_remainder().iter_mut().zip(cg.remainder()) {
+                let v = *o * inv * g;
+                *o = v;
+                l = l.min(v);
+                hi_s = hi_s.max(v);
+            }
+            *range = (l, hi_s);
+        }
+    }
+}
+
 #[inline(always)]
 fn norm_row_with_sum(row: &mut [f32], row_sum: f32, gamma: &[f32], beta: &[f32], eps: f32) {
+    let _ = norm_row_with_sum_range(row, row_sum, gamma, beta, eps);
+}
+
+#[inline(always)]
+fn norm_row_with_sum_range(
+    row: &mut [f32],
+    row_sum: f32,
+    gamma: &[f32],
+    beta: &[f32],
+    eps: f32,
+) -> (f32, f32) {
     let n = row.len() as f32;
     let mean = row_sum / n;
     let mut var = 0f32;
@@ -526,9 +658,37 @@ fn norm_row_with_sum(row: &mut [f32], row_sum: f32, gamma: &[f32], beta: &[f32],
     }
     var += acc.iter().sum::<f32>();
     let inv = 1.0 / (var / n + eps).sqrt();
-    for ((v, &g), &b) in row.iter_mut().zip(gamma).zip(beta) {
-        *v = (*v - mean) * inv * g + b;
+    let mut lo = [0f32; 16];
+    let mut hi = [0f32; 16];
+    let mut cr = row.chunks_exact_mut(16);
+    let mut cg = gamma.chunks_exact(16);
+    let mut cb = beta.chunks_exact(16);
+    for ((xr, xg), xb) in (&mut cr).zip(&mut cg).zip(&mut cb) {
+        for i in 0..16 {
+            let v = (xr[i] - mean) * inv * xg[i] + xb[i];
+            xr[i] = v;
+            lo[i] = if v < lo[i] { v } else { lo[i] };
+            hi[i] = if v > hi[i] { v } else { hi[i] };
+        }
     }
+    let mut l = 0f32;
+    let mut h = 0f32;
+    for i in 0..16 {
+        l = l.min(lo[i]);
+        h = h.max(hi[i]);
+    }
+    for ((v, &g), &b) in cr
+        .into_remainder()
+        .iter_mut()
+        .zip(cg.remainder())
+        .zip(cb.remainder())
+    {
+        let val = (*v - mean) * inv * g + b;
+        *v = val;
+        l = l.min(val);
+        h = h.max(val);
+    }
+    (l, h)
 }
 
 /// Sum with 16 independent accumulators (vectorizable).
@@ -912,6 +1072,13 @@ pub(crate) fn softmax_row<const F: bool>(x: &mut [f32]) {
     for &v in m.iter().chain(chunks.remainder()) {
         mx = mx.max(v);
     }
+    softmax_row_with_max::<F>(x, mx);
+}
+
+/// [`softmax_row`] when the caller already computed `mx = max(x)` in a fused
+/// score-epilogue pass.
+#[inline(always)]
+pub(crate) fn softmax_row_with_max<const F: bool>(x: &mut [f32], mx: f32) {
     for v in x.iter_mut() {
         *v = exp::<F>(*v - mx);
     }
@@ -1572,5 +1739,39 @@ mod tests {
         softmax(&mut x);
         assert_eq!(x[2], 0.0);
         assert!((x.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    }
+
+    /// The norms that also record ranges give the values of the plain ones,
+    /// and the ranges [`min_max`] finds in them.
+    #[test]
+    fn norms_with_ranges_equal_the_separate_steps() {
+        for h in [1usize, 15, 16, 48, 70] {
+            let rows = 5;
+            let v = |seed: usize, len: usize| -> Vec<f32> {
+                (0..len)
+                    .map(|i| ((i * 31 + seed) % 97) as f32 / 20.0 - 2.4)
+                    .collect()
+            };
+            let (a, b) = (v(1, rows * h), v(2, rows * h));
+            let (gamma, beta) = (v(3, h), v(4, h));
+            let mut ranges = vec![(9f32, 9f32); rows];
+            let check = |plain: &[f32], out: &[f32], ranges: &[(f32, f32)], what: &str| {
+                assert_eq!(plain, out, "{what} {h}");
+                for (row, range) in out.chunks_exact(h).zip(ranges) {
+                    assert_eq!(min_max(row), *range, "{what} {h}");
+                }
+            };
+            let (mut plain, mut out) = (vec![0f32; rows * h], vec![0f32; rows * h]);
+            add_layer_norm(&a, &b, &gamma, &beta, 1e-7, &mut plain);
+            add_layer_norm_ranges(&a, &b, &gamma, &beta, 1e-7, &mut out, &mut ranges);
+            check(&plain, &out, &ranges, "add_layer_norm");
+            add_rms_norm(&a, &b, &gamma, 1e-6, &mut plain);
+            add_rms_norm_ranges(&a, &b, &gamma, 1e-6, &mut out, &mut ranges);
+            check(&plain, &out, &ranges, "add_rms_norm");
+            let (mut plain, mut out) = (a.clone(), a.clone());
+            layer_norm(&mut plain, &gamma, &beta, 1e-7);
+            layer_norm_ranges(&mut out, &gamma, &beta, 1e-7, &mut ranges);
+            check(&plain, &out, &ranges, "layer_norm");
+        }
     }
 }

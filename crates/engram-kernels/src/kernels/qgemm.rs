@@ -671,6 +671,116 @@ pub unsafe fn qgemm_tile(
     }
 }
 
+/// Computes panel `p` of a fused GeGLU `ffn_up` multiply (`w.n == 2 * inter`,
+/// `inter % PANEL == 0`) for rows `[m0, m1)`:
+/// `out[r, col0..col0 + PANEL] = gelu(panel_a) * panel_b`, where `panel_a` is
+/// panel `p` and `panel_b` is panel `p + inter / PANEL`.
+///
+/// Both panels consume the same `MR` quantized input rows while they are hot
+/// in L1 cache and write directly to the `inter`-wide output without an
+/// intermediate `2 * inter` buffer.
+///
+/// # Safety
+///
+/// `out` must point at `a.m * (w.n / 2)` writable `f32`s, and concurrent
+/// callers must write disjoint `(panel, row)` blocks.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn qgemm_geglu_tile(
+    a: &QuantizedRows<'_>,
+    w: &PackedWeights,
+    bias: Option<&[f32]>,
+    out: *mut f32,
+    p: usize,
+    m0: usize,
+    m1: usize,
+) {
+    let kp = w.k_padded();
+    let inter = w.n / 2;
+    debug_assert!(w.n == 2 * inter && inter.is_multiple_of(PANEL));
+    assert!(
+        a.data.len() >= a.m * kp && m1 <= a.m,
+        "qgemm_geglu_tile: input and weight shapes disagree"
+    );
+    let half_panels = inter / PANEL;
+    let corr_a = Correction::new(a, w, bias, Epilogue::Gelu);
+    let corr_b = Correction::new(a, w, bias, Epilogue::Plain);
+    let col_a = p * PANEL;
+    let col_b = (p + half_panels) * PANEL;
+
+    #[cfg(target_arch = "x86_64")]
+    if w.isa == Isa::Amx && kp > 0 && kp.is_multiple_of(amx::K_STEP) {
+        return amx::tile_geglu(
+            a,
+            w,
+            &corr_a,
+            &corr_b,
+            out,
+            p,
+            p + half_panels,
+            inter,
+            m0,
+            m1,
+        );
+    }
+
+    let panel_a = w.panel(p);
+    let panel_b = w.panel(p + half_panels);
+    let mut m = m0;
+    while m < m1 {
+        let mr = MR.min(m1 - m);
+        let mut tile_a = [[0i32; PANEL]; MR];
+        let mut tile_b = [[0i32; PANEL]; MR];
+        let rows = &a.data[m * kp..(m + mr) * kp];
+        match w.isa {
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx512Vnni | Isa::Amx => {
+                x86::tile_vnni(rows, kp, mr, panel_a, &mut tile_a);
+                x86::tile_vnni(rows, kp, mr, panel_b, &mut tile_b);
+            }
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => {
+                x86::tile_avx2(rows, kp, mr, panel_a, &mut tile_a);
+                x86::tile_avx2(rows, kp, mr, panel_b, &mut tile_b);
+            }
+            #[cfg(target_arch = "x86_64")]
+            Isa::AvxVnni => {
+                x86::tile_avx_vnni(rows, kp, mr, panel_a, &mut tile_a);
+                x86::tile_avx_vnni(rows, kp, mr, panel_b, &mut tile_b);
+            }
+            #[cfg(target_arch = "aarch64")]
+            Isa::Neon => {
+                neon::tile(rows, kp, mr, panel_a, &mut tile_a);
+                neon::tile(rows, kp, mr, panel_b, &mut tile_b);
+            }
+            #[cfg(target_arch = "aarch64")]
+            Isa::NeonDot => {
+                neon::tile_dot(rows, kp, mr, panel_a, &mut tile_a);
+                neon::tile_dot(rows, kp, mr, panel_b, &mut tile_b);
+            }
+            #[cfg(target_arch = "aarch64")]
+            Isa::NeonI8mm => {
+                neon::tile_i8mm(rows, kp, mr, panel_a, &mut tile_a);
+                neon::tile_i8mm(rows, kp, mr, panel_b, &mut tile_b);
+            }
+            Isa::Scalar => {
+                tile_scalar(rows, kp, mr, panel_a, &mut tile_a);
+                tile_scalar(rows, kp, mr, panel_b, &mut tile_b);
+            }
+        }
+        let mut buf_a = [0.0f32; PANEL];
+        let mut buf_b = [0.0f32; PANEL];
+        for r in 0..mr {
+            corr_a.apply_slice(m + r, col_a, &tile_a[r], &mut buf_a);
+            corr_b.apply_slice(m + r, col_b, &tile_b[r], &mut buf_b);
+            let dst = std::slice::from_raw_parts_mut(out.add((m + r) * inter + col_a), PANEL);
+            for c in 0..PANEL {
+                dst[c] = buf_a[c] * buf_b[c];
+            }
+        }
+        m += mr;
+    }
+}
+
 /// Releases this thread's AMX tile state, if [`qgemm_tile`] loaded it.
 pub fn release_tiles() {
     #[cfg(target_arch = "x86_64")]
@@ -727,14 +837,21 @@ impl<'a> Correction<'a> {
         }
     }
 
-    /// Writes row `m`, columns `col0..` (up to one panel) from `acc`.
+    /// Writes row `m`, columns `col0..` (up to one panel) from `acc` into `out`.
     #[inline(always)]
     unsafe fn apply(&self, m: usize, col0: usize, acc: &[i32], out: *mut f32) {
         let cols = PANEL.min(self.n - col0);
+        let dst = std::slice::from_raw_parts_mut(out.add(m * self.n + col0), cols);
+        self.apply_slice(m, col0, &acc[..cols], dst);
+    }
+
+    /// Writes row `m`, columns `col0..col0 + dst.len()` from `acc` into `dst`.
+    #[inline(always)]
+    fn apply_slice(&self, m: usize, col0: usize, acc: &[i32], dst: &mut [f32]) {
+        let cols = dst.len();
         let q = self.row_q[m];
         let za = i32::from(q.zero_point);
         if let Some(pc) = self.per_col {
-            let dst = std::slice::from_raw_parts_mut(out.add(m * self.n + col0), cols);
             let bias = if self.bias.is_empty() {
                 self.bias
             } else {
@@ -762,7 +879,6 @@ impl<'a> Correction<'a> {
         // Same single f32 product ONNX Runtime forms (`Mul` of the two
         // scales), so the rounding of the product matches.
         let scale = q.scale * self.w_scale;
-        let dst = std::slice::from_raw_parts_mut(out.add(m * self.n + col0), cols);
         let bias = if self.bias.is_empty() {
             self.bias
         } else {
@@ -1175,6 +1291,74 @@ mod amx {
         }
     }
 
+    /// Fused GeGLU panel pair with AMX. `kp` is a multiple of [`K_STEP`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn tile_geglu(
+        a: &QuantizedRows<'_>,
+        w: &PackedWeights,
+        corr_a: &Correction<'_>,
+        corr_b: &Correction<'_>,
+        out: *mut f32,
+        pa: usize,
+        pb: usize,
+        inter: usize,
+        m0: usize,
+        m1: usize,
+    ) {
+        let kp = w.k_padded();
+        let steps = kp / K_STEP;
+        #[repr(align(64))]
+        #[allow(dead_code)]
+        struct AlignTile([[i32; PANEL]; BLOCK_ROWS]);
+        let mut ca = std::mem::MaybeUninit::<AlignTile>::uninit();
+        let mut cb = std::mem::MaybeUninit::<AlignTile>::uninit();
+        let panel_a = w.panel(pa).as_ptr();
+        let panel_b = w.panel(pb).as_ptr();
+        let col_a = pa * PANEL;
+        let col_b = pb * PANEL;
+        let mut buf_a = [0.0f32; PANEL];
+        let mut buf_b = [0.0f32; PANEL];
+        let mut m = m0;
+        while m < m1 {
+            let rows = BLOCK_ROWS.min(m1 - m);
+            let r0 = rows.min(16) as u8;
+            let r1 = (rows - r0 as usize) as u8;
+            LOADED.with(|l| {
+                if l.get() != (r0, r1) {
+                    let cfg = TileConfig::new(r0, r1);
+                    asm!("ldtilecfg [{}]", in(reg) &cfg, options(nostack, readonly));
+                    l.set((r0, r1));
+                }
+            });
+            let a0 = a.data.as_ptr().add(m * kp);
+            for (panel, c_out) in [
+                (panel_a, ca.as_mut_ptr() as *mut u8),
+                (panel_b, cb.as_mut_ptr() as *mut u8),
+            ] {
+                for half in 0..2 {
+                    let b = panel.add(half * 32 * K_GROUP);
+                    let cdst = c_out.add(half * 32 * 4);
+                    if r1 > 0 {
+                        block_2x2(a0, a0.add(16 * kp), kp, b, steps, cdst);
+                    } else {
+                        block_1x2(a0, kp, b, steps, cdst);
+                    }
+                }
+            }
+            let ca_rows = std::slice::from_raw_parts(ca.as_ptr() as *const [i32; PANEL], rows);
+            let cb_rows = std::slice::from_raw_parts(cb.as_ptr() as *const [i32; PANEL], rows);
+            for r in 0..rows {
+                corr_a.apply_slice(m + r, col_a, &ca_rows[r], &mut buf_a);
+                corr_b.apply_slice(m + r, col_b, &cb_rows[r], &mut buf_b);
+                let dst = std::slice::from_raw_parts_mut(out.add((m + r) * inter + col_a), PANEL);
+                for c in 0..PANEL {
+                    dst[c] = buf_a[c] * buf_b[c];
+                }
+            }
+            m += rows;
+        }
+    }
+
     /// C (32 × 32 i32, row stride 256 bytes) = A0/A1 (16 rows each) × B (two
     /// 16-column tiles), over `steps` blocks of 64 k.
     #[inline(always)]
@@ -1507,6 +1691,7 @@ mod neon {
 
 #[cfg(test)]
 mod tests {
+    use super::super::math;
     use super::super::quant::quantize_rows;
     use super::*;
 
@@ -1713,6 +1898,65 @@ mod tests {
             let mut out_k0 = vec![-1.0f32; 8];
             qgemm(&empty_rows, &p_k0, None, Epilogue::Relu, &mut out_k0);
             assert!(out_k0.iter().all(|&v| v.to_bits() == 0.0f32.to_bits()));
+        }
+    }
+
+    /// The fused gated multiply gives what the plain multiply, the GELU of the
+    /// first half and the product give, on every ISA and for both kinds of
+    /// weight quantization.
+    #[test]
+    fn geglu_tile_equals_the_separate_steps() {
+        let (m, k, inter) = (37, 48, 2 * PANEL);
+        let n = 2 * inter;
+        let w: Vec<u8> = (0..k * n).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+        let bias: Vec<f32> = (0..n).map(|i| (i % 13) as f32 * 0.1 - 0.6).collect();
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 29) % 101) as f32 / 25.0 - 2.0)
+            .collect();
+        let kp = pad_k(k);
+        let (mut data, mut row_sums) = (vec![0u8; m * kp], vec![0i32; m]);
+        let q = crate::kernels::quant::dynamic_params(&x);
+        math::quantize_rows_fast(&x, k, kp, q.scale, q.zero_point, &mut data, &mut row_sums);
+        let row_q = vec![q; m];
+        let a = QuantizedRows {
+            data: &data,
+            row_sums: &row_sums,
+            m,
+            row_q: &row_q,
+        };
+        let scales: Vec<f32> = (0..n).map(|c| 0.001 + c as f32 * 1e-6).collect();
+        let zero_points: Vec<u8> = (0..n).map(|c| (120 + c % 17) as u8).collect();
+        for isa in Isa::available() {
+            let one = QParams {
+                scale: 0.002,
+                zero_point: 131,
+            };
+            for packed in [
+                PackedWeights::pack(&w, k, n, one, isa),
+                PackedWeights::pack_per_column(&w, k, n, &scales, &zero_points, isa),
+            ] {
+                for bias in [None, Some(bias.as_slice())] {
+                    let mut gated = vec![0f32; m * n];
+                    qgemm(&a, &packed, bias, Epilogue::Plain, &mut gated);
+                    let mut expected = vec![0f32; m * inter];
+                    math::geglu(&gated, inter, &mut expected);
+
+                    let mut got = vec![0f32; m * inter];
+                    for p in 0..inter / PANEL {
+                        // Two row blocks, the second not a multiple of a tile.
+                        for (m0, m1) in [(0, 32), (32, m)] {
+                            // SAFETY: `got` has `m * inter` values, and the
+                            // calls run one after the other.
+                            unsafe {
+                                qgemm_geglu_tile(&a, &packed, bias, got.as_mut_ptr(), p, m0, m1);
+                            }
+                        }
+                    }
+                    release_tiles();
+                    let what = (isa, packed.per_col.is_some(), bias.is_some());
+                    assert!(expected == got, "{what:?}");
+                }
+            }
         }
     }
 }

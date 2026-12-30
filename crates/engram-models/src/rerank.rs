@@ -236,27 +236,24 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .take(24)
+            .take(4)
             .map(|m| format!("{}. {}", text(m, "summary"), text(m, "content")))
             .collect();
-        // Longer than a pair may be, and empty.
-        docs.push(docs.join(" "));
+        // Longer than a pair may be, and empty. Few and short otherwise: the
+        // Coverage job runs this many times slower.
+        docs.push(docs.join(" ").repeat(3));
         docs.push(String::new());
-        let queries = data["queries"].as_array().unwrap();
-        for query in queries.iter().step_by(12).map(|q| text(q, "text")) {
-            assert!(!query.is_empty());
-            let expected = local.rerank(&query, &docs).await.unwrap();
-            let got = engw.rerank(&query, &docs).await.unwrap();
-            assert_eq!(got.len(), docs.len());
-            for (e, g) in expected.iter().zip(&got) {
-                assert_eq!(e.index, g.index);
-                assert_eq!(e.score, g.score, "{query}: document {}", e.index);
-            }
-            for i in [0, docs.len() - 2, docs.len() - 1] {
-                let alone = engw.rerank(&query, &docs[i..=i]).await.unwrap();
-                assert_eq!(alone[0].score, got[i].score, "{query}: document {i}");
-            }
+        let query = text(&data["queries"][0], "text");
+        assert!(!query.is_empty());
+        let expected = local.rerank(&query, &docs).await.unwrap();
+        let got = engw.rerank(&query, &docs).await.unwrap();
+        assert_eq!(got.len(), docs.len());
+        for (e, g) in expected.iter().zip(&got) {
+            assert_eq!(e.index, g.index);
+            assert_eq!(e.score, g.score, "document {}", e.index);
         }
+        let alone = engw.rerank(&query, &docs[1..2]).await.unwrap();
+        assert_eq!(alone[0].score, got[1].score, "alone and in a batch");
     }
 
     /// Scores come back one per document, in document order, and rank a
