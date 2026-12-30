@@ -157,6 +157,12 @@ pairs. **Result on an M1 Pro:** all 960 scores (48 queries × 20 documents) are
 bit-identical, and 20 documents take 311 ms against 327 ms. The test is
 `rerank::tests::engw_scores_equal_the_local_reranker`.
 
+**Memory, M1 Pro** (macOS footprint of a process with only this model, idle after
+hundreds of calls): reranker 107–114 MiB against 59–78 MiB, NLI 253–261 MiB
+against 201–223 MiB. It does not grow with use. Most of the difference is there
+right after loading, so load the tensors without a second copy of the file
+before the switch, and run `cargo bench --bench memory_footprint -- --check`.
+
 Left: switch the default loader when the file is published, and training on this
 model (`engram-train` refuses it: Burn needs ALiBi and the gated feed-forward).
 

@@ -37,8 +37,10 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # some (2026-12-13: PRs #201, #202 and #204 timed out with no T5 change, while
 # #203 and #205 passed). It gets 10 periods (600 s) instead of 5, so a slow
 # runner does not fail the gate. It still runs in full everywhere.
+# The two `engw_*_equal_*` tests convert a whole model and run it on both
+# engines: 110 to 180 s under the same instrumentation, 1 to 2 s without.
 [[profile.ci.overrides]]
-filter = "package(engram-models) & test(=title::t5::tests::eval_titles_are_pinned)"
+filter = "package(engram-models) & (test(=title::t5::tests::eval_titles_are_pinned) | test(=rerank::tests::engw_scores_equal_the_local_reranker) | test(=nli::local::tests::engw_probabilities_equal_the_local_provider))"
 slow-timeout = { period = "60s", terminate-after = 10 }
 
 [profile.ci.junit]

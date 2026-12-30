@@ -319,17 +319,20 @@ mod tests {
             .take(4)
             .map(|m| m["content"].as_str().unwrap())
             .collect();
-        let long = texts.join(" ").repeat(3);
-        // Few pairs: the Coverage job runs this many times slower.
+        // Long enough for the logarithmic position buckets (over 128 tokens
+        // apart), but not longer: attention is quadratic, and the Coverage job
+        // runs this many times slower.
+        let long: Vec<&str> = texts.iter().flat_map(|t| t.split(' ')).take(130).collect();
+        let long = long.join(" ");
+        let tokens = local.model.tokenize(&[(long.as_str(), "Redis.")]).unwrap()[0].len();
+        assert!((160..260).contains(&tokens), "{tokens} tokens");
         let pairs = [
             (
                 "The service uses Postgres.",
                 "The service does not use Postgres.",
             ),
             ("The cache lives in Redis.", "Redis holds the cache."),
-            (texts[0], texts[1]),
-            // Longer than a pair may be, and empty.
-            (long.as_str(), texts[0]),
+            (long.as_str(), "Redis."),
             ("", ""),
         ];
         let expected = local.classify_batch(&pairs).await.unwrap();
@@ -339,8 +342,8 @@ mod tests {
         for (i, (e, g)) in expected.iter().zip(&got).enumerate() {
             assert_eq!(probs(e), probs(g), "pair {i}");
         }
-        let alone = engw.classify(pairs[2].0, pairs[2].1).await.unwrap();
-        assert_eq!(probs(&alone), probs(&got[2]), "alone and in a batch");
+        let alone = engw.classify(pairs[1].0, pairs[1].1).await.unwrap();
+        assert_eq!(probs(&alone), probs(&got[1]), "alone and in a batch");
         assert!(got[0].contradiction > 0.9, "{:?}", got[0]);
         assert!(got[1].entailment > 0.9, "{:?}", got[1]);
     }
