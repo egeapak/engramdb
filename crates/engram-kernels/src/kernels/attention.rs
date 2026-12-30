@@ -601,19 +601,22 @@ fn fuse_score_epilogue(
     let mut mx = f32::NEG_INFINITY;
     match (div != 1.0, bias, alibi) {
         (true, None, Some(slope)) => {
+            // Cast distances through `i32` before `f32`: AVX2 has `vcvtdq2ps`
+            // (8-wide `i32 -> f32`) but no `u64 -> f32`, so converting `usize`
+            // directly scalarized the entire loop on x86-64 AVX2 (+19% slower).
             let split = (i + 1).min(sc.len());
             let mut j = 0usize;
             let mut chunks = sc[..split].chunks_exact_mut(16);
             for c in &mut chunks {
                 for l in 0..16 {
-                    let v = c[l] / div + slope * (i - (j + l)) as f32;
+                    let v = c[l] / div + slope * ((i - (j + l)) as i32) as f32;
                     c[l] = v;
                     m[l] = if v > m[l] { v } else { m[l] };
                 }
                 j += 16;
             }
             for s in chunks.into_remainder() {
-                let v = *s / div + slope * (i - j) as f32;
+                let v = *s / div + slope * ((i - j) as i32) as f32;
                 *s = v;
                 mx = mx.max(v);
                 j += 1;
@@ -622,14 +625,14 @@ fn fuse_score_epilogue(
             let mut chunks = sc[split..].chunks_exact_mut(16);
             for c in &mut chunks {
                 for l in 0..16 {
-                    let v = c[l] / div + slope * (off + l) as f32;
+                    let v = c[l] / div + slope * ((off + l) as i32) as f32;
                     c[l] = v;
                     m[l] = if v > m[l] { v } else { m[l] };
                 }
                 off += 16;
             }
             for s in chunks.into_remainder() {
-                let v = *s / div + slope * off as f32;
+                let v = *s / div + slope * (off as i32) as f32;
                 *s = v;
                 mx = mx.max(v);
                 off += 1;
