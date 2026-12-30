@@ -20,6 +20,7 @@ pub mod config;
 pub mod digest;
 pub mod error;
 pub mod handoff_state;
+pub mod harnesses;
 pub mod harvest_state;
 pub mod hook_seen;
 pub mod index;

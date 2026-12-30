@@ -1386,6 +1386,7 @@ mod tests {
         let hostile = "look\u{202e}gnp.exe\u{200b} here\nsecond line";
         let selected = harvest::SelectedSession {
             summary: engramdb::storage::transcripts::SessionSummary {
+                harness: Default::default(),
                 session_id: "abc123".into(),
                 transcript_path: PathBuf::from("/tmp/abc123.jsonl"),
                 cwd: Some(format!("/repo/{hostile}")),

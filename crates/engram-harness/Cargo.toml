@@ -1,0 +1,29 @@
+[package]
+name = "engram-harness"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+description = "The trait a coding harness's session-log adapter implements, and the neutral types it produces"
+repository = "https://github.com/egeapak/engramdb"
+
+[lib]
+name = "engram_harness"
+path = "src/lib.rs"
+
+[features]
+# The checks every adapter's tests run (`conformance::check`).
+conformance = ["dep:tempfile"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+memchr = "2"
+tracing.workspace = true
+tempfile = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

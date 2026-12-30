@@ -85,12 +85,8 @@ enum Links {
     Refuse,
 }
 
-/// Opens the regular file at `path` (links are followed) for a reader that
-/// bounds itself, and gives its length. Anything else, such as a FIFO, whose
-/// open or read would wait for ever, is an error.
-pub(crate) fn open(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
-    open_regular(path, Links::Follow)
-}
+/// For a reader that bounds itself; links are followed.
+pub(crate) use engram_harness::log::open;
 
 /// Open without blocking and require a regular file; also its length.
 fn open_regular(path: &Path, links: Links) -> std::io::Result<(std::fs::File, u64)> {

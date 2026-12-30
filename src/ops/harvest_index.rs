@@ -2533,6 +2533,7 @@ mod tests {
 
     fn summary_at(id: &str, ended: Option<DateTime<Utc>>) -> SessionSummary {
         SessionSummary {
+            harness: Default::default(),
             session_id: id.into(),
             transcript_path: PathBuf::from(format!("/tmp/{id}.jsonl")),
             cwd: Some("/repo".into()),

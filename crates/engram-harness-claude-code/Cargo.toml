@@ -1,0 +1,24 @@
+[package]
+name = "engram-harness-claude-code"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+description = "Claude Code session logs for EngramDB"
+repository = "https://github.com/egeapak/engramdb"
+
+[lib]
+name = "engram_harness_claude_code"
+path = "src/lib.rs"
+
+[dependencies]
+engram-harness = { path = "../engram-harness" }
+
+serde_json.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+rayon.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+engram-harness = { path = "../engram-harness", features = ["conformance"] }
+tempfile.workspace = true

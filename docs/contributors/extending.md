@@ -100,6 +100,11 @@ Existing tools (`create_memory`, `query`) are the template — implement once in
 
 5. **Test.** Pipe a fixture event JSON into the new subcommand and assert the output.
 
+## Add a coding harness
+
+An adapter crate and one line in `crates/engram-storage/src/harnesses.rs`: see
+[harnesses.md](./harnesses.md).
+
 ## Add a graph style
 
 A graph style is one look of the dashboard's graph view. The rules are in [dashboard.md](./dashboard.md), sections [Graph styles](./dashboard.md#graph-styles) and [Surfaces](./dashboard.md#surfaces-svg-and-canvas). Paths below are relative to `crates/engram-dashboard/`.
