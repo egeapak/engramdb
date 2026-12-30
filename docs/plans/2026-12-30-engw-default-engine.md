@@ -9,7 +9,7 @@
 > | 2 Embeddings | open; the results are equal already |
 > | 3 Reranker | engine done, bit-identical; the switch waits for phase 1 |
 > | 4 Titles | open |
-> | 5 NLI | open |
+> | 5 NLI | engine done, bit-identical; the switch waits for phase 1 |
 > | 6 Remove `engram-burn` | open |
 
 ## Goal
@@ -172,11 +172,21 @@ their memory as the old ones, and a person has read every pair that differs.
 
 ### Phase 5 — NLI
 
-The largest part: disentangled attention with two relative-position terms.
-`engram-kernels` has the kernels (`head_general`, `rel_bias`); the converter, the
-layer and the packing are missing. NLI is off by default, so it comes last.
+- Kernel pass: `PassAttention::Relative`, the disentangled attention with its two
+  relative-position terms, on the existing `rel_bias` and `head_general`.
+- `.engw`: the relative embeddings and the fp32 weights that project them
+  (`rel.*`, `l<i>.rel_q`, `l<i>.rel_k`). Each machine computes the projections
+  when it loads the model, as `engram-burn` does.
+- Converter: DeBERTa's names, and int8 weights shifted to uint8 with their zero
+  points. A GELU pooler in the scoring head.
 
-**Gate:** as for the reranker: the logits of `engram-burn`, alone and in a batch.
+**Gate:** as for the reranker. **Result on an M1 Pro:** all probabilities are
+bit-identical, alone and in a batch, also for text that is too long or empty. The
+fastest of 40 single pairs took 34 ms against 36 ms (the laptop was under load).
+The test is `nli::local::tests::engw_probabilities_equal_the_local_provider`.
+
+Left: switch the default loader when the file is published. LoRA adapters are
+refused for this model.
 
 ### Phase 6 — remove `engram-burn`
 

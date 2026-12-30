@@ -14,7 +14,8 @@ use thiserror::Error;
 
 use crate::format::ModelKind;
 use crate::kernels::QuantParams;
-use crate::onnx_reader::{OnnxDType, OnnxError, OnnxGraph};
+use crate::onnx_reader::{OnnxDType, OnnxError, OnnxGraph, OnnxTensor};
+use crate::relative::{RelativePositions, RelativeWeights};
 use crate::transformer::{
     Activation, EmbeddingTable, Encoder, EncoderConfig, EncoderLayer, Linear, NormKind, NormWeights,
 };
@@ -87,7 +88,8 @@ pub fn import_bert_onnx(
 
 /// Converts an ONNX `BertForSequenceClassification` model (e.g.
 /// `Xenova/ms-marco-MiniLM-L-6-v2` reranker or MiniLM NLI), or the JinaBERT
-/// reranker `jinaai/jina-reranker-v1-turbo-en`, + `config.json` into
+/// reranker `jinaai/jina-reranker-v1-turbo-en`, or the DeBERTa-v3 NLI model
+/// `Xenova/nli-deberta-v3-xsmall`, + `config.json` into
 /// a [`crate::heads::CrossEncoder`], applying [`ConvertOptions`] trimming/quantization.
 pub fn import_bert_classifier_onnx(
     onnx_bytes: &[u8],
@@ -97,7 +99,13 @@ pub fn import_bert_classifier_onnx(
     let cfg: BertJsonConfig = serde_json::from_str(config_json)?;
     validate_bert_config_and_opts(&cfg, &opts)?;
     let g = OnnxGraph::parse(onnx_bytes)?;
-    let (enc, has_bert_prefix) = import_bert_encoder_from_graph(&g, &cfg, &opts)?;
+    let is_deberta = g.get("deberta.encoder.rel_embeddings.weight").is_ok();
+    let (enc, has_bert_prefix) = if is_deberta {
+        let positions: DebertaPositions = serde_json::from_str(config_json)?;
+        (import_deberta_encoder(&g, &cfg, &positions, &opts)?, false)
+    } else {
+        import_bert_encoder_from_graph(&g, &cfg, &opts)?
+    };
     let h = cfg.hidden_size;
 
     let pooler_node_prefix = if has_bert_prefix {
@@ -130,7 +138,10 @@ pub fn import_bert_classifier_onnx(
         ));
     }
     let classifier = load_linear(&g, "/classifier/", Some("classifier.bias"), h, num_labels)?;
-    let head = crate::heads::ClassifierHead::new(pooler, classifier, num_labels);
+    let mut head = crate::heads::ClassifierHead::new(pooler, classifier, num_labels);
+    if is_deberta {
+        head.pooler_activation = crate::heads::PoolerActivation::Gelu;
+    }
     let ce = crate::heads::CrossEncoder { encoder: enc, head };
     Ok(if opts.quantize_u8 {
         ce.quantize_u8()
@@ -147,9 +158,10 @@ pub fn convert_bert_classifier_onnx_to_engw(
     opts: ConvertOptions,
 ) -> Result<Vec<u8>, ConvertError> {
     let ce = import_bert_classifier_onnx(onnx_bytes, config_json, opts)?;
-    let kind = match ce.encoder.alibi_slopes {
-        Some(_) => ModelKind::JinaBert,
-        None => ModelKind::Bert,
+    let kind = match (&ce.encoder.alibi_slopes, &ce.encoder.relative) {
+        (Some(_), _) => ModelKind::JinaBert,
+        (None, Some(_)) => ModelKind::DebertaV3,
+        (None, None) => ModelKind::Bert,
     };
     Ok(ce.to_engw(kind))
 }
@@ -375,6 +387,7 @@ fn import_bert_encoder_from_graph(
         position_embeddings: position,
         token_type_embeddings: Some(token_type),
         alibi_slopes,
+        relative: None,
         emb_norm: Some(emb_norm),
         layers,
     };
@@ -456,6 +469,140 @@ fn load_layer_norm(
         )));
     }
     Ok(NormWeights { gamma, beta })
+}
+
+/// The fields of a DeBERTa `config.json` that place a token.
+#[derive(Debug, Deserialize)]
+struct DebertaPositions {
+    position_buckets: i64,
+    max_position_embeddings: i64,
+    #[serde(default)]
+    max_relative_positions: i64,
+}
+
+fn import_deberta_encoder(
+    g: &OnnxGraph,
+    cfg: &BertJsonConfig,
+    positions: &DebertaPositions,
+    opts: &ConvertOptions,
+) -> Result<Encoder, ConvertError> {
+    let (h, inter) = (cfg.hidden_size, cfg.intermediate_size);
+    let eps = cfg.layer_norm_eps as f32;
+    let trims = [
+        opts.trim_layers,
+        opts.trim_heads,
+        opts.trim_intermediate,
+        opts.max_positions,
+        opts.trim_vocab,
+    ];
+    if trims.iter().any(Option::is_some) || opts.keep_layer_indices.is_some() {
+        return Err(ConvertError::InvalidModel(
+            "a DeBERTa model cannot be trimmed".into(),
+        ));
+    }
+    if cfg.num_hidden_layers > g.nodes.len() / 6 {
+        return Err(ConvertError::InvalidModel(format!(
+            "{} layers but only {} nodes",
+            cfg.num_hidden_layers,
+            g.nodes.len()
+        )));
+    }
+    let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+    let mut weights = Vec::with_capacity(cfg.num_hidden_layers);
+    for i in 0..cfg.num_hidden_layers {
+        let p = format!("/deberta/encoder/layer.{i}/");
+        let n = format!("deberta.encoder.layer.{i}.");
+        let linear = |path: &str, k: usize, out: usize| {
+            let bias = format!("{n}{}.bias", path.replace('/', "."));
+            load_linear(g, &format!("{p}{path}/"), Some(&bias), k, out)
+        };
+        layers.push(EncoderLayer {
+            query: linear("attention/self/query_proj", h, h)?,
+            key: linear("attention/self/key_proj", h, h)?,
+            value: linear("attention/self/value_proj", h, h)?,
+            attn_out: linear("attention/output/dense", h, h)?,
+            attn_norm: load_layer_norm(g, &format!("{n}attention.output.LayerNorm"), h)?,
+            ffn_up: linear("intermediate/dense", h, inter)?,
+            ffn_down: linear("output/dense", inter, h)?,
+            ffn_norm: load_layer_norm(g, &format!("{n}output.LayerNorm"), h)?,
+        });
+        // The export projects the relative embeddings with fp32 copies.
+        weights.push(RelativeWeights {
+            query: load_fp32_matmul(g, &format!("{p}attention/self/query_proj_1/"))?,
+            key: load_fp32_matmul(g, &format!("{p}attention/self/key_proj_1/"))?,
+        });
+    }
+    let max_position = if positions.max_relative_positions < 1 {
+        positions.max_position_embeddings
+    } else {
+        positions.max_relative_positions
+    };
+    let size = |v: i64| usize::try_from(v).unwrap_or(0);
+    let span = size(positions.position_buckets);
+    let rel = g.get("deberta.encoder.rel_embeddings.weight")?;
+    let rows = span.saturating_mul(2);
+    if rel.dims.len() != 2 || rel.dims[1] != h || rel.dims[0] < rows {
+        return Err(ConvertError::InvalidModel(format!(
+            "relative embeddings {:?} for {span} buckets",
+            rel.dims
+        )));
+    }
+    let mut embeddings = rel.to_f32()?;
+    embeddings.truncate(rows * h);
+    let relative = RelativePositions::new(
+        span,
+        size(max_position),
+        embeddings,
+        load_layer_norm(g, "deberta.encoder.LayerNorm", h)?,
+        eps,
+        weights,
+        &layers,
+    )
+    .map_err(ConvertError::InvalidModel)?;
+    Ok(Encoder {
+        config: EncoderConfig {
+            hidden_size: h,
+            num_heads: cfg.num_attention_heads,
+            intermediate_size: inter,
+            norm: NormKind::LayerNorm { eps },
+            activation: Activation::Gelu,
+        },
+        word_embeddings: load_table(g, "deberta.embeddings.word_embeddings.weight", h)?,
+        position_embeddings: None,
+        token_type_embeddings: None,
+        alibi_slopes: None,
+        relative: Some(relative),
+        emb_norm: Some(load_layer_norm(g, "deberta.embeddings.LayerNorm", h)?),
+        layers,
+    })
+}
+
+/// The fp32 weight of the `MatMul` under `node_prefix`, also behind an
+/// `Identity`.
+fn load_fp32_matmul(g: &OnnxGraph, node_prefix: &str) -> Result<Vec<f32>, ConvertError> {
+    let mut name = g
+        .nodes
+        .iter()
+        .find(|n| n.op_type == "MatMul" && n.name.starts_with(node_prefix))
+        .and_then(|n| n.inputs.get(1))
+        .ok_or_else(|| ConvertError::InvalidModel(format!("no MatMul under {node_prefix}")))?;
+    if let Some(source) = g
+        .nodes
+        .iter()
+        .find(|n| n.op_type == "Identity" && n.outputs.first() == Some(name))
+        .and_then(|n| n.inputs.first())
+    {
+        name = source;
+    }
+    Ok(g.get(name)?.to_f32()?)
+}
+
+/// uint8 values as they are, int8 values shifted by 128.
+fn to_u8_shifted(t: &OnnxTensor) -> Result<Vec<u8>, ConvertError> {
+    Ok(match t.dtype {
+        OnnxDType::I8 => t.to_i8()?.into_iter().map(|v| (v as u8) ^ 0x80).collect(),
+        _ => t.to_u8()?,
+    })
 }
 
 /// The slope of each head: the constant the graph multiplies `|i − j|` by
@@ -584,7 +731,9 @@ fn load_linear(
             }
             Ok(Linear::new_f32(expected_in, expected_out, weight_nt, bias))
         }
-        ("MatMulInteger", OnnxDType::U8) => {
+        // int8 weights are shifted to uint8 with their zero points, which keeps
+        // every `weight − zero point`.
+        ("MatMulInteger", OnnxDType::U8 | OnnxDType::I8) => {
             if expected_in > crate::kernels::MAX_U8_DOT_K {
                 return Err(ConvertError::InvalidModel(format!(
                     "quantized weight '{wname}' in_features {expected_in} exceeds MAX_U8_DOT_K ({})",
@@ -602,13 +751,13 @@ fn load_linear(
             })?;
             // One scale and zero point, or one per output.
             let scales = g.get(&format!("{base}_scale"))?.to_f32()?;
-            let zero_points = g.get(zp_name)?.to_u8()?;
+            let zero_points = to_u8_shifted(g.get(zp_name)?)?;
             if let Some(scale) = scales.iter().find(|s| !s.is_normal() || **s < 0.0) {
                 return Err(ConvertError::InvalidModel(format!(
                     "invalid scale {scale} for '{wname}'"
                 )));
             }
-            let raw = w.to_u8()?;
+            let raw = to_u8_shifted(w)?;
             let mut weight_nt = vec![0u8; expected_out * expected_in];
             let mut col_sums = vec![0i32; expected_out];
             for r in 0..expected_in {

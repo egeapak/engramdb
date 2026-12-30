@@ -286,6 +286,64 @@ mod tests {
         );
     }
 
+    /// The `.engw` engine gives the probabilities of `engram-burn` for the
+    /// default model, bit for bit, and the same for a pair alone and in a batch.
+    #[cfg(feature = "engw")]
+    #[tokio::test]
+    async fn engw_probabilities_equal_the_local_provider() {
+        use crate::custom::EngwNliProvider;
+        let Some(local) = try_provider() else { return };
+        let spec = DEFAULT_NLI_MODEL;
+        let files = crate::hub::fetch(
+            "default NLI model",
+            spec.repo,
+            &[spec.model_file, "config.json", spec.tokenizer_file],
+        )
+        .unwrap();
+        let engw = engram_infer::convert_bert_classifier_onnx_to_engw(
+            &std::fs::read(&files[0]).unwrap(),
+            &std::fs::read_to_string(&files[1]).unwrap(),
+            engram_infer::ConvertOptions::default(),
+        )
+        .unwrap();
+        let engw =
+            EngwNliProvider::from_engw_bytes(&engw, &std::fs::read(&files[2]).unwrap()).unwrap();
+
+        let data: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../examples/data/embed_eval.json"))
+                .unwrap();
+        let texts: Vec<&str> = data["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take(10)
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        let long = texts.join(" ").repeat(3);
+        let mut pairs: Vec<(&str, &str)> = texts.windows(2).map(|w| (w[0], w[1])).collect();
+        pairs.extend([
+            (
+                "The service uses Postgres.",
+                "The service does not use Postgres.",
+            ),
+            ("The cache lives in Redis.", "Redis holds the cache."),
+            // Longer than a pair may be, and empty.
+            (long.as_str(), texts[0]),
+            ("", ""),
+        ]);
+        let expected = local.classify_batch(&pairs).await.unwrap();
+        let got = engw.classify_batch(&pairs).await.unwrap();
+        assert_eq!(got.len(), pairs.len());
+        let probs = |r: &NliResult| (r.entailment, r.neutral, r.contradiction);
+        for (i, (e, g)) in expected.iter().zip(&got).enumerate() {
+            assert_eq!(probs(e), probs(g), "pair {i}");
+            let alone = engw.classify(pairs[i].0, pairs[i].1).await.unwrap();
+            assert_eq!(probs(&alone), probs(g), "pair {i} alone");
+        }
+        assert!(got[9].contradiction > 0.9, "{:?}", got[9]);
+        assert!(got[10].entailment > 0.9, "{:?}", got[10]);
+    }
+
     #[tokio::test]
     async fn test_classify_batch() {
         let provider = match try_provider() {

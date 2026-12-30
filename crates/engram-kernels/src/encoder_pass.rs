@@ -11,7 +11,7 @@
 //! while dynamic quantization ranges and self-attention stay strictly
 //! per-sequence so a text's output never depends on the batch it is in.
 
-use crate::kernels::attention::{self as attn, AttnShape, Head};
+use crate::kernels::attention::{self as attn, AttnShape, Head, RelBias};
 use crate::kernels::math;
 use crate::kernels::qgemm::{pad_k, qgemm_tile, Epilogue, PackedWeights, QuantizedRows, TileGuard};
 use crate::kernels::quant::{params_from_range, QParams};
@@ -40,6 +40,71 @@ pub enum PassAttention<'a> {
     Bias(&'a [f32]),
     /// ALiBi: `slope · |i − j|`, one slope per head (JinaBERT).
     Alibi(&'a [f32]),
+    /// Disentangled attention (DeBERTa-v3).
+    Relative(&'a RelativeAttention<'a>),
+}
+
+/// Zeros after the relative embedding rows in each row of
+/// [`RelativeAttention::layers`], for the 32-wide tiles of
+/// [`rel_bias`](attn::rel_bias).
+pub const REL_PAD: usize = 32;
+
+/// The relative position part of DeBERTa's attention: the scores of a head are
+/// `q_i · (k_j / s) + q_i · pos_k[r] / s + k_j · pos_q[r] / s` with
+/// `s = √(3 · head size)` and `r` the embedding row of `i − j`.
+#[derive(Debug, Clone, Copy)]
+pub struct RelativeAttention<'a> {
+    /// For each layer the key and the query projection of the relative
+    /// embeddings, transposed: `[attention width][rows + REL_PAD]`.
+    pub layers: &'a [(&'a [f32], &'a [f32])],
+    /// Relative embedding rows.
+    pub rows: usize,
+    /// The row of each `i − j`, from `−(max_len − 1)` to `max_len − 1`,
+    /// nondecreasing.
+    pub index: &'a [u16],
+}
+
+impl RelativeAttention<'_> {
+    /// The longest sequence `index` covers.
+    pub fn max_len(&self) -> usize {
+        self.index.len().div_ceil(2)
+    }
+
+    /// The part of `index` for a sequence of `n` tokens (`2n − 1` entries).
+    fn index(&self, n: usize) -> &[u16] {
+        let max_len = self.max_len();
+        &self.index[max_len - n..max_len + n - 1]
+    }
+
+    fn scratch_len(&self, longest: usize) -> usize {
+        let index = self.index(longest);
+        let width = usize::from(index[2 * longest - 2]) - usize::from(index[0]) + 1;
+        attn::rel_bias_scratch_len(longest, width)
+    }
+
+    fn check(&self, layers: &[U8LayerRef<'_>], longest: usize) {
+        assert_eq!(self.layers.len(), layers.len(), "relative layers");
+        assert_eq!(self.index.len() % 2, 1, "relative index length");
+        assert!(
+            longest <= self.max_len(),
+            "sequence of {longest} tokens, the relative positions cover {}",
+            self.max_len()
+        );
+        assert!(
+            self.index.is_sorted() && self.index.iter().all(|&r| usize::from(r) < self.rows),
+            "relative index must be nondecreasing and within {} rows",
+            self.rows
+        );
+        for ((k, q), l) in self.layers.iter().zip(layers) {
+            let need = l.query_w.n * (self.rows + REL_PAD);
+            assert!(
+                k.len() == need && q.len() == need,
+                "relative projections of {} and {} values, expected {need}",
+                k.len(),
+                q.len()
+            );
+        }
+    }
 }
 
 /// The feed-forward activation of [`run_u8_encoder_pass`].
@@ -143,6 +208,8 @@ struct Bufs {
     k: Shared<f32>,
     v: Shared<f32>,
     ctx: Shared<f32>,
+    /// The keys divided by the attention scale (relative attention only).
+    ks: Shared<f32>,
     tmp: Shared<f32>,
     x2: Shared<f32>,
     inter: Shared<f32>,
@@ -151,6 +218,9 @@ struct Bufs {
     qb: QBufs,
     scratch: Shared<f32>,
     scratch_len: usize,
+    /// The bias matrix at the start of each member's scratch (relative
+    /// attention only).
+    bias_len: usize,
 }
 
 struct Job<'a> {
@@ -415,9 +485,17 @@ pub fn run_u8_encoder_pass(
         PassFfn::GeGlu => m * up_width,
     };
 
-    // Q, K, V and ctx at offsets 0, ma, 2ma, 3ma; `inter` and `tmp` at 0,
-    // `gated` behind `inter`, which is computed from it.
-    let work_len = (4 * ma).max(mi + mg).max(mh);
+    let mks = match attention {
+        PassAttention::Relative(rel) => {
+            rel.check(layers, max_seq);
+            ma
+        }
+        _ => 0,
+    };
+
+    // Q, K, V, ctx and `ks` at offsets 0, ma, 2ma, 3ma, 4ma; `inter` and
+    // `tmp` at 0, `gated` behind `inter`, which is computed from it.
+    let work_len = (4 * ma + mks).max(mi + mg).max(mh);
     bufs.work.resize(work_len, 0.0);
     bufs.x2.resize(mh, 0.0);
     bufs.qa.resize(m * max_kp, 0);
@@ -431,7 +509,15 @@ pub fn run_u8_encoder_pass(
     );
     bufs.row_range.resize(m, (0.0, 0.0));
 
+    let bias_len = match attention {
+        PassAttention::Relative(_) => max_seq * max_seq,
+        _ => 0,
+    };
     let scratch_len = match attention {
+        PassAttention::Relative(rel) => {
+            bias_len
+                + attn::general_scratch_len(max_head_dim, max_seq).max(rel.scratch_len(max_seq))
+        }
         PassAttention::Bias(_) | PassAttention::Alibi(_) => {
             attn::general_scratch_len(max_head_dim, max_seq)
         }
@@ -445,16 +531,17 @@ pub fn run_u8_encoder_pass(
     bufs.attn_scratch.resize(scratch_len * threads, 0.0);
 
     let w = bufs.work.as_mut_ptr();
-    // SAFETY: every view lies inside `work` (`work_len` covers `4 * ma`,
+    // SAFETY: every view lies inside `work` (`work_len` covers `4 * ma + mks`,
     // `mi + mg` and `mh`), which outlives the pass. Views that alias are never
     // live at once: a step writes one view only after the barrier that ends
     // the last read of the views it overlaps (see `PassBuffers::work`).
-    let (q, k, v, ctx, inter, tmp, gated) = unsafe {
+    let (q, k, v, ctx, ks, inter, tmp, gated) = unsafe {
         (
             Shared::from_raw(w, ma),
             Shared::from_raw(w.add(ma), ma),
             Shared::from_raw(w.add(2 * ma), ma),
             Shared::from_raw(w.add(3 * ma), ma),
+            Shared::from_raw(w.add(4 * ma), mks),
             Shared::from_raw(w, mi),
             Shared::from_raw(w, mh),
             Shared::from_raw(w.add(mi), mg),
@@ -466,6 +553,7 @@ pub fn run_u8_encoder_pass(
         k,
         v,
         ctx,
+        ks,
         tmp,
         x2: Shared::new(&mut bufs.x2[..mh]),
         inter,
@@ -478,6 +566,7 @@ pub fn run_u8_encoder_pass(
         },
         scratch: Shared::new(&mut bufs.attn_scratch[..scratch_len * threads]),
         scratch_len,
+        bias_len,
     };
 
     let last = layers.len() - 1;
@@ -542,12 +631,29 @@ pub fn run_u8_encoder_pass(
                 ];
                 gemm_step(t, &shared.qb, m, hidden_size, &qkv_jobs);
 
+                let rel_scale = (head_dim as f32 * 3.0).sqrt();
+                if let PassAttention::Relative(_) = attention {
+                    // The graph divides the keys by the scale before the
+                    // content scores, and uses them undivided for the
+                    // position scores.
+                    let k = &shared.k.get()[r0 * attn_dim..r1 * attn_dim];
+                    let ks = shared.ks.part(r0 * attn_dim, r1 * attn_dim);
+                    for (o, &x) in ks.iter_mut().zip(k) {
+                        *o = x / rel_scale;
+                    }
+                    t.sync();
+                }
+
                 // 2. Self-attention over cost-balanced (sequence, head) items.
                 let scratch = shared
                     .scratch
                     .part(t.id * shared.scratch_len, (t.id + 1) * shared.scratch_len);
+                let (rel_bias, scratch) = scratch.split_at_mut(shared.bias_len);
                 let (q_all, k_all, v_all) = (shared.q.get(), shared.k.get(), shared.v.get());
-                let sqrt_d = (head_dim as f32).sqrt();
+                let div = match attention {
+                    PassAttention::Relative(_) => 1.0,
+                    _ => (head_dim as f32).sqrt(),
+                };
                 for &(seq_idx, hd) in &attn_items {
                     let (s0, len) = (pack.start[seq_idx], pack.len(seq_idx));
                     let rows = s0 * attn_dim..(s0 + len) * attn_dim;
@@ -558,19 +664,49 @@ pub fn run_u8_encoder_pass(
                             (Some(&all[hd * len * len..(hd + 1) * len * len]), None)
                         }
                         PassAttention::Alibi(slopes) => (None, Some(slopes[hd])),
+                        PassAttention::Relative(rel) => {
+                            let bias = &mut rel_bias[..len * len];
+                            let stride = rel.rows + REL_PAD;
+                            let head = hd * head_dim * stride..(hd + 1) * head_dim * stride;
+                            let (pos_k, pos_q) = rel.layers[li];
+                            attn::rel_bias(
+                                &RelBias {
+                                    q: qs,
+                                    k: ks,
+                                    stride: attn_dim,
+                                    off: hd * head_dim,
+                                    d: head_dim,
+                                    n: len,
+                                    pos_k_t: &pos_k[head.clone()],
+                                    pos_q_t: &pos_q[head],
+                                    rows: stride,
+                                    index: rel.index(len),
+                                    scale: rel_scale,
+                                },
+                                scratch,
+                                bias,
+                            );
+                            (Some(&*bias), None)
+                        }
+                    };
+                    let content_k = match attention {
+                        PassAttention::Relative(_) => {
+                            &shared.ks.get()[s0 * attn_dim..(s0 + len) * attn_dim]
+                        }
+                        _ => ks,
                     };
                     if bias.is_some() || alibi.is_some() {
                         let head = Head {
                             q: qs,
                             q_stride: attn_dim,
-                            k: ks,
+                            k: content_k,
                             v: vs,
                             kv_stride: attn_dim,
                             off: hd * head_dim,
                             d: head_dim,
                             nq: len,
                             nk: len,
-                            div: sqrt_d,
+                            div,
                             bias,
                             alibi,
                             causal: None,
@@ -900,5 +1036,102 @@ mod tests {
             assert_eq!(alone == plain, len == 1, "the slopes must matter");
             at += len;
         }
+    }
+
+    /// Relative attention: the same rows alone, in a batch and on any number
+    /// of threads, and the distance between two tokens matters.
+    #[test]
+    fn relative_attention_does_not_depend_on_batch_or_threads() {
+        let (h, heads, inter, rows, max_len) = (48, 4, 40, 8, 40);
+        let (q, k, v) = (mk_weight(h, h, 1), mk_weight(h, h, 2), mk_weight(h, h, 3));
+        let (ao, up, dn) = (
+            mk_weight(h, h, 4),
+            mk_weight(h, inter, 5),
+            mk_weight(inter, h, 6),
+        );
+        let (gamma, beta) = (vec![1.0f32; h], vec![0.1f32; h]);
+        let stride = rows + REL_PAD;
+        let table = |seed: usize| -> Vec<f32> {
+            (0..h * stride)
+                .map(|i| match i % stride {
+                    r if r < rows => (((i * 13 + seed) % 29) as f32 - 14.0) / 20.0,
+                    _ => 0.0,
+                })
+                .collect()
+        };
+        let tables = [table(1), table(2), table(3), table(4)];
+        let index: Vec<u16> = (0..2 * max_len - 1)
+            .map(|i| (i as i64 - max_len as i64 + 1 + 4).clamp(0, rows as i64 - 1) as u16)
+            .collect();
+        let layers = [
+            (&tables[0][..], &tables[1][..]),
+            (&tables[2][..], &tables[3][..]),
+        ];
+        let rel = RelativeAttention {
+            layers: &layers,
+            rows,
+            index: &index,
+        };
+        let run = |threads: usize, lens: &[usize], x0: &[f32], attention: PassAttention<'_>| {
+            let layer = || U8LayerRef {
+                query_w: &q,
+                query_b: None,
+                key_w: &k,
+                key_b: None,
+                value_w: &v,
+                value_b: None,
+                attn_out_w: &ao,
+                attn_out_b: None,
+                attn_norm_gamma: &gamma,
+                attn_norm_beta: &beta,
+                ffn_up_w: &up,
+                ffn_up_b: None,
+                ffn_down_w: &dn,
+                ffn_down_b: None,
+                ffn_norm_gamma: &gamma,
+                ffn_norm_beta: &beta,
+            };
+            let mut x = x0.to_vec();
+            run_u8_encoder_pass(
+                &Team::new(threads),
+                &[layer(), layer()],
+                h,
+                heads,
+                inter,
+                PassNorm::LayerNorm { eps: 1e-7 },
+                PassFfn::Fused(Epilogue::Gelu),
+                Some((&gamma, &beta)),
+                lens,
+                attention,
+                &mut x,
+                &mut PassBuffers::default(),
+            );
+            x
+        };
+        let lens = [5usize, max_len, 0, 1];
+        let total: usize = lens.iter().sum();
+        let x0: Vec<f32> = (0..total * h)
+            .map(|i| ((i * 7 % 41) as f32 - 20.0) / 9.0)
+            .collect();
+        let relative = PassAttention::Relative(&rel);
+        let batch = run(1, &lens, &x0, relative);
+        assert!(batch.iter().all(|v| v.is_finite()));
+        assert_eq!(batch, run(3, &lens, &x0, relative), "threads");
+        let mut at = 0;
+        for len in lens {
+            let rows = at * h..(at + len) * h;
+            let alone = run(2, &[len], &x0[rows.clone()], relative);
+            assert_eq!(batch[rows], alone, "alone, {len} rows");
+            at += len;
+        }
+        let flat = vec![4u16; index.len()];
+        let no_distance = RelativeAttention {
+            index: &flat,
+            ..rel
+        };
+        assert_ne!(
+            batch,
+            run(1, &lens, &x0, PassAttention::Relative(&no_distance))
+        );
     }
 }

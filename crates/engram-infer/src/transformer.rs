@@ -12,8 +12,10 @@ use crate::kernels::{
     dynamic_quant_params, geglu, layer_norm_in_place, linear_f32, mean_pool_l2,
     multi_head_attention, quantize_u8, rms_norm_in_place, Epilogue, QuantParams,
 };
+use crate::relative::RelativePositions;
 use engram_kernels::encoder_pass::{
-    run_u8_encoder_pass, PassAttention, PassBuffers, PassFfn, PassNorm, U8LayerRef,
+    run_u8_encoder_pass, PassAttention, PassBuffers, PassFfn, PassNorm, RelativeAttention,
+    U8LayerRef,
 };
 use engram_kernels::kernels::math::{
     min_max as kernel_min_max, quantize_rows_fast as kernel_quantize_rows_fast,
@@ -589,6 +591,12 @@ impl Linear {
         matches!(self, Self::U8 { .. })
     }
 
+    pub fn bias(&self) -> Option<&[f32]> {
+        match self {
+            Self::F32 { bias, .. } | Self::U8 { bias, .. } => bias.as_deref(),
+        }
+    }
+
     pub fn in_features(&self) -> usize {
         match self {
             Self::F32 { in_features, .. } | Self::U8 { in_features, .. } => *in_features,
@@ -1006,6 +1014,9 @@ pub struct Encoder {
     /// ALiBi: `slope · |i − j|` is added to the attention scores of each head,
     /// instead of position embeddings (JinaBERT; the slopes are negative).
     pub alibi_slopes: Option<Vec<f32>>,
+    /// Relative positions in the attention scores (DeBERTa-v3), instead of
+    /// position embeddings. Only for uint8 layers, whose pass computes them.
+    pub relative: Option<RelativePositions>,
     /// Optional embedding normalization (BERT).
     pub emb_norm: Option<NormWeights>,
     pub layers: Vec<EncoderLayer>,
@@ -1054,8 +1065,8 @@ impl Encoder {
             return;
         }
         assert!(
-            self.alibi_slopes.is_none(),
-            "trim_heads: each layer keeps other heads, but all share the ALiBi slopes"
+            self.alibi_slopes.is_none() && self.relative.is_none(),
+            "trim_heads: the ALiBi slopes or relative positions are made for every head"
         );
         for layer in &mut self.layers {
             let attn_dim = layer.query.out_features();
@@ -1181,6 +1192,7 @@ impl Encoder {
                 .as_ref()
                 .map(EmbeddingTable::quantize_u8),
             alibi_slopes: self.alibi_slopes.clone(),
+            relative: self.relative.clone(),
             emb_norm: self.emb_norm.clone(),
             layers: self.layers.iter().map(EncoderLayer::quantize_u8).collect(),
         }
@@ -1200,6 +1212,7 @@ impl Encoder {
                 .as_ref()
                 .map(EmbeddingTable::to_f32),
             alibi_slopes: self.alibi_slopes.clone(),
+            relative: self.relative.clone(),
             emb_norm: self.emb_norm.clone(),
             layers: self.layers.iter().map(EncoderLayer::to_f32).collect(),
         }
@@ -1233,6 +1246,9 @@ impl Encoder {
         }
         if let Some(slopes) = &self.alibi_slopes {
             w.add_f32("attn.alibi", vec![slopes.len()], slopes);
+        }
+        if let Some(relative) = &self.relative {
+            relative.write_engw(w);
         }
         if let Some(norm) = &self.emb_norm {
             write_norm(w, "emb.norm", norm);
@@ -1331,15 +1347,26 @@ impl Encoder {
             });
         }
 
-        Ok(Self {
+        let relative = match cfg.norm {
+            NormKind::LayerNorm { eps } => RelativePositions::read_engw(r, eps, &layers)?,
+            NormKind::RmsNorm { .. } => None,
+        };
+        let encoder = Self {
             config: cfg,
             word_embeddings,
             position_embeddings,
             token_type_embeddings,
             alibi_slopes,
+            relative,
             emb_norm,
             layers,
-        })
+        };
+        if encoder.relative.is_some() && encoder.borrow_u8_layers().is_none() {
+            return Err(FormatError::InvalidHeader(
+                "relative positions need uint8 layers".into(),
+            ));
+        }
+        Ok(encoder)
     }
 
     /// Runs the encoder on `token_ids` (using segment 0 if `token_type_embeddings`
@@ -1406,8 +1433,8 @@ impl Encoder {
             return x;
         }
         assert!(
-            attn_bias.is_none() || self.alibi_slopes.is_none(),
-            "this encoder has its own ALiBi slopes: pass no attn_bias"
+            attn_bias.is_none() || (self.alibi_slopes.is_none() && self.relative.is_none()),
+            "this encoder has its own attention bias: pass no attn_bias"
         );
         if let Some(bias) = attn_bias {
             assert_eq!(
@@ -1424,15 +1451,14 @@ impl Encoder {
         if let Some(u8_layers) = self.borrow_u8_layers() {
             let mut x = vec![0.0f32; seq * h];
             self.write_embeddings(token_ids, token_types, &mut x);
-            let attention = match (attn_bias, &self.alibi_slopes) {
-                (Some(bias), _) => PassAttention::Bias(bias),
-                (None, Some(slopes)) => PassAttention::Alibi(slopes),
-                (None, None) => PassAttention::Plain,
-            };
-            self.run_u8_pass(&u8_layers, &[seq], attention, &mut x, ws);
+            self.run_u8_pass(&u8_layers, &[seq], attn_bias, &mut x, ws);
             return x;
         }
 
+        assert!(
+            self.relative.is_none(),
+            "relative positions need uint8 layers"
+        );
         let max_attn_dim = self
             .layers
             .iter()
@@ -1595,10 +1621,26 @@ impl Encoder {
         &self,
         layers: &[U8LayerRef<'_>],
         seq_lens: &[usize],
-        attention: PassAttention<'_>,
+        attn_bias: Option<&[f32]>,
         x: &mut [f32],
         ws: &mut Workspace,
     ) {
+        let rel_layers = self.relative.as_ref().map(RelativePositions::projected);
+        let relative = self
+            .relative
+            .as_ref()
+            .zip(rel_layers.as_deref())
+            .map(|(rel, layers)| RelativeAttention {
+                layers,
+                rows: rel.rows(),
+                index: rel.index(),
+            });
+        let attention = match (attn_bias, &self.alibi_slopes, &relative) {
+            (Some(bias), _, _) => PassAttention::Bias(bias),
+            (None, Some(slopes), _) => PassAttention::Alibi(slopes),
+            (None, None, Some(relative)) => PassAttention::Relative(relative),
+            (None, None, None) => PassAttention::Plain,
+        };
         let norm = match self.config.norm {
             NormKind::LayerNorm { eps } => PassNorm::LayerNorm { eps },
             NormKind::RmsNorm { eps } => PassNorm::RmsNorm { eps },
@@ -1658,11 +1700,7 @@ impl Encoder {
             rest = tail;
         }
         if !x.is_empty() {
-            let attention = match &self.alibi_slopes {
-                Some(slopes) => PassAttention::Alibi(slopes),
-                None => PassAttention::Plain,
-            };
-            self.run_u8_pass(&layers, &lens, attention, &mut x, ws);
+            self.run_u8_pass(&layers, &lens, None, &mut x, ws);
         }
         Some(x)
     }
@@ -2001,6 +2039,7 @@ mod tests {
             position_embeddings: Some(EmbeddingTable::new_f32(h, det_vec(max_pos * h, 2))),
             token_type_embeddings: Some(EmbeddingTable::new_f32(h, det_vec(2 * h, 4))),
             alibi_slopes: None,
+            relative: None,
             emb_norm: Some(make_norm(3)),
             layers,
         }

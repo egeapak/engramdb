@@ -10,15 +10,29 @@ use crate::transformer::{Encoder, Linear, LinearScratch, Workspace};
 
 /// The probabilities of three NLI logits.
 pub fn softmax3(mut logits: [f32; 3]) -> [f32; 3] {
-    softmax_in_place(&mut logits);
-    logits
+    let max = logits[0].max(logits[1]).max(logits[2]);
+    logits = logits.map(|v| (v - max).exp());
+    // Divide: `1 / sum` rounds differently, and a probability is compared
+    // against a threshold.
+    let sum = logits[0] + logits[1] + logits[2];
+    logits.map(|e| e / sum)
+}
+
+/// Activation between the pooler and the classifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolerActivation {
+    /// BERT.
+    Tanh,
+    /// DeBERTa.
+    Gelu,
 }
 
 /// Classification / scoring head applied to the `[CLS]` (row 0) hidden state.
 #[derive(Debug, Clone)]
 pub struct ClassifierHead {
-    /// Optional dense + `tanh` pre-classifier (used by BERT/DeBERTa poolers).
+    /// Optional dense + [`Self::pooler_activation`] before the classifier.
     pub pooler: Option<Linear>,
+    pub pooler_activation: PoolerActivation,
     /// Final projection `[pooler_out_or_hidden -> num_labels]`.
     pub classifier: Linear,
     pub num_labels: usize,
@@ -44,6 +58,7 @@ impl ClassifierHead {
         }
         Self {
             pooler,
+            pooler_activation: PoolerActivation::Tanh,
             classifier,
             num_labels,
         }
@@ -54,6 +69,7 @@ impl ClassifierHead {
             pooler: self.pooler.as_ref().map(Linear::quantize_u8),
             classifier: self.classifier.quantize_u8(),
             num_labels: self.num_labels,
+            pooler_activation: self.pooler_activation,
         }
     }
 
@@ -62,6 +78,7 @@ impl ClassifierHead {
             pooler: self.pooler.as_ref().map(Linear::to_f32),
             classifier: self.classifier.to_f32(),
             num_labels: self.num_labels,
+            pooler_activation: self.pooler_activation,
         }
     }
 
@@ -82,9 +99,16 @@ impl ClassifierHead {
         let feat = if let Some(pooler) = &self.pooler {
             assert_eq!(pooler.in_features(), hidden_size);
             pooled.resize(pooler.out_features(), 0.0);
-            pooler.forward(cls, 1, Epilogue::None, scratch, &mut pooled);
-            for v in &mut pooled {
-                *v = v.tanh();
+            match self.pooler_activation {
+                PoolerActivation::Tanh => {
+                    pooler.forward(cls, 1, Epilogue::None, scratch, &mut pooled);
+                    for v in &mut pooled {
+                        *v = v.tanh();
+                    }
+                }
+                PoolerActivation::Gelu => {
+                    pooler.forward(cls, 1, Epilogue::Gelu, scratch, &mut pooled);
+                }
             }
             pooled.as_slice()
         } else {
@@ -198,7 +222,10 @@ impl CrossEncoder {
         }
         let num_labels = cls_info.dims[0];
         let classifier = Linear::read_engw(&r, "head.cls", cls_in, num_labels)?;
-        let head = ClassifierHead::new(pooler, classifier, num_labels);
+        let mut head = ClassifierHead::new(pooler, classifier, num_labels);
+        if r.header().model_kind == ModelKind::DebertaV3 {
+            head.pooler_activation = PoolerActivation::Gelu;
+        }
         Ok(Self { encoder, head })
     }
 
@@ -474,6 +501,7 @@ mod tests {
             position_embeddings: Some(EmbeddingTable::new_f32(h, synth(16 * h, 2))),
             token_type_embeddings: Some(EmbeddingTable::new_f32(h, synth(2 * h, 3))),
             alibi_slopes: None,
+            relative: None,
             emb_norm: Some(mk_norm()),
             layers: vec![EncoderLayer {
                 query: mk_lin(h, h, 10),
@@ -544,6 +572,7 @@ mod tests {
                 position_embeddings: None,
                 token_type_embeddings: Some(EmbeddingTable::new_f32(h, floats(2 * h, 3))),
                 alibi_slopes: Some(vec![-0.5, -0.125]),
+                relative: None,
                 emb_norm: Some(norm()),
                 layers: vec![layer(10), layer(20)],
             },

@@ -1018,7 +1018,7 @@ impl EngwReranker {
         } else {
             CrossEncoder::from_engw(engw_bytes).context("load reranker .engw")?
         };
-        check_alibi(hdr.model_kind, &ce)?;
+        check_positions(hdr.model_kind, &ce)?;
         if ce.head.num_labels != 1 {
             bail!(
                 "EngwReranker requires 1-logit CrossEncoder, got num_labels={}",
@@ -1159,9 +1159,12 @@ impl EngwNliProvider {
         let hdr = EngwReader::parse(engw_bytes)
             .context("parse NLI .engw header")?
             .header();
-        if !matches!(hdr.model_kind, ModelKind::Bert | ModelKind::JinaBert) {
+        if !matches!(
+            hdr.model_kind,
+            ModelKind::Bert | ModelKind::JinaBert | ModelKind::DebertaV3
+        ) {
             bail!(
-                "EngwNliProvider supports Bert/JinaBert cross-encoders, got {:?}",
+                "EngwNliProvider supports Bert/JinaBert/DeBERTa cross-encoders, got {:?}",
                 hdr.model_kind
             );
         }
@@ -1171,7 +1174,7 @@ impl EngwNliProvider {
         } else {
             CrossEncoder::from_engw(engw_bytes).context("load NLI .engw")?
         };
-        check_alibi(hdr.model_kind, &ce)?;
+        check_positions(hdr.model_kind, &ce)?;
         if ce.head.num_labels != 3 {
             bail!(
                 "EngwNliProvider requires 3-class CrossEncoder, got num_labels={}",
@@ -1182,7 +1185,9 @@ impl EngwNliProvider {
             .encoder
             .position_embeddings
             .as_ref()
-            .map_or(DEFAULT_MAX_TOKENS, |p| p.rows().min(DEFAULT_MAX_TOKENS));
+            .map(|p| p.rows())
+            .or(ce.encoder.relative.as_ref().map(|r| r.max_len()))
+            .map_or(DEFAULT_MAX_TOKENS, |n| n.min(DEFAULT_MAX_TOKENS));
         let mut tok = Tokenizer::from_bytes(tokenizer_bytes)
             .map_err(|e| anyhow!("parse NLI tokenizer: {e}"))?;
         tok.with_padding(None);
@@ -1297,11 +1302,16 @@ impl NliProvider for EngwNliProvider {
     }
 }
 
-/// A JinaBERT file must carry its slopes: without them the encoder would score
-/// with no notion of position.
-fn check_alibi(kind: ModelKind, ce: &CrossEncoder) -> Result<()> {
-    if kind == ModelKind::JinaBert && ce.encoder.alibi_slopes.is_none() {
-        bail!("JinaBert .engw without ALiBi slopes; convert the model again");
+/// A file must carry the positions of its architecture: without them the
+/// encoder would score with no notion of order.
+fn check_positions(kind: ModelKind, ce: &CrossEncoder) -> Result<()> {
+    let missing = match kind {
+        ModelKind::JinaBert => ce.encoder.alibi_slopes.is_none(),
+        ModelKind::DebertaV3 => ce.encoder.relative.is_none(),
+        _ => false,
+    };
+    if missing {
+        bail!("{kind:?} .engw without its position data; convert the model again");
     }
     Ok(())
 }
@@ -1407,6 +1417,7 @@ mod tests {
             position_embeddings: Some(EmbeddingTable::new_f32(8, vec![0.01; 16 * 8])),
             token_type_embeddings: Some(EmbeddingTable::new_f32(8, vec![0.0; 2 * 8])),
             alibi_slopes: None,
+            relative: None,
             emb_norm: Some(NormWeights {
                 gamma: vec![1.0; 8],
                 beta: vec![0.0; 8],
