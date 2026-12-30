@@ -257,7 +257,7 @@ Downstream effects, each in its own layer:
 - **Scoring** (`src/scoring/composite.rs`) — a situation multiplier `floor + (1 − floor) × profile[situation][class]` applied after trust; per-class challenge penalties (`ChallengePenalty` in config); facts decay from `verified_at.unwrap_or(created_at)` so re-verification refreshes them.
 - **Conflict routing** (`crates/engram-models/src/nli/challenge.rs::route_contradiction`) — the (new, existing) class pair decides whether a detected contradiction challenges the existing memory, the new one, or flags a decision-vs-decision supersession candidate; entrenchment order is trust class → anchor age → confidence.
 - **Lifecycle** (`src/ops/task.rs`, `src/ops/compress.rs`) — `task_complete` demotes task-scoped memories to fast decay; telemetry-driven promotion clears `origin_task` for memories re-retrieved across distinct later sessions; consolidation clusters near-duplicate observations (cosine ≥ 0.85 + NLI gate) into a derived Fact and demotes the sources.
-- **Doctor** (`src/ops/doctor.rs`) — flags observations whose `watch_paths` changed on disk and facts whose `derived_from` sources were invalidated, using machine-readable origin tags that `ops::verify` clears.
+- **Doctor** (`src/ops/doctor.rs`) — flags memories whose `watch_paths` changed on disk (`src/ops/watched_files.rs` reads only the places a pattern can match, never outside the project; `physical::watches` decides the match, for the PostToolUse hook too; in a skipped directory `doctor` matches only an exact path) and facts whose `derived_from` sources were invalidated, using machine-readable origin tags that `ops::verify` clears.
 
 ## Open invariants worth knowing
 

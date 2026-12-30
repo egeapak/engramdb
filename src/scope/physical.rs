@@ -21,6 +21,7 @@
 //! # Key Functions
 //!
 //! - [`matches`]: Check if a path matches any pattern
+//! - [`watches`]: The same without files that are only in the same directory
 //! - [`proximity`]: Calculate proximity score between scopes and current path
 
 use globset::{Glob, GlobMatcher};
@@ -124,7 +125,7 @@ fn has_ascii_mask(s: &str, mask: u128) -> bool {
 /// unopened alternation, so such a pattern matches nothing — keeping it on
 /// the matcher keeps that answer.
 #[inline]
-fn needs_matcher(pattern: &str) -> bool {
+pub(crate) fn needs_matcher(pattern: &str) -> bool {
     has_ascii_mask(pattern, NEEDS_MATCHER_MASK)
 }
 
@@ -187,16 +188,32 @@ pub fn matches(patterns: &[String], path: &str) -> bool {
         }
     }
 
-    // Glob patterns via the per-pattern matcher cache (equivalent to the old
-    // build-a-GlobSet-per-call, without recompiling every query); a literal
-    // is compared directly, which is what its compiled matcher computes.
+    patterns.iter().any(|p| pattern_is_match(p, path))
+}
+
+/// Whether a change of the file `path` is a change of something `patterns`
+/// name: the file itself, a directory above it, or a glob that matches it.
+///
+/// Unlike [`matches`], a file beside a named file does not count: a search
+/// wants what is nearby, but a memory that watches `docs/RELEASE.md` says
+/// nothing about `docs/OTHER.md`.
+pub fn watches(patterns: &[String], path: &str) -> bool {
     patterns.iter().any(|p| {
-        if needs_matcher(p) {
-            cached_matcher(p).is_some_and(|m| m.is_match(path))
-        } else {
-            p == path
-        }
+        // `p == path` comes before the glob: `app/[id]/page.tsx` is a real
+        // file whose name globset reads as a character class.
+        p == "/" || p == path || is_parent_directory(p, path) || pattern_is_match(p, path)
     })
+}
+
+/// Glob patterns go through the per-pattern matcher cache; a literal is
+/// compared directly, which is what its compiled matcher computes.
+#[inline]
+fn pattern_is_match(pattern: &str, path: &str) -> bool {
+    if needs_matcher(pattern) {
+        cached_matcher(pattern).is_some_and(|m| m.is_match(path))
+    } else {
+        pattern == path
+    }
 }
 
 /// Calculates proximity score between memory scopes and current file path.
@@ -616,6 +633,30 @@ mod tests {
     }
 
     // --- matches() tests (unchanged, no config needed) ---
+
+    #[test]
+    fn watches_ignores_a_file_beside_a_named_one() {
+        for (pattern, path, watched) in [
+            ("docs/RELEASE.md", "docs/RELEASE.md", true),
+            ("docs/RELEASE.md", "docs/OTHER.md", false),
+            ("docs", "docs/OTHER.md", true),
+            ("docs/", "docs/a/b.md", true),
+            ("docs", "docs2/a.md", false),
+            ("/", "any/file.rs", true),
+            ("src/**/*.rs", "src/api/a.rs", true),
+            ("src/*.rs", "src/a.md", false),
+            ("app/[id]/page.tsx", "app/[id]/page.tsx", true),
+            ("app/[id]/page.tsx", "app/[id]/other.tsx", false),
+            ("", "a.rs", false),
+        ] {
+            let patterns = [pattern.to_string()];
+            assert_eq!(watches(&patterns, path), watched, "{pattern} {path}");
+            // Search keeps the wider rule.
+            assert!(!watched || matches(&patterns, path), "{pattern} {path}");
+        }
+        assert!(matches(&["docs/RELEASE.md".to_string()], "docs/OTHER.md"));
+        assert!(!watches(&[], "a.rs"));
+    }
 
     #[test]
     fn test_matches_root() {
