@@ -4,6 +4,15 @@ This file lists the notable changes of each release. Each release also has a
 page with the upgrade steps and the full detail. Numbers in parentheses are
 pull requests.
 
+## [Unreleased]
+
+### Fixed
+
+- `doctor` no longer follows a link out of the project when it looks for
+  changed watch paths. A link to `/Applications` made it read that folder too,
+  for minutes. Inside the project it follows at most two links on one path,
+  and no circle.
+
 ## [0.12.0] - 2026-12-22
 
 Upgrade steps and the full detail:
