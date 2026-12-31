@@ -52,5 +52,6 @@ never asks which harness wrote them.
    it to `DAEMON_ENV_KEEP` and `HOOK_ENV_KEYS` in `src/daemon/`.
 6. Add the crate to `LIB_ROOTS` in `.github/scripts/check_print_macros.py`, to
    the crate lists in `.claude/CLAUDE.md` and
-   [code-organization.md](./code-organization.md).
+   [code-organization.md](./code-organization.md). Update the fuzz workspace's
+   lockfile: `cargo metadata --manifest-path fuzz/Cargo.toml > /dev/null`.
 7. For MCP, hooks and commands, add a plugin under `plugins/<name>/`.
