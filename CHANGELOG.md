@@ -11,6 +11,9 @@ pull requests.
 - `harvest`, conversation search and the transcript copies cover the
   conversations of the Antigravity CLI (`agy`). Each session is matched to a
   project by the workspace agy recorded (#292).
+- `harvest`, conversation search and the transcript copies cover pi sessions,
+  and `plugins/pi/` is a pi package with the MCP server, hooks and skills
+  (#293).
 - `engramdb hook --harness <id>` speaks another harness's hook protocol
   (#292).
 

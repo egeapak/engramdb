@@ -66,6 +66,9 @@ opt-level = 3
 [profile.release.package.engram-harness-claude-code]
 opt-level = 3
 
+[profile.release.package.engram-harness-pi]
+opt-level = 3
+
 [[bin]]
 name = "memory_file"
 path = "fuzz_targets/memory_file.rs"

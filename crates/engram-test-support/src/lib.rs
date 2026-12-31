@@ -31,7 +31,7 @@ static TEST_DASHBOARD_CACHE_DIR: LazyLock<tempfile::TempDir> =
 /// Variables that move a coding harness's own log directory. Each test process
 /// gets an empty one, so a listing never reads the developer's sessions.
 /// Claude Code's is not here: the tests that list sessions set it.
-pub const HARNESS_DIR_VARS: &[&str] = &["ENGRAMDB_ANTIGRAVITY_DIR"];
+pub const HARNESS_DIR_VARS: &[&str] = &["ENGRAMDB_ANTIGRAVITY_DIR", "PI_CODING_AGENT_SESSION_DIR"];
 static TEST_HARNESS_DIR: LazyLock<tempfile::TempDir> =
     LazyLock::new(|| tempfile::TempDir::new().expect("failed to create test harness dir"));
 

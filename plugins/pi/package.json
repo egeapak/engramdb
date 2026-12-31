@@ -1,0 +1,16 @@
+{
+  "name": "engramdb-pi",
+  "version": "0.12.1",
+  "private": true,
+  "description": "EngramDB for pi: persistent project memory through MCP, hooks and skills.",
+  "license": "MIT",
+  "repository": "https://github.com/egeapak/engramdb",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./extensions/engramdb.ts"],
+    "skills": ["./skills"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}

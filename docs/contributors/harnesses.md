@@ -76,3 +76,20 @@ Checked against agy 1.6.6, its bundled documentation and
   can allow, deny or rewrite a call, so memories about a file cannot be shown
   when it is read or edited.
 - There is no session-end event. `Stop` runs at the end of every turn.
+
+## pi
+
+Checked against pi 1.12.0 (session format 3), its bundled documentation, and
+a run of the extension in pi's RPC mode against a scripted local model server.
+
+- The first record is a header with `id` and `cwd`.
+- A file is a tree: `/tree` starts a new branch in it. The adapter reads every
+  branch, in the order it was written.
+- `/fork` and `/clone` copy the earlier records into a new file with its own
+  id, so the shared part shows up in both sessions.
+- `/skill:name` puts the whole skill file into the prompt. The adapter keeps
+  only what was typed after it.
+- Subagent extensions store their sessions in deeper directories. pi does not
+  list those, and neither does the adapter.
+- An extension can add text to a tool's result but not before the tool runs,
+  so memories about a file arrive with the result.
