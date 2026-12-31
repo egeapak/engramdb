@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "engram-burn"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "engram-kernels",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "engram-harness"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "chrono",
  "libc",
@@ -682,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "engram-harness-antigravity"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "chrono",
  "dirs 7.0.0",
@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "engram-harness-claude-code"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "chrono",
  "dirs 7.0.0",
@@ -707,7 +707,7 @@ dependencies = [
 
 [[package]]
 name = "engram-harness-pi"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "chrono",
  "dirs 7.0.0",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "engram-infer"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "engram-kernels",
  "fearless_simd",
@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "engram-kernels"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "fearless_simd",
  "libc",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "engram-models"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -763,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "engram-storage"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "engram-types"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "engramdb"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "async-trait",

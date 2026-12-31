@@ -2966,7 +2966,7 @@ dependencies = [
 
 [[package]]
 name = "engram-burn"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "burn",
@@ -2981,7 +2981,7 @@ dependencies = [
 
 [[package]]
 name = "engram-cli"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -3018,7 +3018,7 @@ dependencies = [
 
 [[package]]
 name = "engram-dashboard"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "engram-harness"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "chrono",
  "libc",
@@ -3055,7 +3055,7 @@ dependencies = [
 
 [[package]]
 name = "engram-harness-antigravity"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "chrono",
  "dirs 7.0.0",
@@ -3069,7 +3069,7 @@ dependencies = [
 
 [[package]]
 name = "engram-harness-claude-code"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "chrono",
  "dirs 7.0.0",
@@ -3082,7 +3082,7 @@ dependencies = [
 
 [[package]]
 name = "engram-harness-pi"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "chrono",
  "dirs 7.0.0",
@@ -3094,7 +3094,7 @@ dependencies = [
 
 [[package]]
 name = "engram-infer"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "codspeed-criterion-compat",
  "engram-kernels",
@@ -3108,7 +3108,7 @@ dependencies = [
 
 [[package]]
 name = "engram-kernels"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "codspeed-criterion-compat",
  "fearless_simd",
@@ -3118,7 +3118,7 @@ dependencies = [
 
 [[package]]
 name = "engram-mcp"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3140,7 +3140,7 @@ dependencies = [
 
 [[package]]
 name = "engram-models"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3167,7 +3167,7 @@ dependencies = [
 
 [[package]]
 name = "engram-server"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3187,7 +3187,7 @@ dependencies = [
 
 [[package]]
 name = "engram-storage"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3225,7 +3225,7 @@ dependencies = [
 
 [[package]]
 name = "engram-test-support"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "ctor",
  "tempfile",
@@ -3233,7 +3233,7 @@ dependencies = [
 
 [[package]]
 name = "engram-train"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "burn",
@@ -3254,7 +3254,7 @@ dependencies = [
 
 [[package]]
 name = "engram-types"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3270,7 +3270,7 @@ dependencies = [
 
 [[package]]
 name = "engramdb"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9374,7 +9374,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "engram-infer",
