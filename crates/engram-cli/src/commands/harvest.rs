@@ -657,6 +657,7 @@ fn harvest_row(s: &harvest::SelectedSession) -> HarvestSessionOutput {
     let clean = |v: &Option<String>| v.as_deref().map(harvest::defang_metadata);
     HarvestSessionOutput {
         session_id: s.summary.session_id.clone(),
+        harness: harvest::shown_harness(&s.summary).map(str::to_string),
         cwd: clean(&s.summary.cwd),
         git_branch: clean(&s.summary.git_branch),
         started_at: s.summary.started_at,
@@ -1621,6 +1622,8 @@ mod tests {
                 sha256: "dead\u{1b}[2K\rbeef".into(),
                 archived_at: chrono::Utc::now(),
                 blob_sha256: None,
+                harness: Default::default(),
+                announce_when_quiet: false,
             }),
             index_failed_at: None,
         }

@@ -2,6 +2,7 @@
 //! they share.
 
 use super::*;
+use engramdb::ops::harvest_archive::Ended;
 use std::borrow::Cow;
 
 fn deserialize_opt_cow<'de, D>(
@@ -1246,6 +1247,12 @@ async fn session_end(
         return Ok(());
     }
 
+    // Only a turn ended: take the copy, and leave the session's state alone.
+    if event.reason() == Some(engram_harness::TURN_END) {
+        archive_transcript(&event, session_id, Ended::Turn, dir, registry).await;
+        return Ok(());
+    }
+
     forget_shown_for_event(Some(&event), dir);
     engramdb::storage::hook_seen::prune_stale(dir);
     if let Err(e) = engramdb::storage::bash_retry::clear(dir, session_id) {
@@ -1290,14 +1297,25 @@ async fn session_end(
     // (compression is proportional to transcript size), and if the hook is
     // killed by a timeout the task-mapping clear above must already have
     // happened. Bounded by `archive_max_transcript_bytes` as well.
+    archive_transcript(&event, session_id, Ended::Session, dir, registry).await;
+    Ok(())
+}
+
+async fn archive_transcript(
+    event: &HookEvent<'_>,
+    session_id: &str,
+    ended: Ended,
+    dir: &Path,
+    registry: &dyn RegistryBackend,
+) {
     engramdb::ops::archive_session_end(
         dir,
         session_id,
         event.transcript_path().map(std::path::PathBuf::from),
+        ended,
         registry,
     )
     .await;
-    Ok(())
 }
 
 pub(super) const AUTO_MEMORY_NOTE_PREFIX: &str =

@@ -50,7 +50,7 @@ pub use daemon_exec::{
 };
 pub use events::{SituationModel, UsageSink};
 pub use protocol::{
-    print_hook_output, read_stdin, warn_unknown_hook, warn_unparseable_hook_args, MAX_HOOK_STDIN,
+    read_stdin, warn_unknown_hook, warn_unparseable_hook_args, HookWire, MAX_HOOK_STDIN,
 };
 
 /// Bound the SessionStart criticality threshold into `[0, 1]`, mapping NaN to
@@ -164,6 +164,7 @@ pub async fn run_in_process(
     dir: &Path,
     input: &str,
     in_process: bool,
+    wire: HookWire,
 ) -> Result<()> {
     // Best-effort: without a registry SessionStart only skips its check.
     let registry = engramdb::storage::FileRegistry::global()
@@ -179,9 +180,9 @@ pub async fn run_in_process(
         usage: UsageSink::Log,
         registry: registry.as_ref().map(|r| r as &dyn RegistryBackend),
     };
-    let output = execute_hook(call, dir, input, &env).await?;
-    print_hook_output(output.as_deref());
-    Ok(())
+    let output = execute_hook(call, dir, input, &env).await;
+    wire.print(output.as_ref().ok().and_then(|o| o.as_deref()));
+    output.map(|_| ())
 }
 
 /// Whether the Stop hook can have anything to say in `dir`: an initialized
@@ -2501,7 +2502,7 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from(["engramdb", "hook", arg]).unwrap();
             match cli.command {
-                Command::Hook { command } => {
+                Command::Hook { command, .. } => {
                     let name = match command {
                         Some(HookCommand::UserPromptSubmit) => "UserPromptSubmit",
                         Some(HookCommand::PostToolUse) => "PostToolUse",
@@ -2823,7 +2824,7 @@ mod tests {
 
         let cli = Cli::try_parse_from(["engramdb", "hook", "pre-tool-use"]).unwrap();
         match cli.command {
-            Command::Hook { command } => match command {
+            Command::Hook { command, .. } => match command {
                 Some(HookCommand::PreToolUse) => {} // expected
                 _ => panic!("Expected PreToolUse"),
             },
@@ -2840,7 +2841,7 @@ mod tests {
             Cli::try_parse_from(["engramdb", "hook", "pre-tool-use", "--dir", "/tmp"]).unwrap();
         assert_eq!(cli.dir, Some(std::path::PathBuf::from("/tmp")));
         match cli.command {
-            Command::Hook { command } => match command {
+            Command::Hook { command, .. } => match command {
                 Some(HookCommand::PreToolUse) => {}
                 _ => panic!("Expected PreToolUse"),
             },
@@ -2855,7 +2856,7 @@ mod tests {
 
         let cli = Cli::try_parse_from(["engramdb", "hook", "session-start"]).unwrap();
         match cli.command {
-            Command::Hook { command } => match command {
+            Command::Hook { command, .. } => match command {
                 Some(HookCommand::SessionStart { min_criticality }) => {
                     assert!((min_criticality - 0.6).abs() < f64::EPSILON);
                 }
@@ -2879,7 +2880,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Hook { command } => match command {
+            Command::Hook { command, .. } => match command {
                 Some(HookCommand::SessionStart { min_criticality }) => {
                     assert!((min_criticality - 0.8).abs() < f64::EPSILON);
                 }
@@ -4141,6 +4142,10 @@ mod delegation_tests {
         ops.iter().any(|op| op.starts_with("Hook"))
     }
 
+    fn wire() -> HookWire {
+        HookWire::new(None, &HookCall::PreCompact).unwrap()
+    }
+
     const EVENT: &str = r#"{"session_id":"s1"}"#;
 
     #[tokio::test]
@@ -4156,7 +4161,7 @@ mod delegation_tests {
         configure(&socket, true, true);
         let project = tempfile::TempDir::new().unwrap();
 
-        let out = delegate_to_daemon(&HookCall::PreCompact, project.path(), EVENT).await;
+        let out = delegate_to_daemon(&HookCall::PreCompact, project.path(), EVENT, wire()).await;
 
         assert!(
             matches!(out, Delegated::Done),
@@ -4174,7 +4179,7 @@ mod delegation_tests {
         let sock_dir = private_dir();
         configure(&sock_dir.path().join("nobody.sock"), true, true);
         let project = tempfile::TempDir::new().unwrap();
-        let out = delegate_to_daemon(&HookCall::PreCompact, project.path(), EVENT).await;
+        let out = delegate_to_daemon(&HookCall::PreCompact, project.path(), EVENT, wire()).await;
         assert!(matches!(out, Delegated::RunHere { .. }));
     }
 
@@ -4194,7 +4199,7 @@ mod delegation_tests {
         configure(&socket, true, true);
         let project = tempfile::TempDir::new().unwrap();
 
-        let out = delegate_to_daemon(&HookCall::PreCompact, project.path(), EVENT).await;
+        let out = delegate_to_daemon(&HookCall::PreCompact, project.path(), EVENT, wire()).await;
 
         assert!(matches!(out, Delegated::RunHere { .. }));
         assert!(
@@ -4218,7 +4223,7 @@ mod delegation_tests {
         configure(&socket, enabled, use_for_cli);
         let project = tempfile::TempDir::new().unwrap();
 
-        let out = delegate_to_daemon(&HookCall::PreCompact, project.path(), EVENT).await;
+        let out = delegate_to_daemon(&HookCall::PreCompact, project.path(), EVENT, wire()).await;
 
         assert!(matches!(out, Delegated::RunHere { .. }));
         assert!(
@@ -4254,7 +4259,7 @@ mod delegation_tests {
         configure(&socket, true, true);
         let project = tempfile::TempDir::new().unwrap();
 
-        let out = delegate_to_daemon(&HookCall::PreCompact, project.path(), EVENT).await;
+        let out = delegate_to_daemon(&HookCall::PreCompact, project.path(), EVENT, wire()).await;
 
         assert!(matches!(out, Delegated::Done));
         assert!(sent_hook(&ops(&log)));

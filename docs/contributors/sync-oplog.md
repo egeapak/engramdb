@@ -874,6 +874,13 @@ the transcript step of the two-device e2e test.
   (best-effort). A copy taken before this version has no blob digest and is
   not recorded. A full `harvest ledger rm` records a removal;
   `--archive-only` and retention eviction are local and record nothing.
+  A harness with no session-end event (the Antigravity CLI) has its copy taken
+  after every turn. That copy is not recorded at once, or every turn would
+  upload the whole conversation: a device's sync cycle records it before its
+  push, once the session has been quiet for an hour
+  (`transcript_sync::announce_quiet`). Until then the copy is on this device
+  only, and an older announced copy that comes back in a pull does not replace
+  it.
 - **Upload.** Before a device pushes a batch, it uploads the blob of each of
   its own transcript records in the batch from its copy (blob requests have
   their own 10-minute timeout). A copy evicted or rewritten here before the

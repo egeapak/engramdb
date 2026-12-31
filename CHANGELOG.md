@@ -6,6 +6,14 @@ pull requests.
 
 ## [Unreleased]
 
+### Added
+
+- `harvest`, conversation search and the transcript copies cover the
+  conversations of the Antigravity CLI (`agy`). Each session is matched to a
+  project by the workspace agy recorded (#292).
+- `engramdb hook --harness <id>` speaks another harness's hook protocol
+  (#292).
+
 ### Changed
 
 - On Apple Silicon a model that runs alone uses the performance cores only. The
@@ -15,6 +23,8 @@ pull requests.
 
 ### Fixed
 
+- The Antigravity plugin works. agy skipped its whole `hooks.json`, never
+  applied its rule, and ran its MCP server in the plugin's folder (#292).
 - `harvest` no longer matches a session to a project when the log records a
   relative directory or one with `..` in it (#291).
 

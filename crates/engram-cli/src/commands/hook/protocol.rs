@@ -89,13 +89,58 @@ pub(crate) fn read_capped(r: impl Read, cap: u64) -> (String, bool) {
     (String::from_utf8_lossy(&bytes).into_owned(), capped)
 }
 
-/// Print a hook's output: the hook protocol document Claude Code parses off
+/// How one hook call talks to the harness that runs it.
+#[derive(Clone, Copy)]
+pub struct HookWire {
+    protocol: Option<&'static dyn engram_harness::HookProtocol>,
+    event: &'static str,
+}
+
+impl HookWire {
+    /// The wire for `--harness <id>`; Claude Code's own JSON without one, and
+    /// for a harness that has no other protocol. `None` for an id this binary
+    /// does not know: the hook wiring is newer, and the hook does nothing.
+    pub fn new(harness: Option<&str>, call: &HookCall) -> Option<Self> {
+        let protocol = match harness {
+            None => None,
+            Some(id) => engramdb::storage::harnesses::all()
+                .find(|h| h.id().as_str() == id)?
+                .hooks(),
+        };
+        Some(Self {
+            protocol,
+            event: call.name(),
+        })
+    }
+
+    /// The event the handlers parse, and the directory it names. `None` when
+    /// there is nothing to do for it.
+    pub fn input(&self, stdin: String) -> Option<engram_harness::HookInput> {
+        match self.protocol {
+            Some(protocol) => protocol.input(self.event, &stdin),
+            None => Some(engram_harness::HookInput {
+                json: stdin,
+                dir: None,
+            }),
+        }
+    }
+
+    /// Print what the handler produced, if anything.
+    pub fn print(&self, document: Option<&str>) {
+        match self.protocol {
+            Some(protocol) => print_hook_output(Some(&protocol.output(self.event, document))),
+            None => print_hook_output(document),
+        }
+    }
+}
+
+/// Print a hook's output: the hook protocol document the harness parses off
 /// stdout.
 ///
 /// Never `println!`: it panics when stdout is closed (Claude Code gave up on
 /// the hook), and the release profile aborts on panic. A failed write is
 /// ignored; nobody is reading.
-pub fn print_hook_output(output: Option<&str>) {
+fn print_hook_output(output: Option<&str>) {
     use std::io::Write as _;
     if let Some(json) = output {
         let mut out = std::io::stdout().lock();

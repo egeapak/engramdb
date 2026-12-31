@@ -5,7 +5,7 @@ expression: "f.run_bare(& [\"harvest\", \"--help\"])"
 $ engramdb harvest --help
 exit: 0
 --- stdout ---
-Inspect past Claude Code sessions for knowledge worth remembering
+Inspect past coding sessions for knowledge worth remembering
 
 Provides the raw material for the `/engram:harvest` slash command: `list` shows which sessions are in scope, `show` prints a budgeted digest of one, `mark` records that a session has been reviewed so it is not offered again, and `reset` undoes that record.
 

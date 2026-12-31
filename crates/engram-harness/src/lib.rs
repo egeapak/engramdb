@@ -9,6 +9,7 @@
 //! A leaf: it depends on no EngramDB crate. Budgeting, redaction and
 //! rendering are policy and live above it, in `ops::harvest`.
 
+mod hooks;
 mod id;
 pub mod log;
 pub mod project;
@@ -18,6 +19,7 @@ pub mod text;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 
+pub use hooks::{HookInput, HookProtocol, TURN_END};
 pub use id::HarnessId;
 pub use session::{
     sort_newest_first, Event, ParseOptions, ParsedSession, SessionSummary, ToolDetail,
@@ -71,6 +73,13 @@ pub trait Harness: Send + Sync {
     /// The newest assistant text of the main session in the last `tail_bytes`
     /// of the log. Runs on every prompt, so it must not read more than that.
     fn last_assistant_text(&self, log: &Path, tail_bytes: u64) -> Option<String>;
+
+    /// How this harness's hooks differ from Claude Code's, whose JSON
+    /// `engramdb hook` speaks. `None` when they do not, or when the harness's
+    /// plugin already sends that JSON.
+    fn hooks(&self) -> Option<&dyn HookProtocol> {
+        None
+    }
 
     /// The metadata of one log.
     fn summarize(&self, log: &Path) -> std::io::Result<SessionSummary> {

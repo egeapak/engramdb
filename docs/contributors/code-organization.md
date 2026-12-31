@@ -38,6 +38,7 @@ re-exported from it).
 | `engram-burn` | `engram_burn` | The local inference engine: reads the ONNX model files and runs the MiniLM embedders, the NLI and reranker cross-encoders and T5 on its own kernels. Leaf; depends on no EngramDB crate. |
 | `engram-harness` | `engram_harness` | The `Harness` trait, the neutral session types and the shared log reader. Leaf; depends on no EngramDB crate. See [harnesses.md](./harnesses.md). |
 | `engram-harness-claude-code` | `engram_harness_claude_code` | The Claude Code adapter. Depends on `engram-harness` only. |
+| `engram-harness-antigravity` | `engram_harness_antigravity` | The Antigravity CLI (`agy`) adapter, with its hook protocol. Depends on `engram-harness` and SQLite (`rusqlite`). |
 | `engram-storage` | `engram_storage` | `MemoryStore`, the LMDB index, paths/registry, telemetry. Re-exported as `engramdb::storage` / `::telemetry`. |
 | `engram-models` | `engram_models` | `embeddings` / `nli` / `rerank` / `title` providers over `engram-burn` and Ollama, model download and integrity. Re-exported as `engramdb::embeddings` etc. |
 | `engram-test-support` | `engram_test_support` | The `#[ctor]` test-isolation arm (dev-only). |

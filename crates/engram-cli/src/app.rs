@@ -1006,7 +1006,7 @@ pub enum Command {
         command: Option<ProjectsCommand>,
     },
 
-    /// Inspect past Claude Code sessions for knowledge worth remembering
+    /// Inspect past coding sessions for knowledge worth remembering
     ///
     /// Provides the raw material for the `/engram:harvest` slash command:
     /// `list` shows which sessions are in scope, `show` prints a budgeted
@@ -1145,8 +1145,13 @@ pub enum Command {
     /// Rebuild index and re-embed memories
     Reindex(ReindexArgs),
 
-    /// Claude Code plugin hook handler
+    /// Lifecycle hook handler for coding harnesses
     Hook {
+        /// The harness whose hook protocol to read and print (default: the
+        /// JSON Claude Code uses)
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+
         /// `None` when invoked as a bare `engramdb hook`. Optional rather than
         /// required so that case exits 0 through the same fail-open path as
         /// [`HookCommand::Unknown`], instead of clap's exit-2 usage error.

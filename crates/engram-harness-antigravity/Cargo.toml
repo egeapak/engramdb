@@ -1,0 +1,27 @@
+[package]
+name = "engram-harness-antigravity"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+description = "Antigravity CLI (agy) session logs and hook protocol for EngramDB"
+repository = "https://github.com/egeapak/engramdb"
+
+[lib]
+name = "engram_harness_antigravity"
+path = "src/lib.rs"
+
+[dependencies]
+engram-harness = { path = "../engram-harness" }
+
+serde_json.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+rayon.workspace = true
+tracing.workspace = true
+# agy records a conversation's workspace only in its SQLite summary database.
+# `bundled` builds SQLite's C source, so nothing has to be installed.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+
+[dev-dependencies]
+engram-harness = { path = "../engram-harness", features = ["conformance"] }
+tempfile.workspace = true

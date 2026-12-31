@@ -459,6 +459,39 @@ fn two_devices_converge_through_the_server_and_a_lost_cursor_rebootstraps() {
     a.json(&repo_a, &["sync"]);
     assert!(!on_server.exists(), "the server kept a removed copy");
 
+    // A copy taken at the end of a turn stays here until its session is
+    // quiet, and then a sync sends it with no further hook.
+    let turns = "7d2e5f90-3b4c-4d6e-8f01-2b3c4d5e6f70";
+    let transcript = write_transcript(&a, &repo_a, turns);
+    let turn_end = serde_json::json!({
+        "session_id": turns,
+        "transcript_path": transcript,
+        "cwd": repo_a,
+        "reason": "turn_end",
+    });
+    run_hook(&a, &repo_a, "session-end", &turn_end);
+    a.json(&repo_a, &["sync"]);
+    let held = on_server.with_file_name(format!("{turns}.jsonl.zst"));
+    assert!(!held.exists(), "a session that may go on was announced");
+    let ledger = repo_a.join(".engramdb/state/harvest_ledger.jsonl");
+    let quiet: String = std::fs::read_to_string(&ledger)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut entry: serde_json::Value = serde_json::from_str(line).unwrap();
+            if entry["session_id"] == turns && entry["archive"].is_object() {
+                entry["archive"]["archived_at"] = "2026-01-01T00:00:00Z".into();
+            }
+            format!("{entry}\n")
+        })
+        .collect();
+    std::fs::write(&ledger, quiet).unwrap();
+    a.json(&repo_a, &["sync"]);
+    assert!(
+        held.exists(),
+        "a quiet session's copy did not reach the server"
+    );
+
     // Registry facts: a subscription made on A reaches B's registry, and
     // the server learns the project's name for name resolution.
     let registry_of = |m: &Machine| -> serde_json::Value {

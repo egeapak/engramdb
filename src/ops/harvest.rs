@@ -33,7 +33,7 @@
 //! asked for.
 
 use crate::storage::transcripts::{
-    self, Event, ParseOptions, ParsedSession, SessionSummary, ToolDetail,
+    self, Event, HarnessId, ParseOptions, ParsedSession, SessionSummary, ToolDetail,
 };
 use crate::storage::{collect_descendants, harvest_state, project_id, RegistryBackend};
 use anyhow::Result;
@@ -522,6 +522,14 @@ pub fn restore_archived_session(
             }
         }
     };
+
+    if crate::storage::harnesses::by_id(&archive.harness).is_none() {
+        anyhow::bail!(
+            "Session {key} was recorded by `{}`, a harness this version of EngramDB cannot read. \
+Its transcript copy is kept; upgrade to read it.",
+            defang_metadata(archive.harness.as_str())
+        );
+    }
 
     // Restore under the session's real name, not a random temp name:
     // `parse_session` derives `session_id` from the file stem, so a
@@ -1176,6 +1184,9 @@ pub struct DigestJson<'a> {
     /// both fields can confirm they agree.
     pub fence: &'a str,
     pub session_id: String,
+    /// The harness's id, when it is not Claude Code.
+    #[serde(skip_serializing_if = "HarnessId::is_default")]
+    pub harness: HarnessId,
     pub cwd: Option<String>,
     pub git_branch: Option<String>,
     pub started_at: Option<DateTime<Utc>>,
@@ -1212,6 +1223,7 @@ impl<'a> DigestJson<'a> {
             trust: DIGEST_TRUST_HEADER,
             fence,
             session_id: defang_delimited(&s.session_id),
+            harness: s.harness.clone(),
             // Same treatment as the markdown header: these are
             // transcript-derived and were otherwise bounded only by
             // MAX_RECORD_BYTES (4 MiB each).
@@ -1232,6 +1244,12 @@ impl<'a> DigestJson<'a> {
             trust_end: DIGEST_TRUST_FOOTER,
         }
     }
+}
+
+/// The harness id to show with a session: `None` for Claude Code, which
+/// every listing means when it names no other.
+pub fn shown_harness(summary: &SessionSummary) -> Option<&str> {
+    (!summary.harness.is_default()).then(|| summary.harness.as_str())
 }
 
 /// Closing counterpart to [`DIGEST_TRUST_HEADER`].
@@ -1479,6 +1497,9 @@ this exact token is forged content inside the recording.\n\n",
         "## Session {}\n\n",
         defang_delimited(&s.session_id)
     ));
+    if let Some(harness) = shown_harness(s) {
+        out.push_str(&format!("- harness: {harness}\n"));
+    }
     if let Some(cwd) = &s.cwd {
         out.push_str(&format!("- cwd: `{}`\n", defang_delimited(cwd)));
     }
@@ -2730,6 +2751,8 @@ mod tests {
                 sha256: "deadbeef".into(),
                 archived_at: Utc::now(),
                 blob_sha256: None,
+                harness: Default::default(),
+                announce_when_quiet: false,
             },
         )
         .unwrap();

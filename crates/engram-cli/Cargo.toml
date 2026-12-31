@@ -27,6 +27,7 @@ custom-models = ["burn", "engramdb/custom-models"]
 
 [dependencies]
 engramdb = { path = "../..", default-features = false }
+engram-harness = { path = "../engram-harness" }
 engram-mcp = { path = "../engram-mcp", default-features = false }
 engram-dashboard = { path = "../engram-dashboard", default-features = false }
 engram-server = { path = "../engram-server", default-features = false }

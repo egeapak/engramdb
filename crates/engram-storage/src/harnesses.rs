@@ -3,12 +3,13 @@
 //! crate and one line here (`docs/contributors/harnesses.md`).
 
 use engram_harness::{log, Harness, HarnessId};
+use engram_harness_antigravity::Antigravity;
 use engram_harness_claude_code::ClaudeCode;
 use std::path::Path;
 
 /// In the order [`of_log`] asks them: Claude Code recognizes any log, so it
 /// stays last.
-static HARNESSES: &[&dyn Harness] = &[&ClaudeCode];
+static HARNESSES: &[&dyn Harness] = &[&Antigravity, &ClaudeCode];
 
 pub fn all() -> impl Iterator<Item = &'static dyn Harness> {
     HARNESSES.iter().copied()
@@ -39,6 +40,16 @@ mod tests {
             assert_eq!(by_id(&id).unwrap().name(), harness.name());
         }
         assert!(by_id(&HarnessId::known("from-the-future")).is_none());
+    }
+
+    /// The variable tests redirect is the one the adapter reads.
+    #[test]
+    fn test_processes_have_their_own_harness_directories() {
+        assert!(
+            engram_test_support::HARNESS_DIR_VARS.contains(&engram_harness_antigravity::DIR_ENV)
+        );
+        let temp = std::env::temp_dir();
+        assert!(Antigravity.sessions_root().unwrap().starts_with(temp));
     }
 
     #[test]

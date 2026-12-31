@@ -1,66 +1,21 @@
 {
-  "hooks": {
+  "engramdb": {
     "SessionStart": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "engramdb hook session-start --dir ."
-          }
-        ]
+        "type": "command",
+        "command": "engramdb hook --harness antigravity session-start"
       }
     ],
     "PreInvocation": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "engramdb hook user-prompt-submit --dir ."
-          }
-        ]
+        "type": "command",
+        "command": "engramdb hook --harness antigravity user-prompt-submit"
       }
     ],
-    "PreToolUse": [
+    "Stop": [
       {
-        "matcher": "Read|Write|Edit",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "engramdb hook pre-tool-use --dir ."
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "Write|Edit|MultiEdit|Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "engramdb hook post-tool-use --dir ."
-          }
-        ]
-      }
-    ],
-    "PostToolUseFailure": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "engramdb hook post-tool-use --dir ."
-          }
-        ]
-      }
-    ],
-    "SessionEnd": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "engramdb hook session-end --dir ."
-          }
-        ]
+        "type": "command",
+        "command": "engramdb hook --harness antigravity session-end"
       }
     ]
   }
