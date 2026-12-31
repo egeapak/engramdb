@@ -61,7 +61,7 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             [CompletionResult]::new('stats', 'stats', [CompletionResultType]::ParameterValue, 'Show statistics')
             [CompletionResult]::new('doctor', 'doctor', [CompletionResultType]::ParameterValue, 'Check environment and store health')
             [CompletionResult]::new('projects', 'projects', [CompletionResultType]::ParameterValue, 'Manage registered EngramDB projects')
-            [CompletionResult]::new('harvest', 'harvest', [CompletionResultType]::ParameterValue, 'Inspect past Claude Code sessions for knowledge worth remembering')
+            [CompletionResult]::new('harvest', 'harvest', [CompletionResultType]::ParameterValue, 'Inspect past coding sessions for knowledge worth remembering')
             [CompletionResult]::new('groups', 'groups', [CompletionResultType]::ParameterValue, 'Manage multi-project memory groups and this project''s subscriptions')
             [CompletionResult]::new('remote', 'remote', [CompletionResultType]::ParameterValue, 'Replicate with a self-hosted server (`attach`, `detach`)')
             [CompletionResult]::new('sync', 'sync', [CompletionResultType]::ParameterValue, 'Push and pull once with the server in `[remote] url`; `status` shows each store''s state')
@@ -76,7 +76,7 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             [CompletionResult]::new('migrate', 'migrate', [CompletionResultType]::ParameterValue, 'Migrate memory files to the latest format version')
             [CompletionResult]::new('rollback', 'rollback', [CompletionResultType]::ParameterValue, 'Roll back memory files to a previous format version')
             [CompletionResult]::new('reindex', 'reindex', [CompletionResultType]::ParameterValue, 'Rebuild index and re-embed memories')
-            [CompletionResult]::new('hook', 'hook', [CompletionResultType]::ParameterValue, 'Claude Code plugin hook handler')
+            [CompletionResult]::new('hook', 'hook', [CompletionResultType]::ParameterValue, 'Lifecycle hook handler for coding harnesses')
             [CompletionResult]::new('setup', 'setup', [CompletionResultType]::ParameterValue, 'Set up Claude Code integration (hooks, MCP, ENGRAM.md, CLAUDE.md)')
             [CompletionResult]::new('review', 'review', [CompletionResultType]::ParameterValue, 'Interactive review of challenged/stale memories')
             [CompletionResult]::new('train', 'train', [CompletionResultType]::ParameterValue, 'Fine-tune local `.engw` models with LoRA (delegates to the optional `engram-train` binary)')
@@ -2245,6 +2245,7 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             break
         }
         'engramdb;hook' {
+            [CompletionResult]::new('--harness', '--harness', [CompletionResultType]::ParameterName, 'The harness whose hook protocol to read and print (default: the JSON Claude Code uses)')
             [CompletionResult]::new('--format', '--format', [CompletionResultType]::ParameterName, 'Output format')
             [CompletionResult]::new('--dir', '--dir', [CompletionResultType]::ParameterName, 'Working directory (default: current directory)')
             [CompletionResult]::new('--embedding-backend', '--embedding-backend', [CompletionResultType]::ParameterName, 'Embedding backend: auto, burn, or ollama ("onnx" is an alias of burn)')
@@ -2504,7 +2505,7 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             [CompletionResult]::new('stats', 'stats', [CompletionResultType]::ParameterValue, 'Show statistics')
             [CompletionResult]::new('doctor', 'doctor', [CompletionResultType]::ParameterValue, 'Check environment and store health')
             [CompletionResult]::new('projects', 'projects', [CompletionResultType]::ParameterValue, 'Manage registered EngramDB projects')
-            [CompletionResult]::new('harvest', 'harvest', [CompletionResultType]::ParameterValue, 'Inspect past Claude Code sessions for knowledge worth remembering')
+            [CompletionResult]::new('harvest', 'harvest', [CompletionResultType]::ParameterValue, 'Inspect past coding sessions for knowledge worth remembering')
             [CompletionResult]::new('groups', 'groups', [CompletionResultType]::ParameterValue, 'Manage multi-project memory groups and this project''s subscriptions')
             [CompletionResult]::new('remote', 'remote', [CompletionResultType]::ParameterValue, 'Replicate with a self-hosted server (`attach`, `detach`)')
             [CompletionResult]::new('sync', 'sync', [CompletionResultType]::ParameterValue, 'Push and pull once with the server in `[remote] url`; `status` shows each store''s state')
@@ -2519,7 +2520,7 @@ Register-ArgumentCompleter -Native -CommandName 'engramdb' -ScriptBlock {
             [CompletionResult]::new('migrate', 'migrate', [CompletionResultType]::ParameterValue, 'Migrate memory files to the latest format version')
             [CompletionResult]::new('rollback', 'rollback', [CompletionResultType]::ParameterValue, 'Roll back memory files to a previous format version')
             [CompletionResult]::new('reindex', 'reindex', [CompletionResultType]::ParameterValue, 'Rebuild index and re-embed memories')
-            [CompletionResult]::new('hook', 'hook', [CompletionResultType]::ParameterValue, 'Claude Code plugin hook handler')
+            [CompletionResult]::new('hook', 'hook', [CompletionResultType]::ParameterValue, 'Lifecycle hook handler for coding harnesses')
             [CompletionResult]::new('setup', 'setup', [CompletionResultType]::ParameterValue, 'Set up Claude Code integration (hooks, MCP, ENGRAM.md, CLAUDE.md)')
             [CompletionResult]::new('review', 'review', [CompletionResultType]::ParameterValue, 'Interactive review of challenged/stale memories')
             [CompletionResult]::new('train', 'train', [CompletionResultType]::ParameterValue, 'Fine-tune local `.engw` models with LoRA (delegates to the optional `engram-train` binary)')

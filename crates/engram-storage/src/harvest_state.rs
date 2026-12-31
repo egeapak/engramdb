@@ -1954,6 +1954,8 @@ mod tests {
             sha256: "deadbeef".into(),
             archived_at: Utc::now(),
             blob_sha256: None,
+            harness: Default::default(),
+            announce_when_quiet: false,
         }
     }
 
@@ -3548,6 +3550,8 @@ mod tests {
                     sha256: format!("{:064x}", g.next()),
                     archived_at: at(g),
                     blob_sha256: None,
+                    harness: Default::default(),
+                    announce_when_quiet: false,
                 };
                 line.insert("archive".into(), serde_json::to_value(archive).unwrap());
             }

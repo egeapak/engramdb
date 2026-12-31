@@ -28,6 +28,13 @@ static TEST_CONFIG_DIR: LazyLock<tempfile::TempDir> =
 static TEST_DASHBOARD_CACHE_DIR: LazyLock<tempfile::TempDir> =
     LazyLock::new(|| tempfile::TempDir::new().expect("failed to create test dashboard cache dir"));
 
+/// Variables that move a coding harness's own log directory. Each test process
+/// gets an empty one, so a listing never reads the developer's sessions.
+/// Claude Code's is not here: the tests that list sessions set it.
+pub const HARNESS_DIR_VARS: &[&str] = &["ENGRAMDB_ANTIGRAVITY_DIR"];
+static TEST_HARNESS_DIR: LazyLock<tempfile::TempDir> =
+    LazyLock::new(|| tempfile::TempDir::new().expect("failed to create test harness dir"));
+
 /// Prefixes of the environment variables a test process must not inherit:
 /// the global `[remote]` and `[sync]` settings. With a developer's
 /// `ENGRAMDB_REMOTE_URL` in the environment every test store has sync on,
@@ -53,6 +60,9 @@ fn init() {
         "ENGRAMDB_DASHBOARD_CACHE_DIR",
         TEST_DASHBOARD_CACHE_DIR.path().join("layouts"),
     );
+    for var in HARNESS_DIR_VARS {
+        std::env::set_var(var, TEST_HARNESS_DIR.path().join(var));
+    }
     // The trained-model manifest lives under the data dir unless this points
     // elsewhere: a developer's own value would make tests key and load their
     // activated models instead of the built-in ones.
@@ -74,6 +84,7 @@ pub fn arm() {
     let _ = TEST_DATA_DIR.path();
     let _ = TEST_CONFIG_DIR.path();
     let _ = TEST_DASHBOARD_CACHE_DIR.path();
+    let _ = TEST_HARNESS_DIR.path();
 }
 
 /// Assert that this test binary runs isolated: both isolation variables are

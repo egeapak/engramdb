@@ -365,7 +365,12 @@ pub enum Delegated {
 /// second run could repeat its side effects (the "already shown" record, the
 /// SessionEnd archive). That call is also missing from hook stats unless the
 /// daemon recorded it — a declared loss.
-pub async fn delegate_to_daemon(call: &HookCall, dir: &Path, input: &str) -> Delegated {
+pub async fn delegate_to_daemon(
+    call: &HookCall,
+    dir: &Path,
+    input: &str,
+    wire: HookWire,
+) -> Delegated {
     // A hook that is never sent (Stop): an older daemon could not parse it.
     if !call.delegable() {
         return Delegated::RunHere {
@@ -385,7 +390,7 @@ pub async fn delegate_to_daemon(call: &HookCall, dir: &Path, input: &str) -> Del
     let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
     match engramdb::daemon::delegate_hook(&socket, call, &dir, input).await {
         engramdb::daemon::HookDelegation::Served { stdout, .. } => {
-            print_hook_output(stdout.as_deref());
+            wire.print(stdout.as_deref());
             Delegated::Done
         }
         delegation @ engramdb::daemon::HookDelegation::NotSent(_) => {

@@ -5,7 +5,7 @@ expression: "f.run_bare(& [\"hook\", \"--help\"])"
 $ engramdb hook --help
 exit: 0
 --- stdout ---
-Claude Code plugin hook handler
+Lifecycle hook handler for coding harnesses
 
 Usage: engramdb hook [OPTIONS] [COMMAND]
 
@@ -20,6 +20,9 @@ Commands:
   help                Print this message or the help of the given subcommand(s)
 
 Options:
+      --harness <ID>
+          The harness whose hook protocol to read and print (default: the JSON Claude Code uses)
+
       --format <FORMAT>
           Output format
 

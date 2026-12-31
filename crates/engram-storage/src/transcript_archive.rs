@@ -30,6 +30,7 @@
 use crate::error::Result;
 use crate::paths;
 use chrono::{DateTime, Duration, Utc};
+use engram_harness::HarnessId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -60,6 +61,15 @@ pub struct ArchiveRef {
     /// written before copies replicated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob_sha256: Option<String>,
+    /// The harness that wrote the log. An id this build does not know is kept
+    /// as it is.
+    #[serde(default, skip_serializing_if = "HarnessId::is_default")]
+    pub harness: HarnessId,
+    /// Taken at the end of a turn, so the session may go on: sync announces
+    /// the copy once it is quiet (`transcript_sync::announce_quiet`). Never
+    /// cleared; the op log says what was announced.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub announce_when_quiet: bool,
 }
 
 impl ArchiveRef {
@@ -166,6 +176,8 @@ pub fn archive_transcript(
         sha256: hex_digest(hasher),
         archived_at: Utc::now(),
         blob_sha256: Some(hex_digest(blob_hasher)),
+        harness: crate::harnesses::of_log(transcript)?.id(),
+        announce_when_quiet: false,
     })
 }
 
@@ -274,6 +286,8 @@ pub fn install_blob(
         sha256: expect.sha256.to_string(),
         archived_at: Utc::now(),
         blob_sha256: Some(expect.blob_sha256.to_string()),
+        harness: HarnessId::default(),
+        announce_when_quiet: false,
     })
 }
 

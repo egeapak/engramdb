@@ -256,13 +256,15 @@ async fn wanted(store: &MemoryStore, ops: &[Op]) -> (Vec<(String, TranscriptRef)
     if sessions.is_empty() {
         return Default::default();
     }
-    let pid = store.project_id.clone();
+    let (pid, dir) = (store.project_id.clone(), store.project_dir.clone());
     tokio::task::spawn_blocking(move || {
         let (mut install, mut removed) = (Vec::new(), Vec::new());
         for s in sessions {
             match transcript_sync::lookup(&pid, &s) {
                 Ok(Some(r)) => {
-                    if local_copy(&pid, &s, &r).is_none() {
+                    if local_copy(&pid, &s, &r).is_none()
+                        && !transcript_sync::holds_newer(&dir, &s, &r)
+                    {
                         install.push((s, r));
                     }
                 }

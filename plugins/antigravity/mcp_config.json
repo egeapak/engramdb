@@ -2,7 +2,7 @@
   "mcpServers": {
     "engramdb": {
       "command": "engramdb",
-      "args": ["serve", "--dir", "."],
+      "args": ["serve", "--dir", "../../.."],
       "env": {}
     }
   }

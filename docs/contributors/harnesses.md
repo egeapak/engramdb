@@ -55,3 +55,24 @@ never asks which harness wrote them.
    [code-organization.md](./code-organization.md). Update the fuzz workspace's
    lockfile: `cargo metadata --manifest-path fuzz/Cargo.toml > /dev/null`.
 7. For MCP, hooks and commands, add a plugin under `plugins/<name>/`.
+8. If the harness's hook JSON differs from Claude Code's and its plugin cannot
+   translate it, implement `HookProtocol` and return it from `hooks()`. The
+   plugin then runs `engramdb hook --harness <id> <event>`.
+
+## Antigravity CLI (`agy`)
+
+Checked against agy 1.6.6, its bundled documentation and
+`agy plugin validate`.
+
+- The log names no working directory. It is in `conversation_summaries.db`
+  (`workspace_uris`, first entry), so a stored copy on its own has none.
+- Tool results name no call. They follow the response in the order of its
+  `tool_calls`.
+- `transcript.jsonl` has long fields cut; `transcript_full.jsonl` does not.
+  Hooks may be given the first, the adapter always reads the second.
+- A subagent has `parent_conversation_id` set in the database, and its log has
+  no `USER_INPUT`.
+- Hooks can add context only at `SessionStart` and `PreInvocation`. Tool hooks
+  can allow, deny or rewrite a call, so memories about a file cannot be shown
+  when it is read or edited.
+- There is no session-end event. `Stop` runs at the end of every turn.

@@ -600,6 +600,13 @@ impl DeviceSync {
             crate::ops::sync_apply::scan_external(&engine).await?
         };
         r.scanned = scan.changed.len();
+        let (pid, dir) = (store.project_id.clone(), store.project_dir.clone());
+        let announced = tokio::task::spawn_blocking(move || {
+            crate::storage::transcript_sync::announce_quiet(&pid, &dir, chrono::Utc::now())
+        });
+        if let Err(e) = announced.await? {
+            tracing::warn!("{key}: held-back transcript copies were not announced: {e}");
+        }
         r.pushed += self.push_unacked(key, &log).await?;
 
         let cursors = log.cursors()?;

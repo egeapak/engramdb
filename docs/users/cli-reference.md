@@ -626,7 +626,7 @@ engramdb setup [--global] [--no-plugin] [--dry-run]
 
 When the plugin is already installed and enabled for this scope, `setup` writes only the plugin's permission entries, `ENGRAM.md` and `CLAUDE.md`. `setup` does not create a store; run `engramdb init` for that. Details: [claude-code.md](./claude-code.md#option-b-engramdb-setup-no-plugin).
 
-## `hook` — Claude Code hook handlers
+## `hook` — hook handlers
 
 ```bash
 engramdb hook pre-tool-use                            # PreToolUse for Read/Write/Edit
@@ -638,7 +638,12 @@ engramdb hook pre-compact                             # PreCompact: instructions
 engramdb hook stop                                    # Stop: asks once per session to save a handoff (never in the daemon)
 ```
 
-Invoked by Claude Code, not manually. See [claude-code.md](./claude-code.md#how-the-hooks-behave) for what each hook does.
+`--harness <id>` before the event reads and prints another harness's hook
+protocol: `engramdb hook --harness antigravity session-start`. It also takes
+the project directory from the event when `--dir` is not given. The Antigravity
+CLI plugin uses it.
+
+Invoked by the harness, not manually. See [claude-code.md](./claude-code.md#how-the-hooks-behave) for what each hook does.
 
 ## `projects` — registry management
 
@@ -1004,9 +1009,14 @@ engramdb harvest ledger rm <session_id> [--archive-only] [--unpin] [--force]
 engramdb harvest ledger prune [--older-than 90d] [--max-bytes N] [--apply]
 ```
 
-Reads the transcripts Claude Code writes to
-`~/.claude/projects/<encoded-cwd>/<session-id>.jsonl` and presents them for
-review. This command only *presents* sessions — it never writes a memory.
+Reads the session logs coding harnesses keep and presents them for review:
+
+| Harness | Id | Where its logs are |
+|---|---|---|
+| Claude Code | `claude-code` | `~/.claude/projects/` (`CLAUDE_CONFIG_DIR` moves it) |
+| Antigravity CLI (`agy`) | `antigravity` | `~/.gemini/antigravity-cli/` (`ENGRAMDB_ANTIGRAVITY_DIR` points EngramDB elsewhere) |
+
+A session of a harness other than Claude Code shows its id. This command only *presents* sessions — it never writes a memory.
 The `/engram:harvest` slash command drives it and does the saving.
 
 **Scope.** `list` and `show` cover the **root** of the current project's
@@ -1014,9 +1024,10 @@ hierarchy and every project registered under it — so running from a git
 worktree also covers the main checkout and the sibling worktrees, not just
 this one. A worktree files its transcripts under its own path but shares the
 main checkout's memory store, so its sessions are harvested alongside the main
-ones. Attribution uses the `cwd` recorded inside each
-transcript, not the directory name — that name is a lossy encoding of the
-path and can collide. `--all-projects` ignores scoping entirely.
+ones. Attribution uses the working directory the harness recorded, never a
+directory name — that name is a lossy encoding of the path and can collide.
+The Antigravity CLI records it only in its summary database, so without that
+file its sessions show up with `--all-projects` alone. `--all-projects` ignores scoping entirely.
 
 **Digests, not raw transcripts.** `show` prints a budgeted digest: prompts
 and assistant prose verbatim, each tool call as a single line with its

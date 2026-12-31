@@ -7,9 +7,5 @@
     "email": "egeapak@gmail.com"
   },
   "repository": "https://github.com/egeapak/engramdb",
-  "license": "MIT",
-  "mcpServers": "./mcp_config.json",
-  "hooks": "./hooks.json",
-  "rules": "./rules",
-  "skills": "./skills"
+  "license": "MIT"
 }

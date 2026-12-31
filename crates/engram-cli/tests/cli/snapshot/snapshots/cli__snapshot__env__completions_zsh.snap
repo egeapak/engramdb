@@ -2708,6 +2708,7 @@ plain\:"Plain text output without colors"))' \
 ;;
 (hook)
 _arguments "${_arguments_options[@]}" : \
+'--harness=[The harness whose hook protocol to read and print (default\: the JSON Claude Code uses)]:ID:_default' \
 '(--json)--format=[Output format]:FORMAT:((pretty\:"Human-friendly colored output with formatting"
 json\:"JSON output for programmatic parsing"
 plain\:"Plain text output without colors"))' \
@@ -3552,7 +3553,7 @@ _engramdb_commands() {
 'stats:Show statistics' \
 'doctor:Check environment and store health' \
 'projects:Manage registered EngramDB projects' \
-'harvest:Inspect past Claude Code sessions for knowledge worth remembering' \
+'harvest:Inspect past coding sessions for knowledge worth remembering' \
 'groups:Manage multi-project memory groups and this project'\''s subscriptions' \
 'remote:Replicate with a self-hosted server (\`attach\`, \`detach\`)' \
 'sync:Push and pull once with the server in \`\[remote\] url\`; \`status\` shows each store'\''s state' \
@@ -3567,7 +3568,7 @@ _engramdb_commands() {
 'migrate:Migrate memory files to the latest format version' \
 'rollback:Roll back memory files to a previous format version' \
 'reindex:Rebuild index and re-embed memories' \
-'hook:Claude Code plugin hook handler' \
+'hook:Lifecycle hook handler for coding harnesses' \
 'setup:Set up Claude Code integration (hooks, MCP, ENGRAM.md, CLAUDE.md)' \
 'review:Interactive review of challenged/stale memories' \
 'train:Fine-tune local \`.engw\` models with LoRA (delegates to the optional \`engram-train\` binary)' \
@@ -4157,7 +4158,7 @@ _engramdb__subcmd__help_commands() {
 'stats:Show statistics' \
 'doctor:Check environment and store health' \
 'projects:Manage registered EngramDB projects' \
-'harvest:Inspect past Claude Code sessions for knowledge worth remembering' \
+'harvest:Inspect past coding sessions for knowledge worth remembering' \
 'groups:Manage multi-project memory groups and this project'\''s subscriptions' \
 'remote:Replicate with a self-hosted server (\`attach\`, \`detach\`)' \
 'sync:Push and pull once with the server in \`\[remote\] url\`; \`status\` shows each store'\''s state' \
@@ -4172,7 +4173,7 @@ _engramdb__subcmd__help_commands() {
 'migrate:Migrate memory files to the latest format version' \
 'rollback:Roll back memory files to a previous format version' \
 'reindex:Rebuild index and re-embed memories' \
-'hook:Claude Code plugin hook handler' \
+'hook:Lifecycle hook handler for coding harnesses' \
 'setup:Set up Claude Code integration (hooks, MCP, ENGRAM.md, CLAUDE.md)' \
 'review:Interactive review of challenged/stale memories' \
 'train:Fine-tune local \`.engw\` models with LoRA (delegates to the optional \`engram-train\` binary)' \

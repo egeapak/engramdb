@@ -21,6 +21,7 @@ engram-types = { path = "../engram-types" }
 # Session logs: the trait and one adapter per harness, listed in
 # `src/harnesses.rs`.
 engram-harness = { path = "../engram-harness" }
+engram-harness-antigravity = { path = "../engram-harness-antigravity" }
 engram-harness-claude-code = { path = "../engram-harness-claude-code" }
 
 serde.workspace = true

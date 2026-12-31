@@ -47,8 +47,12 @@ fuzz_target!(|data: &[u8]| {
             _ => ToolDetail::None,
         },
     };
-    // Malformed records are skipped or reported; only a panic is a bug.
+    // Malformed records are skipped or reported; only a panic is a bug. Each
+    // adapter reads the bytes, whether or not it would recognize them.
     let _ = parse_session(path, opts);
+    for harness in engramdb::storage::harnesses::all() {
+        let _ = harness.parse(path, opts);
+    }
 
     if let Some(text) = last_assistant_text(path, tail) {
         // Every character of the answer came from inside the tail: JSON

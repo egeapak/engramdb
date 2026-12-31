@@ -2173,6 +2173,9 @@ impl OutputFormatter {
                 let branch = sanitize_one_line(branch);
                 line.push_str(&format!("  [{branch}]"));
             }
+            if let Some(harness) = &s.harness {
+                line.push_str(&format!("  {harness}"));
+            }
             if s.already_harvested {
                 line.push_str("  (harvested)");
             }
@@ -2495,10 +2498,13 @@ pub struct ProjectListOutput {
     pub parent_project_id: Option<String>,
 }
 
-/// Output data for one harvestable Claude Code session.
+/// Output data for one harvestable session.
 #[derive(Debug, serde::Serialize)]
 pub struct HarvestSessionOutput {
     pub session_id: String,
+    /// The harness's id, when it is not Claude Code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4830,6 +4836,7 @@ mod tests {
         vec![
             HarvestSessionOutput {
                 session_id: "019fd0b6-ae1c-72c2-9f4e-2b7c8d1e0a35".to_string(),
+                harness: None,
                 cwd: Some("/w/engramdb".to_string()),
                 git_branch: Some("feat/harvest".to_string()),
                 started_at: Some(fixed(2026, 3, 4, 9, 0, 0)),
@@ -4842,6 +4849,7 @@ mod tests {
             },
             HarvestSessionOutput {
                 session_id: "019fd0c1-4d2a-7b31-8e60-5a9f3c2d1b47".to_string(),
+                harness: None,
                 cwd: Some("/w/engramdb".to_string()),
                 git_branch: None,
                 started_at: Some(fixed(2026, 3, 5, 14, 15, 0)),
@@ -4853,6 +4861,18 @@ mod tests {
                 already_harvested: false,
             },
         ]
+    }
+
+    /// Another harness's session names it; Claude Code's rows do not.
+    #[test]
+    fn a_session_of_another_harness_is_labelled() {
+        let mut sessions = harvest_sessions();
+        sessions[1].harness = Some("antigravity".to_string());
+        let (f, buf) = OutputFormatter::capturing(OutputFormat::Plain);
+        f.print_harvest_sessions(&sessions, &harvest_scope());
+        let text = buf.stdout();
+        assert_eq!(text.matches("antigravity").count(), 1, "{text}");
+        assert!(text.contains("1 turn  antigravity"), "{text}");
     }
 
     fn harvest_scope() -> Vec<std::path::PathBuf> {
@@ -4890,6 +4910,7 @@ mod tests {
     fn snap_harvest_sessions_hostile_text() {
         let sessions = vec![HarvestSessionOutput {
             session_id: "019fd0b6-ae1c\u{1b}[0m-72c2-9f4e-2b7c8d1e0a35".to_string(),
+            harness: None,
             cwd: None,
             git_branch: Some("main\u{1b}[31m".to_string()),
             started_at: None,

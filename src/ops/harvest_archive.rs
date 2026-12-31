@@ -10,6 +10,14 @@ use std::path::{Path, PathBuf};
 
 use crate::storage::RegistryBackend;
 
+/// What just ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    Session,
+    /// Only a turn, for a harness with no event for the end of a session.
+    Turn,
+}
+
 /// Archive the ending session's transcript, if archiving is enabled.
 ///
 /// `transcript` is the path the SessionEnd event names (`transcript_path`),
@@ -30,6 +38,7 @@ pub async fn archive_session_end(
     dir: &Path,
     session_id: &str,
     transcript: Option<PathBuf>,
+    ended: Ended,
     registry: &dyn RegistryBackend,
 ) {
     let config_path = crate::storage::paths::project_dir(dir).join("config.toml");
@@ -101,9 +110,14 @@ pub async fn archive_session_end(
             session_id,
             &transcript,
         ) {
-            Ok(archive) => {
-                // The copy travels to the other replicas (best-effort).
-                crate::storage::transcript_sync::record(&project_id, session_id, &archive);
+            Ok(mut archive) => {
+                match ended {
+                    // The copy travels to the other replicas (best-effort).
+                    Ended::Session => {
+                        crate::storage::transcript_sync::record(&project_id, session_id, &archive)
+                    }
+                    Ended::Turn => archive.announce_when_quiet = true,
+                }
                 if let Err(e) =
                     crate::storage::harvest_state::set_archive(&ledger_dir, session_id, archive)
                 {
@@ -236,6 +250,7 @@ mod tests {
             root.path(),
             "s-old",
             Some(transcript(logs.path(), "s-old")),
+            Ended::Session,
             &registry,
         )
         .await;
@@ -258,6 +273,7 @@ mod tests {
             root.path(),
             "s-new",
             Some(transcript(logs.path(), "s-new")),
+            Ended::Session,
             &registry,
         )
         .await;
@@ -274,6 +290,7 @@ mod tests {
             root.path(),
             "s-third",
             Some(transcript(logs.path(), "s-third")),
+            Ended::Session,
             &registry,
         )
         .await;
@@ -283,5 +300,77 @@ mod tests {
             archived(&root_id)
         );
         let _ = std::fs::remove_dir_all(&gone);
+    }
+    /// Turn ends keep the local copy current and announce nothing; once the
+    /// session is quiet, one record names the last copy.
+    #[tokio::test]
+    async fn turn_ends_announce_one_copy_and_it_is_the_last() {
+        use crate::storage::transcript_sync::{self, TRANSCRIPT_RECORD};
+        use engram_types::sync::OpBody;
+        // A remote URL turns sync on for this test process; recording only
+        // appends to the local op log.
+        crate::storage::config::set_sync_flags(
+            engram_types::settings::RemoteOverrides {
+                url: Some("http://127.0.0.1:9".into()),
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        let registry = InMemoryRegistry::new();
+        let root = tempfile::TempDir::new().unwrap();
+        let logs = tempfile::TempDir::new().unwrap();
+        let store = MemoryStore::init(root.path(), &registry).await.unwrap();
+        let project = store.project_id.clone();
+        let global = crate::storage::config::load_global_config_or_default_sync();
+        let sync = crate::storage::store::sync::open_for(&project, &global)
+            .unwrap()
+            .unwrap();
+        let records = || {
+            let ops = sync.log().unacked_local().unwrap();
+            ops.iter()
+                .filter(
+                    |op| matches!(&op.body, OpBody::Record { ns, .. } if ns == TRANSCRIPT_RECORD),
+                )
+                .count()
+        };
+        let log = transcript(logs.path(), "s1");
+        let turn = |text: &str, ended: Ended| {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            writeln!(file, "{{\"turn\":\"{text}\"}}").unwrap();
+            archive_session_end(root.path(), "s1", Some(log.clone()), ended, &registry)
+        };
+        let announce = |hours: i64| {
+            let now = chrono::Utc::now() + chrono::Duration::hours(hours);
+            transcript_sync::announce_quiet(&project, root.path(), now).unwrap()
+        };
+        let announced = || transcript_sync::lookup(&project, "s1").unwrap().unwrap();
+        let log_digest = || transcript_archive::sha256_hex(&std::fs::read(&log).unwrap());
+
+        for text in ["one", "two", "three", "four"] {
+            turn(text, Ended::Turn).await;
+        }
+        assert_eq!((announce(0), records()), (0, 0), "the session may go on");
+        assert_eq!((announce(2), records()), (1, 1));
+        assert_eq!(announced().sha256, log_digest());
+        assert_eq!((announce(3), records()), (0, 1), "announced once");
+
+        // The session goes on: its copy here is newer than the announced one.
+        let before = announced();
+        assert!(!transcript_sync::holds_newer(root.path(), "s1", &before));
+        turn("five", Ended::Turn).await;
+        assert!(transcript_sync::holds_newer(root.path(), "s1", &before));
+        assert_eq!((announce(2), records()), (1, 2));
+        assert_eq!(announced().sha256, log_digest());
+
+        // A removal is not undone by the copy still here.
+        transcript_sync::record_removed(&project, "s1");
+        assert_eq!(announce(2), 0);
+
+        // A real end announces at once, as before.
+        let already = records();
+        turn("six", Ended::Session).await;
+        assert_eq!(records(), already + 1);
+        assert_eq!(announced().sha256, log_digest());
     }
 }

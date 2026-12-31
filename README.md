@@ -132,7 +132,7 @@ When integrated with Claude Code:
 | `hook` | Claude Code plugin hook handler |
 | `projects` | Manage registered EngramDB projects |
 | `groups` | Manage multi-project memory groups and this project's subscriptions |
-| `harvest` | Inspect past Claude Code sessions for knowledge worth remembering |
+| `harvest` | Inspect past coding sessions for knowledge worth remembering |
 | `remote` | Attach this machine to an EngramDB server, or detach it (`attach`/`detach`) |
 | `sync` | Sync with the attached server, and back up or restore every store (`status`/`verify`/`attach-project`/`backup`/`restore`) |
 | `train` | Fine-tune the local models on your memories with LoRA (needs the optional `engram-train` binary) |
@@ -194,7 +194,7 @@ When running as an MCP server (`engramdb serve`), the following tools are availa
 | `projects_info` | Info about a specific project (id, name, path, memory count, scopes) |
 | `projects_link` | Link a registered project as a sub-project of another |
 | `projects_unlink` | Remove a project's parent link, promoting it back to a root project |
-| `harvest_list` | List past Claude Code sessions that may hold knowledge worth saving |
+| `harvest_list` | List past coding sessions that may hold knowledge worth saving |
 | `harvest_show` | Digest one past session |
 | `harvest_mark` | Record what was decided about a session, so it is not offered again |
 | `harvest_search` | Search past conversations by meaning |

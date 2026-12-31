@@ -3110,7 +3110,7 @@ impl EngramDbServer {
 
     #[tool(
         name = "harvest_list",
-        description = "List past Claude Code sessions that may hold knowledge worth remembering. Covers the root of this project's hierarchy and everything registered under it — from a git worktree that includes the main checkout and its sibling worktrees, plus any linked sub-project. Sessions already reviewed are hidden unless include_harvested is set. Lists live transcripts only: Claude Code prunes its own, so a session missing here may still be archived — harvest_ledger shows which ones are. Use before harvest_show to pick which sessions to digest."
+        description = "List past coding sessions (Claude Code, Antigravity CLI) that may hold knowledge worth remembering. Covers the root of this project's hierarchy and everything registered under it — from a git worktree that includes the main checkout and its sibling worktrees, plus any linked sub-project. Sessions already reviewed are hidden unless include_harvested is set. Lists live transcripts only: Claude Code prunes its own, so a session missing here may still be archived — harvest_ledger shows which ones are. Use before harvest_show to pick which sessions to digest."
     )]
     async fn harvest_list(
         &self,
@@ -3157,7 +3157,7 @@ impl EngramDbServer {
         let json: Vec<serde_json::Value> = sessions
             .iter()
             .map(|s| {
-                serde_json::json!({
+                let mut row = serde_json::json!({
                     // Every transcript-derived string here goes through the
                     // digest's own pipeline — sanitize, bound, defang harness
                     // tags — not just the sanitizer; see the payload's `trust`
@@ -3175,7 +3175,11 @@ impl EngramDbServer {
                     "first_prompt": s.summary.first_prompt.as_deref()
                         .map(ops::harvest::defang_metadata),
                     "already_harvested": s.already_harvested,
-                })
+                });
+                if let Some(harness) = ops::harvest::shown_harness(&s.summary) {
+                    row["harness"] = harness.into();
+                }
+                row
             })
             .collect();
         let r = serde_json::to_string(&HarvestListJson {
@@ -3514,7 +3518,7 @@ impl EngramDbServer {
 
     #[tool(
         name = "harvest_search",
-        description = "Search past Claude Code conversations by meaning — 'did we ever discuss X', 'why did the build break in July'. Returns session ids and metadata, not conversation text; pass an id to harvest_show to read one. Covers sessions indexed at harvest or automatically after [harvest] index_after_hours, so a very recent session may not be in here yet. Queries both the machine-generated digest and any human-written summary and reports which matched. Same project scope and the same [security] allow_all_projects_harvest gate as harvest_list."
+        description = "Search past coding conversations by meaning — 'did we ever discuss X', 'why did the build break in July'. Returns session ids and metadata, not conversation text; pass an id to harvest_show to read one. Covers sessions indexed at harvest or automatically after [harvest] index_after_hours, so a very recent session may not be in here yet. Queries both the machine-generated digest and any human-written summary and reports which matched. Same project scope and the same [security] allow_all_projects_harvest gate as harvest_list."
     )]
     async fn harvest_search(
         &self,

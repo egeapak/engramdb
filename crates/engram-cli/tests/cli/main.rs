@@ -11,6 +11,7 @@ mod doctor;
 mod error_cases;
 mod gc;
 mod global_flags;
+mod harness;
 mod harvest;
 mod hook;
 mod init;

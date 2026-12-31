@@ -240,7 +240,7 @@ fn registry_or_hook_fallback(
 async fn dispatch_hook(
     command: Option<HookCommand>,
     dir: &std::path::Path,
-    hook_input: Option<String>,
+    hook_input: Option<(String, commands::hook::HookWire)>,
     in_process_flag: bool,
     stats_enabled: bool,
     started: std::time::Instant,
@@ -251,7 +251,8 @@ async fn dispatch_hook(
     // UserPromptSubmit's situation classifier: a running daemon's
     // embedding model, else the embedding model alone in-process
     // (`--in-process` skips the daemon).
-    let Some(call) = command.as_ref().and_then(commands::hook::hook_call) else {
+    let call = command.as_ref().and_then(commands::hook::hook_call);
+    let (Some(call), Some((input, wire))) = (call, hook_input) else {
         // Version skew: the Claude Code hook config names an event
         // this binary predates (or is a bare `engramdb hook`). Report
         // on stderr and exit 0 — see `warn_unknown_hook`.
@@ -262,8 +263,7 @@ async fn dispatch_hook(
         commands::hook::warn_unknown_hook(name);
         return Ok(());
     };
-    let input = hook_input.unwrap_or_else(commands::hook::read_stdin);
-    let result = commands::hook::run_in_process(&call, dir, &input, in_process_flag).await;
+    let result = commands::hook::run_in_process(&call, dir, &input, in_process_flag, wire).await;
     if stats_enabled {
         let session_id = commands::hook::event_session_id(&input);
         commands::hook::record_hook_stats(
@@ -444,7 +444,8 @@ pub async fn run(cli: Cli) -> Result<()> {
     engramdb::sync::blobs::install_fetcher();
 
     // Determine working directory
-    let dir = cli
+    let dir_given = cli.dir.is_some();
+    let mut dir = cli
         .dir
         .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
@@ -460,15 +461,33 @@ pub async fn run(cli: Cli) -> Result<()> {
     // (registry, worktree routing, config): the daemon does that itself
     // against warm state. Only a hook the daemon provably did not run falls
     // through to the in-process path below, with the stdin already read.
-    let mut hook_input: Option<String> = None;
+    let mut hook_input: Option<(String, commands::hook::HookWire)> = None;
     // Whether an in-process hook run keeps its models out of the daemon:
     // `--in-process`, or a daemon that did not take the hook for a reason
     // that also rules out asking it for a model (`use_for_cli = false`, a
     // different session environment; `Delegated::RunHere`).
     let mut hook_in_process = in_process_flag;
-    if let Command::Hook { command: Some(cmd) } = &cli.command {
+    if let Command::Hook {
+        command: Some(cmd),
+        harness,
+    } = &cli.command
+    {
         if let Some(call) = commands::hook::hook_call(cmd) {
-            let input = commands::hook::read_stdin();
+            let Some(wire) = commands::hook::HookWire::new(harness.as_deref(), &call) else {
+                tracing::warn!(
+                    "engramdb hook: this version knows no harness `{}`; the hook does nothing",
+                    harness.as_deref().unwrap_or_default()
+                );
+                return Ok(());
+            };
+            let Some(event) = wire.input(commands::hook::read_stdin()) else {
+                wire.print(None);
+                return Ok(());
+            };
+            let input = event.json;
+            if let Some(event_dir) = event.dir.filter(|_| !dir_given) {
+                dir = event_dir;
+            }
             // Stop fires at the end of every turn in every directory Claude
             // Code runs in: bail before any registry or config work where
             // there is no store (a linked worktree routes to its main one).
@@ -478,14 +497,14 @@ pub async fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             if !in_process_flag && call.delegable() {
-                match commands::hook::delegate_to_daemon(&call, &dir, &input).await {
+                match commands::hook::delegate_to_daemon(&call, &dir, &input, wire).await {
                     commands::hook::Delegated::Done => return Ok(()),
                     commands::hook::Delegated::RunHere { daemon_models } => {
                         hook_in_process = !daemon_models;
                     }
                 }
             }
-            hook_input = Some(input);
+            hook_input = Some((input, wire));
         }
     }
 
@@ -506,7 +525,7 @@ pub async fn run(cli: Cli) -> Result<()> {
     )? {
         Some(registry) => registry,
         None => {
-            if let Command::Hook { command } = cli.command {
+            if let Command::Hook { command, .. } = cli.command {
                 let config_path = dir.join(".engramdb").join("config.toml");
                 let config = engramdb::storage::config::load_config_or_default(&config_path).await;
                 return dispatch_hook(
@@ -1164,7 +1183,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Command::Hook { command } => {
+        Command::Hook { command, .. } => {
             dispatch_hook(
                 command,
                 &dir,

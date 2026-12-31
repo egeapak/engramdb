@@ -1,6 +1,6 @@
 ---
 description: EngramDB persistent project memory workflow — query before answering or editing, store durable decisions/hazards/conventions, and challenge stale memories.
-alwaysApply: true
+trigger: always_on
 ---
 
 # EngramDB

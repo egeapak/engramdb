@@ -98,6 +98,9 @@ pub fn isolation_env(home: &Path, runtime: &Path) -> Vec<(&'static str, Option<O
     {
         env.push((spec.env, None));
     }
+    for var in engram_test_support::HARNESS_DIR_VARS {
+        env.push((var, Some(home.join(var).into_os_string())));
+    }
     if let Some(cache) = real_model_cache() {
         env.push(("ENGRAMDB_MODEL_CACHE_DIR", Some(cache.into_os_string())));
     }

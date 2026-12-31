@@ -9,6 +9,8 @@
 //! - **Production** ([`record`]): after the SessionEnd hook archived a
 //!   session, when sync is on for the root project and `[sync]
 //!   transcripts` is set. Best-effort, like the archive itself.
+//!   A copy taken at the end of a turn waits until its session is quiet
+//!   ([`announce_quiet`]).
 //! - **Removal** ([`record_removed`]): only an explicit `harvest ledger rm`
 //!   of the copy writes a removal. Retention eviction is local cache policy
 //!   and replicates nothing. Declared: a removal stops later fetches; a copy
@@ -20,6 +22,7 @@
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
+use engram_harness::HarnessId;
 use engram_types::sync::OpBody;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -42,6 +45,9 @@ pub struct TranscriptRef {
     /// SHA-256 of the transcript.
     pub sha256: String,
     pub archived_at: DateTime<Utc>,
+    /// The harness that wrote the log ([`ArchiveRef::harness`]).
+    #[serde(default, skip_serializing_if = "HarnessId::is_default")]
+    pub harness: HarnessId,
 }
 
 impl TranscriptRef {
@@ -54,6 +60,7 @@ impl TranscriptRef {
             original_bytes: archive.original_bytes,
             sha256: archive.sha256.clone(),
             archived_at: archive.archived_at,
+            harness: archive.harness.clone(),
         })
     }
 
@@ -96,6 +103,66 @@ pub fn record(project_id: &str, session_id: &str, archive: &ArchiveRef) {
             remove: false,
         },
     );
+}
+
+/// How long after its last turn a session counts as over, for a harness that
+/// only says when a turn ends.
+pub fn quiet_after() -> chrono::Duration {
+    chrono::Duration::hours(1)
+}
+
+/// Record the copies [`ArchiveRef::announce_when_quiet`] held back whose
+/// session has been quiet for [`quiet_after`]. A device's sync cycle calls
+/// this before it pushes, under the store's sync lock.
+///
+/// Announcing each turn's copy would upload the whole conversation again
+/// after every turn. Which copies are done is read from the op log, not
+/// marked in the ledger, where a mark could overwrite a newer copy's
+/// reference: a copy is done once the fold holds anything for its session
+/// (this copy, another device's newer one, a removal) stamped after it was
+/// taken.
+pub fn announce_quiet(project_id: &str, project_dir: &Path, now: DateTime<Utc>) -> Result<usize> {
+    let global = crate::config::load_global_config_or_default_sync();
+    if !global.sync.transcripts {
+        return Ok(0);
+    }
+    let held: Vec<(String, ArchiveRef)> = crate::harvest_state::read_harvested(project_dir)
+        .into_iter()
+        .filter_map(|(session, entry)| Some((session, entry.archive?)))
+        .filter(|(_, a)| a.announce_when_quiet && now - a.archived_at >= quiet_after())
+        .collect();
+    if held.is_empty() {
+        return Ok(0);
+    }
+    let Some(sync) = crate::store::sync::open_for(project_id, &global)? else {
+        return Ok(0);
+    };
+    let due = sync.with_fold(|c| {
+        let records = c.state().records.get(TRANSCRIPT_RECORD);
+        let handled = |session: &str, a: &ArchiveRef| {
+            records.and_then(|m| m.get(session)).is_some_and(|r| {
+                let stamps = r.removed.iter().chain(r.fields.values().map(|f| &f.at));
+                let taken = a.archived_at.timestamp_millis();
+                stamps.map(|at| at.physical_ms as i64).max() >= Some(taken)
+            })
+        };
+        let mut held = held;
+        held.retain(|(session, a)| !handled(session, a));
+        Ok(held)
+    })?;
+    for (session, archive) in &due {
+        record(project_id, session, archive);
+    }
+    Ok(due.len())
+}
+
+/// Whether this device holds back a copy of `session_id` that is newer than
+/// `r`, so installing `r` would lose the turns since.
+pub fn holds_newer(project_dir: &Path, session_id: &str, r: &TranscriptRef) -> bool {
+    crate::harvest_state::read_harvested(project_dir)
+        .remove(session_id)
+        .and_then(|entry| entry.archive)
+        .is_some_and(|a| a.announce_when_quiet && a.archived_at > r.archived_at)
 }
 
 /// Record that the copy of `session_id` was removed on purpose.
@@ -241,7 +308,7 @@ pub fn install(
     r: &TranscriptRef,
     compressed: &[u8],
 ) -> Result<ArchiveRef> {
-    let archive = crate::transcript_archive::install_blob(
+    let mut archive = crate::transcript_archive::install_blob(
         project_id,
         session_id,
         compressed,
@@ -251,6 +318,7 @@ pub fn install(
             original_bytes: r.original_bytes,
         },
     )?;
+    archive.harness = r.harness.clone();
     crate::harvest_state::set_archive(project_dir, session_id, archive.clone())
         .map_err(|e| StorageError::Validation(format!("ledger: {e}")))?;
     Ok(archive)
@@ -296,8 +364,10 @@ mod tests {
             original_bytes: 100,
             sha256: "b".repeat(64),
             archived_at: Utc::now(),
+            harness: HarnessId::default(),
         };
         assert_eq!(TranscriptRef::from_fields(&r.fields()), Some(r.clone()));
+        assert!(!r.fields().contains_key("harness"), "as 0.12 wrote it");
         let mut bad = r.fields();
         bad.insert("blob".into(), Value::String("../x".into()));
         assert_eq!(TranscriptRef::from_fields(&bad), None);
@@ -333,5 +403,36 @@ mod tests {
         let r = install_blob(project, "s1", &blob, &expect(&bsha, &psha, n)).unwrap();
         assert_eq!(r.blob_sha256.as_deref(), Some(bsha.as_str()));
         assert_eq!(std::fs::read(&path).unwrap(), blob);
+    }
+    /// A harness only a newer version knows keeps its id through the synced
+    /// record, the ledger line and the ledger's own compaction.
+    #[test]
+    fn an_unknown_harness_id_is_kept() {
+        let project = "00000000000000c2";
+        let dir = tempfile::TempDir::new().unwrap();
+        let plain = b"{\"unknown\":1}\n";
+        let blob = compressed(plain);
+        let sent = serde_json::json!({
+            "blob": sha256_hex(&blob),
+            "bytes": blob.len(),
+            "original_bytes": plain.len(),
+            "sha256": sha256_hex(plain),
+            "archived_at": Utc::now(),
+            "harness": "from-the-future",
+        });
+        let r = TranscriptRef::from_fields(sent.as_object().unwrap()).unwrap();
+        assert_eq!(r.fields()["harness"], "from-the-future");
+
+        install(project, dir.path(), "s1", &r, &blob).unwrap();
+        // Past the size below which a ledger is never compacted.
+        for _ in 0..1000 {
+            crate::harvest_state::set_index_failed(dir.path(), &["s1".into()], Utc::now()).unwrap();
+        }
+        let (lines, _) = crate::harvest_state::compaction_pressure(dir.path());
+        assert!(lines < 1000, "the ledger was compacted: {lines} lines");
+        let entry = &crate::harvest_state::read_harvested(dir.path())["s1"];
+        let archive = entry.archive.as_ref().unwrap();
+        assert_eq!(archive.harness.as_str(), "from-the-future");
+        assert_eq!(TranscriptRef::of(archive).unwrap().harness, r.harness);
     }
 }

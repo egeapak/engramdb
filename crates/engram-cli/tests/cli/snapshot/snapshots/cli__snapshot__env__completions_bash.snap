@@ -4485,12 +4485,16 @@ _engramdb() {
             return 0
             ;;
         engramdb__subcmd__hook)
-            opts="-q -v -h --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help pre-tool-use session-start user-prompt-submit post-tool-use session-end pre-compact stop help"
+            opts="-q -v -h --harness --format --json --quiet --verbose --no-color --dir --embedding-backend --in-process --spawn-daemon --no-maintenance --help pre-tool-use session-start user-prompt-submit post-tool-use session-end pre-compact stop help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --harness)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --format)
                     COMPREPLY=($(compgen -W "pretty json plain" -- "${cur}"))
                     return 0

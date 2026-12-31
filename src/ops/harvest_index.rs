@@ -3122,6 +3122,8 @@ mod tests {
                 sha256: "deadbeef".into(),
                 archived_at: Utc::now(),
                 blob_sha256: None,
+                harness: Default::default(),
+                announce_when_quiet: false,
             },
         )
         .unwrap();

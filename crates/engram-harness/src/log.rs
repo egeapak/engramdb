@@ -50,6 +50,14 @@ pub fn head(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The first key of the JSON object a log starts with: harnesses write their
+/// records with a fixed key order, so it tells most formats apart.
+pub fn first_key(head: &[u8]) -> Option<&str> {
+    let object = head.trim_ascii_start().strip_prefix(b"{")?;
+    let key = object.trim_ascii_start().strip_prefix(b"\"")?;
+    std::str::from_utf8(&key[..memchr::memchr(b'"', key)?]).ok()
+}
+
 /// Pass every well-formed record of `file` to `record`, in order, and return
 /// how many were dropped whole for exceeding [`MAX_RECORD_BYTES`].
 ///
