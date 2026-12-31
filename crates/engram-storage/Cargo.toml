@@ -18,6 +18,10 @@ test-support = []
 
 [dependencies]
 engram-types = { path = "../engram-types" }
+# Session logs: the trait and one adapter per harness, listed in
+# `src/harnesses.rs`.
+engram-harness = { path = "../engram-harness" }
+engram-harness-claude-code = { path = "../engram-harness-claude-code" }
 
 serde.workspace = true
 serde_json.workspace = true

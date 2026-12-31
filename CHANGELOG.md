@@ -13,6 +13,11 @@ pull requests.
   embeds a text in about half the time. `ENGRAMDB_BURN_THREADS` still sets the
   number. The shared daemon's pooled embedding sessions are not affected.
 
+### Fixed
+
+- `harvest` no longer matches a session to a project when the log records a
+  relative directory or one with `..` in it (#291).
+
 ## [0.12.1] - 2026-12-30
 
 The full detail:

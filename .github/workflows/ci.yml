@@ -203,7 +203,7 @@ jobs:
           # the shared types), every manifest and lockfile, the toolchain pin,
           # and this workflow. Add a path here when a new target reaches into
           # a new module.
-          paths='^(fuzz/|src/scoring/|src/scope/|src/ops/harvest\.rs$|src/daemon/protocol\.rs$|src/lib\.rs$|crates/engram-storage/|crates/engram-types/|Cargo\.(toml|lock)$|crates/[^/]+/Cargo\.toml$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'
+          paths='^(fuzz/|src/scoring/|src/scope/|src/ops/harvest\.rs$|src/daemon/protocol\.rs$|src/lib\.rs$|crates/engram-storage/|crates/engram-types/|crates/engram-harness[^/]*/|Cargo\.(toml|lock)$|crates/[^/]+/Cargo\.toml$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'
           run=true
           if [ "$EVENT" = "pull_request" ]; then
             range="origin/${BASE_REF}...HEAD"

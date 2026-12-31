@@ -1796,6 +1796,7 @@ mod tests {
     fn parsed(events: Vec<Event>) -> ParsedSession {
         ParsedSession {
             summary: SessionSummary {
+                harness: Default::default(),
                 session_id: "s1".into(),
                 transcript_path: PathBuf::from("/tmp/s1.jsonl"),
                 cwd: Some("/repo".into()),
@@ -2545,6 +2546,7 @@ mod tests {
 
     fn summary_at(id: &str, ended: Option<DateTime<Utc>>, user_turns: usize) -> SessionSummary {
         SessionSummary {
+            harness: Default::default(),
             session_id: id.into(),
             transcript_path: PathBuf::from(format!("/tmp/{id}.jsonl")),
             cwd: Some("/repo".into()),

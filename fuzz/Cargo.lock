@@ -669,6 +669,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "engram-harness"
+version = "0.12.1"
+dependencies = [
+ "chrono",
+ "libc",
+ "memchr",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "engram-harness-claude-code"
+version = "0.12.1"
+dependencies = [
+ "chrono",
+ "dirs 7.0.0",
+ "engram-harness",
+ "rayon",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "engram-infer"
 version = "0.12.1"
 dependencies = [
@@ -722,6 +746,8 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "dirs 7.0.0",
+ "engram-harness",
+ "engram-harness-claude-code",
  "engram-kernels",
  "engram-types",
  "futures-util",

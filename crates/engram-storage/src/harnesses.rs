@@ -1,0 +1,53 @@
+//! The coding harnesses this build reads. **The one place that lists them**:
+//! everything else asks the [`Harness`] trait, so a new harness is an adapter
+//! crate and one line here (`docs/contributors/harnesses.md`).
+
+use engram_harness::{log, Harness, HarnessId};
+use engram_harness_claude_code::ClaudeCode;
+use std::path::Path;
+
+/// In the order [`of_log`] asks them: Claude Code recognizes any log, so it
+/// stays last.
+static HARNESSES: &[&dyn Harness] = &[&ClaudeCode];
+
+pub fn all() -> impl Iterator<Item = &'static dyn Harness> {
+    HARNESSES.iter().copied()
+}
+
+/// The adapter with this id; `None` for a harness only a newer version knows.
+pub fn by_id(id: &HarnessId) -> Option<&'static dyn Harness> {
+    all().find(|h| h.id() == *id)
+}
+
+/// The adapter that recognizes the log at `path` by its first bytes.
+pub fn of_log(path: &Path) -> std::io::Result<&'static dyn Harness> {
+    let head = log::head(path)?;
+    Ok(all()
+        .find(|h| h.recognizes(&head))
+        .expect("the last harness recognizes any log"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_unique_and_resolve_to_their_adapter() {
+        for harness in all() {
+            let id = harness.id();
+            assert_eq!(all().filter(|h| h.id() == id).count(), 1, "{id}");
+            assert_eq!(by_id(&id).unwrap().name(), harness.name());
+        }
+        assert!(by_id(&HarnessId::known("from-the-future")).is_none());
+    }
+
+    #[test]
+    fn only_the_last_adapter_recognizes_an_unknown_log() {
+        let takers: Vec<HarnessId> = all()
+            .filter(|h| h.recognizes(b"{\"type\":\"unknown\"}\n"))
+            .map(|h| h.id())
+            .collect();
+        assert_eq!(takers, [HarnessId::CLAUDE_CODE]);
+        assert_eq!(all().last().unwrap().id(), HarnessId::CLAUDE_CODE);
+    }
+}

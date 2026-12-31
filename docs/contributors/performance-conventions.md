@@ -28,7 +28,7 @@ A change is on a hot path when it touches one of these:
 | Index reads | `crates/engram-storage/src/backend/lmdb/` (`memories.rs`, `rows.rs`, `vectors.rs`, `env.rs`), `store/list.rs` (`list_for_filtering*`, `get_batch`), `store/staleness.rs` (`check_staleness`) | Every query and every hook reads the index. |
 | Memory-file parse and write | `crates/engram-storage/src/memory_file/` | Every `get_batch`, `create`, `update` and `reindex`. |
 | Daemon request path | `src/daemon/server.rs`, `src/ops/provider_cache.rs`, `crates/engram-models/` | One process serves every session on the machine for days. |
-| Transcript digest and defang | `crates/engram-storage/src/transcripts.rs`, `src/ops/harvest.rs` | Runs over transcripts of 1–3 MB each. |
+| Transcript digest and defang | `crates/engram-harness/src/log.rs`, `crates/engram-harness-*/`, `crates/engram-storage/src/transcripts.rs`, `src/ops/harvest.rs` | Runs over transcripts of 1–3 MB each. |
 | Dashboard layout and graph | `crates/engram-dashboard/src/layout/`, `crates/engram-dashboard/web/` | Has fixed budgets per store size. |
 
 ## Rule zero: measure each change alone, and keep the output the same
@@ -309,7 +309,7 @@ For several parts, use `write!` into one `String` (`class_entry_line` in
 
 When only part of the result is kept, do not build the whole. A tool result
 with array content was joined into one `String` only to keep its first
-line. `tool_result_preview` in `transcripts.rs` now takes the first
+line. `tool_result_preview` in `engram-harness-claude-code` now takes the first
 non-blank line of the first block that has one, which is the same line.
 
 ### 15. Compute a value once, outside the loop that tries options
