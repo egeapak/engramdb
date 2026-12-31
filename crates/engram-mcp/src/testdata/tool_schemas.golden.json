@@ -821,7 +821,7 @@
   },
   {
     "name": "harvest_list",
-    "description": "List past coding sessions (Claude Code, Antigravity CLI) that may hold knowledge worth remembering. Covers the root of this project's hierarchy and everything registered under it — from a git worktree that includes the main checkout and its sibling worktrees, plus any linked sub-project. Sessions already reviewed are hidden unless include_harvested is set. Lists live transcripts only: Claude Code prunes its own, so a session missing here may still be archived — harvest_ledger shows which ones are. Use before harvest_show to pick which sessions to digest.",
+    "description": "List past coding sessions (Claude Code, Antigravity CLI, pi) that may hold knowledge worth remembering. Covers the root of this project's hierarchy and everything registered under it — from a git worktree that includes the main checkout and its sibling worktrees, plus any linked sub-project. Sessions already reviewed are hidden unless include_harvested is set. Lists live transcripts only: Claude Code prunes its own, so a session missing here may still be archived — harvest_ledger shows which ones are. Use before harvest_show to pick which sessions to digest.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {

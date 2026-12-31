@@ -5,11 +5,12 @@
 use engram_harness::{log, Harness, HarnessId};
 use engram_harness_antigravity::Antigravity;
 use engram_harness_claude_code::ClaudeCode;
+use engram_harness_pi::Pi;
 use std::path::Path;
 
 /// In the order [`of_log`] asks them: Claude Code recognizes any log, so it
 /// stays last.
-static HARNESSES: &[&dyn Harness] = &[&Antigravity, &ClaudeCode];
+static HARNESSES: &[&dyn Harness] = &[&Antigravity, &Pi, &ClaudeCode];
 
 pub fn all() -> impl Iterator<Item = &'static dyn Harness> {
     HARNESSES.iter().copied()
@@ -42,14 +43,19 @@ mod tests {
         assert!(by_id(&HarnessId::known("from-the-future")).is_none());
     }
 
-    /// The variable tests redirect is the one the adapter reads.
+    /// The variables tests redirect are the ones the adapters read.
     #[test]
     fn test_processes_have_their_own_harness_directories() {
-        assert!(
-            engram_test_support::HARNESS_DIR_VARS.contains(&engram_harness_antigravity::DIR_ENV)
-        );
+        let redirected = engram_test_support::HARNESS_DIR_VARS;
+        for var in [
+            engram_harness_antigravity::DIR_ENV,
+            engram_harness_pi::SESSION_DIR_ENV,
+        ] {
+            assert!(redirected.contains(&var), "{var}");
+        }
         let temp = std::env::temp_dir();
-        assert!(Antigravity.sessions_root().unwrap().starts_with(temp));
+        assert!(Antigravity.sessions_root().unwrap().starts_with(&temp));
+        assert!(Pi.sessions_root().unwrap().starts_with(&temp));
     }
 
     #[test]

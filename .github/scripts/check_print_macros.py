@@ -62,6 +62,7 @@ LIB_ROOTS = [
     "crates/engram-harness/src",
     "crates/engram-harness-antigravity/src",
     "crates/engram-harness-claude-code/src",
+    "crates/engram-harness-pi/src",
     "crates/engram-models/src",
     "crates/engram-types/src",
     "crates/engram-burn/src",

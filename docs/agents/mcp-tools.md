@@ -519,7 +519,7 @@ EngramDB kept a copy of.
 Returns `{trust, scope, sessions}`. Each session has `session_id`, `cwd`,
 `git_branch`, `started_at`, `ended_at`, `user_turns`, `assistant_turns`,
 `first_prompt` and `already_harvested`. A session of a harness other than Claude
-Code also has `harness`, its id (`antigravity`).
+Code also has `harness`, its id (`antigravity` or `pi`).
 
 ### `harvest_show` (read-only)
 

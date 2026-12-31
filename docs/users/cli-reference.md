@@ -1015,6 +1015,7 @@ Reads the session logs coding harnesses keep and presents them for review:
 |---|---|---|
 | Claude Code | `claude-code` | `~/.claude/projects/` (`CLAUDE_CONFIG_DIR` moves it) |
 | Antigravity CLI (`agy`) | `antigravity` | `~/.gemini/antigravity-cli/` (`ENGRAMDB_ANTIGRAVITY_DIR` points EngramDB elsewhere) |
+| pi | `pi` | `~/.pi/agent/sessions/` (`PI_CODING_AGENT_DIR` or `PI_CODING_AGENT_SESSION_DIR` moves it) |
 
 A session of a harness other than Claude Code shows its id. This command only *presents* sessions — it never writes a memory.
 The `/engram:harvest` slash command drives it and does the saving.

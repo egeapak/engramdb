@@ -706,6 +706,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "engram-harness-pi"
+version = "0.12.1"
+dependencies = [
+ "chrono",
+ "dirs 7.0.0",
+ "engram-harness",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
 name = "engram-infer"
 version = "0.12.1"
 dependencies = [
@@ -762,6 +773,7 @@ dependencies = [
  "engram-harness",
  "engram-harness-antigravity",
  "engram-harness-claude-code",
+ "engram-harness-pi",
  "engram-kernels",
  "engram-types",
  "futures-util",

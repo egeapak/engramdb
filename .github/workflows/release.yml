@@ -82,7 +82,8 @@ jobs:
           for manifest in \
             plugins/antigravity/plugin.json \
             plugins/cursor/.cursor-plugin/plugin.json \
-            plugins/gemini-cli/gemini-extension.json; do
+            plugins/gemini-cli/gemini-extension.json \
+            plugins/pi/package.json; do
             v=$(jq -r '.version' "$manifest")
             echo "$manifest: $v"
             [ "$v" = "$tag_ver" ] || { echo "::error::$manifest ($v) != tag ($tag_ver)"; fail=1; }

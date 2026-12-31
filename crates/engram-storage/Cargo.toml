@@ -23,6 +23,7 @@ engram-types = { path = "../engram-types" }
 engram-harness = { path = "../engram-harness" }
 engram-harness-antigravity = { path = "../engram-harness-antigravity" }
 engram-harness-claude-code = { path = "../engram-harness-claude-code" }
+engram-harness-pi = { path = "../engram-harness-pi" }
 
 serde.workspace = true
 serde_json.workspace = true

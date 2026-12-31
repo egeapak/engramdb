@@ -704,6 +704,8 @@ const DAEMON_ENV_PATHS: &[&str] = &[
     "ENGRAMDB_DAEMON_SOCKET",
     "CLAUDE_CONFIG_DIR",
     "ENGRAMDB_ANTIGRAVITY_DIR",
+    "PI_CODING_AGENT_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
 ];
@@ -731,6 +733,8 @@ const DAEMON_ENV_KEEP: &[&str] = &[
     "RUST_BACKTRACE",
     // Where SessionEnd finds the transcript it copies.
     "CLAUDE_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
     // Model backends and downloads.
     "OLLAMA_HOST",
     "HF_ENDPOINT",
