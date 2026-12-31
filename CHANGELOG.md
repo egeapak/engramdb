@@ -6,6 +6,11 @@ pull requests.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-31
+
+The full detail:
+[docs/release-notes-0.13.0.md](./docs/release-notes-0.13.0.md).
+
 ### Added
 
 - `harvest`, conversation search and the transcript copies cover the
@@ -22,7 +27,7 @@ pull requests.
 - On Apple Silicon a model that runs alone uses the performance cores only. The
   efficiency cores held up every step: with 6 threads instead of 8 an M1 Pro
   embeds a text in about half the time. `ENGRAMDB_BURN_THREADS` still sets the
-  number. The shared daemon's pooled embedding sessions are not affected.
+  number. The shared daemon's pooled embedding sessions are not affected (#289).
 
 ### Fixed
 
@@ -529,6 +534,7 @@ See the GitHub releases:
 [0.7.0](https://github.com/egeapak/engramdb/releases/tag/v0.7.0), and
 [all releases](https://github.com/egeapak/engramdb/releases).
 
+[0.13.0]: https://github.com/egeapak/engramdb/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/egeapak/engramdb/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/egeapak/engramdb/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/egeapak/engramdb/compare/v0.10.0...v0.11.0
